@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.155 — 2026-11-29
+
+- Exact-card text pilots can start and resume on lanes with configured repositories without Git leases. Empty repository intent is checked again before launch; repository-required requests and existing workspace evidence are held before reaching the native CLI.
+
 ## 0.2.154 — 2026-11-29
 
 - Add opt-in DeepSeek, Qwen and Grok adapters. Native CLI pilot cards require a matching server reservation. The Runner records the model and token usage from the gateway and preserves prompts across confirmed quota refusals.

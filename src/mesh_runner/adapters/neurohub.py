@@ -87,10 +87,9 @@ class NeuroHubAdapter(Adapter):
     def _argv(self, flag: str, session_id: str, add_dirs: list[Path]) -> list[str]:
         if not _SESSION_ID.fullmatch(session_id):
             raise ValueError("expected a Runner session id")
-        argv = [self.binary, *self.extra_args, flag, session_id]
-        for directory in add_dirs:
-            argv.extend(("--add-dir", str(directory)))
-        return argv
+        if add_dirs:
+            raise ValueError("NeuroHub native CLI requires empty repository scope")
+        return [self.binary, *self.extra_args, flag, session_id]
 
     def with_model(self, argv: list[str], model: str) -> list[str]:
         args = iter(argv[1:])

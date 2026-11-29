@@ -362,8 +362,8 @@ class LockLost(Exception):
 
 
 class TaskEnvHeld(chat_diag.EnvDenied):
-    def __init__(self):
-        super().__init__(f"{NEUROHUB_ENV_HOLD}: the card is no longer admitted", "env_command_failed")
+    def __init__(self, note: str = ""):
+        super().__init__(note or f"{NEUROHUB_ENV_HOLD}: the card is no longer admitted", "env_command_failed")
 
 
 class AlreadyRunning(Exception):
@@ -2679,6 +2679,59 @@ class AgentRunner:
             self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, note)
             self._log_hold("task environment", a.task8, note)
 
+    def _neurohub_text_scope(self, a: Attempt, task: dict, env: dict) -> bool:
+        """The operator's fresh exact-card pilot grant permits only empty Git scope.
+
+        The account hook validates the private grant's lane, card, harness and expiry.
+        Labels alone never grant this scope. An unreadable intent holds this card,
+        and existing repository evidence is retained for ordinary recovery.
+        """
+        harness = self._routed_harness
+        if (harness not in neurohub.PROVIDERS or not self.agent.api_optin
+                or not neurohub.account_ref(harness, env) or env.get(neurohub.PILOT_VAR) != "1"):
+            return False
+        if (env.get("MESH_RUNNER_TASK") != a.task_id or task.get("id") != a.task_id
+                or env.get("MESH_RUNNER_LANE") != self.agent.name
+                or not neurohub.route_generation(env)):
+            raise TaskEnvHeld("NeuroHub text scope requires a fresh exact-card pilot grant")
+        labels = task.get("labels")
+        if (a.mode != "work" or not isinstance(labels, list)
+                or not all(isinstance(label, str) for label in labels)
+                or "runner:workspace-required" in labels):
+            raise TaskEnvHeld("NeuroHub text scope refuses a repository-required request")
+        try:
+            links = self.mesh.vcs_links(a.task_id)
+        except (MeshError, OSError):
+            raise TaskEnvHeld("NeuroHub text scope requires readable repository intent") from None
+        if not isinstance(links, list) or links:
+            raise TaskEnvHeld("NeuroHub text scope requires empty repository intent")
+        if (a.workspaces or self.pool.leased_to(a.id) or self.pool._checkpoint_rows(a.id)
+                or self._previous_workspaces(a) or self._turn_cap_carry(a.task_id, a.id)[1]
+                or any(previous.agent == self.agent.name and previous.id != a.id
+                       and (self.pool.leased_to(previous.id) or self.pool._checkpoint_rows(previous.id))
+                       for previous in self.store.on_task(a.task_id))):
+            raise TaskEnvHeld("NeuroHub text scope refuses existing repository evidence")
+        return True
+
+    def _workspace_free_candidate(self, task: dict, mode: str) -> bool:
+        """A full Git pool must not hide an exact-card text pilot from admission.
+
+        This only admits a candidate to the normal start gates. The fresh scope
+        check after reserve and checkout still decides whether any lease is allowed.
+        """
+        if metadata_only(task, mode):
+            return True
+        if mode != "work" or not self.agent.api_optin:
+            return False
+        try:
+            env = self._read_env(task.get("id", ""))
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            return False
+        harness = env.get(HARNESS_VAR) or self.agent.harness
+        return bool(neurohub.account_ref(harness, env) and env.get(neurohub.PILOT_VAR) == "1"
+                    and neurohub.route_generation(env) and env.get("MESH_RUNNER_TASK") == task.get("id")
+                    and env.get("MESH_RUNNER_LANE") == self.agent.name)
+
     def _neurohub_route_changed(self, a: Attempt, env: dict) -> bool:
         """A paid reservation cannot authorize a different profile or generation."""
         gate = self._gate_of(a)
@@ -2732,8 +2785,14 @@ class AgentRunner:
                 refusal = "requires per-lane API opt-in and scoped pilot route"
             elif not reservation or reservation != fresh_admit:
                 refusal = "requires a consumed server reservation for the exact paid profile"
+            elif a.workspaces:
+                refusal = "native CLI requires empty repository scope"
             else:
                 refusal = ""
+                try:
+                    self._neurohub_text_scope(a, self._task(a.task_id), env)
+                except (TaskEnvHeld, MeshError) as exc:
+                    refusal = str(exc)
             if refusal:
                 note = f"NeuroHub launch held: {refusal}"
                 self.store.event(a.id, "api_refused", "neurohub_not_admitted")
@@ -10402,6 +10461,14 @@ class AgentRunner:
         if self._neurohub_route_changed(a, env):
             self._hold_task_env(a, NEUROHUB_ROUTE_CHANGED, ("ready",))
             return
+        try:
+            text_only = self._neurohub_text_scope(a, self._task(a.task_id), env)
+        except (TaskEnvHeld, MeshError) as exc:
+            self._hold_task_env(a, str(exc), ("ready",))
+            return
+        if text_only:
+            self.store.mark(self.agent.name, a.task_id, RECEIPT_KEY,
+                            json.dumps({"attempt": a.id, "scope": "neurohub-text"}))
         restored = []
         fresh_paths: list[str] = []
         prior_workspaces = list(a.workspaces)
@@ -10508,7 +10575,7 @@ class AgentRunner:
                                       "WHERE owner=? AND attempt=?", (self.pool.owner, a.id))
             elif not journal and needs_normal_admission:
                 owned = [r for r in self.pool.rows() if r["attempt"] == a.id]
-                if not (was_metadata and metadata_only(task, a.mode) and not owned):
+                if not (text_only or (was_metadata and metadata_only(task, a.mode) and not owned)):
                     # Fence the code transition before the first lease. A crash or
                     # label toggle cannot turn partially leased work back into metadata.
                     self.store.mark(self.agent.name, a.task_id, RECEIPT_KEY,
@@ -13722,7 +13789,7 @@ class AgentRunner:
                 t = feed.get(task_id)
                 mode = (t or {}).get("_mode", "work")
                 if (t is None or (t.get("human_gate") and mode != source_review.MODE)
-                        or (pool_full and mode != source_review.MODE and not metadata_only(t, mode))
+                        or (pool_full and mode != source_review.MODE and not self._workspace_free_candidate(t, mode))
                         or self.hold_reason(t, mode, log_change=False)):
                     continue
                 claims[task_id] = mine[task_id]
@@ -13806,7 +13873,7 @@ class AgentRunner:
                     self._break_review_streaks()
                 continue                       # the ramp keeps the next slot for a heavier wait root
             if (task.get("_mode") != source_review.MODE and self._pool_full()
-                    and not metadata_only(task, task.get("_mode", "work"))
+                    and not self._workspace_free_candidate(task, task.get("_mode", "work"))
                     and not self._carry_fits(tid)):
                 self._break_review_streaks()
                 continue                       # a later typed decision may need no Git slot
@@ -14025,7 +14092,8 @@ class AgentRunner:
             self._start_mark("env")
             if not self._launch_ready(a, env, ("starting",)):
                 return False
-            if not metadata_only(task, mode) and self._repo_preflight_refused(a, task, backoff):
+            text_only = self._neurohub_text_scope(a, task, env)
+            if not (text_only or metadata_only(task, mode)) and self._repo_preflight_refused(a, task, backoff):
                 return False                   # before any Mesh checkout, lease or model turn
             self._start_mark("preflight")
             acquired = self._acquire(a)
@@ -14064,7 +14132,8 @@ class AgentRunner:
                 # a feed that still lags behind the date does not check the card out again every tick
                 self._task_backoff[a.task_id] = time.monotonic() + GATE_HOLD_SECONDS
                 return False
-            no_workspace = metadata_only(task, mode)
+            text_only = self._neurohub_text_scope(a, task, env)
+            no_workspace = text_only or metadata_only(task, mode)
             journal = [] if no_workspace else self._ownership_checkpoints(a, task)
             # a turn-cap continuation goes on in the card's own working copies (``_turn_cap_carry``)
             carried_from, carried = (frozenset(), {}) if no_workspace else self._turn_cap_carry(a.task_id, a.id)
@@ -14076,6 +14145,7 @@ class AgentRunner:
                 return False
             self.store.mark(self.agent.name, a.task_id, RECEIPT_KEY,
                             json.dumps({"attempt": a.id, "scope":
+                                        "neurohub-text" if text_only else
                                         "metadata-only" if no_workspace else "workspace"}))
             had_workspaces = bool(self.pool.leased_to(a.id))
             self._start_mark("task")           # auth, the card read again, its checkpoints and carried slots
