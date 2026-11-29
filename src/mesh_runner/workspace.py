@@ -1519,7 +1519,8 @@ class WorkspacePool:
                     return True
         return False
 
-    def adopt_checkpoints(self, previous_id: str, attempt_id: str) -> list[dict]:
+    def adopt_checkpoints(self, previous_id: str, attempt_id: str, *,
+                          repo_names: dict[str, str] | None = None) -> list[dict]:
         """Carry immutable snapshots to a new attempt of the same task after ownership returns.
 
         The old attempt must have finished with every lease durably suspended. Copy journal rows,
@@ -1535,8 +1536,11 @@ class WorkspacePool:
                 or previous.agent != self.owner or current.agent != self.owner
                 or previous.task_id != current.task_id):
             raise InventoryError('checkpoint handover: previous task owner is not completed')
-        rows = self._checkpoint_rows(previous_id)
+        original = self._checkpoint_rows(previous_id)
+        repo_names = repo_names or {}
+        rows = [{**r, 'repo': repo_names.get(r['repo'], r['repo'])} for r in original]
         if (not rows or any(r['phase'] not in ('released', 'transferred') for r in rows)
+                or len({r['repo'] for r in rows}) != len(rows)
                 or any(r['repo'] not in self.repos for r in rows)
                 or sorted(r['source'] for r in rows) != sorted(previous.workspaces)
                 or self.leased_to(previous_id)):
@@ -1551,7 +1555,9 @@ class WorkspacePool:
         for row in rows:
             manifest = checkpoints.read(Path(row['checkpoint']))
             metadata = manifest.get('metadata', {})
-            if metadata.get('task') != current.task_id or metadata.get('repo') != row['repo']:
+            name = metadata.get('repo')
+            if (metadata.get('task') != current.task_id
+                    or not isinstance(name, str) or repo_names.get(name, name) != row['repo']):
                 raise InventoryError('checkpoint handover: snapshot belongs to another task or repository')
             try:
                 checkpoints.preflight(Path(row['checkpoint']))
@@ -1561,7 +1567,7 @@ class WorkspacePool:
         self.store.db.execute('BEGIN IMMEDIATE')
         try:
             existing = self._checkpoint_rows(attempt_id)
-            signature = lambda items: [(r['repo'], r['checkpoint'], r['source']) for r in items]
+            signature = lambda items: sorted((r['repo'], r['checkpoint'], r['source']) for r in items)
             if existing and signature(existing) != signature(rows):
                 raise InventoryError('checkpoint handover: target journal already differs')
             if not existing:
