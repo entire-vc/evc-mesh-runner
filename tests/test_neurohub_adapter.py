@@ -24,10 +24,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--model")
 parser.add_argument("--session-id")
 parser.add_argument("--resume")
-parser.add_argument("--add-dir", action="append")
 parser.add_argument("--read-only", action="store_true")
 a = parser.parse_args()
-assert not a.add_dir and not a.read_only
+assert not a.read_only
 assert os.environ["MESH_RUNNER_TASK"] == os.environ["FIXTURE_TASK"]
 assert os.environ["MESH_RUNNER_LANE"] == os.environ["FIXTURE_LANE"]
 prompt = sys.stdin.read()
@@ -111,6 +110,7 @@ class NeuroHubDelivery(Bench):
         super().setUp()
         self.ordinary_adapter, self.ordinary_env = self.adapter, dict(self.agent.env)
         self.agent.harness = "qwen"
+        self.configured_repos = list(self.agent.repos)
         self.agent.repos = []
         self.agent.api_optin = True
         self.agent.args = ["--model", "requested-alias"]
@@ -122,8 +122,8 @@ class NeuroHubDelivery(Bench):
             "FIXTURE_ROOT": str(self.root),
             "FIXTURE_TASK": card["id"],
             "FIXTURE_LANE": self.agent.name,
-            "MESH_RUNNER_TASK": "untrusted-task",
-            "MESH_RUNNER_LANE": "untrusted-lane",
+            "MESH_RUNNER_TASK": card["id"],
+            "MESH_RUNNER_LANE": self.agent.name,
         }
         self.agent.env = dict(self.agent.inline_env)
         self.cfg.spend_report_turn_fields = True
@@ -248,6 +248,8 @@ class NeuroHubDelivery(Bench):
             "print('MESH_RUNNER_HARNESS=' + harness)\n"
             "print('MESH_RUNNER_NEUROHUB_ACCOUNT=' + harness + '/neurohub')\n"
             "print('MESH_RUNNER_NEUROHUB_PILOT=1')\n"
+            "print('MESH_RUNNER_TASK=' + os.environ['MESH_RUNNER_TASK'])\n"
+            "print('MESH_RUNNER_LANE=' + os.environ['MESH_RUNNER_LANE'])\n"
             "print('MESH_RUNNER_NEUROHUB_ROUTE_GENERATION=' + ('1234.5' if harness == 'qwen' else '1234.6'))\n"
             "print('FIXTURE_STATUS=' + ('quota' if harness == 'qwen' else 'ok'))\n")
         on_limit = self.root / "limit.py"
@@ -333,6 +335,134 @@ class NeuroHubDelivery(Bench):
         self.assertEqual(len(self.mesh.reports), 1)
         self.assertEqual(self.mesh.report_turns[0]["account_ref"], "qwen/neurohub")
 
+    def repo_lane(self):
+        self.agent.repos = self.configured_repos
+        self.agent.inline_env.update(MESH_RUNNER_TASK=self.a.task_id, MESH_RUNNER_LANE=self.agent.name)
+        self.r = self.runner(self.mesh)
+        self.r.refresh_me()
+
+    def test_text_pilot_start_and_resume_on_repo_lane(self):
+        self.repo_lane()
+        self.r.store.update(self.current(), state="aborted")
+        self.assertTrue(self.r._start_one(self.mesh.tasks[self.a.task_id]))
+        started, = self.r.store.by_state(self.agent.name, ("running",))
+        self.a = started
+        self.assertEqual(started.workspaces, [])
+        self.assertEqual(self.r.pool.leased_to(started.id), [])
+        self.r.procs[started.id].wait(timeout=10)
+        self.r.settle_finished()
+        self.assertEqual(len(self.mesh.reports), 1)
+        self.run_turn()
+        self.assertEqual(self.r.pool.leased_to(started.id), [])
+        self.assertEqual(len(self.mesh.reports), 2)
+
+    def test_text_pilot_refuses_required_repo_before_lease_or_native(self):
+        self.repo_lane()
+        self.mesh.tasks[self.a.task_id]["labels"] = ["runner:workspace-required"]
+        self.r.store.update(self.current(), state="aborted")
+        self.assertFalse(self.r._start_one(self.mesh.tasks[self.a.task_id]))
+        self.assertFalse((self.root / "sessions.jsonl").exists())
+        self.assertFalse(any(row["state"] == "leased" for row in self.r.pool.rows()))
+
+    def test_text_pilot_refuses_vcs_intent_and_unreadable_intent(self):
+        self.repo_lane()
+        # mock: external boundary — typed Mesh VCS responses, including transport failure.
+        for links in ([{"link_type": "pr", "url": "https://git.invalid/g/app/-/merge_requests/1"}], None):
+            with self.subTest(links=links):
+                if links is None:
+                    def unreadable(tid):
+                        from mesh_runner.mesh import MeshError
+                        raise MeshError(503, "transport unavailable")
+                    self.mesh.vcs_links = unreadable
+                else:
+                    self.mesh.links = {self.a.task_id: links}
+                self.r._resume_one(self.current())
+                self.assertEqual(self.current().state, "ready")
+                self.assertEqual(self.r.pool.leased_to(self.a.id), [])
+                self.assertFalse((self.root / "sessions.jsonl").exists())
+                self.r._clear_resume_hold(self.a.id)
+
+    def test_text_scope_requires_exact_card_and_lane(self):
+        self.repo_lane()
+        for key in ("MESH_RUNNER_TASK", "MESH_RUNNER_LANE"):
+            with self.subTest(key=key):
+                original = self.agent.inline_env[key]
+                self.agent.inline_env[key] = "other"
+                self.r._resume_one(self.current())
+                self.assertIn("exact-card", self.current().note)
+                self.assertEqual(self.r.pool.leased_to(self.a.id), [])
+                self.assertFalse((self.root / "sessions.jsonl").exists())
+                self.agent.inline_env[key] = original
+                self.r._clear_resume_hold(self.a.id)
+
+    def test_text_scope_preserves_existing_git_lease(self):
+        self.repo_lane()
+        path = str(self.r.pool.lease(self.a.id, self.configured_repos[0].name))
+        self.r.store.update(self.current(), workspaces=[path])
+        self.r._resume_one(self.current())
+        self.assertIn("existing repository evidence", self.current().note)
+        self.assertEqual(self.r.pool.leased_to(self.a.id), [path])
+        self.assertFalse((self.root / "sessions.jsonl").exists())
+
+    def test_adapter_rejects_nonempty_scope(self):
+        for method in (self.adapter.start_argv, self.adapter.resume_argv):
+            with self.assertRaisesRegex(ValueError, "empty repository scope"):
+                method("12345678-1234-1234-1234-123456789abc", self.root, [self.root])
+
+    def test_second_exact_card_deepseek_text_start_on_repo_lane(self):
+        self.r.store.update(self.current(), state="aborted")
+        card = task(994, cat="in_progress")
+        self.mesh.tasks[card["id"]] = card
+        self.agent.harness = "deepseek"
+        self.route.write_text("deepseek")
+        self.capacity.touch()
+        self.agent.inline_env.update({neurohub.ACCOUNT_VAR: "deepseek/neurohub",
+                                     neurohub.ROUTE_GENERATION_VAR: "1234.6",
+                                     "MESH_RUNNER_TASK": card["id"],
+                                     "FIXTURE_TASK": card["id"]})
+        self.agent.repos = self.configured_repos
+        self.adapter = make_adapter(self.agent)
+        self.r = self.runner(self.mesh)
+        self.r.refresh_me()
+        self.assertTrue(self.r._start_one(card))
+        started, = self.r.store.by_state(self.agent.name, ("running",))
+        self.assertEqual(started.workspaces, [])
+        self.assertEqual(self.r.pool.leased_to(started.id), [])
+        self.r.procs[started.id].wait(timeout=10)
+        self.r.settle_finished()
+        self.assertEqual(self.mesh.reports[0]["model"], "deepseek-v4-pro")
+        self.assertEqual(self.mesh.report_turns[0]["account_ref"], "deepseek/neurohub")
+
+    def test_repo_intent_refreshed_before_native_launch(self):
+        self.repo_lane()
+        self.r.store.update(self.current(), state="aborted")
+        reads = []
+        # mock: external boundary — Mesh adds typed VCS intent after checkout.
+        def links(tid):
+            reads.append(tid)
+            return [] if len(reads) < 3 else [{"link_type": "pr"}]
+        self.mesh.vcs_links = links
+        self.assertFalse(self.r._start_one(self.mesh.tasks[self.a.task_id]))
+        self.assertGreaterEqual(len(reads), 3)
+        self.assertFalse((self.root / "sessions.jsonl").exists())
+        self.assertFalse(any(row["state"] == "leased" for row in self.r.pool.rows()))
+
+    def test_text_pilot_starts_when_git_pool_is_full(self):
+        self.repo_lane()
+        self.r.store.update(self.current(), state="aborted")
+        for number in range(self.configured_repos[0].max_slots):
+            other = self.r.store.create(self.agent.name, task(980 + number)["id"], "claude")
+            self.r.store.update(other, state="waiting")
+            self.r.pool.lease(other.id, self.configured_repos[0].name)
+        self.assertTrue(self.r._pool_full())
+        self.r.start_new(1)
+        started, = self.r.store.by_state(self.agent.name, ("running",))
+        self.assertEqual((started.task_id, started.workspaces), (self.a.task_id, []))
+        self.assertEqual(self.r.pool.leased_to(started.id), [])
+        self.r.procs[started.id].wait(timeout=10)
+        self.r.settle_finished()
+        self.assertEqual(len(self.mesh.reports), 1)
+
     def test_paid_launch_requires_current_exact_server_reservation(self):
         for case in ("bare_ack", "local", "wrong_profile", "wrong_task_route", "wrong_generation", "stale"):
             with self.subTest(case=case):
@@ -356,6 +486,7 @@ class NeuroHubDelivery(Bench):
         (self.root / "ordinary-card").write_text(ordinary["id"])
         self.agent.alt = {"qwen": {"binary": self.agent.binary, "args": self.agent.args}}
         self.agent.harness = "claude"
+        self.agent.repos = self.configured_repos
         self.agent.inline_env = self.ordinary_env
         self.agent.env_command = [
             sys.executable, "-c",
@@ -379,6 +510,7 @@ class NeuroHubDelivery(Bench):
         self.assertEqual(self.r.start_new(1), 0)
         running, = self.r.store.by_state(self.agent.name, ("running",))
         self.assertEqual((running.task_id, running.harness), (ordinary["id"], "claude"))
+        self.assertEqual(len(running.workspaces), 1)
 
     def test_regular_env_failure_preserves_lane_pause(self):
         self.r.store.update(self.current(), state="aborted")

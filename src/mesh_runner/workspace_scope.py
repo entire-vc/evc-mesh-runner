@@ -42,7 +42,7 @@ def recorded_scope(value: str | None, attempt_id: str) -> str:
     except ValueError:
         return ""
     if (isinstance(data, dict) and data.get("attempt") == attempt_id
-            and data.get("scope") in ("metadata-only", "workspace")):
+            and data.get("scope") in ("metadata-only", "neurohub-text", "workspace")):
         return data["scope"]
     return ""
 
