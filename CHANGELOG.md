@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.151 — 2026-11-28
+
+- Restore ownership checkpoints after a repository pool is renamed during an inventory migration. Bind the configured source remote to a single already admitted canonical project before adopting any journal, preserve immutable snapshots and uncommitted work, and refuse revoked projects or colliding source pools without acquiring a lease.
+
 ## 0.2.150 — 2026-11-28
 
 - Preserve named technical artifact waits and their dependency edges when the producer is waiting for a separate human release decision. Keep the exact artifact criterion through receipt recovery; only verified Mesh evidence releases the wait.
