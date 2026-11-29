@@ -2,6 +2,7 @@
 import functools
 import hashlib
 import http.server
+import json
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -167,7 +168,7 @@ class OwnershipPoolAlias(Bench):
                 self.assertEqual(r.pool.leased_to(later.id), [])
                 self.assertEqual(self.snapshots(r, first), before)
 
-    def test_two_real_source_pools_refuse_without_choosing_a_head_or_changing_snapshots(self):
+    def two_departed_pools(self):
         base = self.root / 'duplicate-base'
         git(self.root, 'clone', '-q', str(self.root / 'origin.git'), str(base))
         git(base, 'config', 'user.name', 't')
@@ -179,7 +180,8 @@ class OwnershipPoolAlias(Bench):
         branches = {}
         for index, workspace in enumerate(returned.workspaces):
             path = Path(workspace)
-            git(path, 'checkout', '-q', '-b', f'builder/pool-{index}')
+            # Identical branch names in independent clones must retain their different HEADs.
+            git(path, 'checkout', '-q', '-b', 'builder/pool-work')
             (path / 'README').write_text(f'pool {index} commit\n')
             git(path, 'commit', '-qam', f'pool {index} work')
             (path / 'README').write_text(f'pool {index} staged\n')
@@ -199,6 +201,10 @@ class OwnershipPoolAlias(Bench):
         self.cfg.host_repositories = [spec]
         r.access.observe({'repository_access': {'revision': 2, 'repositories': [spec.project._asdict()]}})
         r._apply_access()
+        return r, original, first, returned, before, previous, expected, branches, spec
+
+    def test_two_real_source_pools_refuse_without_choosing_a_head_or_changing_snapshots(self):
+        r, original, first, returned, before, previous, expected, branches, spec = self.two_departed_pools()
         later = self.give_back(r, original)
         self.assertEqual(later.state, 'aborted')
         self.assertIn('multiple source pools', later.note)
@@ -212,6 +218,77 @@ class OwnershipPoolAlias(Bench):
             self.assertEqual(manifest['fingerprint'], expected[row['repo']])
             self.assertEqual(manifest['branch'], branches[row['repo']])
             r.pool._checkpoints().verify(checkpoint)
+
+    def test_explicit_pool_alias_restores_both_heads_and_full_wip_through_restart_and_return(self):
+        r, original, first, returned, before, previous, expected, branches, spec = self.two_departed_pools()
+        earlier = self.snapshots(r, first)
+        alias = replace(self.agent.repos[0], project=spec.project, pool_alias_of=spec.name)
+        self.cfg.host_repositories = [alias, spec]  # declaration order does not select a HEAD
+        r = self.runner(r.mesh)
+        later = self.give_back(r, original)
+        for generation in range(2):
+            self.assertEqual(later.state, 'waiting')
+            self.assertEqual(len(later.workspaces), 2)
+            self.assertEqual(r.pool.leased_paths(later.id), later.workspaces)
+            prompt = calls(self.calls)[-1]['prompt']
+            prefix = '[runner] Explicit pool aliases: '
+            notices = [line for line in prompt.splitlines() if line.startswith(prefix)]
+            self.assertEqual(len(notices), 1)
+            receipt = {item['pool']: item for item in json.loads(notices[0][len(prefix):])['workspaces']}
+            self.assertEqual(set(receipt), {'app', 'renamed'})
+            self.assertEqual(receipt['app']['pool_alias_of'], 'renamed')
+            self.assertEqual(receipt['renamed']['pool_alias_of'], '')
+            for workspace in later.workspaces:
+                path = Path(workspace)
+                name = path.parent.name
+                self.assertEqual(fingerprint(path), expected[name])
+                self.assertEqual(git(path, 'symbolic-ref', 'HEAD'), branches[name])
+                self.assertIn(str(path), prompt)
+                self.assertIn(expected[name]['head'], prompt)
+                self.assertIn(branches[name], prompt)
+                self.assertEqual(receipt[name]['project'], spec.project._asdict())
+                self.assertEqual(receipt[name]['workspace'], str(path))
+                self.assertEqual(receipt[name]['head'], expected[name]['head'])
+            self.assertEqual(self.snapshots(r, returned), before)
+            self.assertEqual(self.snapshots(r, first), earlier)
+            if generation == 0:
+                self.assertEqual(self.snapshots(r, later), before)
+                r.mesh.tasks[original['id']]['assignee_id'] = 'agent-lead'
+                r.tick()
+                r = self.runner(r.mesh)
+                later = self.give_back(r, original)
+
+    def test_explicit_alias_does_not_bypass_identity_revocation_or_clone_separation(self):
+        r, original, first, returned, before, previous, expected, branches, spec = self.two_departed_pools()
+        alias = replace(self.agent.repos[0], project=spec.project, pool_alias_of=spec.name)
+        later = r.store.create('builder', original['id'], self.agent.harness)
+        alias_url = git(alias.base, 'remote', 'get-url', alias.remote)
+        for case in ('revoked', 'other-project', 'showcase', 'missing-primary', 'ambiguous', 'shared-clone'):
+            with self.subTest(case=case):
+                self.cfg.host_repositories = [spec, alias]
+                r.access.current = repo_access.Access(3, frozenset([spec.project]))
+                r.pool.repos[alias.name] = alias
+                git(alias.base, 'remote', 'set-url', alias.remote, alias_url)
+                if case == 'revoked':
+                    r.access.current = repo_access.Access(3, frozenset())
+                elif case == 'other-project':
+                    other = repo_access.identity('gitlab', '127.0.0.1', 'g/other')
+                    self.cfg.host_repositories = [replace(spec, project=other), replace(alias, project=other)]
+                    r.access.current = repo_access.Access(3, frozenset([other]))
+                elif case == 'showcase':
+                    git(alias.base, 'remote', 'set-url', alias.remote, 'https://github.com/g/app.git')
+                elif case == 'missing-primary':
+                    self.cfg.host_repositories = [alias]
+                elif case == 'ambiguous':
+                    self.cfg.host_repositories.append(replace(spec, name='another'))
+                else:
+                    r.pool.repos[alias.name] = replace(alias, base=r.pool.repos[spec.name].base)
+                with self.assertRaises(InventoryError):
+                    r._ownership_checkpoints(later, original)
+                self.assertEqual(r.pool._checkpoint_rows(returned.id), previous)
+                self.assertEqual(r.pool._checkpoint_rows(later.id), [])
+                self.assertEqual(r.pool.leased_to(later.id), [])
+                self.assertEqual(self.snapshots(r, returned), before)
 
     def test_clone_identity_uses_selected_remote_and_normalizes_git_transports(self):
         spec = self.agent.repos[0]

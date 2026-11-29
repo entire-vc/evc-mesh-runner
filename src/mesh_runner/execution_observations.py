@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import quote
 
+from .adapters.neurohub import PROVIDERS as NEUROHUB_PROVIDERS
+
 log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
@@ -43,7 +45,7 @@ SEND_BACKOFF = (0.5, 2.0)          # sleeps between the (at most 3) sends of one
 DENY_SECONDS = 600.0               # a scope Mesh refused (403) is not reported again before this
 TERMINAL = ("stopped", "completed", "failed")
 STATES = ("starting", "running", "waiting") + TERMINAL
-HARNESSES = ("claude", "codex")
+HARNESSES = ("claude", "codex", *NEUROHUB_PROVIDERS)
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")

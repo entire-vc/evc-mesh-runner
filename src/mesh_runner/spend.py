@@ -121,6 +121,9 @@ def attempt_spend(results, base_for) -> list[tuple[float | None, dict]]:
     last: dict[str, dict | None] = {}
     out = []
     for r in results:
+        if getattr(r, "cost_is_turn", False):
+            out.append((r.cost_usd, dict(r.usage or {})))
+            continue
         cur = totals(r.cost_usd, getattr(r, "model_usage", None))
         sid = r.session_id
         if not sid or (cur["cost"] is None and not cur["models"]):

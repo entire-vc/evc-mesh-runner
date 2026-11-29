@@ -137,6 +137,41 @@ class Config(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(config_mod.ConfigError):
                 self.load(extra)
 
+    def test_explicit_pool_alias_allows_two_distinct_clones_of_one_project(self):
+        cfg = self.load('''
+            [[repositories]]
+            name = "old"
+            host = "git.example"
+            project_path = "g/app"
+            base = "/srv/old"
+            pool_alias_of = "current"
+            [[repositories]]
+            name = "current"
+            host = "git.example"
+            project_path = "g/app"
+            base = "/srv/current"
+        ''')
+        old, current = cfg.host_repositories
+        self.assertEqual(old.pool_alias_of, current.name)
+        self.assertEqual(old.project, current.project)
+        self.assertEqual(current.pool_alias_of, '')
+
+    def test_aliases_cannot_create_ambiguous_or_cross_project_inventory(self):
+        primary = ('[[repositories]]\nname = "current"\nhost = "git.example"\n'
+                   'project_path = "g/app"\nbase = "/srv/current"\n')
+        alias = ('[[repositories]]\nname = "old"\nhost = "git.example"\n'
+                 'project_path = "{project}"\nbase = "{base}"\npool_alias_of = {target}\n')
+        for project, base, target in (
+                ('g/app', '/srv/old', '"missing"'), ('g/app', '/srv/old', '"old"'),
+                ('g/other', '/srv/old', '"current"'), ('g/app', '/srv/current', '"current"'),
+                ('g/app', '/srv/old', 'true'), ('g/app', '/srv/old', '""')):
+            with self.subTest(project=project, base=base, target=target), self.assertRaises(config_mod.ConfigError):
+                self.load(primary + alias.format(project=project, base=base, target=target))
+        chain = alias.format(project='g/app', base='/srv/old', target='"current"')
+        with self.assertRaises(config_mod.ConfigError):
+            self.load(primary + chain + chain.replace('name = "old"', 'name = "older"')
+                      .replace('/srv/old', '/srv/older').replace('= "current"', '= "old"'))
+
     def test_no_new_runner_option(self):
         # the inventory is its own section; [runner] keys keep their count
         cfg = self.load("")

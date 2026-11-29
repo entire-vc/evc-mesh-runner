@@ -48,7 +48,7 @@ written inline: ``key_file`` / ``key_env`` for the Mesh agent key and
     [[agents]]
     name = "builder"
     key_file = "~/.config/mesh-runner/builder.key"
-    harness = "claude"            # claude | codex | kimi | zcode | agy
+    harness = "claude"            # claude | codex | kimi | zcode | agy | deepseek | qwen | grok
     profile_dir = "~/agents/builder"   # session cwd: the agent's rules, skills, MCP config
     args = ["--model", "sonnet"]
     max_parallel = 0              # 0: use the agent's max_concurrent_tasks in Mesh
@@ -72,6 +72,7 @@ from pathlib import Path
 from . import asks, catalog_launch, effort_policy
 from . import api_mode as _api_mode
 from . import pricing as _pricing
+from .adapters.neurohub import PROVIDERS as NEUROHUB_PROVIDERS
 from .selection import Policy
 from .workspace import RepoSpec
 
@@ -730,8 +731,7 @@ class RunnerConfig:
 
 
 LAUNCH_MODES = ("interactive", "headless")
-# kimi, zcode and agy run headless only: their print modes draw on the same subscription as their TUIs
-HARNESSES = ("claude", "codex", "kimi", "zcode", "agy")
+HARNESSES = ("claude", "codex", "kimi", "zcode", "agy", *NEUROHUB_PROVIDERS)
 
 
 def _probe_version(value, name: str) -> int:
@@ -1015,12 +1015,13 @@ def _repo_spec(x: dict, where: str, project: tuple = ()) -> RepoSpec:
         raise ConfigError("fetch_url_overrides must be a table of URL strings")
     return RepoSpec(name=x["name"], base=_path(x["base"]), remote=x.get("remote", "origin"),
                     branch=x.get("branch", "main"), max_slots=int(x.get("max_slots", 4)),
-                    fetch_url_overrides=tuple(overrides.items()), project=project)
+                    fetch_url_overrides=tuple(overrides.items()), project=project,
+                    pool_alias_of=x.get("pool_alias_of", "") if project else "")
 
 
 def _host_repositories(raw) -> list:
     """``[[repositories]]``: the host clone inventory. Every entry states its canonical project
-    explicitly (``provider``, ``host``, ``project_path``); names and projects are unique."""
+    explicitly (``provider``, ``host``, ``project_path``). Only explicit pool aliases share a project."""
     from .repo_access import identity
     if raw is None:
         return []
@@ -1035,11 +1036,24 @@ def _host_repositories(raw) -> list:
         except ValueError as e:
             raise ConfigError(f"[[repositories]] {x.get('name')!r}: {e}") from None
         spec = _repo_spec(x, "[[repositories]]", ident)
-        if spec.name in names or ident in projects:
+        if "pool_alias_of" in x and (not isinstance(spec.pool_alias_of, str) or not spec.pool_alias_of.strip()):
+            raise ConfigError("[[repositories]]: pool_alias_of must name a primary repository")
+        if spec.name in names or (not spec.pool_alias_of and ident in projects):
             raise ConfigError(f"[[repositories]]: duplicate name or project for {spec.name!r}")
         names.add(spec.name)
-        projects.add(ident)
+        if not spec.pool_alias_of:
+            projects.add(ident)
         out.append(spec)
+    by_name = {spec.name: spec for spec in out}
+    for spec in out:
+        if not spec.pool_alias_of:
+            continue
+        primary = by_name.get(spec.pool_alias_of)
+        if (primary is None or primary.pool_alias_of or primary.project != spec.project
+                or primary.name == spec.name):
+            raise ConfigError("[[repositories]]: pool_alias_of must name a primary of the same project")
+        if any(other.name != spec.name and other.base.resolve() == spec.base.resolve() for other in out):
+            raise ConfigError("[[repositories]]: pool aliases require distinct base clones")
     return out
 
 

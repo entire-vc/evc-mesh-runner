@@ -216,6 +216,8 @@ class RepoSpec:
     # Host inventory only ([[repositories]]): the explicit canonical (provider, host, project_path)
     # this clone holds. Empty for legacy agents.repos entries. Never a permission by itself.
     project: tuple = ()
+    # Explicit host inventory alias: a separate clone/pool of the named primary project.
+    pool_alias_of: str = ""
 
 
 def _route_identity(url: str) -> tuple[str, int | None, str]:

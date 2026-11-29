@@ -89,6 +89,7 @@ from .adapters.claude import ClaudeAdapter
 from .adapters.codex import CodexAdapter
 from .adapters.agy import AgyAdapter
 from .adapters.kimi import KimiAdapter
+from .adapters import neurohub
 from .adapters.zcode import ZCodeAdapter
 from . import queue_wait
 from . import queue_order
@@ -242,8 +243,12 @@ PROVIDER_OUTAGE_HINT = re.compile(
 OUTAGE_OWNER, OUTAGE_TASK, OUTAGE_PAUSE_KEY = "_runtime", "_provider_outage", "pause_until"
 # The host's egress to a provider is down (agy: the Google tunnel wrapper refused the launch, exit 69).
 # Retried like a provider outage, but it never pauses other lanes: their harnesses use other routes.
-AUTH_HARNESSES = ("claude", "codex", "agy")    # harnesses whose login the runner fingerprints and holds
+AUTH_HARNESSES = ("claude", "codex", "agy", *neurohub.PROVIDERS)
 AGY_AUTH_UNSENT = "agy-auth-unsent"
+NEUROHUB_AUTH_UNSENT = "neurohub-auth-unsent"
+NEUROHUB_BACKOFF_UNSENT = "neurohub-backoff-unsent"
+NEUROHUB_SESSION_MISSING = "neurohub-session-missing-unsent"
+NEUROHUB_DELIVERY_UNKNOWN = "headless-native-delivery-unknown"
 EGRESS_HINT = re.compile(r"\begress_unavailable\b")
 POLICY_REFUSAL_HINT = re.compile(r"flagged for possible cybersecurity risk", re.I)
 # Codex says "No saved session found with ID …" when it cannot resume a thread
@@ -269,6 +274,9 @@ def unknown_comment(resolution: str, diagnostic: str, process_gone: bool, taken:
     """The card's comment when a turn's prompt delivery cannot be proven: what happened, what it means for the
     card, what happens next. Readable without the code; the technical reason stays on the last line. ``taken``:
     the driver's journal shows the session took this prompt, so "did not confirm" would be false."""
+    if resolution == NEUROHUB_DELIVERY_UNKNOWN:
+        return ("[runner] The request may have reached NeuroHub. The card is held for delivery evidence "
+                "or operator resolution.\nTechnical: MANDATORY DELIVERY PENDING: " + resolution + diagnostic)
     after = (f"If nothing new appears, the runner ends this attempt by itself in {UNKNOWN_QUIET_MINUTES} min and "
              "the card starts again in a fresh session." if process_gone else
              f"Its process still runs; once it ends with nothing new, the attempt ends by itself after "
@@ -353,6 +361,11 @@ class LockLost(Exception):
     when the lock went with the card (review, the turn's own command), it is settled again next tick."""
 
 
+class TaskEnvHeld(chat_diag.EnvDenied):
+    def __init__(self):
+        super().__init__(f"{NEUROHUB_ENV_HOLD}: the card is no longer admitted", "env_command_failed")
+
+
 class AlreadyRunning(Exception):
     pass
 
@@ -392,6 +405,9 @@ REFUSAL_COUNTERPART = {"claude": "codex", "codex": "claude"}
 CHAT_CHECK_SECONDS = 60
 GATE_HOLD = 75                      # start gate exit code: hold starts of this agent (EX_TEMPFAIL)
 GATE_HOLD_TASK = 76                 # start gate exit code: hold this task only; try the agent's next
+TASK_ENV_HOLD = "TASK_ENV_HOLD=neurohub_pilot_not_admitted"
+NEUROHUB_ENV_HOLD = "NeuroHub pilot route held"
+NEUROHUB_ROUTE_CHANGED = f"{NEUROHUB_ENV_HOLD}: the admitted route changed"
 GATE_HOLD_SECONDS = 120
 OWN_PROFILE_DAYS = 3       # a lane's status lists auth holds of the logins it launched this recently
 # An ``unknown`` attempt whose turn process group is gone and whose native evidence stayed unchanged this long is
@@ -451,6 +467,8 @@ def make_adapter(agent: AgentConfig) -> Adapter:
     if agent.harness == "agy":
         return AgyAdapter(agent.binary or "agy", agent.args, admission_commands=agent.admission_commands,
                           mcp_allow=agent.mcp_allow)
+    if agent.harness in neurohub.PROVIDERS:
+        return neurohub.NeuroHubAdapter(agent.harness, agent.binary or f"mesh-neurohub-{agent.harness}", agent.args)
     return ClaudeAdapter(agent.binary or "claude", agent.args)
 
 
@@ -467,6 +485,9 @@ def make_alt_adapter(harness: str, spec: dict) -> Adapter:
         return AgyAdapter(spec.get("binary") or "agy", list(spec.get("args") or []),
                           admission_commands=list(spec.get("admission_commands") or []),
                           mcp_allow=list(spec.get("mcp_allow") or []))
+    if harness in neurohub.PROVIDERS:
+        return neurohub.NeuroHubAdapter(harness, spec.get("binary") or f"mesh-neurohub-{harness}",
+                                        list(spec.get("args") or []))
     raise ValueError(f"unknown harness {harness}")
 
 
@@ -771,8 +792,8 @@ def gate_hold_reason(text: str) -> str:
 
 
 def _turn_number(path: Path) -> int:
-    """``<id>.turn<n>[.<harness>].jsonl`` -> n, so turn 10 follows turn 9 (spend chains in turn order)."""
-    m = re.search(r"\.turn(\d+)\.", path.name)
+    """Turn number of a standard log or a preserved retry log."""
+    m = re.search(r"\.turn(\d+)(?:-retry[0-9a-f]{32})?\.", path.name)
     return int(m.group(1)) if m else 0
 
 
@@ -827,6 +848,7 @@ class AgentRunner:
         # decision: the resume is not re-tried (no env build, no gate run) until the card or its wake changes
         self._resume_gate_hold: dict[str, tuple] = {}
         self._gate_implementations: dict[str, str] = {}      # bytes observed before the refused hook ran
+        self._neurohub_admits: dict[str, tuple] = {}         # fresh paid admit, consumed once by _spawn
         self._agent_gate_hold: tuple[str, float, str] | None = None
         self._gate_failures: dict[tuple[str, str], int] = {}
         self._launch_obs: dict[str, tuple[str, float, launch_probe.Observation]] = {}   # task -> early candidate observation
@@ -1158,6 +1180,8 @@ class AgentRunner:
                     cmd_env[TASK_HARNESS_VAR] = task_harness
             res = subprocess.run(self.agent.env_command, capture_output=True, text=True, timeout=60,
                                  env=cmd_env)
+            if task_id and res.returncode == GATE_HOLD_TASK and res.stdout.strip() == TASK_ENV_HOLD:
+                raise TaskEnvHeld()
             if res.returncode != 0:
                 raise chat_diag.EnvDenied(f"env command failed (rc {res.returncode}): {res.stderr.strip()[:200]}", "env_command_failed")
             for line in res.stdout.splitlines():
@@ -1176,6 +1200,9 @@ class AgentRunner:
         env = dict(env)
         # the API route marker is a decision of the turn (api_mode), never session env
         env.pop(api_mode.PROFILE_VAR, None)
+        env.pop(neurohub.ACCOUNT_VAR, None)
+        env.pop(neurohub.PILOT_VAR, None)
+        env.pop(neurohub.ROUTE_GENERATION_VAR, None)
         # the env command may route the lane to another harness profile (a Codex
         # profile on another account); it is an argument, not session env
         profile = env.pop(PROFILE_VAR, "")
@@ -1190,11 +1217,16 @@ class AgentRunner:
         """Take a read env for the lane: the harness and profile it routes to are set on the shared adapter
         (quick; the slow part is ``_read_env``)."""
         self._api_routed = str(env.get(api_mode.PROFILE_VAR, "") or "")
+        neurohub_vars = (neurohub.ACCOUNT_VAR, neurohub.PILOT_VAR, neurohub.ROUTE_GENERATION_VAR)
+        neurohub_env = {k: env[k] for k in neurohub_vars if k in env}
         env, harness, profile = self._route_env(env)
         if task_route:
             # per-card route: the permitted alt harness with its configured base profile, never the env's
             harness = task_route
-            profile = getattr(self.adapter_for(harness), "_base_profile", self.adapter_for(harness).profile)
+            target = self.adapter_for(harness)
+            profile = getattr(target, "_base_profile", getattr(target, "profile", None))
+        if neurohub.account_ref(harness, neurohub_env):
+            env.update(neurohub_env)
         self._routed_harness = harness
         self._card_routed = bool(task_route)     # the card's own harness (label, refusal), not the lane's
         target = self.adapter_for(harness)
@@ -2361,6 +2393,7 @@ class AgentRunner:
             self.emit(state, a, note=note[:300])
         self._obs_home.pop(a.id, None)
         self._lane_route.pop(a.id, None)
+        self._neurohub_admits.pop(a.id, None)
         if self.observations is not None:
             self.observations.attempt_ended(a.id, state)
         if report and a.mode != source_review.MODE and state == "completed" and a.turns and self.cfg.completion_comment:
@@ -2435,8 +2468,11 @@ class AgentRunner:
         Claude's cost and ``modelUsage`` are session totals on a resumed turn: the turn reports
         their increment over the session's previous turn (``spend`` and ``turn_cost``)."""
         turn = f"{a.id}:{a.turns}"
-        cost, u, base = spend.turn_spend(self.store, self.agent.name, a.task_id, a.id,
-                                         r.session_id or a.session_id, turn, r.cost_usd, r.model_usage, r.usage)
+        if r.cost_is_turn:
+            cost, u, base = r.cost_usd, r.usage, None
+        else:
+            cost, u, base = spend.turn_spend(self.store, self.agent.name, a.task_id, a.id,
+                                             r.session_id or a.session_id, turn, r.cost_usd, r.model_usage, r.usage)
         if not self.cfg.session_reports:
             return base
         done = self.store.mark(self.agent.name, a.task_id, "spend")
@@ -2536,7 +2572,8 @@ class AgentRunner:
             return auth.codex_profile_id(env, str(getattr(adapter, "profile", "") or ""))
         if harness == "agy":
             return auth.agy_profile_id(env)
-        return ""
+        account = neurohub.account_ref(harness, env)
+        return hashlib.sha256(f"neurohub:{account}".encode()).hexdigest()[:32] if account else ""
 
     def _auth_blocked(self, a: Attempt, env: dict[str, str]) -> str:
         routed = self._routed_harness
@@ -2634,10 +2671,38 @@ class AgentRunner:
         self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, note)
         return False
 
+    def _hold_task_env(self, a: Attempt, note: str, expect: tuple[str, ...]) -> None:
+        self._neurohub_admits.pop(a.id, None)
+        self._release_gate(a, "task-env-held")
+        self._release_checkout(a)
+        if self.life.to_ready(a, expect=expect, pid=0, stamp="", note=note):
+            self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, note)
+            self._log_hold("task environment", a.task8, note)
+
+    def _neurohub_route_changed(self, a: Attempt, env: dict) -> bool:
+        """A paid reservation cannot authorize a different profile or generation."""
+        gate = self._gate_of(a)
+        if (gate.get("RES_TASK_ROUTE") not in neurohub.PROFILE_REFS
+                and gate.get("RES_PROFILE") not in neurohub.PROFILE_REFS
+                and a.id not in self._neurohub_admits):
+            return False
+        account = neurohub.account_ref(self._routed_harness, env)
+        generation = neurohub.route_generation(env)
+        profile = f"{account}/api"
+        return (not account or not generation or gate.get("RES_PROFILE") != profile
+                or gate.get("RES_TASK_ROUTE") != profile or gate.get("RES_TASK_ROUTE_GENERATION") != generation)
+
     def _spawn(self, a: Attempt, prompt_text: str, resume: bool, expect: tuple[str, ...],
                first_prompt=None, before_spawn=None, env=None, prompt_is_complete=False,
                handoff_guard=None) -> bool:
-        env = self._fresh_env(a.task_id, reason="resume" if resume else "start") if env is None else env
+        try:
+            env = self._fresh_env(a.task_id, reason="resume" if resume else "start") if env is None else env
+        except TaskEnvHeld as exc:
+            self._hold_task_env(a, str(exc), expect)
+            return False
+        if self._neurohub_route_changed(a, env):
+            self._hold_task_env(a, NEUROHUB_ROUTE_CHANGED, expect)
+            return False
         if not self._launch_ready(a, env, expect):
             return False
         try:
@@ -2655,12 +2720,31 @@ class AgentRunner:
                             + json.dumps(issued) + ". Use only these physical paths; the earlier paths "
                             + json.dumps([p for p, i in zip(a.workspaces, issued) if p != i])
                             + " are aliases of them and are not available to you.\n")
-        # ONE environment build per spawn: a resume prepares it before restoring
-        # checkpoints, so a held profile never leases their worktrees prematurely.
-        env = self._fresh_env(a.task_id, reason="resume" if resume else "start") if env is None else env
         routed = self._routed_harness
-        lane_route = not getattr(self, "_card_routed", False)
-        api_route = self._api_route(a, routed)
+        lane_route = not getattr(self, "_card_routed", False) and routed not in neurohub.PROVIDERS
+        fresh_admit = self._neurohub_admits.pop(a.id, None)
+        if routed in neurohub.PROVIDERS:
+            account = neurohub.account_ref(routed, env)
+            route_bound = bool(self.agent.api_optin and account and env.get(neurohub.PILOT_VAR) == "1"
+                               and neurohub.route_generation(env))
+            reservation = self._neurohub_reservation(a, self._gate_of(a))
+            if not route_bound:
+                refusal = "requires per-lane API opt-in and scoped pilot route"
+            elif not reservation or reservation != fresh_admit:
+                refusal = "requires a consumed server reservation for the exact paid profile"
+            else:
+                refusal = ""
+            if refusal:
+                note = f"NeuroHub launch held: {refusal}"
+                self.store.event(a.id, "api_refused", "neurohub_not_admitted")
+                self._release_gate(a, "api-held")
+                self._release_checkout(a)
+                self.life.to_ready(a, pid=0, stamp="", note=note)
+                self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, note)
+                return False
+            api_route = None
+        else:
+            api_route = self._api_route(a, routed)
         if api_route is False:
             return False
         # an API turn is its own auth profile (the key's presence, never its value, is fingerprinted)
@@ -2718,7 +2802,12 @@ class AgentRunner:
             self.store.update(a, session_id="")
             a = self.store.get(a.id) or a
             resume, prompt_text, guard_file = False, first_prompt(), ""
-        log_path = self.log_dir() / f"{a.id}.turn{a.turns + 1}.{a.harness}.jsonl"
+        turn_name = f"{a.id}.turn{a.turns + 1}"
+        log_path = self.log_dir() / f"{turn_name}.{a.harness}.jsonl"
+        if a.harness in neurohub.PROVIDERS and log_path.exists():
+            # A typed refusal restores the prior turn count. Keep that launch's log as
+            # durable evidence and give the new child an empty stream of its own.
+            log_path = self.log_dir() / f"{turn_name}-retry{uuid.uuid4().hex}.{a.harness}.jsonl"
         sid = a.session_id or (str(uuid.uuid4()) if adapter.session_id_known_upfront else "")
         # taken before the snapshot: a source that lands between the read and the spawn is not 'read'
         source_read_at = iso()
@@ -2763,6 +2852,9 @@ class AgentRunner:
         # Every launched prompt (first start, resume, no-session, retry) carries the freshly proven state of this
         # attempt's scoped admission; a persisted retry prompt may hold a stale permissive copy, so drop it first.
         prompt_text = git_index_admission.strip(prompt_text) + self._git_index_notice(a)
+        alias_prefix = '[runner] Explicit pool aliases: '
+        prompt_text = '\n'.join(line for line in prompt_text.split('\n') if not line.startswith(alias_prefix))
+        prompt_text += self._pool_alias_notice(a, issued, alias_prefix)
         scope = self.store.mark(self.agent.name, a.task_id, RECEIPT_KEY)
         if (not workspaces and metadata_receipt(scope[0] if scope else None, a.id)
                 and not self.pool.leased_to(a.id)):
@@ -2830,7 +2922,8 @@ class AgentRunner:
             # can finish after another task has changed the lane's active profile.
             self.store.mark(self.agent.name, a.task_id, "auth_launch",
                             json.dumps({"attempt": a.id, "turn": a.turns + 1, "profile": profile,
-                                        "account": auth.account_label(routed, auth_env, self.agent.profile_dir)}))
+                                        "account": neurohub.account_ref(routed, auth_env) or
+                                                   auth.account_label(routed, auth_env, self.agent.profile_dir)}))
         # The spend report's launch facts of this turn (turn_usage.py): when it started and the account
         # and billing mode of the environment it actually runs with. Recorded for every harness.
         started_at = iso()
@@ -2900,6 +2993,10 @@ class AgentRunner:
                 raise RuntimeError("attempt state changed while starting; session stopped")
 
         launch_env = self._writer_launch_env(a, env, expect)
+        if routed in neurohub.PROVIDERS and (launch_env.get("MESH_RUNNER_TASK") != a.task_id
+                or launch_env.get("MESH_RUNNER_LANE") != self.agent.name
+                or launch_env.get("MESH_RUNNER_CHECKOUT_GENERATION") != str(a.checkout.get("generation"))):
+            return self._deny_launch(a, intent, pending_wait, "neurohub_writer_changed")
         # Codex hands its MCP children an allowlisted env: name the carrier for the Mesh MCP.
         # Before the probe, so the observed argv is the one Popen receives.
         argv = adapter.with_runner_env(argv, launch_env)
@@ -3724,7 +3821,8 @@ class AgentRunner:
             return
         stream_never_began = (not result.finished and not result.is_error and not result.final_text
                               and not result.session_id and bool(stderr.strip()))
-        outage_turn = ((result.is_error or stream_never_began) and bool(PROVIDER_OUTAGE_HINT.search(
+        outage_turn = (result.provider_status in ("rate_limit", "unavailable", "session_missing")
+            or (result.is_error or stream_never_began) and bool(PROVIDER_OUTAGE_HINT.search(
             f"{result.error_details or result.error} {result.final_text} {stderr[-500:]}"))
             or result.upgrade_required
             or (result.is_error and bool(EGRESS_HINT.search(result.error_details or result.error))))
@@ -3774,7 +3872,17 @@ class AgentRunner:
             self._provider_refused(a, task, result.provider_refusal)
             return
         if result.is_error:
-            text = f"{result.error_details or result.error} {result.final_text} {stderr[-500:]}"
+            if result.provider_status == "rate_limit":
+                delay = max(GATE_HOLD_SECONDS, result.retry_after_seconds or 0)
+                self.store.event(a.id, "auth_only_turn", str(a.turns))
+                self.life.to_ready(a, pid=0, stamp="", note=result.error)
+                self._set_resume_hold(a, time.monotonic() + delay, result.error)
+                return
+            if result.provider_status == "unavailable":
+                self._provider_outage(a, task, result.error, fleet_pause=False)
+                return
+            text = (result.error if a.harness in neurohub.PROVIDERS else
+                    f"{result.error_details or result.error} {result.final_text} {stderr[-500:]}")
             public_error = public_harness_error(text)
             if EGRESS_HINT.search(result.error_details or result.error):
                 # the adapter's typed verdict only: not a quota, not a login, not a fault of the task
@@ -4752,7 +4860,25 @@ class AgentRunner:
         if not self.agent.on_limit_command:
             return None
         env = dict(os.environ, MESH_RUNNER_AGENT=self.agent.name, MESH_RUNNER_TASK=a.task_id, MESH_RUNNER_MODE=a.mode)
-        if limit:
+        if a.harness in neurohub.PROVIDERS:
+            launch = self.store.mark(self.agent.name, a.task_id, "turn_launch")
+            try:
+                facts = json.loads(launch[0]) if launch and launch[0] else {}
+            except ValueError:
+                facts = {}
+            account = f"{a.harness}/neurohub"
+            if (not isinstance(facts, dict) or facts.get("attempt") != a.id or facts.get("turn") != a.turns
+                    or facts.get("account_ref") != account or facts.get("billing_mode") != "api"):
+                return False
+            generation = neurohub.route_generation({neurohub.ROUTE_GENERATION_VAR: facts.get("route_generation")})
+            if not generation:
+                return False
+            env.update(MESH_RUNNER_LIMIT_SOURCE="neurohub_quota", MESH_RUNNER_LIMIT_ACCOUNT=account,
+                       MESH_RUNNER_LIMIT_ATTEMPT=a.id, MESH_RUNNER_LIMIT_TURN=str(a.turns),
+                       MESH_RUNNER_LIMIT_ROUTE_GENERATION=generation)
+            env.pop("MESH_RUNNER_LIMIT_WINDOW", None)
+            env.pop("MESH_RUNNER_LIMIT_RESETS_AT", None)
+        elif limit:
             env["MESH_RUNNER_LIMIT_SOURCE"] = "rate_limit_event"
             env["MESH_RUNNER_LIMIT_WINDOW"] = str(limit.get("rate_limit_type") or "")
             if limit.get("resets_at"):
@@ -4839,6 +4965,12 @@ class AgentRunner:
             if left > 0 and time.monotonic() + left > self._resume_hold.get(a.id, 0):
                 self._set_resume_hold(a, time.monotonic() + left,
                                       f"{a.harness} CLI refused to start; retry after a pause")
+        retry = (a.wait or {}).get("interactive_prompt_intent") or {}
+        retry_after = retry.get("neurohub_retry_after")
+        if type(retry_after) in (int, float):
+            left = retry_after - time.time()
+            if left > 0 and time.monotonic() + left > self._resume_hold.get(a.id, 0):
+                self._set_resume_hold(a, time.monotonic() + left, "NeuroHub provider retry delay")
         return self._resume_hold.get(a.id, 0)
 
     def _note_resume_human_hold(self, a: Attempt, task: dict, reason: str, gate: dict) -> None:
@@ -6176,7 +6308,7 @@ class AgentRunner:
             return False
 
     def _headless_quota_unbound(self, a: Attempt, intent: dict, result: TurnResult | None = None) -> bool:
-        """The provider's account limit ended this Kimi headless print-mode turn before the harness
+        """The provider's account limit ended a headless turn before the harness
         bound it to a session: the native process ran (journal ``native-exec-confirmed``/``native-exited`` for
         this exact token and pending text), its stream names no session, and the CLI's own terminal failure,
         as the adapter types it, is the account's limit (not an authentication or version refusal; limit words
@@ -6185,7 +6317,7 @@ class AgentRunner:
         admission, as a pre-send quota failure is.
         ``result``: the adapter's reading of the intent's log, when the caller already has it."""
         harness = intent.get("harness")
-        if intent.get("kind") != "headless" or harness != "kimi":
+        if intent.get("kind") != "headless" or harness not in ("kimi", *neurohub.PROVIDERS):
             return False
         try:
             if hashlib.sha256(intent["prompt"].encode("utf-8")).hexdigest() != intent.get("sha256"):
@@ -6200,6 +6332,8 @@ class AgentRunner:
             adapter = self.adapter_for(harness)
             if result is None:
                 result = adapter.parse(path)
+            if harness in neurohub.PROVIDERS:
+                return self._neurohub_unsent(adapter, read_events(path), result, journal) == HEADLESS_QUOTA_UNBOUND
             # every terminal failure the log names, when the CLI can name more than one: a limit line
             # beside a different typed failure is contradictory evidence, not proof
             named = adapter.failure_sources(path)
@@ -6340,6 +6474,20 @@ class AgentRunner:
             os.fsync(fh.fileno())
         return "completed"
 
+    @staticmethod
+    def _neurohub_unsent(adapter: Adapter, events: list[dict], result: TurnResult, journal: dict) -> str:
+        if (journal.get("phase") != "native-exited" or type(journal.get("returncode")) is not int
+                or journal["returncode"] <= 0 or not result.finished or adapter.stream_opened(events)
+                or any(e.get("type") == "mesh_runner.prompt_ack" for e in events)):
+            return ""
+        return {
+            "auth": NEUROHUB_AUTH_UNSENT,
+            "quota": HEADLESS_QUOTA_UNBOUND,
+            "rate_limit": NEUROHUB_BACKOFF_UNSENT,
+            "unavailable": NEUROHUB_BACKOFF_UNSENT,
+            "session_missing": NEUROHUB_SESSION_MISSING,
+        }.get(result.provider_status, "")
+
     def _headless_verdict(self, a: Attempt, intent: dict) -> tuple[str, str]:
         """What the native evidence of an ended headless turn says about its prompt, read only:
         ``("completed", <evidence>)`` when it acknowledges this exact input (``_recover_headless_prompt``
@@ -6352,8 +6500,29 @@ class AgentRunner:
         if journal.get("phase") not in ("native-exec-confirmed", "native-exited"):
             return "headless-exec-unconfirmed", ""
         path = Path(intent["log_path"])
-        result = self.adapter_for(a.harness).parse(path)
+        adapter = self.adapter_for(a.harness)
+        result = adapter.parse(path)
         events = read_events(path)
+        if a.harness in neurohub.PROVIDERS:
+            disposition = self._neurohub_unsent(adapter, events, result, journal)
+            if disposition == NEUROHUB_SESSION_MISSING and not intent.get("resume"):
+                return HEADLESS_START_UNSENT, ""
+            if disposition:
+                return disposition, ""
+            if result.provider_status == "delivery_unknown":
+                return NEUROHUB_DELIVERY_UNKNOWN, ""
+            if not result.finished or result.provider_status == "error":
+                if self._headless_start_refused(a, journal, path, events, result):
+                    return HEADLESS_START_UNSENT, ""
+                if not result.finished:
+                    return "headless-native-result-incomplete", ""
+            if not intent.get("session_id") or result.session_id != intent["session_id"]:
+                return "headless-native-session-mismatch", ""
+            code = journal.get("returncode")
+            if (journal.get("phase") != "native-exited" or type(code) is not int
+                    or code < 0 or (result.provider_status == "ok") != (code == 0)):
+                return "headless-native-exit-mismatch", ""
+            return "completed", "headless.bound-terminal"
         accepted = (headless_acceptance.accepted(
             interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id, intent)
             if a.harness == "claude" else
@@ -6437,12 +6606,25 @@ class AgentRunner:
                         self.store.other_sessions(a.id))
             except (OSError, ValueError, KeyError, TypeError):
                 resolution = "native-evidence-unreadable"
+            if (intent.get("harness") in neurohub.PROVIDERS and intent.get("resolution") == NEUROHUB_DELIVERY_UNKNOWN
+                    and resolution != "completed"):
+                # Losing the original log or journal cannot establish that the paid request was unsent.
+                resolution = NEUROHUB_DELIVERY_UNKNOWN
             if resolution == HEADLESS_START_UNSENT:
                 if self._end_after_start_refusals(a, intent):
                     return False
                 resolution = "unsent"           # below the limit: the exact prompt is kept for the next start
-            if resolution in ("unsent", "quota-unsent", HEADLESS_QUOTA_UNBOUND, AGY_AUTH_UNSENT):
-                if resolution == AGY_AUTH_UNSENT:
+            if resolution in ("unsent", "quota-unsent", HEADLESS_QUOTA_UNBOUND, AGY_AUTH_UNSENT,
+                              NEUROHUB_AUTH_UNSENT, NEUROHUB_BACKOFF_UNSENT, NEUROHUB_SESSION_MISSING):
+                backoff = None
+                if resolution == NEUROHUB_BACKOFF_UNSENT:
+                    result = self.adapter_for(a.harness).parse(Path(intent["log_path"]))
+                    delay = max(GATE_HOLD_SECONDS, result.retry_after_seconds or 0)
+                    backoff = time.time() + delay
+                    resolution = "unsent"
+                if resolution == NEUROHUB_SESSION_MISSING:
+                    resolution = "unsent"
+                if resolution in (AGY_AUTH_UNSENT, NEUROHUB_AUTH_UNSENT):
                     # the login of that launch is held; the next admission meets the hold and runs the
                     # ordinary auth path (operator signal, on_auth route). Not an auth-only turn: the
                     # unsent path below already restores the prior turn count, so the budget is untouched.
@@ -6467,6 +6649,8 @@ class AgentRunner:
                 unbound = resolution == HEADLESS_QUOTA_UNBOUND
                 prior = intent["prior"]
                 retry = {**intent, "retryable": True}
+                if backoff is not None:
+                    retry["neurohub_retry_after"] = backoff
                 wait = {**a.wait, "interactive_prompt_intent": retry}
                 if self.life.to_ready(a, marks={}, expect=a.state, expect_wait=a.wait,
                          wait=wait, pid=0, stamp="", leader_done_at="",
@@ -6518,6 +6702,10 @@ class AgentRunner:
             if self.life.to_unknown(a, marks={}, expect=a.state, expect_wait=a.wait, wait=wait,
                                  note="mandatory delivery pending: " + resolution + "; native evidence or owner resolution required"):
                 self.store.event(a.id, "prompt_delivery_unknown", resolution)
+                if a.harness in neurohub.PROVIDERS and a.log_path == intent.get("log_path"):
+                    partial = self.adapter_for(a.harness).parse(Path(a.log_path))
+                    if partial.usage or partial.cost_usd is not None:
+                        self._report_spend(a, partial)
                 stderr_path = Path(intent["log_path"]).with_suffix(".stderr")
                 try:
                     stderr = stderr_path.read_text(errors="replace")[-2000:]
@@ -6819,9 +7007,13 @@ class AgentRunner:
                 if resolution == delivery_recovery.TAKEN_THEN_FAILED else
                 "the session took the prompt; the end of its turn could not be read" if taken else
                 "the session did not confirm it took the prompt")
-        text = (f"{self.agent.name} #{a.task8}: {what} ({resolution}); "
-                f"the card is held. It ends by itself {UNKNOWN_QUIET_MINUTES} min after its process is gone with no "
-                f"new evidence; resolve.d/{a.id} ends it now.")
+        if resolution == NEUROHUB_DELIVERY_UNKNOWN:
+            text = (f"{self.agent.name} #{a.task8}: the request may have reached NeuroHub ({resolution}). "
+                    f"The card needs delivery evidence or operator resolution at resolve.d/{a.id}.")
+        else:
+            text = (f"{self.agent.name} #{a.task8}: {what} ({resolution}); "
+                    f"the card is held. It ends by itself {UNKNOWN_QUIET_MINUTES} min after its process is gone with no "
+                    f"new evidence; resolve.d/{a.id} ends it now.")
         log.warning("operator alert [%s]: %s", key, text)
         self.emit("operator_alert", a, alert=key, since=iso(), text=text[:500], reason=resolution)
 
@@ -6838,6 +7030,9 @@ class AgentRunner:
         a = self.store.get(a.id) or a
         intent = (a.wait or {}).get("interactive_prompt_intent")
         if a.state != "unknown" or not isinstance(intent, dict):
+            return
+        if intent.get("harness") in neurohub.PROVIDERS and intent.get("resolution") == NEUROHUB_DELIVERY_UNKNOWN:
+            # Time cannot establish whether the paid request reached the gateway.
             return
         unsent = bool(intent.get("retryable"))
         key = "unknown_quiet:" + a.id
@@ -10127,7 +10322,11 @@ class AgentRunner:
             self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, held)
             self._log_hold("resume", a.task8, held)
             return
-        env = self._fresh_env(a.task_id, reason="resume")
+        try:
+            env = self._fresh_env(a.task_id, reason="resume")
+        except TaskEnvHeld as exc:
+            self._hold_task_env(a, str(exc), ("ready",))
+            return
         if not self._launch_ready(a, env, ("ready",)):
             return
         retry = (a.wait or {}).get("interactive_prompt_intent") or {}
@@ -10192,11 +10391,17 @@ class AgentRunner:
         # start, never the one read before the gate.
         try:
             env = self._fresh_env(a.task_id, reason="resume")
+        except TaskEnvHeld as exc:
+            self._hold_task_env(a, str(exc), ("ready",))
+            return
         except (RuntimeError, OSError, subprocess.SubprocessError):
             self._release_gate(a, "quota-route-environment-unavailable")
             self._release_checkout(a)
             self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, "quota route environment unavailable")
             raise
+        if self._neurohub_route_changed(a, env):
+            self._hold_task_env(a, NEUROHUB_ROUTE_CHANGED, ("ready",))
+            return
         restored = []
         fresh_paths: list[str] = []
         prior_workspaces = list(a.workspaces)
@@ -10403,7 +10608,18 @@ class AgentRunner:
                     and (routed == self.agent.harness or routed in self.alt_adapters)
                     and (a.harness == retry.get("harness") or (a.harness == routed and not a.session_id))
                     and self._start_refused_unsent(a, retry))
-                handoff = quota_handoff or legacy_handoff or start_handoff
+                native_handoff = False
+                missing_session = False
+                pending_prompt = retry.get("prompt")
+                if (retry.get("kind") == "headless" and retry.get("harness") in neurohub.PROVIDERS and not a.pid
+                        and isinstance(pending_prompt, str)
+                        and hashlib.sha256(pending_prompt.encode("utf-8")).hexdigest() == retry.get("sha256")):
+                    native_route = dataclasses.replace(a, harness=retry["harness"])
+                    outcome, _ = self._headless_verdict(native_route, retry)
+                    missing_session = outcome == NEUROHUB_SESSION_MISSING and bool(retry.get("resume"))
+                    native_handoff = (retry["harness"] != routed
+                        and outcome in (NEUROHUB_AUTH_UNSENT, NEUROHUB_BACKOFF_UNSENT, NEUROHUB_SESSION_MISSING))
+                handoff = quota_handoff or legacy_handoff or start_handoff or native_handoff or missing_session
                 if (not same_workspaces(retry.get("workspaces"), a.workspaces)
                         or (retry.get("harness") != a.harness and not handoff)
                         or (retry.get("harness") != routed and not handoff)):
@@ -10418,10 +10634,11 @@ class AgentRunner:
                     # A quota-unbound Kimi turn starts fresh even when account routing keeps Kimi:
                     # the previous account's requested session is not a bound result of this prompt.
                     # Keep the old intent/journal until _spawn writes the new outbox.
-                    if quota_handoff and retry.get("kind") == "headless" and a.harness == routed and a.session_id:
+                    if (missing_session or quota_handoff and retry.get("kind") == "headless") and a.harness == routed and a.session_id:
                         if not self.store.update(a, expect="ready", session_id=""):
                             return
-                        self.store.event(a.id, "session_restart", HEADLESS_QUOTA_UNBOUND)
+                        self.store.event(a.id, "session_restart",
+                                         NEUROHUB_SESSION_MISSING if missing_session else HEADLESS_QUOTA_UNBOUND)
                     # _spawn handles a harness change. Either reset's pre-outbox crash state
                     # (routed harness, empty session, old journal) is safe to retry here too.
                     pending_wake = a.wake_text if not a.session_id and not restored else ""
@@ -10709,6 +10926,29 @@ class AgentRunner:
             return [self.pool.issue(attempt_id, p) for p in paths]
         except WorkspaceError:
             return list(paths)
+
+    def _pool_alias_notice(self, a: Attempt, issued: list[str], prefix: str) -> str:
+        inventory = {spec.name: spec for spec in self.lane_repos}
+        projects = {spec.project for spec in inventory.values() if spec.pool_alias_of}
+        if not projects:
+            return ''
+        paths = dict(zip(a.workspaces, issued))
+        receipt = []
+        for row in self.pool.rows():
+            spec = inventory.get(row['pool'].split('/', 1)[1])
+            if (row['attempt'] != a.id or row['state'] != 'leased' or row['path'] not in paths
+                    or spec is None or spec.project not in projects):
+                continue
+            path = Path(paths[row['path']])
+            receipt.append({'pool': spec.name, 'pool_alias_of': spec.pool_alias_of,
+                            'project': spec.project._asdict(), 'workspace': str(path),
+                            'head': git(path, 'rev-parse', 'HEAD', env=self.pool.env),
+                            'branch': git(path, 'rev-parse', '--symbolic-full-name', 'HEAD', env=self.pool.env)})
+        if not receipt:
+            return ''
+        return '\n' + prefix + json.dumps({
+            'workspaces': receipt, 'instruction': 'These are separate workspaces of the same admitted project. '
+            'Preserve each HEAD and WIP separately.'}, sort_keys=True) + '\n'
 
     def _first_prompt(self, task: dict, mode: str, paths: list[str], changed: dict | None = None,
                       attempt_id: str = "") -> str:
@@ -12664,6 +12904,25 @@ class AgentRunner:
                     out[k.strip()] = v.strip()
         return out
 
+    @staticmethod
+    def _neurohub_reservation(a: Attempt, gate: dict) -> tuple | None:
+        """Bind an admitted server reservation to its paid profile and current writer."""
+        co = a.checkout or {}
+        profile = gate.get("RES_PROFILE")
+        reservation = gate.get("RES_ID")
+        generation = co.get("generation")
+        route_generation = neurohub.route_generation({
+            neurohub.ROUTE_GENERATION_VAR: gate.get("RES_TASK_ROUTE_GENERATION"),
+        })
+        if (profile not in neurohub.PROFILE_REFS or not route_generation
+                or gate.get("RES_TASK_ROUTE") != profile or gate.get("RES_BACKEND") != "server"
+                or not isinstance(reservation, str) or not reservation
+                or gate.get("RES_ADMITTED") != "1" or gate.get("RES_CONSUMED") != "1"
+                or type(generation) is not int or generation < 1 or gate.get("RES_GENERATION") != str(generation)
+                or not co.get("request_id") or not co.get("session_id")):
+            return None
+        return (a.id, a.turns + 1, generation, co["request_id"], co["session_id"], reservation, profile, route_generation)
+
     def _gate(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = None,
               gate: dict | None = None, *, require_capacity: bool = False) -> tuple[str, dict]:
         """One phase of the operator's start gate: `reserve` (before a session starts or
@@ -12671,6 +12930,8 @@ class AgentRunner:
         (heartbeat of a running turn), `transport` (chat-only, no reservation). ('', merged outputs) = go; (reason, gate) = hold."""
         gate = dict(gate or {})
         gate.pop(OVERFLOW_KEY, None)               # only this run's own output may ask for overflow
+        if phase == "admit" and attempt is not None:
+            self._neurohub_admits.pop(attempt.id, None)
         if phase != "transport":
             self._gate_task_only = False
         from . import access_recovery
@@ -12709,6 +12970,10 @@ class AgentRunner:
                 return "account capacity admission was not confirmed by the start gate", gate
             if phase == "admit":
                 self._clear_agent_gate_hold()
+                if (attempt is not None and fresh.get("RES_CONSUMED") == "1"
+                        and fresh.get("RES_ADMITTED") == "1" and fresh.get("RES_GENERATION")):
+                    if receipt := self._neurohub_reservation(attempt, gate):
+                        self._neurohub_admits[attempt.id] = receipt
             if phase in ("reserve", "admit"):
                 self._route_hold_seen = None
             return "", gate
@@ -13884,6 +14149,9 @@ class AgentRunner:
                 self.store.event(a.id, "notified", "pool full")
                 self.life.to_aborted_notified(a)
             return False
+        except TaskEnvHeld as exc:
+            self._hold_task_env(a, str(exc), ("starting",))
+            return False
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:   # env command refused/missing/hung
             self._finish(a, "aborted", str(e)[:300])
             self._starts_paused_until = backoff
@@ -13952,7 +14220,7 @@ class AgentRunner:
                            **({"before_spawn": before_spawn} if before_spawn else {})):
             # Routing may reload the Attempt inside _spawn; the Store owns state.
             a = self.store.get(a.id) or a
-            if a.state == "ready" and (a.note.startswith("launch readiness ")
+            if a.state == "ready" and (a.note.startswith(("launch readiness ", NEUROHUB_ENV_HOLD))
                                        or a.note.endswith(PAUSE_DENIAL)):
                 # Only this cold start's fresh leases may be returned. Resume
                 # holds retain progress; unsafe fresh slots are held by release().
