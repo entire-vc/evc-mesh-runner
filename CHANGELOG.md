@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.154 — 2026-11-29
+
+- Add opt-in DeepSeek, Qwen and Grok adapters. Native CLI pilot cards require a matching server reservation. The Runner records the model and token usage from the gateway and preserves prompts across confirmed quota refusals.
+
+## 0.2.153 — 2026-11-29
+
+- Restore explicitly declared repository pool aliases as separate workspaces, preserving each checkpoint, branch, commit and uncommitted change. Report each restored workspace in the launch prompt and refuse ambiguous or revoked canonical projects.
+
 ## 0.2.152 — 2026-11-29
 
 - Bind Gmail issue-reply notifications to authenticated GitHub repository, issue and recipient metadata, with canonical comment receipts and durable deduplication across explicit subscription rearming.

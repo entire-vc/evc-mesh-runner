@@ -50,13 +50,22 @@ def repository_names(rows, configured, admitted, checkpoints, registered, env=No
         candidates = [spec for spec in admitted if ident is not None and spec.project == ident]
         if not candidates:
             raise InventoryError('ownership checkpoint: repository no longer admitted')
-        if len(candidates) != 1:
+        primaries = [spec for spec in candidates if not spec.pool_alias_of]
+        if (len(primaries) != 1 or any(spec.pool_alias_of and spec.pool_alias_of != primaries[0].name
+                                      for spec in candidates)):
             raise InventoryError('ownership checkpoint: ambiguous repository identity')
-        target = candidates[0]
+        target = next((spec for spec in candidates if spec.name == name), primaries[0])
         actual = registered.get(target.name)
         if identity(target) != ident or actual is None or identity(actual) != ident:
             raise InventoryError('ownership checkpoint: inventory clone identity differs')
         bindings[name] = target.name
     if len({bindings[row['repo']] for row in rows}) != len(rows):
         raise InventoryError('ownership checkpoint: multiple source pools resolve to one repository')
+    clones = {}
+    for name in {bindings[row['repo']] for row in rows}:
+        spec = registered[name]
+        common = Path(git(spec.base, 'rev-parse', '--path-format=absolute', '--git-common-dir', env=env)).resolve()
+        if common in clones:
+            raise InventoryError('ownership checkpoint: separate pools share one Git clone')
+        clones[common] = name
     return bindings

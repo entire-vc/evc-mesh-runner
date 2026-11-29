@@ -56,6 +56,9 @@ class TurnResult:
     rate_limit_rejected: bool = False
     # Claude stream-json ``system/init`` ``apiKeySource``: "none" = the subscription login, else the key's origin
     api_key_source: str = ""
+    cost_is_turn: bool = False     # the provider reported this turn, rather than a cumulative session cost
+    provider_status: str = ""      # terminal status reported by a structured print-mode bridge
+    retry_after_seconds: int | None = None
 
 
 @dataclass

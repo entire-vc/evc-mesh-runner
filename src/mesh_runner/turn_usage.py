@@ -28,6 +28,7 @@ import math
 import re
 
 from . import auth
+from .adapters import neurohub
 
 MAX_TURN_ID = 200
 MAX_PROVIDER = 64
@@ -37,10 +38,14 @@ _MODEL_PROVIDERS = ((re.compile(r"claude|anthropic"), "anthropic"),
                     (re.compile(r"(^|/)(gpt|o[0-9]|codex|chatgpt|openai)"), "openai"),
                     (re.compile(r"kimi|moonshot"), "moonshot"),
                     (re.compile(r"glm|zhipu|z-ai|zai/"), "zai"),
-                    (re.compile(r"gemini|google/"), "google"))
+                    (re.compile(r"gemini|google/"), "google"),
+                    (re.compile(r"deepseek"), "deepseek"),
+                    (re.compile(r"qwen|alibaba/"), "alibaba"),
+                    (re.compile(r"grok|xai/"), "xai"))
 # Harnesses that talk to one provider only. The Claude harness is not one: its endpoint may serve
 # another provider's model, so a Claude turn without a recognisable model has no provider.
-_HARNESS_PROVIDERS = {"codex": "openai", "kimi": "moonshot", "zcode": "zai", "agy": "google"}
+_HARNESS_PROVIDERS = {"codex": "openai", "kimi": "moonshot", "zcode": "zai", "agy": "google",
+                      **neurohub.PROVIDERS}
 # Anthropic API keys are the only API route of the runner (api_mode.py).
 API_ROUTE_PROVIDER = "anthropic"
 # A file's mtime comes from the kernel's coarse clock, a tick behind the wall clock the launch record
@@ -65,6 +70,9 @@ def launch_facts(harness: str, env: dict[str, str], api_account: str = "", alias
         if auth.ACCOUNT_REF.fullmatch(api_account):
             out["account_ref"] = api_account
         return out
+    if routed_account := neurohub.account_ref(harness, env):
+        return {"billing_mode": "api", "provider": neurohub.PROVIDERS[harness], "account_ref": routed_account,
+                "route_generation": neurohub.route_generation(env)}
     if harness not in _API_KEY_VARS:
         return {}                               # its own login, which the runner does not read
     if harness == "claude" and ((env.get("ANTHROPIC_BASE_URL") or "").strip() not in _ANTHROPIC_URLS

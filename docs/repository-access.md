@@ -18,7 +18,8 @@ max_slots = 4
 # fetch_url_overrides = { ... }   # as in agents.repos
 ```
 
-Names and projects are unique. The canonical project is never derived from a git remote, so a
+Names and primary projects are unique. Explicit pool aliases may share a primary's canonical
+project, with separate base clones. The canonical project is never derived from a git remote, so a
 clone that is missing is still known. Neither a clone nor another lane's config grants anything.
 
 **Permission**: `GET /agents/me` -> `repository_access`, read by `refresh_me()`, the first action
@@ -116,6 +117,34 @@ inventory project. The inventory clone and the pool's registered clone must agre
 Only the new attempt's journal uses the current pool name; snapshots and the source journal's names
 stay unchanged. Two source pools resolving to one destination, ambiguous inventory, or a revoked
 project refuse before adoption or a new lease. Keep both snapshots for an explicit resolution.
+
+If two source pools hold independent work for the same granted project, declare both in the host
+inventory instead of renaming both into one destination. Keep the primary entry and add the old
+pool with its original name, base clone, selected remote and the same canonical project:
+
+```toml
+[[repositories]]
+name = "app-old"
+provider = "gitlab"
+host = "git.example"
+project_path = "group/app"
+base = "/srv/repos/app-old"
+remote = "origin"
+pool_alias_of = "app"
+```
+
+Here `app` is the primary inventory entry for `gitlab:git.example/group/app`. Aliases point directly
+to that primary; missing targets, chains, different projects, shared base clones and implicit
+duplicate projects are refused. This is an explicit operator inventory choice, not a Mesh grant:
+only lanes already granted that project receive both pools. Legacy `agents.repos` cannot declare
+aliases. Admission still verifies each source and destination's selected remote. Two restored pools
+must use different Git common directories, even if their base paths differ.
+
+Ordinary ownership return restores each snapshot into its own named pool, including distinct HEADs,
+identical branch names, index state and uncommitted work. It never selects a winning HEAD or merges
+the pools. The launch prompt carries an explicit receipt with each pool, alias target, canonical
+project, issued workspace, HEAD and branch. Source snapshots stay immutable. Remove an alias only
+after its separately preserved work and inherited ownership snapshots no longer require that pool.
 
 Rollback: reinstall the previous release. It ignores `[[repositories]]` and the stored record and
 goes back to `agents.repos`. The Mesh API cannot set a lane's list back to `null`, so one lane
