@@ -1736,10 +1736,15 @@ class AgentRunner:
                                      "branch and the MR before going on.",
                           key=f"ownership-snapshots-lost|{note['attempt']}")
             return []
-        rows = self.pool.adopt_checkpoints(note["attempt"], a.id)
-        if {r["repo"] for r in rows} - {r.name for r in self.lane_repos}:
+        names = {}
+        if self.access.mesh:
+            from .checkpoint_admission import repository_names
+            names = repository_names(source_rows,
+                [*self.cfg.host_repositories, *self.agent.repos], self.lane_repos,
+                self.pool._checkpoints(), self.pool.repos, self.pool.env)
+        elif {r["repo"] for r in source_rows} - {r.name for r in self.lane_repos}:
             raise InventoryError("ownership checkpoint: repository no longer admitted")
-        return rows
+        return self.pool.adopt_checkpoints(note["attempt"], a.id, repo_names=names)
 
     TURN_CAP_CARRY = "turn_cap_carry"
 
