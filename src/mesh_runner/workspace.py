@@ -1475,6 +1475,50 @@ class WorkspacePool:
             "SELECT * FROM workspace_checkpoints WHERE owner=? AND attempt=? ORDER BY repo",
             (self.owner, attempt_id))]
 
+    def checkpoints_hold_work(self, attempt_id: str) -> bool:
+        """False only when every snapshot of the attempt is proven to hold nothing a fresh lease
+        does not give back: a slim delta with no changed, deleted or untracked path, no populated
+        submodule, and HEAD equal to or behind the base it was captured on (no commit of its own).
+        Such a snapshot of a card that left the lane only pins disk (live 28.11: 5.7k of 7.9k rows,
+        mostly reviewers and untouched repositories of multi-repo lanes). Anything unreadable,
+        missing or in the full form counts as work."""
+        rows = self._checkpoint_rows(attempt_id)
+        if not rows:
+            return True
+        for row in rows:
+            repo = self.repos.get(row["repo"])
+            if repo is None:
+                return True
+            try:
+                # validated as ``Checkpoints.read`` does, without its IO lock: that lock is held across a whole
+                # capture, and a maintenance judgement never waits for one (a missing or invalid manifest is work)
+                from .checkpoint import Checkpoints
+                manifest = Checkpoints.parse_manifest(Path(row["checkpoint"]))
+            except (WorkspaceError, OSError, ValueError, KeyError, TypeError, AttributeError):
+                return True
+            if not isinstance(manifest, dict) or not isinstance(manifest["fingerprint"].get("tree"), dict):
+                return True
+            delta = manifest.get("delta")
+            if not isinstance(delta, dict) or any(delta.get(k) != [] for k in ("files", "deleted", "dirs")):
+                return True
+            submodules = manifest.get("submodules", [])
+            if not isinstance(submodules, list) or any(not isinstance(e, dict) or e.get("populated") is not False
+                                                       for e in submodules):
+                return True
+            fingerprint = manifest.get("fingerprint")
+            head = fingerprint.get("head") if isinstance(fingerprint, dict) else None
+            base = manifest.get("base_sha")
+            if not isinstance(head, str) or not isinstance(base, str) or not head or not base:
+                return True
+            if head != base:
+                try:
+                    own = git(repo.base, "rev-list", "-n1", head, "--not", base, env=self.env)
+                except WorkspaceError:
+                    return True
+                if own.strip():
+                    return True
+        return False
+
     def adopt_checkpoints(self, previous_id: str, attempt_id: str) -> list[dict]:
         """Carry immutable snapshots to a new attempt of the same task after ownership returns.
 

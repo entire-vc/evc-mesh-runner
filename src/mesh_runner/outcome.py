@@ -265,6 +265,9 @@ def _typed_card(row: dict, wait: dict, now: dt.datetime, task8: str) -> Outcome:
     line = (f"⏳ WAIT card:#{target}" + (f" until={typed_cond}" if typed_cond else "")
             + (f" criterion={criterion}" if criterion else "") + _tail(note))
     extra: dict = {"card_condition": typed_cond} if typed_cond else {}
+    if criterion:
+        # Display whitespace may be flattened, but evidence must match the server's exact name.
+        extra["card_criterion"] = str(wait["criterion"])
     dependency = card_dependency(wait)
     if dependency is not None:
         extra["card_dependency"] = dependency

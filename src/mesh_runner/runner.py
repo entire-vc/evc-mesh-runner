@@ -178,6 +178,8 @@ NO_LANE_HERE = "it has no lane of this runner in this workspace"
 WAITING_FOR_INPUT = "waiting for new input after "      # hold reason of a capped task
 DEAD_SLOT_RECHECK = 3600            # seconds between looks at the same held slot
 DEAD_SLOT_PER_TICK = 3              # held slots examined per maintenance pass
+OWNERSHIP_RETIRE_RECHECK = 3600     # seconds between looks at the same ownership-loss note
+OWNERSHIP_RETIRE_PER_PASS = 25      # ownership-loss notes examined per maintenance pass
 FINISHED_ATTEMPT = ("completed", "failed", "aborted")
 # events of a review attempt that ended without deciding anything: it is not a review
 REVIEW_NO_VERDICT_EVENTS = frozenset({"quiet_resolution", "operator_resolution", "no_outcome"})
@@ -791,6 +793,7 @@ class AgentRunner:
         self._tmux = interactive.Tmux(cfg.tmux_binary)
         self._reap_due = 0.0
         self._dead_slot_seen: dict[str, float] = {}      # slot path -> monotonic time of the last look
+        self._ownership_seen: dict[str, float] = {}      # task id -> monotonic time of the last note look
         self._boot = time.time()
         self._workspace_readiness_controller = (workspace_readiness.controller(cfg)
                                                if cfg.workspace_readiness_v1 else None)
@@ -2686,7 +2689,7 @@ class AgentRunner:
             a = self.store.get(a.id) or a
         adapter = self.adapter_for(a.harness)
         if resume and a.session_id and first_prompt is not None and (over := self._context_overheated(a)):
-            # agy context control: the session's context grew past the limit in one call; resuming it would
+            # The session's context grew past the limit in one call; resuming it would
             # resend all of it on every call. The task continues in a new session, in this very turn, with
             # the card's context of a fresh start and the event that woke it.
             log.info("%s: #%s session %s carried %s tokens of context in one call (limit %s); new session",
@@ -3658,7 +3661,8 @@ class AgentRunner:
             self._gate_returned.discard((a.id, a.turns))   # given back when the turn's end was seen
         else:
             self._release_gate(a, "turn-end")
-        result = self.adapter_for(a.harness).parse(Path(a.log_path)) if a.log_path else TurnResult()
+        result = (self.adapter_for(a.harness).parse_turn(Path(a.log_path), self._obs_home.get(a.id) or {},
+                                                       self._turn_wall_start(a)) if a.log_path else TurnResult())
         stderr = ""
         if a.log_path:
             try:
@@ -4135,7 +4139,7 @@ class AgentRunner:
         if stall_reg:
             wait["stall_reg"] = stall_reg["reg_id"]
         for key in ("ci_change", "mr_state", "watch_comments_by", "converted_from", "external_time", "card_condition",
-                    "card_dependency"):
+                    "card_dependency", "card_criterion"):
             if outcome.extra.get(key):
                 wait[key] = outcome.extra[key]
         if outcome.kind == "merge":
@@ -5673,16 +5677,20 @@ class AgentRunner:
         self._hand_up(a, task, "🔁 LOOP", why, "loop")
         return True
 
-    # store mark of the agy context control: the overheated session the next launch must not resume
+    # The overheated session the next launch must not resume (durable across Runner restarts).
     CONTEXT_ROTATE_MARK = "context_rotate"
 
+    def _context_rotate_limit(self, harness: str) -> int:
+        if harness == "agy":
+            return self.cfg.agy_context_rotate_tokens
+        return self.cfg.context_rotate_tokens if harness in ("claude", "codex") else 0
+
     def _note_context_overheat(self, a: Attempt, result: TurnResult) -> None:
-        """agy context control: one model call of this turn carried at least
-        ``agy_context_rotate_tokens`` of context (``TurnResult.peak_context``, not the turn's sum). The
+        """One model call of this turn reached its context limit (``TurnResult.peak_context``, not the sum). The
         session is marked for rotation and a ``context_overheat`` event is written to runner.sqlite; the
         next launch of the card starts a fresh session instead of resuming it (``_spawn``)."""
-        limit = self.cfg.agy_context_rotate_tokens
-        if a.harness != "agy" or not limit or not result.session_id or result.peak_context < limit:
+        limit = self._context_rotate_limit(a.harness)
+        if not limit or not result.session_id or result.peak_context < limit:
             return
         over = {"turn": a.turns, "peak": result.peak_context, "limit": limit, "session": result.session_id}
         log.info("%s: #%s turn %s: one call carried %s tokens of context (limit %s); session %s rotates",
@@ -5691,9 +5699,9 @@ class AgentRunner:
         self.store.mark(self.agent.name, a.task_id, self.CONTEXT_ROTATE_MARK, json.dumps(over))
 
     def _context_overheated(self, a: Attempt) -> dict:
-        """The overheat note of the session this agy launch is about to resume; {} when there is none, the
+        """The overheat note of the session this launch is about to resume; {} when there is none, the
         mark names another session, or the control is off (0 turns a pending rotation off too)."""
-        if a.harness != "agy" or not self.cfg.agy_context_rotate_tokens or not a.session_id:
+        if not self._context_rotate_limit(a.harness) or not a.session_id:
             return {}
         got = self.store.mark(self.agent.name, a.task_id, self.CONTEXT_ROTATE_MARK)
         try:
@@ -11491,6 +11499,11 @@ class AgentRunner:
             return ""
         if (outcome.extra or {}).get("card_condition") in ("accepted", "deployed", "shipped"):
             return ""
+        if (outcome.extra.get("card_condition") == "artifact_published"
+                and str(outcome.extra.get("card_criterion") or "").strip()):
+            # A named technical result can arrive independently of the target's release gate.
+            # Keep the declared edge; only Mesh evidence can satisfy its condition.
+            return ""
         try:
             target = [x for x in self.store.open_on_task(str(outcome.target)) if x.task_id != a.task_id]
             if not target:
@@ -14204,6 +14217,10 @@ class AgentRunner:
             self.free_dead_slots()
         except Exception as e:
             log.warning("%s: dead worktree pass: %s", self.agent.name, e)
+        try:
+            self.retire_ownership_snapshots()
+        except Exception as e:
+            log.warning("%s: ownership snapshot pass: %s", self.agent.name, e)
 
     def _dead_slot_reason(self, slot: dict) -> str:
         """Why a held slot's work can no longer resume in it; '' when it may still matter or cannot
@@ -14268,6 +14285,78 @@ class AgentRunner:
                      self.agent.name, path, why, slot["attempt"][:8],
                      self.store.get(slot["attempt"]).task_id[:8], ref or "(nothing to save)")
         return freed
+
+    def _ownership_retire_reason(self, task_id: str, note: dict) -> str:
+        """Why the snapshots an unspent ownership-loss note keeps no longer need keeping; '' to keep.
+        The note pins them for OWNERSHIP_KEEP_DAYS (``pool_ops._ownership_kept``), but it is written once,
+        when the card leaves, and a card that never returns kept 7.9k snapshots (10 GiB, live 28.11).
+        Released: snapshots that hold no work at all (``WorkspacePool.checkpoints_hold_work``), and a card
+        closed since (done, cancelled, gone; a done decision request may still be reopened and keeps them,
+        as at settle). A decision request saved as one keeps even empty snapshots: its reopening continues
+        the same session, and its few notes cost little. An unreadable card keeps them for a later pass."""
+        if not note.get("snapshot_work") and note.get("decision_request") is not True:
+            if not self.pool.checkpoints_hold_work(str(note["attempt"])):
+                return "snapshots hold no work"
+            note["snapshot_work"] = True              # decided once: the stored bytes never change
+        try:
+            task = self._task(task_id)
+        except MeshError:
+            return ""
+        if task is None:
+            return "task no longer exists"
+        category = self.cats.category(task)
+        request = note.get("decision_request") is True or DECISION_REQUEST_LABEL in (task.get("labels") or [])
+        if category == "cancelled" or (category == "done" and not request):
+            return f"task is {category}"
+        return ""
+
+    def retire_ownership_snapshots(self) -> list[str]:
+        """Stop keeping the snapshots of this lane's ownership-loss notes that nothing will adopt
+        (``_ownership_retire_reason``). The note itself stays, so a return still prefers its old paths and
+        decides on its session as before; it only stops naming snapshots (``checkpointed`` false, the reason
+        in ``checkpoint_released``), and the ordinary age rule of the checkpoint pass removes them. Written
+        only over the very note read (a newer departure is never overwritten) and without moving its time,
+        which also orders slots (``WorkspacePool._returning_sources``). A card with an open attempt is left
+        alone: that attempt adopts or has adopted the snapshots."""
+        from .pool_ops import OWNERSHIP_KEEP_DAYS
+        since = iso(now() - dt.timedelta(days=OWNERSHIP_KEEP_DAYS))
+        rows = self.store.db.execute(
+            "SELECT task_id, value FROM marks WHERE agent=? AND key=? AND value<>'' AND at>=? ORDER BY at",
+            (self.agent.name, self.OWNERSHIP_LOSS, since)).fetchall()
+        retired, budget, at = [], OWNERSHIP_RETIRE_PER_PASS, time.monotonic()
+        for task_id, value in rows:
+            if budget <= 0:
+                break
+            try:
+                note = json.loads(value)
+            except ValueError:
+                continue
+            if not isinstance(note, dict) or not note.get("checkpointed") or not note.get("attempt"):
+                continue
+            if at - self._ownership_seen.get(task_id, -OWNERSHIP_RETIRE_RECHECK) < OWNERSHIP_RETIRE_RECHECK:
+                continue
+            self._ownership_seen[task_id] = at
+            budget -= 1
+            if self.store.open_for_task(self.agent.name, task_id):
+                continue
+            had_verdict = bool(note.get("snapshot_work"))
+            try:
+                why = self._ownership_retire_reason(task_id, note)
+            except Exception as e:           # noqa: BLE001 - one odd note keeps its snapshots, never the pass
+                log.warning("%s: #%s ownership snapshots kept: %s", self.agent.name, task_id[:8], e)
+                continue
+            if why:
+                note["checkpointed"], note["checkpoint_released"] = False, why
+            elif note.get("snapshot_work") == had_verdict:
+                continue
+            changed = self.store.db.execute(
+                "UPDATE marks SET value=? WHERE agent=? AND task_id=? AND key=? AND value=?",
+                (json.dumps(note), self.agent.name, task_id, self.OWNERSHIP_LOSS, value)).rowcount
+            if changed and why:
+                retired.append(task_id)
+                log.info("%s: #%s ownership snapshots of attempt %s released: %s", self.agent.name,
+                         task_id[:8], str(note["attempt"])[:8], why)
+        return retired
 
     # ------------------------------------------------------------------ tick
     def refresh_me(self) -> None:

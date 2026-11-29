@@ -41,6 +41,9 @@ BUILTIN: dict[str, dict] = {
                    "source": "https://developers.openai.com/api/docs/pricing (2026-11-18)"},
     "gpt-6-astra": {"input": 10.0, "output": 50.0, "cache_read": 1.0,
                     "source": "https://developers.openai.com/api/docs/pricing (2026-11-18)"},
+    # Standard tier; implicit caching only, output includes thinking tokens.
+    "gemini-4-neon": {"input": 3.0, "output": 15.0, "cache_read": 0.15,
+                      "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon (2026-11-28)"},
 }
 
 

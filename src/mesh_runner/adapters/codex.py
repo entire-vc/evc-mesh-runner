@@ -17,6 +17,7 @@ import re
 import shutil
 import tempfile
 import tomllib
+from datetime import datetime
 from pathlib import Path
 
 from ..auth import is_codex_auth_error
@@ -277,6 +278,7 @@ class CodexAdapter(Adapter):
         worked = False
         for ev in read_events(log_path):
             t = ev.get("type", "")
+            r.peak_context = max(r.peak_context, self._call_context(ev))
             if t == "thread.started" and ev.get("thread_id"):
                 r.session_id = ev["thread_id"]
             elif t == "item.completed":
@@ -307,3 +309,59 @@ class CodexAdapter(Adapter):
                 r.upgrade_required = is_upgrade_required(str(r.error))
                 r.auth_only = r.auth_failed and not worked
         return r
+
+    @staticmethod
+    def _call_context(ev: dict) -> int:
+        if ev.get("type") != "token_usage_record":
+            return 0
+        payload = ev.get("payload")
+        usage = payload.get("usage") if isinstance(payload, dict) else None
+        value = usage.get("input_tokens") if isinstance(usage, dict) else None
+        # input_tokens already includes cache; neither cached_input_tokens nor totals are added.
+        return value if type(value) is int and value >= 0 else 0
+
+    def parse_turn(self, log_path: Path, env: dict, started_at: str = "") -> TurnResult:
+        r = self.parse(log_path)
+        if r.peak_context or not re.fullmatch(r"[0-9A-Za-z-]{8,64}", r.session_id):
+            return r
+        home = Path(env.get("CODEX_HOME") or Path(env.get("HOME") or Path.home()) / ".codex")
+        found = list((home / "sessions").glob(f"**/rollout-*{r.session_id}.jsonl"))
+        if not found:
+            return r
+        # exec --json has only turn totals. The native per-call records belong to this launch's
+        # home and latest task. The time fence also excludes earlier calls after a fast failed resume.
+        try:
+            since = datetime.fromisoformat(started_at.replace("Z", "+00:00")) if started_at else None
+            peak = 0
+            for ev in self._context_records(max(found, key=lambda p: p.stat().st_mtime)):
+                payload = ev.get("payload")
+                if ev.get("type") == "event_msg" and isinstance(payload, dict) and payload.get("type") == "task_started":
+                    peak = 0
+                if ev.get("type") != "token_usage_record":
+                    continue
+                if since is not None:
+                    try:
+                        if datetime.fromisoformat(str(ev.get("timestamp", "")).replace("Z", "+00:00")) < since:
+                            continue
+                    except (ValueError, TypeError):
+                        continue
+                peak = max(peak, self._call_context(ev))
+            r.peak_context = peak
+        except (OSError, ValueError):
+            pass
+        return r
+
+    @staticmethod
+    def _context_records(path: Path):
+        # A resumed rollout contains earlier prompts and tool output. Keep only the small usage
+        # records and task boundaries, one line at a time, instead of loading the whole session.
+        with path.open("rb") as fh:
+            for raw in fh:
+                if b'"token_usage_record"' not in raw and b'"task_started"' not in raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    yield ev

@@ -118,6 +118,22 @@ class Spend(unittest.TestCase):
         body = self.send(TurnResult(model="claude-opus-5-5", usage=dict(TURN), cost_usd=0.0))
         self.assertEqual(body["estimated_cost"], 0.0)
 
+    def test_gemini_neon_prices_input_output_and_implicit_cache(self):
+        # agy reports fresh input and cache reads apart; thinking is already in output.
+        usage = {"input_tokens": 1000000, "output_tokens": 300000,
+                 "thinking_tokens": 200000, "cache_read_input_tokens": 2000000,
+                 "cache_creation_input_tokens": 0}
+        body = self.send(TurnResult(model="gemini-4-neon", usage=usage), harness="agy")
+        self.assertEqual(body["estimated_cost"], 7.8)
+        self.assertNotIn("unknown", body)
+        for usage in ({"input_tokens": 1000000, "output_tokens": 0},
+                      {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}):
+            with self.subTest(usage=usage):
+                body = self.send(TurnResult(model="gemini-4-neon", usage=usage), harness="agy")
+                self.assertEqual(body["estimated_cost"], 3.0 if usage["input_tokens"] else 0.0)
+        body = self.send(TurnResult(model="gemini-4-neon-unknown", usage=usage), harness="agy")
+        self.assertEqual(body["unknown"], ["estimated_cost"])
+
     def test_missing_counter_leaves_cost_unknown(self):
         body = self.send(TurnResult(model="claude-opus-5-5", usage={"input_tokens": 5}))
         self.assertEqual(body["unknown"], ["tokens_out", "estimated_cost"])

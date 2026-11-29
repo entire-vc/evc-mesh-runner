@@ -1,15 +1,12 @@
-"""agy context control: an agy session whose one model call carried more context than
-``agy_context_rotate_tokens`` is not resumed again; its next turn starts a fresh session with the card's
-context, and the overheat is an event in runner.sqlite. The agy start prompt tells the session to search
-large files instead of paging through them."""
+"""Per-call context control rotates a session only at the next turn boundary, preserving the card
+context and wake event. The agy route also carries its large-file reading rule into the fresh start."""
 import json
 import re
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from fakes import FakeAdapter, FakeMesh, ask_agent, calls, task, write_replies
+from fakes import FakeProfileAdapter, FakeMesh, ask_agent, calls, task, write_replies
 from mesh_runner import config as config_mod
 from mesh_runner import prompt as prompts
 from test_runner import Bench
@@ -17,14 +14,16 @@ from test_runner import Bench
 _TURN = re.compile(r"\.turn(\d+)\.")
 
 
-class AgyShaped(FakeAdapter):
-    """The fixture agent on the lane's agy route. The harness's own report is the boundary: each turn
-    reports the context its largest single model call carried (``peaks``, by turn number) and a turn
-    total (``usage``) far above it, as a multi-step agy turn does."""
+class ContextAdapter(FakeProfileAdapter):
+    """The external harness boundary reports a per-call peak and a much larger turn total."""
 
-    def __init__(self, script, peaks):
-        super().__init__(script)
+    def __init__(self, script, peaks, harness):
+        super().__init__(script, "fixture", native="codex" if harness == "codex" else "claude")
         self.peaks = peaks
+
+    def session_known(self, session_id, cwd, env):
+        # The fixture harness owns its sessions; they do not live in the host's native profile.
+        return True
 
     def parse(self, log_path):
         r = super().parse(log_path)
@@ -36,23 +35,24 @@ class AgyShaped(FakeAdapter):
 
 
 class Rotation(Bench):
+    harness = "agy"
+
     def run_two_turns(self, first_peak, limit=None):
-        """Turn 1 on the agy route reports ``first_peak`` and waits on an answer; the answer wakes the
+        """Turn 1 on the selected route reports ``first_peak`` and waits on an answer; the answer wakes the
         card for turn 2. Returns the task, the runner and the attempt after turn 2."""
         if limit is not None:
-            self.cfg.agy_context_rotate_tokens = limit
+            setattr(self.cfg, "agy_context_rotate_tokens" if self.harness == "agy" else "context_rotate_tokens", limit)
         t = task(1)
-        self.agent.env_command = [sys.executable, "-c", "print('MESH_RUNNER_HARNESS=agy')"]
-        self.agent.alt = {"agy": {}}
+        self.agent.harness = self.harness
         write_replies(self.replies, {t["id"][:8]: ask_agent("lead", "approve the plan?"),
                                      t["id"][:8] + ":resume": ask_agent("lead", "and the second step?")})
         mesh = FakeMesh([t], max_concurrent=1)
         r = self.runner(mesh)
-        r.alt_adapters = {"agy": AgyShaped(r.adapter.script, {1: first_peak, 2: 1_000})}
+        r.adapter = ContextAdapter(r.adapter.script, {1: first_peak, 2: 1_000}, self.harness)
         r.tick()
         self.settle_all(r)
         a = r.store.by_state(self.agent.name, ("waiting",))[0]
-        self.assertEqual(a.harness, "agy")
+        self.assertEqual(a.harness, self.harness)
         mesh.add_comment(t["id"], "UNIQUE-ANSWER", author="lead")
         r.tick()
         self.settle_all(r)
@@ -70,7 +70,8 @@ class Rotation(Bench):
         self.assertIn("UNIQUE-ANSWER", prompt)                            # its latest comments
         self.assertIn("Resumed on task #" + t["id"][:8], prompt)          # and the event that woke it
         self.assertIn(r.FRESH_START_REASONS["context_rotation"], prompt)  # why the session is new
-        self.assertIn("Reading large files", prompt)                      # the agy rule rides on the fresh start
+        if self.harness == "agy":
+            self.assertIn("Reading large files", prompt)                      # the agy rule rides on the fresh start
         events = r.store.events(a.id)
         overheat = [json.loads(d) for _, k, d in events if k == "context_overheat"]
         self.assertEqual(len(overheat), 1)
@@ -102,19 +103,26 @@ class Rotation(Bench):
         self.assertEqual([c["resume"] for c in calls(self.calls)], [False, True])
         self.assertNotIn("context_overheat", [k for _, k, _ in r.store.events(a.id)])
 
-    def test_other_harnesses_are_not_rotated(self):
-        t = task(1)
-        write_replies(self.replies, {t["id"][:8]: ask_agent("lead", "approve the plan?"),
-                                     t["id"][:8] + ":resume": ask_agent("lead", "and the second step?")})
-        mesh = FakeMesh([t], max_concurrent=1)
-        r = self.runner(mesh)
-        r.adapter = AgyShaped(r.adapter.script, {1: 400_000})            # a claude lane reporting a big call
-        r.tick()
-        self.settle_all(r)
-        mesh.add_comment(t["id"], "answer", author="lead")
-        r.tick()
-        self.settle_all(r)
-        self.assertEqual([c["resume"] for c in calls(self.calls)], [False, True])
+    def test_disabling_the_control_cancels_a_pending_rotation(self):
+        t, r, a = self.run_two_turns(230_000)
+        r.store.mark(self.agent.name, t["id"], r.CONTEXT_ROTATE_MARK,
+                     json.dumps({"session": a.session_id, "peak": 230_000, "limit": 200_000}))
+        setattr(self.cfg, "agy_context_rotate_tokens" if self.harness == "agy" else "context_rotate_tokens", 0)
+        self.assertEqual(r._context_overheated(a), {})
+
+    def test_a_pending_rotation_of_another_session_is_ignored(self):
+        t, r, a = self.run_two_turns(150_000)
+        r.store.mark(self.agent.name, t["id"], r.CONTEXT_ROTATE_MARK,
+                     json.dumps({"session": "old-session", "peak": 230_000, "limit": 200_000}))
+        self.assertEqual(r._context_overheated(a), {})
+
+
+class ClaudeRotation(Rotation):
+    harness = "claude"
+
+
+class CodexRotation(Rotation):
+    harness = "codex"
 
 
 class Config(unittest.TestCase):

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.150 — 2026-11-28
+
+- Preserve named technical artifact waits and their dependency edges when the producer is waiting for a separate human release decision. Keep the exact artifact criterion through receipt recovery; only verified Mesh evidence releases the wait.
+- Add Gemini 4 Neon list pricing so token-only turns report an estimated cost.
+
+## 0.2.149 — 2026-11-28
+
+- Rotate Claude and Codex sessions between turns when one call's context reaches `context_rotate_tokens` (default 200000, 0 disables). Count per-call input including cache, preserve the task and wake context in the fresh session, and keep the independent agy limit compatible. Both headless and interactive launches use the same rotation events and restart reason.
+
+## 0.2.148 — 2026-11-28
+
+- **Snapshots of a card that left a lane are no longer kept for 14 days when nothing will adopt them.**
+  An ownership-loss note used to pin every snapshot of the departed attempt until it aged out, so a busy
+  fleet kept thousands of them above the checkpoint budget. The lane's maintenance pass now releases a
+  note whose snapshots hold no work (no changed, deleted or untracked path, no populated submodule, no
+  commit beyond the base) and the note of a card closed since (done or cancelled; a done decision request
+  still keeps them). The checkpoint pass then removes them by the usual age rule. The note itself stays, so
+  a returning card still prefers its old paths, and it starts without the "snapshots are gone" comment. The
+  checkpoint pass also never removes a directory that a live attempt's row names. `pool --prune-checkpoints`
+  dry runs show only what the lanes have already released.
+
 ## 0.2.147 — 2026-11-27
 
 - **A resume of a card with an open human gate asks the start gate before it builds the environment.** The
