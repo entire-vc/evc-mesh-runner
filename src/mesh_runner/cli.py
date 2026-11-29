@@ -263,15 +263,15 @@ def _receipt_wait(argv: list[str]) -> int:
 
 
 def _watch(argv: list[str]) -> int:
-    """`watch gmail register|status|cancel`: the operator's registration of one read-only Gmail
-    observation, written through Runner's own store API (never by hand into its database)."""
+    """`watch gmail register|status|cancel|rearm`: manage a read-only Gmail subscription
+    through Runner's own store API (never by hand into its database)."""
     from . import gmail_watch as gw
     if not argv or argv[0] != "gmail":
-        print(json.dumps({"error": "usage: mesh-runner watch gmail register|status|cancel"}))
+        print(json.dumps({"error": "usage: mesh-runner watch gmail register|status|cancel|rearm"}))
         return 2
     p = argparse.ArgumentParser(prog="mesh-runner watch gmail")
-    p.add_argument("action", choices=["register", "status", "cancel"])
-    p.add_argument("registration", nargs="?", help="status/cancel: registration id gmr_<12hex>")
+    p.add_argument("action", choices=["register", "status", "cancel", "rearm"])
+    p.add_argument("registration", nargs="?", help="status/cancel/rearm: registration id gmr_<12hex>")
     p.add_argument("--config", required=True)
     p.add_argument("--mailbox")
     p.add_argument("--observer-task", help="full UUID of the card that will `WAIT gmail:<id>`")
@@ -279,6 +279,9 @@ def _watch(argv: list[str]) -> int:
     p.add_argument("--source-task", default="", help="full UUID of the card that receives the receipt comment")
     p.add_argument("--from", dest="from_addr")
     p.add_argument("--thread")
+    p.add_argument("--github-repo", help="bind authenticated GitHub notifications to owner/repo")
+    p.add_argument("--github-issue", type=int)
+    p.add_argument("--github-recipient", help="GitHub notification recipient; its own comments are excluded")
     p.add_argument("--sender-domain", action="append", default=[])
     p.add_argument("--marker", action="append", default=[])
     p.add_argument("--since", type=int, help="epoch milliseconds: catch-up, matches after it fire on the first tick")
@@ -302,11 +305,20 @@ def _watch(argv: list[str]) -> int:
             if not (args.mailbox and args.observer_task and args.resume_agent):
                 p.error("register needs --mailbox, --observer-task and --resume-agent")
             predicate = gw.build_predicate(from_addr=args.from_addr, thread=args.thread,
-                                           domains=args.sender_domain, markers=args.marker)
+                                           domains=args.sender_domain, markers=args.marker,
+                                           github_repo=args.github_repo, github_issue=args.github_issue,
+                                           github_recipient=args.github_recipient)
             out = gw.register(store, gw.SubprocessReader(list(cfg.gmail_watch_reader), cfg.gmail_watch_timeout_seconds),
                               mailbox=args.mailbox, observer_task=args.observer_task, resume_agent=args.resume_agent,
                               predicate=predicate, source_task=args.source_task, since_ms=args.since,
                               dry_run=args.dry_run, interval_s=cfg.gmail_watch_interval_seconds)
+        elif args.action == 'rearm':
+            if not args.registration or not cfg.gmail_watch_reader:
+                p.error('rearm needs a registration id and configured reader')
+            if args.since is not None:
+                p.error('rearm always takes a fresh provider baseline; --since is not allowed')
+            out = gw.rearm(store, gw.SubprocessReader(list(cfg.gmail_watch_reader), cfg.gmail_watch_timeout_seconds),
+                           args.registration, dry_run=args.dry_run, interval_s=cfg.gmail_watch_interval_seconds)
         elif args.action == "status":
             out = gw.status(store, args.registration)
         else:

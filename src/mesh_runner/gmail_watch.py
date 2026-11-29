@@ -33,6 +33,8 @@ import unicodedata
 import uuid
 from dataclasses import dataclass
 
+from . import github_notifications as github
+
 ID_RE = re.compile(r"gmr_[0-9a-f]{12}")
 LOOKBACK_S = 600                 # absorbs Gmail internalDate / indexing skew
 BACKOFF_BASE_S = 30
@@ -71,6 +73,12 @@ CREATE TABLE IF NOT EXISTS gmail_outbox (
     outbox_id INTEGER PRIMARY KEY AUTOINCREMENT, registration_id TEXT NOT NULL,
     idempotency_key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, target TEXT NOT NULL, payload_json TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, acked_at INTEGER);
+CREATE TABLE IF NOT EXISTS gmail_github_seen (
+    scope TEXT NOT NULL, comment_id INTEGER NOT NULL, PRIMARY KEY (scope, comment_id));
+CREATE TABLE IF NOT EXISTS gmail_github_baseline (
+    registration_id TEXT NOT NULL, comment_id INTEGER NOT NULL, PRIMARY KEY (registration_id, comment_id));
+CREATE TABLE IF NOT EXISTS gmail_github_receipt (
+    registration_id TEXT PRIMARY KEY, provenance_json TEXT NOT NULL);
 """
 
 
@@ -167,7 +175,12 @@ def _uuid(value) -> str | None:
 
 
 def build_predicate(*, from_addr: str | None = None, thread: str | None = None,
-                    domains: list[str] | None = None, markers: list[str] | None = None) -> dict:
+                    domains: list[str] | None = None, markers: list[str] | None = None,
+                    github_repo: str | None = None, github_issue: int | None = None,
+                    github_recipient: str | None = None) -> dict:
+    bound = any(x is not None for x in (github_repo, github_issue, github_recipient))
+    if bound and (from_addr != 'notifications@github.com' or not thread):
+        raise ValueError('GitHub binding requires --from notifications@github.com and --thread')
     thread_form = bool(from_addr or thread)
     if thread_form == bool(domains or markers):
         raise ValueError("give either --from + --thread or --sender-domain + --marker")
@@ -175,7 +188,10 @@ def build_predicate(*, from_addr: str | None = None, thread: str | None = None,
         parsed = parse_from(from_addr or "")
         if not parsed or parsed[0] != (from_addr or "").strip().lower() or not thread or not _MSG_ID.fullmatch(thread):
             raise ValueError("--from must be a plain address and --thread a Gmail thread id")
-        return {"form": "thread", "from": parsed[0], "thread": thread}
+        result = {"form": "thread", "from": parsed[0], "thread": thread}
+        if bound:
+            result['github'] = github.binding(github_repo, github_issue, github_recipient)
+        return result
     if not domains or not markers:
         raise ValueError("search form needs at least one --sender-domain and one --marker")
     nd = [norm_domain(d) for d in domains]
@@ -210,7 +226,7 @@ def clean_records(raw) -> tuple[list[dict], int]:
             skipped += 1
             continue
         out.append({"message_id": mid, "thread_id": tid, "internal_ms": ms, "from": frm[0], "domain": frm[1],
-                    "sent": "SENT" in labels})
+                    "sent": "SENT" in labels, "headers": github.headers(r.get('headers'))})
     return out, skipped
 
 
@@ -228,6 +244,29 @@ def evaluate(predicate: dict, baseline_ms: int, seen: set[str], records: list[di
             continue
         out.append(r)
     return sorted(out, key=lambda r: (r["internal_ms"], r["message_id"]))
+
+
+def _bound_records(predicate: dict, records: list[dict]) -> list[dict]:
+    if 'github' not in predicate:
+        return records
+    binding = predicate['github']
+    out = []
+    for row in records:
+        if row['sent'] or row['from'] != predicate['from'] or row['thread_id'] != predicate['thread']:
+            continue
+        try:
+            proof = github.provenance(row)
+        except ValueError:
+            raise GmailError('parse', 'invalid GitHub notification provenance') from None
+        if (proof and all(proof[k] == binding[k] for k in ('provider', 'repo', 'issue', 'recipient'))
+                and proof['actor'].lower() != binding['recipient']):
+            out.append({**row, 'github': proof})
+    return out
+
+
+def _github_scope(reg, predicate):
+    return predicate_hash({'mailbox': reg['mailbox'], 'observer_task': reg['observer_task'],
+                           'github': predicate['github']})
 
 
 def read_request(predicate: dict, mailbox: str, after_s: int) -> dict:
@@ -293,9 +332,15 @@ def register(store, reader, *, mailbox: str, observer_task: str, resume_agent: s
     old = db.execute("SELECT id FROM gmail_registration WHERE mailbox=? AND predicate_hash=? AND observer_task=?",
                      (mailbox, phash, observer_task)).fetchone()
     if old and not dry_run:
-        return {**status(store, old["id"]), "existing": True}
+        existing = status(store, old['id'])
+        if existing['resume_agent'] != resume_agent or existing['source_task'] != source_task:
+            raise ValueError('existing registration has a different recipient or source task')
+        return {**existing, "existing": True}
     snap = reader(read_request(predicate, mailbox, (since_ms // 1000) if since_ms else 0))
     records, skipped = clean_records(snap.records)
+    records = _bound_records(predicate, records)
+    if 'github' in predicate and (skipped or (not records and not predicate.get('previous_registration'))):
+        raise ValueError('GitHub registration requires a valid notification proving the binding')
     if predicate["form"] == "thread":
         records = [r for r in records if r["thread_id"] == predicate["thread"]]
     top = max((r["internal_ms"] for r in records), default=0)
@@ -315,6 +360,16 @@ def register(store, reader, *, mailbox: str, observer_task: str, resume_agent: s
     created = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000)
     owned = _tx(db)
     try:
+        # Another register may have committed while this provider read was in flight.
+        old = db.execute('SELECT id FROM gmail_registration WHERE mailbox=? AND predicate_hash=? AND observer_task=?',
+                         (mailbox, phash, observer_task)).fetchone()
+        if old:
+            if owned:
+                db.execute('ROLLBACK')
+            existing = status(store, old['id'])
+            if existing['resume_agent'] != resume_agent or existing['source_task'] != source_task:
+                raise ValueError('existing registration has a different recipient or source task')
+            return {**existing, 'existing': True}
         db.execute("INSERT INTO gmail_registration (id, mailbox, predicate_json, predicate_hash, observer_task, "
                    "resume_agent, source_task, state, baseline_internal_ms, high_water_internal_ms, created_at, "
                    "next_check_at) VALUES (?,?,?,?,?,?,?, 'active', ?,?,?,?)",
@@ -322,13 +377,39 @@ def register(store, reader, *, mailbox: str, observer_task: str, resume_agent: s
                     source_task, baseline, baseline, created, created + int(interval_s * 1000)))
         db.executemany("INSERT OR IGNORE INTO gmail_seen VALUES (?,?,?)",
                        [(reg_id, r["message_id"], r["internal_ms"]) for r in seed])
+        if 'github' in predicate:
+            scope = _github_scope({'mailbox': mailbox, 'observer_task': observer_task}, predicate)
+            ids = {r['github']['comment_id'] for r in seed}
+            if predicate.get('previous_registration'):
+                ids.update(x[0] for x in db.execute('SELECT comment_id FROM gmail_github_seen WHERE scope=?', (scope,)))
+            db.executemany('INSERT OR IGNORE INTO gmail_github_baseline VALUES (?,?)', [(reg_id, i) for i in ids])
+            db.executemany('INSERT OR IGNORE INTO gmail_github_seen VALUES (?,?)', [(scope, i) for i in ids])
     except BaseException:
         if owned and db.in_transaction:
             db.execute("ROLLBACK")
         raise
     if owned and db.in_transaction:
         db.execute("COMMIT")
-    return {**result, "registration_id": reg_id, "existing": False}
+    return {**status(store, reg_id), **result, "existing": False}
+
+
+def rearm(store, reader, reg_id: str, *, dry_run: bool = False, interval_s: float = 120.0) -> dict:
+    """Create one idempotent successor after terminal delivery; never rewrite a consumed wait.
+
+    The provider snapshot establishes a fresh baseline. The binding scope's durable comment ids
+    survive every generation, even if Gmail delivers the same comment under a new message id.
+    """
+    ensure_schema(store.db)
+    old = _row(store.db, reg_id)
+    if old is None or old['state'] not in ('fired', 'cancelled'):
+        raise ValueError('rearm requires a terminal registration')
+    if store.db.execute("SELECT 1 FROM gmail_outbox WHERE registration_id=? AND state='pending'", (reg_id,)).fetchone():
+        raise ValueError('rearm requires all previous deliveries acknowledged')
+    predicate = json.loads(old['predicate_json'])
+    predicate['previous_registration'] = reg_id
+    return register(store, reader, mailbox=old['mailbox'], observer_task=old['observer_task'],
+                    resume_agent=old['resume_agent'], source_task=old['source_task'], predicate=predicate,
+                    dry_run=dry_run, interval_s=interval_s)
 
 
 def status(store, reg_id: str | None = None) -> dict | list:
@@ -340,6 +421,7 @@ def status(store, reg_id: str | None = None) -> dict | list:
     if r is None:
         return {"registration_id": reg_id, "state": "unknown"}
     rc = db.execute("SELECT message_id FROM gmail_receipt WHERE registration_id=?", (reg_id,)).fetchone()
+    proof = db.execute('SELECT provenance_json FROM gmail_github_receipt WHERE registration_id=?', (reg_id,)).fetchone()
     pending = db.execute("SELECT COUNT(*) FROM gmail_outbox WHERE registration_id=? AND state='pending'",
                          (reg_id,)).fetchone()[0]
     # ``error`` is a display state: the registration stays active and its baseline untouched
@@ -349,7 +431,10 @@ def status(store, reg_id: str | None = None) -> dict | list:
             "cursor": {"baseline_internal_ms": r["baseline_internal_ms"], "high_water_internal_ms": r["high_water_internal_ms"]},
             "last_ok_at": r["last_ok_at"], "last_error_class": r["last_error_class"],
             "consec_errors": r["consec_errors"], "receipt_message_id": rc["message_id"] if rc else None,
-            "outbox_pending": pending}
+            "outbox_pending": pending, "predicate": json.loads(r['predicate_json']),
+            "baseline_comment_ids": [x[0] for x in db.execute(
+                'SELECT comment_id FROM gmail_github_baseline WHERE registration_id=? ORDER BY comment_id', (reg_id,))],
+            "receipt": {'github': json.loads(proof[0])} if proof else None}
 
 
 def registrations_of(store, resume_agent: str, states=("active", "fired", "cancelled")) -> list[dict]:
@@ -410,6 +495,9 @@ def tick(store, reader, reg_id: str, now_ms: int, interval_s: float = 120.0, jit
     try:
         got = reader(read_request(predicate, r["mailbox"], after_s))
         records, _skipped = clean_records(got.records)
+        records = _bound_records(predicate, records)
+        if 'github' in predicate and _skipped:
+            raise GmailError('parse', 'invalid GitHub notification record')
     except GmailError as exc:
         return _failed(db, r, exc.cls, now_ms)
     except Exception as exc:                            # noqa: BLE001 - a reader bug is a transport fault, not a crash
@@ -427,6 +515,10 @@ def tick(store, reader, reg_id: str, now_ms: int, interval_s: float = 120.0, jit
             return Tick("skipped")
         seen = {x[0] for x in db.execute("SELECT message_id FROM gmail_seen WHERE registration_id=?", (reg_id,))}
         found = evaluate(predicate, cur["baseline_internal_ms"], seen, records)
+        if 'github' in predicate:
+            scope = _github_scope(cur, predicate)
+            known = {x[0] for x in db.execute('SELECT comment_id FROM gmail_github_seen WHERE scope=?', (scope,))}
+            found = [x for x in found if x['github']['comment_id'] not in known]
         db.executemany("INSERT OR IGNORE INTO gmail_seen VALUES (?,?,?)",
                        [(reg_id, x["message_id"], x["internal_ms"]) for x in records])
         if found:
@@ -441,6 +533,15 @@ def tick(store, reader, reg_id: str, now_ms: int, interval_s: float = 120.0, jit
                         now_ms, len(found) - 1))
             text = (f"gmail:{reg_id} fired message_id={first['message_id']} thread={first['thread_id']} "
                     f"from={first['from']} at={_iso(first['internal_ms'])}")
+            if 'github' in first:
+                proof = {**first['github'], 'registration_id': reg_id, 'observer_task': cur['observer_task'],
+                         'source_task': cur['source_task'], 'resume_agent': cur['resume_agent'],
+                         'previous_registration': predicate.get('previous_registration')}
+                db.execute('INSERT INTO gmail_github_seen VALUES (?,?)', (scope, proof['comment_id']))
+                db.execute('INSERT INTO gmail_github_receipt VALUES (?,?)', (reg_id, json.dumps(proof, sort_keys=True)))
+                text += (f" observer_task={cur['observer_task']} source_task={cur['source_task']} "
+                         f"recipient={cur['resume_agent']} github_comment_id={proof['comment_id']} {proof['url']} "
+                         f"actor={proof['actor']}; notification only, not approval")
             key = f"gmail:{reg_id}:{first['message_id']}"
             _outbox(db, reg_id, key + ":wake", "wake", cur["observer_task"], {"text": text})
             if cur["source_task"]:
@@ -511,6 +612,11 @@ def _comment(reg, first: dict, extra: int, now_ms: int, form: str) -> str:
              f"observed {_iso(now_ms)}). Headers only; the body was not read."]
     if extra:
         lines.append(f"{extra} more matching message(s) were seen in the same read.")
+    if 'github' in first:
+        proof = first['github']
+        lines.append(f"GitHub comment_id={proof['comment_id']} {proof['url']} actor={proof['actor']}; "
+                     f"observer_task={reg['observer_task']} recipient={reg['resume_agent']}. "
+                     "This notification is transport evidence, not approval of its contents.")
     if form == "search":
         lines.append("Limit: this form proves only that a matching message from the registered domain arrived, "
                      "not that it answers our request; read it before acting.")

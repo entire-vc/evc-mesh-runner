@@ -27,8 +27,11 @@ mesh-runner watch gmail register --config C --mailbox <addr> --observer-task <ca
     ( --from <addr> --thread <gmail-thread-id> \
     | --sender-domain <d> [--sender-domain <d>...] --marker "<text>" [--marker "<text>"...] ) \
     [--since <epoch-ms> | --baseline-from-now] [--dry-run]
+    # Exact-thread GitHub notifications may additionally bind:
+    # --github-repo <owner/repo> --github-issue <number> --github-recipient <login>
 mesh-runner watch gmail status --config C [<registration-id>] [--json]
 mesh-runner watch gmail cancel --config C <registration-id> [--reason "<text>"]
+mesh-runner watch gmail rearm --config C <terminal-registration-id> [--dry-run]
 ```
 
 * Register is idempotent on `(mailbox, predicate, observer_task)`; a repeat returns the stored id.
@@ -38,6 +41,33 @@ mesh-runner watch gmail cancel --config C <registration-id> [--reason "<text>"]
   matching message newer than `since` that already exists fires on the first tick (catch-up).
 * `--dry-run` runs the predicate against one read and prints the candidate count; it writes nothing.
 * `cancel` wakes the observer once with a terminal `cancelled` text; a later message never fires.
+* `rearm` requires a fired/cancelled registration with every outbox delivery acknowledged. It creates
+  one successor with the same target, recipient and predicate and a fresh provider baseline. Repeating
+  rearm on the same parent returns the same successor, including after restart. The parent's receipt
+  and outbox remain intact. The consumer must declare a new wait on the successor id. Catch-up `--since`
+  is not accepted by rearm.
+
+## GitHub issue reply binding
+
+Add all three GitHub flags to `--from notifications@github.com --thread <id>`. Registration requires a
+real notification proving the binding; an empty search result cannot establish it. `--github-recipient`
+is the notification's GitHub login, separate from the Mesh `--resume-agent`; comments by that login are
+excluded. Provider/repo/issue/recipient are persisted in `predicate.github` and shown by register/status.
+
+The reader must pass the whitelisted `headers` map below. Each eligible inbound notification is checked
+for Gmail's `mx.google.com` Authentication-Results with DKIM pass for github.com and DMARC pass, exact
+Message-ID `<owner/repo/issues/N/comment-id@github.com>`, matching In-Reply-To/References issue root,
+List-ID `owner/repo <repo.owner.github.com>` and X-GitHub-Sender/Recipient. Missing, ambiguous or
+inconsistent provenance is a parse failure: cursor/seen are preserved, no wake is emitted. Authenticated
+notifications for another repo/issue/recipient and the recipient's own comments do not match.
+
+`status` exposes explicit `baseline_comment_ids` and `receipt.github`: canonical comment URL/id, actor,
+notification Message-ID, registration/previous_registration and target/recipient. Receipt, wake and
+source comment carry the checked URL/id. A bot reply is transport evidence, never product approval.
+Durable comment-id dedupe is scoped to mailbox + observer card + GitHub binding, independent of Gmail
+message id and subscription generation. Rearming or restarting cannot deliver a consumed comment twice.
+The successor baseline records both its snapshot ids and already consumed ids. Keep an existing active
+generic registration until the consumer can safely switch its declaration to the new bound id.
 
 ## Predicates
 
@@ -62,13 +92,17 @@ and reads one JSON object from its stdout:
 request : {"mailbox": "...", "after_s": <int>, "form": "thread", "thread": "<id>"}
           {"mailbox": "...", "after_s": <int>, "form": "search", "sender_domains": [...], "markers": [...]}
 response: {"now_ms": <provider time, optional>, "records": [
-           {"message_id": "...", "thread_id": "...", "internal_ms": <int>, "from": "<From header>", "labels": ["INBOX", ...]}]}
+           {"message_id": "...", "thread_id": "...", "internal_ms": <int>, "from": "<From header>", "labels": ["INBOX", ...],
+            "headers": {"message-id": "...", "in-reply-to": "...", "references": "...", "list-id": "...",
+                        "x-github-sender": "...", "x-github-recipient": "...", "authentication-results": "..."}}]}
 exit    : 0 ok, 3 auth, 4 rate, anything else transport; unreadable output is a parse failure
 ```
 
 The wrapper must be read-only, build its own fixed provider argv from the structured request, fix the
 mailbox, and return headers only (no subject, no body). It is the install-time producer; its exact transport
 (a restricted `ssh` wrapper or a local command) is chosen at install and reviewed with it.
+The `headers` map is optional for generic waits, required for GitHub binding; keys are case insensitive.
+The reader must preserve only these provenance fields and refuse duplicates instead of choosing a value.
 
 ## Schedule, capture and failures
 
@@ -115,3 +149,6 @@ registration; downgrading to the previous Runner leaves the four additive `gmail
 ## Schema (additive, created on first use)
 
 `gmail_registration`, `gmail_seen`, `gmail_receipt` (one row max per registration), `gmail_outbox`.
+GitHub bindings add `gmail_github_seen`, `gmail_github_baseline`, `gmail_github_receipt`; no existing
+registration is rewritten. Downgrading leaves the additive tables unused. Cancel bound registrations
+before downgrade: older readers/runtimes do not enforce this extension's GitHub provenance contract.

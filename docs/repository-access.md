@@ -110,6 +110,13 @@ files no card): the contact's own lanes address the next name in the list.
    whose `agents.repos` include a clone without a forge origin (a local bare repository) cannot
    move to Mesh access: the inventory has no entry for it and the explicit list would drop it.
 
+Ownership snapshots captured under a previous pool name can return through ordinary admission if
+the old clone remains configured and its selected remote identifies exactly one already granted
+inventory project. The inventory clone and the pool's registered clone must agree with that identity.
+Only the new attempt's journal uses the current pool name; snapshots and the source journal's names
+stay unchanged. Two source pools resolving to one destination, ambiguous inventory, or a revoked
+project refuse before adoption or a new lease. Keep both snapshots for an explicit resolution.
+
 Rollback: reinstall the previous release. It ignores `[[repositories]]` and the stored record and
 goes back to `agents.repos`. The Mesh API cannot set a lane's list back to `null`, so one lane
 cannot return to legacy on its own: to give it its old reach without a rollback, `PUT` the projects
