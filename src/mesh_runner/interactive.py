@@ -362,6 +362,9 @@ class InteractiveAdapter(Adapter):
     def parse(self, log_path: Path) -> TurnResult:
         return self.base.parse(log_path)
 
+    def parse_turn(self, log_path: Path, env: dict, started_at: str = "") -> TurnResult:
+        return self.base.parse_turn(log_path, env, started_at)
+
     def spawn(self, launch: Launch, log_path: Path):
         # the attempt id names the window: the turn log is <attempt>.turn<n>.<harness>.jsonl
         key = log_path.name.split(".")[0]

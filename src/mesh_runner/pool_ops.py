@@ -629,8 +629,11 @@ def prune_checkpoints(pool: WorkspacePool, *, grace_hours: float, apply: bool = 
                     "WHERE w.owner=?", (pool.owner,))]
                 named = {r["checkpoint"] for r in rows}
                 kept_attempts = _ownership_kept(db, pool.owner)
-                # an adopter's copied row names the same directory as its source: keep it by path too
-                kept = {r["checkpoint"] for r in rows if r["attempt"] in kept_attempts}
+                # an adopter's copied row names the same directory as its source: keep it by path too,
+                # and so for any directory a live attempt's row names (an adopter that has not launched
+                # yet, or one whose source note no longer protects it)
+                kept = {r["checkpoint"] for r in rows if r["attempt"] in kept_attempts
+                        or r["attempt_state"] in _LIVE_ATTEMPT_STATES}
                 for row in rows:
                     if row["attempt"] in kept_attempts or row["checkpoint"] in kept:
                         continue

@@ -117,6 +117,10 @@ class Adapter:
     def parse(self, log_path: Path) -> TurnResult:
         raise NotImplementedError
 
+    def parse_turn(self, log_path: Path, env: dict, started_at: str = "") -> TurnResult:
+        """Parse a settled turn, with its launch home for harnesses whose per-call usage is native-only."""
+        return self.parse(log_path)
+
     def stream_opened(self, events: list[dict]) -> bool:
         """Whether a headless turn's stream shows the CLI got past its own start: opened a conversation,
         named a session, worked or printed anything else. Only a stream that proves the opposite reads

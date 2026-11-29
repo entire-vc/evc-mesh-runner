@@ -1557,6 +1557,12 @@ class Checkpoints:
             retired = checkpoint.parent / f'.retired-{checkpoint.name}'
             if not os.path.lexists(checkpoint) and retired.is_dir():
                 os.rename(retired, checkpoint)       # crash between the swap's two renames
+        return self.parse_manifest(checkpoint)
+
+    @staticmethod
+    def parse_manifest(checkpoint: Path) -> dict:
+        """The validated manifest of a snapshot, without the IO lock or the retired-swap recovery
+        (`read`): for a reader that only judges it and must not wait for a capture."""
         try:
             data = json.loads((checkpoint / 'manifest.json').read_text())
             if data['version'] not in (1, 2, 3):

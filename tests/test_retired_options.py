@@ -30,10 +30,11 @@ RETIRED = ("mention_requests", "turn_cap_continue_on_progress", "queue_wait_fres
 # off the completion line, which names the harness, the session and the token counts.
 # 48: agy_context_rotate_tokens, the agy context control: the owner asked for a configurable
 # threshold below 250k; 0 turns the rotation off without a release.
-MAX_RUNNER_OPTIONS = 48
+# 49: context_rotate_tokens extends the per-call control to Claude and Codex, independently of agy.
+MAX_RUNNER_OPTIONS = 49
 RUNNER_OPTIONS = frozenset("""
 agy_context_rotate_tokens announce_controllers archive_require_mount archive_root basic_auth_file cardless_question_lanes checkout_fence
-comment_wake completion_comment
+comment_wake completion_comment context_rotate_tokens
 comment_wake_always_from daily_next_budget daily_start_cap daily_step_budget daily_wait_budget
 decision_request_metadata_only_recipients deploy_inventory
 gmail_watch_reader gmail_watch_v1 hold_labels host_ramp_seconds host_ramp_start_interval_seconds
@@ -58,6 +59,7 @@ def _settable(tmp: str) -> dict:
     auth.chmod(0o600)
     return {
         "agy_context_rotate_tokens": ("180000", "agy_context_rotate_tokens", 180_000),
+        "context_rotate_tokens": ("180000", "context_rotate_tokens", 180_000),
         "announce_controllers": ("true", "announce_controllers", True),
         "archive_require_mount": ('"/vol/mnt"', "archive_require_mount", Path("/vol/mnt")),
         "archive_root": ('"/vol/mnt/archive"', "archive_root", Path("/vol/mnt/archive")),
@@ -222,7 +224,7 @@ class RunnerOptions(Base):
 
     def test_the_option_count_is_capped(self):
         self.assertLessEqual(len(RUNNER_OPTIONS), MAX_RUNNER_OPTIONS)
-        self.assertEqual(len(RUNNER_OPTIONS), 48)
+        self.assertEqual(len(RUNNER_OPTIONS), 49)
 
     def test_retired_and_settable_do_not_overlap(self):
         retired = set(config_mod.RETIRED_RUNNER_OPTIONS)

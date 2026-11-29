@@ -215,6 +215,10 @@ class ClaudeAdapter(Adapter):
                     r.rate_limit = info
                     r.rate_limit_rejected = r.rate_limit_rejected or info["status"] == "rejected"
             if ev.get("type") == "assistant":
+                usage = (ev.get("message") or {}).get("usage") or {}
+                context = sum(v for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+                              if type(v := usage.get(k)) is int and v >= 0)
+                r.peak_context = max(r.peak_context, context)
                 # the turn's last assistant message decides: a refusal the model got past is no refusal
                 refusal = refusal_category(ev.get("message") or {})
                 # The CLI can repeat its auth banner as an assistant text event
