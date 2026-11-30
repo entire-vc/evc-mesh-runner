@@ -6,6 +6,7 @@ sit behind a timer.
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import hashlib
@@ -242,15 +243,20 @@ class GitLab:
         scopes = "&".join(f"scope[]={s}" for s in sorted(PIPELINE_IN_PROGRESS))
         return bool(self.get(f"projects/{self.project(project)}/pipelines/{pid}/jobs?{scopes}&per_page=1"))
 
-    def pipeline_jobs(self, target: str) -> list[dict]:
-        """The jobs of pipeline ``target`` (the latest try of each; GitLab leaves retried ones out).
+    def pipeline_job_attempts(self, target: str) -> list[dict]:
+        """Include retried jobs so a pinned attempt survives later provider retries."""
+        return self.pipeline_jobs(target, include_retried=True)
+
+    def pipeline_jobs(self, target: str, *, include_retried: bool = False) -> list[dict]:
+        """The jobs of pipeline ``target`` (latest tries by default, or history when requested).
         A GitHub run has no per-job reads here: a ``jobs=`` wait on one is refused."""
         if self.github_owns(target):
             raise ValueError("jobs= waits read GitLab pipeline jobs; a GitHub run has none")
         project, pid = split_provider(target)[1].rsplit("#", 1)
         rows: list[dict] = []
         for page in range(1, JOB_PAGES + 1):
-            batch = self.get(f"projects/{self.project(project)}/pipelines/{pid}/jobs?per_page=100&page={page}")
+            retries = "&include_retried=true" if include_retried else ""
+            batch = self.get(f"projects/{self.project(project)}/pipelines/{pid}/jobs?per_page=100&page={page}{retries}")
             if not isinstance(batch, list):
                 raise ValueError("pipeline jobs unreadable")
             rows += batch
@@ -797,8 +803,55 @@ def target_jobs_state(gitlab, target: str, pipeline: int, names,
     return status, identity
 
 
+def ci_attempt_baseline(gitlab, kind: str, target: str, contract: dict,
+                        since: str, generation: str) -> dict | None:
+    """Bind a newly declared CI wait to the jobs already in flight at its baseline.
+
+    A job that settled between Mesh's registration and this read also qualifies,
+    but only with provider timestamps proving that it crossed that baseline.
+    Final older jobs never turn a new declaration into a replay permission.
+    """
+    if getattr(gitlab, "github_owns", lambda _t: False)(target):
+        return None
+    sha, pid, pipeline_status = ci_observation(gitlab, kind, target)
+    if (sha, pid) != (contract["sha"], contract["pipeline"]):
+        return None
+    project = re.split(r"[!#]", target)[0]
+    at = parse_time(since)
+    latest = {}
+    reader = getattr(gitlab, "pipeline_job_attempts", gitlab.pipeline_jobs)
+    for job in reader(f"{project}#{pid}"):
+        if (isinstance(job, dict) and type(job.get("id")) is int and job["id"] > 0
+                and isinstance(job.get("name"), str) and job.get("status") in JOB_STATES):
+            created = parse_time(job.get("created_at")) or parse_time(job.get("started_at"))
+            if at is not None and created is not None and created > at:
+                continue                    # an attempt started after this declaration is another wait's
+            if job["name"] not in latest or job["id"] > latest[job["name"]]["id"]:
+                latest[job["name"]] = job
+
+    def crossed(job):
+        created = parse_time(job.get("created_at")) or parse_time(job.get("started_at"))
+        if job["status"] in JOB_ACTIVE or (
+                job["status"] == "created" and pipeline_status in PIPELINE_IN_PROGRESS):
+            return True
+        end = parse_time(job.get("finished_at"))
+        return at is not None and created is not None and end is not None and created <= at < end
+
+    names = contract.get("jobs")
+    if names:
+        if any(n not in latest for n in names) or not any(crossed(latest[n]) for n in names):
+            return None
+    else:
+        names = sorted(n for n, j in latest.items() if crossed(j))
+    if not names:
+        return None
+    return {"generation": generation, "jobs": {n: latest[n]["id"] for n in names}}
+
+
 def named_jobs_state(gitlab, target: str, pipeline: int, names,
-                     pipeline_status: str | None = None) -> tuple[str, str, dict[str, str]]:
+                     pipeline_status: str | None = None,
+                     attempts: dict | None = None,
+                     result: dict | None = None) -> tuple[str, str, dict[str, str]]:
     """(status, identity, {name: job status}) of the named jobs of ``pipeline``. Status:
     ``running`` while any of them is not final, else ``success`` when all succeeded, else the
     worst final status among them (failed, canceled, skipped, manual). Jobs outside ``names``
@@ -812,8 +865,13 @@ def named_jobs_state(gitlab, target: str, pipeline: int, names,
     ``manual``: a wait on them would otherwise never wake."""
     project = re.split(r"[!#]", target)[0]
     latest: dict[str, dict] = {}
-    for job in gitlab.pipeline_jobs(f"{project}#{pipeline}"):
+    active = False
+    reader = getattr(gitlab, "pipeline_job_attempts", gitlab.pipeline_jobs) if attempts else gitlab.pipeline_jobs
+    for job in reader(f"{project}#{pipeline}"):
         if not isinstance(job, dict) or type(job.get("id")) is not int or not isinstance(job.get("name"), str):
+            continue
+        active = active or job.get("status") in JOB_ACTIVE
+        if attempts is not None and attempts.get(job["name"]) != job["id"]:
             continue
         if job["name"] not in latest or job["id"] > latest[job["name"]]["id"]:
             latest[job["name"]] = job
@@ -827,11 +885,15 @@ def named_jobs_state(gitlab, target: str, pipeline: int, names,
             raise ValueError("job status unavailable")
         named[n] = "canceled" if status == "cancelled" else status
     identity = ",".join(f"{n}={latest[n]['id']}" for n in names)
+    if result is not None:
+        fields = ('id', 'name', 'stage', 'status', 'failure_reason', 'allow_failure')
+        result['jobs'] = [{key: copy.deepcopy(latest[n][key]) for key in fields if key in latest[n]}
+                          for n in names]
     statuses = list(named.values())
     unfinished = [st for st in statuses if st not in JOB_FINAL]
     if unfinished:
         if (pipeline_status == "manual" and all(st == "created" for st in unfinished)
-                and not any(j.get("status") in JOB_ACTIVE for j in latest.values())):
+                and not active):
             return "manual", identity, named
         return "running", identity, named
     for st in ("failed", "canceled", "skipped", "manual"):
@@ -891,7 +953,27 @@ def ci_observation(gitlab, kind: str, target: str, row: dict | None = None) -> t
     return ci_observation_gen(gitlab, kind, target, row)[:3]
 
 
-def ci_observation_gen(gitlab, kind: str, target: str, row: dict | None = None) -> tuple[str, int, str, str]:
+def _ci_result_snapshot(kind: str, row: dict) -> dict:
+    """Only metadata rendered in a wake, isolated from subsequent provider mutations.
+
+    An aggregate-only observation makes no claim about jobs or downstream pipelines.
+    Named-job evaluation supplies exactly the rows that decided its predicate.
+    """
+    fields = ('id', 'sha', 'status', 'ref', 'web_url')
+    head = row.get('head_pipeline') if kind == 'mr' else row
+    head = head if isinstance(head, dict) else {}
+    pipeline = {key: copy.deepcopy(head[key]) for key in fields if key in head}
+    if kind == 'mr':
+        pipeline['sha'] = row.get('sha')
+    fields = ('state', 'sha', 'web_url', 'merge_commit_sha', 'squash_commit_sha', 'target_branch')
+    mr = {key: copy.deepcopy(row[key]) for key in fields if key in row} if kind == 'mr' else {}
+    if kind == 'mr':
+        mr['head_pipeline'] = copy.deepcopy(pipeline)
+    return dict(row=mr, pipeline=pipeline, jobs=[])
+
+
+def ci_observation_gen(gitlab, kind: str, target: str, row: dict | None = None,
+                       result: dict | None = None) -> tuple[str, int, str, str]:
     """``ci_observation`` plus the retry generation (see ``_terminal_generation``) of the head."""
     statuses = PIPELINE_DONE | {"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"}
     if not gitlab:
@@ -910,6 +992,10 @@ def ci_observation_gen(gitlab, kind: str, target: str, row: dict | None = None) 
         raise ValueError("CI pipeline unavailable")
     if kind == "pipeline" and str(pid) != target.rsplit("#", 1)[1]:
         raise ValueError("CI pipeline identity mismatch")
+    if result is not None:
+        # The provider may move an MR head or retry a job before the READY write.
+        # Detail must describe this observation, never a second latest read.
+        result.update(_ci_result_snapshot(kind, row))
     return sha, pid, status, _terminal_generation(head)
 
 
@@ -1081,18 +1167,39 @@ def owner_action_delivered(target: str, sha: str, pid: int, status: str, deliver
 def ci_change_event(gitlab, kind: str, target: str, contract: dict,
                     delivered: str = "", observation: dict | None = None,
                     allow_action_required: bool = False, merge_gate: bool = False,
-                    foreign_mr=None) -> str:
-    """Evaluate an explicit baseline without acknowledging or mutating it.
+                    foreign_mr=None, result: dict | None = None) -> str:
+    """Evaluate an explicit baseline without acknowledging delivery.
 
+    Pending attempt capture may complete; the declared baseline tuple stays fixed.
     Unknown/malformed observations raise; callers retain the contract. Only
     bounded identity/status metadata is included in event text. ``merge_gate``: the runner
     runs a merge gate for ``merge:`` waits, so owner notices may point at one. ``foreign_mr``:
     see ``typed_event``; called with no row here.
     """
-    sha, pid, status, generation = ci_observation_gen(gitlab, kind, target)
+    pending = contract.get("attempt")
+    if pending and pending.get("pending"):
+        # A failed declaration read is not permission to fall back to a global
+        # receipt. Retry from the same durable baseline, even after restart.
+        contract["attempt"] = ci_attempt_baseline(gitlab, kind, target, contract,
+                                                  pending["since"], pending["generation"])
+    sha, pid, status, generation = ci_observation_gen(gitlab, kind, target, result=result)
+    attempt = contract.get("attempt") if (sha, pid) == (contract["sha"], contract["pipeline"]) else None
     if contract.get("jobs"):
         return _jobs_event(gitlab, kind, target, contract, sha, pid, delivered, observation,
-                           allow_action_required, status, foreign_mr)
+                           allow_action_required, status, foreign_mr, result)
+    identity = ""
+    if attempt:
+        try:
+            job_status, identity, _ = named_jobs_state(gitlab, target, pid, attempt["jobs"],
+                                                       status, attempt["jobs"], result)
+        except UnknownJobs:
+            return ""
+        if job_status == "running" or status not in PIPELINE_DONE:
+            return ""
+        if status == "success" and job_status != "success":
+            # A retry may turn the aggregate green without the pinned attempt
+            # succeeding. Its result cannot satisfy this wait's predicate.
+            return ""
     if allow_action_required and kind == "pipeline" and contract["predicate"] == "success":
         # A pipeline ID is immutable: a different SHA is not evidence about the
         # exact requested pipeline. Never diagnose an unbound/stale observation.
@@ -1134,15 +1241,18 @@ def ci_change_event(gitlab, kind: str, target: str, contract: dict,
         return (f"action required: MR {target} head {sha[:8]} pipeline {pid} finished: {status}; "
                 "the success predicate is not met. The owner must inspect the outcome and push a "
                 "fix or take the next authorized step, rather than wait on this head again.")
-    if (sha, pid, status) == (contract["sha"], contract["pipeline"], contract["status"]):
+    if not attempt and (sha, pid, status) == (contract["sha"], contract["pipeline"], contract["status"]):
         return ""
     if (contract["predicate"] == "change" and sha == contract["sha"] and pid == contract["pipeline"]
             and status in PIPELINE_IN_PROGRESS and contract["status"] in PIPELINE_IN_PROGRESS):
         # Same commit, same pipeline, still unfinished on both sides: a queue/run hop. Nothing is
         # recorded as delivered, so the later settled state is still a fresh change.
         return ""
-    fingerprint = f"{sha}:{pid}:{status}"
-    key = ci_delivery_key(target, pid)
+    fingerprint = f"{sha}:{pid}:{identity}:{status}" if attempt else f"{sha}:{pid}:{status}"
+    key = ci_delivery_key(target, pid, attempt["jobs"] if attempt else ())
+    wait_generation = attempt["generation"] if attempt else contract.get("generation")
+    if wait_generation:
+        key += ":wait:" + hashlib.sha256(wait_generation.encode()).hexdigest()
     previous = delivered(key) if callable(delivered) else delivered
     if fingerprint == previous:
         return ""
@@ -1151,7 +1261,12 @@ def ci_change_event(gitlab, kind: str, target: str, contract: dict,
     tail = _foreign_red_tail(kind, target, status, foreign_mr)
     if observation is not None:
         observation.update(key=key, value=fingerprint)
-    return f"{kind} {target}: changed CI {sha[:8]} pipeline {pid} {status} ({contract['predicate']})" + tail
+        # Declaration guards remember an unchanged terminal result independently
+        # of the receipt that deduplicates this particular wait's delivery.
+        if wait_generation and status in PIPELINE_DONE:
+            observation["terminal_marks"] = {ci_delivery_key(target, pid): f"{sha}:{pid}:{status}"}
+    suffix = f"; observed job attempts {identity}" if attempt else ""
+    return f"{kind} {target}: changed CI {sha[:8]} pipeline {pid} {status} ({contract['predicate']})" + suffix + tail
 
 
 def _foreign_red_tail(kind: str, target: str, status: str, foreign_mr) -> str:
@@ -1166,7 +1281,7 @@ def _foreign_red_tail(kind: str, target: str, status: str, foreign_mr) -> str:
 
 def _jobs_event(gitlab, kind: str, target: str, contract: dict, sha: str, pid: int, delivered,
                 observation, allow_action_required: bool, pipeline_status: str | None = None,
-                foreign_mr=None) -> str:
+                foreign_mr=None, result: dict | None = None) -> str:
     """``ci_change_event`` for a wait on named jobs (``jobs=[...]``): the predicate is read from
     those jobs, never from the aggregate pipeline status, so a pipeline left ``manual`` by an
     unstarted sibling does not hold back a target job that has finished. Once every named job is
@@ -1177,11 +1292,15 @@ def _jobs_event(gitlab, kind: str, target: str, contract: dict, sha: str, pid: i
     of asking for a fix."""
     if kind == "pipeline" and (sha != contract["sha"] or pid != contract["pipeline"]):
         raise ValueError("CI pipeline baseline identity mismatch")
+    attempt = contract.get("attempt") if (sha, pid) == (contract["sha"], contract["pipeline"]) else None
     jobs = tuple(contract["jobs"])
     names = ",".join(jobs)
     try:
-        status, identity, named = named_jobs_state(gitlab, target, pid, jobs, pipeline_status)
+        status, identity, named = named_jobs_state(gitlab, target, pid, jobs, pipeline_status,
+                                                 attempt["jobs"] if attempt else None, result)
     except UnknownJobs as e:
+        if attempt:
+            return ""  # a stale response or a different attempt cannot satisfy this wait
         # an MR head can move to a pipeline without the job; it would never wake by itself
         if not allow_action_required or _owner_action_once(
                 target, sha, pid, f"jobs[{names}]:missing", delivered, observation) is None:
@@ -1190,6 +1309,7 @@ def _jobs_event(gitlab, kind: str, target: str, contract: dict, sha: str, pid: i
                 "complete. Wait on jobs this pipeline has, or on the pipeline itself.")
     if status == "running":
         return ""
+    suffix = f"; observed job attempts {identity}" if attempt else ""
     if contract["predicate"] == "success" and status != "success":
         if not allow_action_required or _owner_action_once(
                 target, sha, pid, f"jobs[{names}]:{status}", delivered, observation, identity) is None:
@@ -1208,7 +1328,11 @@ def _jobs_event(gitlab, kind: str, target: str, contract: dict, sha: str, pid: i
                 f"{status}; the success predicate is not met. Inspect the job, fix and push or retry it "
                 "once, then wait on the new result. Do not run sibling jobs or skip a project gate "
                 "automatically.")
-    key = ci_delivery_key(target, pid, jobs)
+    terminal_key = ci_delivery_key(target, pid, jobs)
+    key = terminal_key
+    wait_generation = attempt["generation"] if attempt else contract.get("generation")
+    if wait_generation:
+        key += ":wait:" + hashlib.sha256(wait_generation.encode()).hexdigest()
     fingerprint = f"{sha}:{pid}:{identity}:{status}"
     previous = delivered(key) if callable(delivered) else delivered
     if fingerprint == previous:
@@ -1216,11 +1340,14 @@ def _jobs_event(gitlab, kind: str, target: str, contract: dict, sha: str, pid: i
     tail = _foreign_red_tail(kind, target, status, foreign_mr)
     if observation is not None:
         observation.update(key=key, value=fingerprint)
+        if wait_generation:
+            observation["terminal_marks"] = {terminal_key: fingerprint}
     if status == "manual" and "created" in named.values():
         return (f"{kind} {target}: {jobs_manual_text(named)}; they start only by hand (pipeline {pid}, "
                 f"{sha[:8]}, {contract['predicate']}); other jobs of the pipeline were not considered")
     return (f"{kind} {target}: job(s) {names} finished: {status} (pipeline {pid}, {sha[:8]}, "
-            f"{contract['predicate']}); other jobs of the pipeline were not considered" + tail)
+            f"{contract['predicate']})" + suffix
+            + "; other jobs of the pipeline were not considered" + tail)
 
 
 def _owner_action_once(target: str, sha: str, pid: int, status: str, delivered, observation,
@@ -1274,6 +1401,17 @@ _MR_TERMINAL_TIME = re.compile(
 
 def typed_event(gitlab, kind: str, target: str, wait: dict, delivered="", observation=None,
                 allow_action_required=False, merge_gate=False, foreign_mr=None) -> str:
+    """Attach the evaluated provider rows only when an event is actually delivered."""
+    result = {}
+    event = _typed_event(gitlab, kind, target, wait, delivered, observation,
+                         allow_action_required, merge_gate, foreign_mr, result)
+    if event and observation is not None:
+        observation['result'] = result
+    return event
+
+
+def _typed_event(gitlab, kind: str, target: str, wait: dict, delivered, observation,
+                 allow_action_required, merge_gate, foreign_mr, result: dict) -> str:
     """Shared evaluator; receipt acknowledgement belongs to the state transition.
 
     ``foreign_mr(target, row)``: None when the MR is the waiting task's own, else the 8-hex id of the
@@ -1283,13 +1421,14 @@ def typed_event(gitlab, kind: str, target: str, wait: dict, delivered="", observ
     if not wait.get("mr_state"):
         return ci_change_event(gitlab, kind, target, wait["ci_change"], delivered, observation,
                                allow_action_required=allow_action_required, merge_gate=merge_gate,
-                               foreign_mr=foreign_mr)
+                               foreign_mr=foreign_mr, result=result)
     contract = wait["mr_state"]
     if kind != "mr" or contract.get("predicate") != "merged" or contract.get("state") != "opened":
         raise ValueError("invalid MR state contract")
     row = gitlab.get_mr(target) if gitlab else None
     if not isinstance(row, dict) or row.get("state") not in {"opened", "merged", "closed"}:
         raise ValueError("MR state unavailable")
+    result.update(_ci_result_snapshot(kind, row))
     state = row["state"]
     if state == "opened":
         head = row.get("head_pipeline")
@@ -1700,8 +1839,8 @@ def _trace_tail(text: str) -> str:
     return out[-TRACE_CHARS:]
 
 
-def _pipeline_detail(gitlab, target: str) -> list[str]:
-    row = gitlab.get_pipeline(target) or {}
+def _pipeline_detail(gitlab, target: str, result: dict | None = None) -> list[str]:
+    row = (result.get('pipeline') or {}) if result is not None else (gitlab.get_pipeline(target) or {})
     status = str(row.get("status") or "unknown")
     head = (f"pipeline {target}: {status}, sha {str(row.get('sha') or '')[:12] or '?'}, "
             f"ref {row.get('ref') or '?'}")
@@ -1711,7 +1850,7 @@ def _pipeline_detail(gitlab, target: str) -> list[str]:
     owns = getattr(gitlab, "github_owns", None)
     if owns is not None and owns(target):
         return out                              # a GitHub run: no per-job reads here
-    jobs = gitlab.pipeline_jobs(target)
+    jobs = result.get('jobs', []) if result is not None else gitlab.pipeline_jobs(target)
     failed = [j for j in jobs if j.get("status") == "failed" and not j.get("allow_failure")]
     soft = [j for j in jobs if j.get("status") == "failed" and j.get("allow_failure")]
     if failed:
@@ -1734,7 +1873,7 @@ def _pipeline_detail(gitlab, target: str) -> list[str]:
         out.append("jobs: " + ", ".join(f"{n} {st}" for st, n in sorted(counts.items(), key=lambda kv: -kv[1])))
     if soft:
         out.append("failed but allowed to fail: " + ", ".join(str(j.get("name")) for j in soft[:FAILED_LISTED]))
-    bridges_of = getattr(gitlab, "pipeline_bridges", None)
+    bridges_of = getattr(gitlab, "pipeline_bridges", None) if result is None else None
     if bridges_of is not None:
         try:
             bridges = bridges_of(target)
@@ -1747,21 +1886,22 @@ def _pipeline_detail(gitlab, target: str) -> list[str]:
     return out
 
 
-def ci_result_detail(gitlab, kind: str, target: str) -> str:
+def ci_result_detail(gitlab, kind: str, target: str, result: dict | None = None) -> str:
     """Ф1: what a session woken on a settled pipeline, merge request or merge reads first, read once
     by the runner and put into the wake prompt: the sha, the link and the pipeline result; on a
     failure the failed jobs and the end of the first one's log. '' when nothing could be read: the
-    wake itself never depends on it."""
+    wake itself never depends on it. A typed event supplies ``result`` from its evaluation;
+    only a trace read by immutable job ID is allowed after that observation."""
     if gitlab is None or not target:
         return ""
     try:
         if kind == "pipeline" and "#" in target:
-            return "\n".join(_pipeline_detail(gitlab, target))
+            return "\n".join(_pipeline_detail(gitlab, target, result))
         if kind not in ("mr", "merge") or "!" not in target:
             return ""
         provider, path = split_provider(target)
         project = path.rsplit("!", 1)[0]
-        mr = gitlab.get_mr(target) or {}
+        mr = (result.get('row') or {}) if result is not None else (gitlab.get_mr(target) or {})
         state = str(mr.get("state") or "unknown")
         line = f"MR {target}: {state}, head {str(mr.get('sha') or '')[:12] or '?'}"
         if mr.get("web_url"):
@@ -1772,7 +1912,7 @@ def ci_result_detail(gitlab, kind: str, target: str) -> str:
             out.append(f"merged as {str(merged_at)[:12]} into {mr.get('target_branch') or '?'}")
             of_sha = getattr(gitlab, "pipeline_of_sha", None)
             owns = getattr(gitlab, "github_owns", None)
-            if of_sha is not None and not (owns is not None and owns(target)):
+            if result is None and of_sha is not None and not (owns is not None and owns(target)):
                 row = of_sha(project, str(merged_at))
                 if row and type(row.get("id")) is int:
                     out.append(f"pipeline on the merge commit: {row['id']} {row.get('status')}"
@@ -1781,7 +1921,7 @@ def ci_result_detail(gitlab, kind: str, target: str) -> str:
         head = mr.get("head_pipeline") or {}
         if type(head.get("id")) is int and head["id"] > 0:
             prefix = f"{provider}:" if provider else ""
-            out += _pipeline_detail(gitlab, f"{prefix}{project}#{head['id']}")
+            out += _pipeline_detail(gitlab, f"{prefix}{project}#{head['id']}", result)
         return "\n".join(out)
     except Exception as e:                      # noqa: BLE001 - a missing detail never blocks the wake
         log.info("ci result detail for %s %s unavailable: %s", kind, target, type(e).__name__)

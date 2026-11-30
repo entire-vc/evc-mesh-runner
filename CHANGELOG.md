@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.158 — 2026-11-30
+
+- Bind a new GitLab CI wait to its active job attempts and wait generation, so a previous success in the same pipeline cannot suppress the new result. Preserve the result across restart and admission failures while excluding stale or unrelated job results.
+- Carry the observed head and selected job results into the saved wake prompt, including logs from the exact failed attempt, so a later retry or push cannot replace the evidence.
+
 ## 0.2.157 — 2026-11-30
 
 - Allow scoped deferred tool selection in Kimi metadata sessions while preserving command, write, subagent and work-handoff restrictions on fresh starts and resume.

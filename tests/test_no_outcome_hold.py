@@ -217,7 +217,13 @@ class CiWaitWithoutBaseline(Bench):
         r.tick()
         a = self.finish_turn(r)
         self.assertEqual((a.state, a.wait["kind"], a.wait["target"]), ("waiting", "pipeline", "g/app#7"))
-        self.assertEqual(a.wait["ci_change"], {"predicate": "success", "sha": SHA, "pipeline": 7, "status": "running"})
+        wait_id = a.wait.get("mesh_wait_id")
+        self.assertTrue(wait_id)
+        self.assertEqual(wait_id, mesh.recorded_turns(t["id"])[-1][0]["wait_id"])
+        self.assertEqual(
+            a.wait["ci_change"],
+            {"predicate": "success", "sha": SHA, "pipeline": 7, "status": "running", "generation": wait_id},
+        )
         self.assertEqual(len(calls(self.calls)), 1)           # no correction turn
 
 
