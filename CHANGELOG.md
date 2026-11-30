@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.157 — 2026-11-30
+
+- Allow scoped deferred tool selection in Kimi metadata sessions while preserving command, write, subagent and work-handoff restrictions on fresh starts and resume.
+- **Finish an exact maintenance window after its attempt becomes ready.** The existing identity, lease, writer, checkpoint and expiry checks still apply; acquiring a window still requires a waiting attempt.
+
 ## 0.2.156 — 2026-11-30
 
 - Enforce read-only Kimi metadata turns with a packaged native tool allowlist. Verify the bound session policy before resume and preserve Mesh read, answer, question and turn-outcome tools while excluding command, write and local subagent execution.

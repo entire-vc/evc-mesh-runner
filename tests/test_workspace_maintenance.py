@@ -16,6 +16,7 @@ from mesh_runner import workspace_requests as requests
 from mesh_runner.adapters.base import proc_stamp
 from mesh_runner.workspace import WorkspaceError, base_lock
 from test_workspace_requests import WorkspaceRequests
+from fakes import write_replies, wait_time
 
 
 class Maintenance(WorkspaceRequests):
@@ -90,6 +91,118 @@ class Maintenance(WorkspaceRequests):
 
     def answer_plain(self, r, a):
         return self.receipt(r, a, self.submit_and_tick(r, a))
+
+    def ready_window(self):
+        r, (a,) = self.parked()
+        opened = self.answer(r, a, self.ask(r, a))
+        self.assertEqual((opened['status'], opened['barrier']), ('ready', 'held'))
+        generation = requests.generation(a)
+        self.assertTrue(r.life.to_ready(a, expect='waiting'))
+        a = r.store.get(a.id)
+        self.assertEqual(requests.generation(a), generation)
+        self.assertEqual(maintenance.held(r.store, attempt=a.id)['window'], opened['window'])
+        self.agent.paused = True  # keep admission closed while the owning tick consumes requests
+        return r, a, opened['window']
+
+    def test_ready_finish_then_ordinary_resume_and_idempotent_replay(self):
+        r, a, window = self.ready_window()
+        before = self.snapshot(r, a)
+        source = Path(a.workspaces[0])
+        (source / 'README').write_text('maintenance progress')
+        # Even an explicit ordinary resume cannot cross the held window.
+        r._resume_one(a)
+        self.assertEqual(r.store.get(a.id).state, 'ready')
+        self.assertFalse(r.procs)
+        finished = self.answer(r, a, self.ask(r, a, 'finish', window_id=window))
+        self.assertEqual((finished['status'], finished['barrier']), ('finished', 'finished'))
+        after = self.snapshot(r, a)
+        self.assertEqual(after[:4], before[:4])
+        self.assertEqual(after[5], before[5])
+        self.assertIsNone(maintenance.held(r.store, attempt=a.id))
+        self.assertEqual(self.status(r, a, 'finish', window_id=window), 'already_finished')
+        self.assertEqual(self.snapshot(r, a), after)
+        self.agent.paused = False
+        write_replies(self.replies, {a.task8: wait_time(why='external work')})
+        r._resume_one(r.store.get(a.id))
+        self.assertEqual(r.store.get(a.id).state, 'running')
+        self.assertEqual((source / 'README').read_text(), 'maintenance progress')
+        self.settle_all(r)
+
+    def test_ready_acquire_stays_refused_even_for_an_existing_window(self):
+        r, a, window = self.ready_window()
+        before = self.snapshot(r, a)
+        for changes in ({}, {'request_id': window}):
+            with self.subTest(changes=changes):
+                # Use a fresh request for the handler: the original spool receipt is already durable.
+                request = self.ask(r, a, **changes)['request']
+                self.assertEqual(r._maintenance_request(request)['status'], 'rejected_identity_or_state')
+                self.assertEqual(self.snapshot(r, a), before)
+
+    def test_ready_finish_foreign_identity_keeps_window(self):
+        r, a, window = self.ready_window()
+        before = self.snapshot(r, a)
+        for changes, status in (
+                ({'lease': '2' * 64}, 'rejected_foreign_finish'),
+                ({'task': str(uuid.uuid4())}, 'rejected_identity_or_state'),
+                ({'attempt': str(uuid.uuid4())}, 'rejected_identity_or_state'),
+                ({'token': '3' * 64}, 'rejected_wait_generation'),
+                ({'window_id': str(uuid.uuid4())}, 'rejected_foreign_finish'),
+                ({'pool': 'builder/elsewhere'}, 'rejected_foreign_finish'),
+                ({'slot': str(Path(a.workspaces[0]).parent / 'foreign')}, 'rejected_foreign_finish')):
+            with self.subTest(changes=changes):
+                values = {'window_id': window, **changes}
+                self.assertEqual(self.status(r, a, 'finish', **values), status)
+                self.assertEqual(self.snapshot(r, a), before)
+
+    def test_ready_finish_rechecks_generation(self):
+        r, a, window = self.ready_window()
+        submitted = self.ask(r, a, 'finish', window_id=window)
+        r.store.update(a, turns=a.turns + 1)
+        before = self.snapshot(r, a)
+        self.assertEqual(self.answer(r, a, submitted)['status'], 'rejected_wait_generation')
+        self.assertEqual(self.snapshot(r, a), before)
+        self.assertEqual(self.status(r, a, 'finish', window_id=window), 'rejected_foreign_finish')
+        self.assertEqual(self.snapshot(r, a), before)
+
+    def test_ready_expired_finish_keeps_window(self):
+        r, a, window = self.ready_window()
+        before = self.snapshot(r, a)
+        submitted = self.ask(r, a, 'finish', window_id=window)
+        with patch('time.time', lambda t=time.time: t() + 4000):
+            self.assertEqual(self.answer(r, a, submitted)['status'], 'expired')
+        self.assertEqual(self.snapshot(r, a), before)
+        self.assertEqual(self.status(r, a, 'finish', window_id=window), 'finished')
+
+    def test_ready_finish_live_writer_keeps_window(self):
+        r, a, window = self.ready_window()
+        proc = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        try:
+            r.store.update(a, pid=proc.pid, stamp=proc_stamp(proc.pid))
+            before = self.snapshot(r, a)
+            self.assertEqual(self.status(r, a, 'finish', window_id=window), 'rejected_active_writer')
+            self.assertEqual(self.snapshot(r, a), before)
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertEqual(self.status(r, a, 'finish', window_id=window), 'finished')
+
+    def test_ready_finish_checkpoint_and_lease_drift_keep_window(self):
+        r, a, window = self.ready_window()
+        submitted = self.ask(r, a, 'finish', window_id=window)
+        r.pool._checkpoints()
+        r.store.db.execute('INSERT INTO workspace_checkpoints VALUES(?,?,?,?,?,?,?)',
+                           (r.pool.owner, a.id, 'app', '{}', self.slot(r, a)['path'], 'capturing', ''))
+        before = self.snapshot(r, a)
+        self.assertEqual(self.answer(r, a, submitted)['status'], 'rejected_checkpoint_in_flight')
+        self.assertEqual(self.snapshot(r, a), before)
+        r.store.db.execute('DELETE FROM workspace_checkpoints WHERE attempt=?', (a.id,))
+        r.store.db.execute('UPDATE slots SET updated_at=updated_at+1 WHERE attempt=?', (a.id,))
+        before = self.snapshot(r, a)
+        self.assertEqual(self.status(r, a, 'finish', window_id=window), 'rejected_foreign_finish')
+        self.assertEqual(self.snapshot(r, a), before)
+        self.assertEqual(self.status(r, a, 'finish', window_id=window,
+                                     lease=submitted['request']['lease']), 'rejected_stale_lease')
+        self.assertEqual(self.snapshot(r, a), before)
 
     # ---------------------------------------------------------------- identity negatives
     def test_wrong_stale_identity_refused_without_side_effects(self):
