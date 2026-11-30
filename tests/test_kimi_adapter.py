@@ -60,12 +60,83 @@ class KimiArgv(unittest.TestCase):
         self.assertEqual([x for x in argv if x.startswith(("--model", "-m"))], ["--model"])
         self.assertEqual(argv[-2:], ["--model", "k3.1"])
 
-    def test_no_per_turn_read_only_and_no_interactive_wrapper(self):
+    def test_read_only_fresh_selects_packaged_agent_without_changing_normal_turns(self):
         a = KimiAdapter()
-        with self.assertRaises(NotImplementedError):
-            a.with_read_only(a.start_argv("", Path("/p"), []))
+        normal = a.start_argv("", Path("/p"), [])
+        restricted = a.with_read_only(normal)
+        self.assertNotIn("--agent-file", normal)
+        self.assertEqual(restricted.count("--agent-file"), 1)
+        profile = Path(restricted[restricted.index("--agent-file") + 1])
+        self.assertTrue(profile.is_file())
+        self.assertIn("${base_prompt}", profile.read_text())
         wrapped = interactive.wrap(a, "agent", "interactive", Path(tempfile.mkdtemp()), "tmux", 2)
         self.assertIs(wrapped, a)       # print mode only: same subscription, no terminal needed
+
+    def test_read_only_rejects_conflicting_session_and_agent_selectors(self):
+        for extra in (["--agent", "coder"], ["--agent-file=/tmp/unsafe.md"],
+                      ["--continue"], ["-c"], ["-S", "other"], ["-yc"], ["-ySother"], ["--"]):
+            with self.subTest(extra=extra), self.assertRaises(NotImplementedError):
+                a = KimiAdapter(extra_args=extra)
+                a.with_read_only(a.start_argv("", Path("/p"), []))
+
+    def test_metadata_allows_decision_questions_but_excludes_work_handoff(self):
+        from mesh_runner.adapters.kimi import read_only_policy
+        tools = read_only_policy()["tools"]
+        for server in ("evc-mesh", "evc_mesh"):
+            with self.subTest(server=server):
+                for name in ("answer_decision", "ask_agent", "ask_human"):
+                    self.assertIn(f"mcp__{server}__{name}", tools)
+                self.assertNotIn(f"mcp__{server}__hand_off", tools)
+
+    def test_read_only_resume_requires_native_binding_in_the_same_home_after_restart(self):
+        from mesh_runner.adapters.kimi import read_only_policy
+        policy = read_only_policy()
+        with tempfile.TemporaryDirectory() as d:
+            env = {"KIMI_CODE_HOME": d}
+            journal = Path(d) / "sessions" / "wd_fixture" / SESSION / "agents" / "main" / "wire.jsonl"
+            journal.parent.mkdir(parents=True)
+            bound = {"type": "profile.bind", "profileName": "mesh-runner-metadata-read-only",
+                     "activeToolNames": policy["tools"], "disallowedTools": policy["disallowedTools"]}
+            journal.write_text(json.dumps(bound) + "\n")
+            # A new adapter has no in-memory receipt: the native bound policy is the proof.
+            a = KimiAdapter()
+            normal = a.resume_argv(SESSION, Path("/p"), [])
+            resumed = a.read_only_argv(normal, env)
+            self.assertEqual(resumed, normal)
+            self.assertNotIn("--agent-file", resumed)
+            self.assertEqual(env, {"KIMI_CODE_HOME": d})
+            for bad in (None, {**bound, "profileName": "agent"},
+                        {**bound, "activeToolNames": None},
+                        {**bound, "activeToolNames": ["*"]},
+                        {**bound, "disallowedTools": []},
+                        {**bound, "activeToolNames": policy["tools"] + ["Bash"]}):
+                with self.subTest(bad=bad):
+                    journal.write_text(json.dumps(bad) + "\n")
+                    with self.assertRaises(NotImplementedError):
+                        KimiAdapter().read_only_argv(normal, env)
+            journal.write_text(json.dumps(bound) + "\n")
+            for event in ({"type": "tools.reset_active_tools"},
+                          {"type": "tools.set_active_tools", "names": ["Bash"]},
+                          {"type": "config.update", "disallowedTools": []},
+                          {"type": "config.update", "profileName": "coder"}):
+                with self.subTest(event=event):
+                    journal.write_text(json.dumps(bound) + "\n" + json.dumps(event) + "\n")
+                    with self.assertRaises(NotImplementedError):
+                        a.read_only_argv(normal, env)
+            journal.write_text(json.dumps(bound) + "\n")
+            with self.assertRaises(NotImplementedError):
+                a.read_only_argv(normal, {"KIMI_CODE_HOME": str(Path(d) / "another-home")})
+            with self.assertRaises(NotImplementedError):
+                a.with_read_only(normal)  # no routed environment: cannot prove the binding
+            journal.write_text(json.dumps(bound) + '\n{"type":')
+            with self.assertRaises(NotImplementedError):
+                a.read_only_argv(normal, env)  # an incomplete policy tail is not proof
+            journal.write_text(json.dumps(bound) + "\n")
+            duplicate = Path(d) / "sessions" / "another-workspace" / SESSION / "agents" / "main" / "wire.jsonl"
+            duplicate.parent.mkdir(parents=True)
+            duplicate.write_text(journal.read_text())
+            with self.assertRaises(NotImplementedError):
+                a.read_only_argv(normal, env)  # never guess which workspace the native CLI will resume
 
 
 class KimiParse(unittest.TestCase):

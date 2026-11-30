@@ -14,7 +14,7 @@ provider bills its print mode differently from its terminal program.
 | data home | `KIMI_CODE_HOME` (config, sessions, OAuth credentials) | `ZCODE_DATA_BASE_DIR` (provider data); CLI config, sessions and logs stay under `~/.zcode/cli` |
 | instructions | `AGENTS.md` (no `@` imports; trusted workspace only) | `~/.zcode/AGENTS.md`, then the project `AGENTS.md` |
 | MCP | project `.mcp.json` / `.kimi-code/mcp.json` (trusted workspace only; print mode has no trust prompt, so the routed env sets `KIMI_CODE_TRUST_WORKSPACE=1`), user `$KIMI_CODE_HOME/mcp.json` | user `~/.zcode/cli/config.json` (`mcp.servers`); project servers need an interactive trust review |
-| read-only turn | not available: the turn is held (see below) | `--disallowed-tools` removes write and command tools |
+| read-only turn | packaged agent allowlist, restored from the session on resume (see below) | `--disallowed-tools` removes write and command tools |
 | worktrees | `--add-dir` | no flag; yolo does not confine paths, worktrees are reached by path |
 
 ## Configuration
@@ -47,7 +47,36 @@ returns carries the harness's home (`KIMI_CODE_HOME`, `ZCODE_DATA_BASE_DIR`).
 
 ## Read-only metadata turns
 
-A decision request that must run without write tools calls `with_read_only`. Kimi's print mode
-cannot be combined with plan mode and its deny rules live in the account's `config.toml`, so the
-adapter raises `NotImplementedError`; the runner then gives the start back (`aborted`, the task backs
-off for the gate-hold period) instead of running it with write tools.
+A decision request that must run without write tools calls `read_only_argv` with the final routed
+environment. For Kimi Code CLI 2.6.1, a fresh start adds `--agent-file` pointing to the installed
+`adapters/kimi_metadata_read_only.md` package resource. Its `${base_prompt}` preserves the effective
+system and workspace instructions. Its explicit allowlist exposes `Read`, `Grep`, `Glob`, and Mesh
+read, answer, comment and turn-outcome tools under the `evc-mesh` and `evc_mesh` server names. Other
+MCP operations and future tools are excluded by default. `Bash`, `Write`, `Edit`, `Agent`,
+`AgentSwarm`, and `select_tools` are also denied explicitly; the last tool has a separate disclosure
+policy in Kimi. Local subagent execution and Mesh `hand_off` work transfer are unavailable.
+Mesh `ask_agent` and `ask_human` remain available for questions and decisions under the Mesh
+contract; they do not grant local executor tools. The native tool policy rejects disallowed calls
+before tool execution.
+
+Kimi forbids `--agent-file` on `--session`/`--continue`: it restores the session's bound agent instead.
+Before a metadata resume, the adapter reads the unique main-agent journal in the **same routed
+Kimi home** and replays its `profile.bind`, `config.update`, and active-tool changes. It requires
+the restricted profile, a nonempty subset of the packaged allowlist, and every explicit deny rule.
+Missing, malformed, ambiguous or unrestricted session evidence holds the turn before spawning the
+CLI. This check survives a Runner restart and never edits an account, its home or its config.
+Conflicting configured agent/session selectors, including clustered short flags, also hold the
+turn. Ordinary Kimi turns keep their existing argv and tool policy.
+
+The native CLI contract smoke uses an isolated fixture home, a loopback provider, and a local Mesh
+MCP stand-in; it needs no provider credentials. It exercises real fresh and resumed CLI processes,
+successful Mesh read/answer/question calls, rejected command/write/subagent/work-handoff calls,
+and an ordinary session that can perform those same local writes and reach the local handoff
+stand-in as positive controls:
+
+```sh
+KIMI_TEST_BINARY=/path/to/kimi PYTHONPATH=src:tests python3 -m unittest test_kimi_native_read_only
+```
+
+See the official [command reference](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html)
+and [custom agent reference](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/agents.html).

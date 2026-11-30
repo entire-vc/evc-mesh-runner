@@ -152,6 +152,10 @@ class Adapter:
         metadata-only decision). The harness enforces it, not the prompt."""
         raise NotImplementedError
 
+    def read_only_argv(self, argv: list[str], env: dict[str, str]) -> list[str]:
+        """Enforce read-only using the final routed environment when session proof is needed."""
+        return self.with_read_only(argv)
+
     def with_slot_confined(self, argv: list[str]) -> list[str]:
         """argv for a session that may write, but only inside its cwd: enforced by the harness."""
         raise NotImplementedError
