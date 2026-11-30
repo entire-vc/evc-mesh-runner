@@ -1,5 +1,6 @@
 """Per-card no-worktree decisions preserve the normal runner authority gates."""
 import json
+import sys
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -20,6 +21,68 @@ class MetadataDecision(Bench):
         runner.procs[attempt.id].wait(timeout=10)
         runner.settle_finished()
         return runner.store.get(attempt.id)
+
+    def kimi_fixture(self):
+        from mesh_runner.adapters.kimi import KimiAdapter
+        # External boundary: translate the Kimi print protocol to the fixture CLI, which records
+        # real turn-outcome rows in FakeMesh. Admission and session-policy checks are production code.
+        cli = self.root / "kimi"
+        cli.write_text(f'#!{sys.executable}\n' + '''import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+sid = next((a.split("=", 1)[1] for a in args if a.startswith("--session=")), "session_fixture")
+prompt = next(a.split("=", 1)[1] for a in args if a.startswith("--prompt="))
+with open(os.environ["KIMI_ARGV_LOG"], "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+flag = "--resume" if any(a.startswith("--session=") for a in args) else "--session-id"
+child = subprocess.run([sys.executable, str(Path(__file__).with_name("agent.py")), flag, sid],
+                       input=prompt, text=True, capture_output=True, check=True)
+reply = json.loads(child.stdout.splitlines()[-1])["result"]
+print(json.dumps({"role": "assistant", "content": reply}))
+print(json.dumps({"role": "meta", "type": "session.resume_hint", "session_id": sid}))
+''')
+        cli.chmod(0o755)
+        self.agent.harness = "kimi"
+        self.agent.env.update(KIMI_CODE_HOME=str(self.root / "kimi-home"),
+                              KIMI_ARGV_LOG=str(self.root / "kimi-argv.jsonl"))
+        self.agent.inline_env.update(self.agent.env)
+        self.adapter = KimiAdapter(str(cli))
+
+    def test_kimi_metadata_fresh_and_restart_resume_require_the_native_read_only_binding(self):
+        from mesh_runner.adapters.kimi import KimiAdapter, read_only_policy
+        self.kimi_fixture()
+        t = decision()
+        mesh = FakeMesh([t], max_concurrent=1)
+        write_replies(self.replies, {t["id"][:8]: next_turn(),
+                                     t["id"][:8] + ":resume": next_turn()})
+        runner = self.runner(mesh)
+        runner.tick()
+        first = self.finish_turn(runner)
+        self.assertEqual((first.state, first.workspaces), ("ready", []))
+        journal = self.root / "kimi-home/sessions/wd_fixture/session_fixture/agents/main/wire.jsonl"
+        journal.parent.mkdir(parents=True)
+        policy = read_only_policy()
+        journal.write_text(json.dumps({"type": "profile.bind", "profileName": "mesh-runner-metadata-read-only",
+                                       "activeToolNames": policy["tools"],
+                                       "disallowedTools": policy["disallowedTools"]}) + "\n")
+        self.adapter = KimiAdapter(self.adapter.binary)
+        restarted = self.runner(mesh)
+        restarted.tick()
+        resumed = self.finish_turn(restarted)
+        self.assertEqual((resumed.state, resumed.workspaces), ("ready", []))
+        calls = [json.loads(line) for line in (self.root / "kimi-argv.jsonl").read_text().splitlines()]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].count("--agent-file"), 1)
+        self.assertNotIn("--agent-file", calls[1])
+        self.assertIn("--session=session_fixture", calls[1])
+        # A normal session or a damaged saved boundary must never be admitted on restart.
+        journal.write_text('{"type":"profile.bind","profileName":"agent"}\n')
+        self.adapter = KimiAdapter(self.adapter.binary)
+        unsafe = self.runner(mesh)
+        unsafe.tick()
+        self.assertEqual(unsafe.store.get(first.id).state, "ready")
+        self.assertIn("read-only metadata turn", unsafe.store.get(first.id).note)
+        self.assertEqual(len((self.root / "kimi-argv.jsonl").read_text().splitlines()), 2)
 
     def test_queue_proof_wakes_metadata_attempt_without_losing_scope_on_restart(self):
         from mesh_runner import queue_wait as q
@@ -398,7 +461,7 @@ class MetadataAttemptIsolation(Bench):
         self.assertIn("--disallowedTools", argv)
 
     def test_harness_without_read_only_holds_the_metadata_turn(self):
-        """Kimi print mode cannot confine one turn: the decision waits, it never runs with write tools."""
+        """A harness without a proven boundary waits; it never runs with write tools."""
         t = decision()
         runner = self.runner(FakeMesh([t], max_concurrent=1))
         write_replies(self.replies, {t["id"][:8]: wait_time(why="awaiting evidence")})

@@ -60,6 +60,57 @@ _AUTH_RE = re.compile(r"provider\.auth_error|no model configured|/login|unauthor
 _USAGE_KEYS = (("inputOther", "input_tokens"), ("output", "output_tokens"),
                ("inputCacheRead", "cache_read_input_tokens"), ("inputCacheCreation", "cache_creation_input_tokens"))
 
+READ_ONLY_AGENT = Path(__file__).with_name("kimi_metadata_read_only.md")
+READ_ONLY_PROFILE = "mesh-runner-metadata-read-only"
+
+
+def read_only_policy() -> dict[str, list[str]]:
+    """The packaged agent uses only literal YAML lists; share that policy with resume validation."""
+    policy: dict[str, list[str]] = {}
+    key = ""
+    for line in READ_ONLY_AGENT.read_text().split("---", 2)[1].splitlines():
+        if line.endswith(":"):
+            key = line[:-1]
+            policy[key] = []
+        elif line.startswith("  - ") and key:
+            policy[key].append(line[4:])
+    if not policy.get("tools") or not policy.get("disallowedTools"):
+        raise ValueError("missing read-only agent tool boundary")
+    return policy
+
+
+def _restricted_binding(home: Path, session: str) -> bool:
+    """Replay Kimi 2.6's durable main-agent tool policy. Missing/unknown evidence fails closed.
+    No prompts or credentials leave the process. A runner restart needs no in-memory receipt."""
+    journal = _journal(home, session)
+    if journal is None:
+        return False
+    try:
+        policy = read_only_policy()
+        profile, tools, denied = "", None, None
+        with journal.open() as fh:
+            for raw in fh:
+                event = json.loads(raw)
+                if not isinstance(event, dict):
+                    return False
+                kind = event.get("type")
+                if kind == "profile.bind":
+                    profile = event.get("profileName")
+                    tools = event.get("activeToolNames")
+                    denied = event.get("disallowedTools")
+                elif kind == "config.update":
+                    profile = event.get("profileName", profile)
+                    denied = event.get("disallowedTools", denied)
+                elif kind == "tools.set_active_tools":
+                    tools = event.get("names")
+                elif kind == "tools.reset_active_tools":
+                    tools = None
+        return (profile == READ_ONLY_PROFILE and isinstance(tools, list) and bool(tools)
+                and all(isinstance(t, str) and t in policy["tools"] for t in tools)
+                and isinstance(denied, list) and all(t in denied for t in policy["disallowedTools"]))
+    except (OSError, ValueError, IndexError):
+        return False
+
 
 def _typed(detail: str) -> str:
     """A failure in the runner's words: a provider limit says so."""
@@ -175,10 +226,36 @@ class KimiAdapter(Adapter):
         return out + ["--model", model]
 
     def with_read_only(self, argv: list[str]) -> list[str]:
-        """Not available: print mode cannot be combined with ``--plan``, and Kimi's deny rules live
-        only in the account's ``config.toml`` (one per data home, which also holds the session), so
-        one turn cannot be confined without moving its session."""
-        raise NotImplementedError("print mode has no per-turn read-only switch")
+        return self.read_only_argv(argv, {})
+
+    def read_only_argv(self, argv: list[str], env: dict[str, str]) -> list[str]:
+        """Fresh sessions bind the packaged allowlist; resume requires the native saved boundary.
+        Never supply creation-only --agent-file on resume or move a session to another home."""
+        # Only our shell prefix is executable. Configured session/agent selectors must not bypass
+        # the fresh binding; the canonical resume form is the one emitted by _argv.
+        prefix = [self.shell, "-c", _SHELL, self.binary]
+        if argv[:4] != prefix:
+            raise NotImplementedError("unrecognized Kimi launch wrapper")
+        sessions = []
+        for arg in argv[4:]:
+            option = arg.split("=", 1)[0]
+            # Commander accepts clustered short flags such as -yc or -yS<id>. Only the model
+            # short option is safe here; other short spellings can hide a session selector.
+            short = arg.startswith("-") and not arg.startswith("--") and not arg.startswith("-m")
+            if option in ("--agent", "--agent-file", "--continue", "--session", "--") or short:
+                if arg.startswith("--session=") and arg[len("--session="):]:
+                    sessions.append(arg[len("--session="):])
+                else:
+                    raise NotImplementedError("conflicting Kimi session or agent selector")
+        if sessions:
+            if len(sessions) != 1 or not env or not _restricted_binding(self._home(env), sessions[0]):
+                raise NotImplementedError("Kimi session has no proven read-only agent binding")
+            return list(argv)
+        try:
+            read_only_policy()
+        except (OSError, ValueError, IndexError) as exc:
+            raise NotImplementedError("packaged Kimi read-only agent unavailable") from exc
+        return [*argv, "--agent-file", str(READ_ONLY_AGENT)]
 
     def with_slot_confined(self, argv: list[str]) -> list[str]:
         raise NotImplementedError("no sandbox: writes cannot be confined to the slot")

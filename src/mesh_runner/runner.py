@@ -2931,9 +2931,9 @@ class AgentRunner:
                 prompt_text += metadata_instructions(sandboxed)
             if sandboxed:
                 try:
-                    argv = adapter.with_read_only(argv)    # enforced by the harness, not only the prompt
+                    argv = adapter.read_only_argv(argv, env)  # enforced by the harness, not only the prompt
                 except NotImplementedError:
-                    # this harness cannot confine one turn (Kimi print mode): the turn waits for a
+                    # This harness cannot prove confinement: the turn waits for a
                     # harness that can, it never runs with write tools on a read-only promise
                     reason = f"{a.harness} cannot run a read-only metadata turn"
                     self._release_gate(a, "read-only-unavailable")

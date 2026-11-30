@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.156 — 2026-11-30
+
+- Enforce read-only Kimi metadata turns with a packaged native tool allowlist. Verify the bound session policy before resume and preserve Mesh read, answer, question and turn-outcome tools while excluding command, write and local subagent execution.
+
 ## 0.2.155 — 2026-11-29
 
 - Exact-card text pilots can start and resume on lanes with configured repositories without Git leases. Empty repository intent is checked again before launch; repository-required requests and existing workspace evidence are held before reaching the native CLI.
