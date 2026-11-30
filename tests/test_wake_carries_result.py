@@ -5,7 +5,7 @@ import unittest
 from fakes import FakeGitLab, FakeMesh, calls, task, wait_mr, wait_pipeline, write_replies
 from test_runner import Loop
 
-from mesh_runner.wake import _trace_tail, ci_result_detail
+from mesh_runner.wake import _trace_tail, ci_result_detail, typed_event
 
 SHA = "a" * 40
 MERGE_SHA = "b" * 40
@@ -101,6 +101,35 @@ class WakeCarriesResult(Loop):
 
 
 class Detail(unittest.TestCase):
+    def test_typed_merged_detail_uses_terminal_observation_without_rereading_mr(self):
+        gl = ReadingGitLab()
+        gl.mr_rows['g/app!7'] = dict(state='merged', sha=SHA, merge_commit_sha=MERGE_SHA,
+            target_branch='main', merged_at='2026-01-01T01:00:00Z')
+        observed = {}
+        event = typed_event(gl, 'mr', 'g/app!7', {
+            'mr_state': dict(predicate='merged', state='opened', sha=SHA)}, observation=observed)
+        self.assertIn('merged', event)
+        gl.mr_rows['g/app!7'] = dict(state='opened', sha='c' * 40)
+        text = ci_result_detail(gl, 'mr', 'g/app!7', observed['result'])
+        self.assertIn(f'MR g/app!7: merged, head {SHA[:12]}', text)
+        self.assertIn(f'merged as {MERGE_SHA[:12]} into main', text)
+        self.assertNotIn('c' * 12, text)
+
+    def test_aggregate_typed_detail_never_adds_unobserved_latest_jobs(self):
+        gl = ReadingGitLab()
+        gl.pipeline_rows['g/app#5'] = dict(id=5, status='success', sha=SHA)
+        observed = {}
+        event = typed_event(gl, 'pipeline', 'g/app#5', {'ci_change': dict(
+            sha=SHA, pipeline=5, status='running', predicate='success')}, observation=observed)
+        self.assertIn('success', event)
+        gl.pipeline_rows['g/app#5']['status'] = 'failed'
+        gl.jobs['g/app#5'] = [dict(id=44, name='retry', status='failed')]
+        text = ci_result_detail(gl, 'pipeline', 'g/app#5', observed['result'])
+        self.assertIn('pipeline g/app#5: success', text)
+        self.assertNotIn('failed', text)
+        self.assertNotIn('retry', text)
+        self.assertEqual(gl.reads, [])
+
     def test_green_pipeline_counts_jobs_and_names_downstream(self):
         gl = ReadingGitLab()
         gl.pipeline_rows["g/app#5"] = {"id": 5, "status": "success", "sha": SHA, "ref": "main"}

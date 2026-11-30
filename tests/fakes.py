@@ -884,6 +884,7 @@ class FakeGitLab:
         self.newer = {}          # target -> pipeline row of the same ref with a higher id
         self.pipeline_errors = {}  # target -> exception get_pipeline raises (404, a timeout)
         self.jobs = {}           # pipeline target -> GitLab job rows of that pipeline
+        self.retried_jobs = {}   # jobs hidden by GitLab's default latest-attempt listing
 
     def get_mr(self, target):
         return dict(self.mr_rows.get(target, {}))
@@ -898,6 +899,9 @@ class FakeGitLab:
 
     def pipeline_jobs(self, target):
         return [dict(j) for j in self.jobs.get(target, [])]
+
+    def pipeline_job_attempts(self, target):
+        return self.pipeline_jobs(target) + [dict(j) for j in self.retried_jobs.get(target, [])]
 
     def newer_pipeline(self, target, row=None):
         return self.newer.get(target)

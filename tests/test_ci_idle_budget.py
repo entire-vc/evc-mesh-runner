@@ -18,13 +18,19 @@ class GitLabHTTP(GitLab):
         super().__init__('https://git.example', 'test')
         self.rows = {}
         self.mrs = {}
+        self.jobs = {}
         self.errors = 0
 
     def get(self, path):
         if self.errors:
             self.errors -= 1
             raise OSError("provider temporarily unavailable")
-        project, resource, number = path.removeprefix('projects/').rsplit('/', 2)
+        endpoint = urllib.parse.urlsplit(path).path.removeprefix('projects/')
+        if endpoint.endswith('/jobs'):
+            project, resource, number, _ = endpoint.rsplit('/', 3)
+            assert resource == 'pipelines'
+            return copy.deepcopy(self.jobs.get(f'{urllib.parse.unquote(project)}#{number}', []))
+        project, resource, number = endpoint.rsplit('/', 2)
         project = urllib.parse.unquote(project)
         if resource == 'pipelines':
             return copy.deepcopy(self.rows.setdefault(f'{project}#{number}', {

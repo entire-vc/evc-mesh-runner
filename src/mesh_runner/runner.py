@@ -120,7 +120,7 @@ from . import observation_budget
 from .wake import (_read_pinned, ci_result_detail, GitHub, GitLab, ProviderUnavailable, red_merge_statuses, wait_generation, changed_since, check as wake_check, foreign_comment, foreign_comments, is_human_comment, wakes_on_comment,
                    own_card_comment_event,
                    GITLAB_MR_URL, gitlab_mr_targets, vcs_event, typed_event, typed_wait, ci_delivery_key, ci_observation,
-                   ci_observation_gen, manual_pipeline_text, pipeline_host, owner_action_delivered, Delivered, PIPELINE_DONE,
+                   ci_observation_gen, ci_attempt_baseline, manual_pipeline_text, pipeline_host, owner_action_delivered, Delivered, PIPELINE_DONE,
                    blocked_mr_next_step, foreign_mr_next_step, mr_merge_blocker, is_foreign, split_provider, target_jobs_state, UnknownJobs)
 from .workspace import DIRTY_HOLD_NOTE, base_lock as maintenance_lock, RepoSpec, BranchInUse, InventoryError, MaintenanceHeld, RestoreRefused, WorkspaceError, WorkspacePool, CheckpointSuspendError, git
 from .workspace_scope import (RECEIPT_KEY, assignment_problem, metadata_instructions, metadata_only, metadata_receipt,
@@ -4140,6 +4140,7 @@ class AgentRunner:
             if lifecycle_reg is None:
                 self._no_outcome(a, task, Outcome("unparsed", line=outcome.line, note=lifecycle_wait.WAIT_GUIDANCE), late=late_at, seen=at)
                 return
+        outcome = self._bind_ci_attempt(outcome, at)
         missing = self._missing_pipeline_wait(a, outcome)
         if missing:
             if sent_back():
@@ -6736,6 +6737,7 @@ class AgentRunner:
                 delivery = wait.pop(key, None)
                 if delivery:
                     marks[delivery["key"]] = delivery["value"]
+                    marks.update(delivery.get("terminal_marks", {}))
                     if key == "queue_delivery":
                         marks[queue_wait.FLOOR_KEY] = delivery["floor"]
             if (self.store.mark(self.agent.name, a.task_id, START_REFUSED) or ("",))[0]:
@@ -7007,6 +7009,7 @@ class AgentRunner:
             delivery = wait.pop(key, None)
             if delivery:
                 marks[delivery["key"]] = delivery["value"]
+                marks.update(delivery.get("terminal_marks", {}))
                 if key == "queue_delivery":
                     marks[queue_wait.FLOOR_KEY] = delivery["floor"]
         wait.pop("interactive_prompt_intent")
@@ -9401,6 +9404,8 @@ class AgentRunner:
             # early delete would itself become a false removed-edge wake.
             delivery = wait.pop("ci_observation", {})
             marks = {delivery["key"]: delivery["value"]} if met and delivery else {}
+            if met and delivery:
+                marks.update(delivery.get("terminal_marks", {}))
             if met and card_delivery:
                 marks["met_wake"] = a.id
             action = wait.pop("ci_action_observation", {})
@@ -9422,7 +9427,8 @@ class AgentRunner:
                     self.store.mark(self.agent.name, a.task_id, key, card_delivery["value"])
                 return True
             # Ф1: a settled pipeline, merge request or merge comes with its result already read
-            detail = (ci_result_detail(self.gitlab, str(wait.get("kind") or ""), str(wait.get("target") or ""))
+            detail = (ci_result_detail(self.gitlab, str(wait.get("kind") or ""), str(wait.get("target") or ""),
+                                       (delivery or action).get('result'))
                       if (met or action) and not card_delivery and not cycle else "")
             if self.life.to_ready(a, marks=marks, expect="waiting", expect_wait=expected_wait,
                                   validate=claim if cycle_sig or card_delivery else None,
@@ -11270,7 +11276,7 @@ class AgentRunner:
         '' = fine (baseline is current, the result is new to the agent, the predicate would not
         wake on it anyway, or it cannot be read/validated: the normal evaluator owns those)."""
         contract = wait["ci_change"]
-        if contract.get("jobs"):
+        if contract.get("jobs") or contract.get("attempt"):
             return ""                           # read from its jobs: _jobs_wait_problem owns this
         try:
             sha, pid, status = ci_observation(self.gitlab, wait["kind"], wait["target"])
@@ -11305,7 +11311,7 @@ class AgentRunner:
         the owner makes the next head, and the evaluator wakes any other such wait on it."""
         ci = outcome.extra.get("ci_change") or {}
         jobs = ci.get("jobs")
-        if outcome.kind not in ("pipeline", "mr") or not jobs or self.gitlab is None:
+        if outcome.kind not in ("pipeline", "mr") or not jobs or ci.get("attempt") or self.gitlab is None:
             return ""
         target, names = outcome.target, ",".join(jobs)
         try:
@@ -11380,7 +11386,7 @@ class AgentRunner:
         bounce it either) and leaves a ``dead_pipeline_rewait`` mark for the hourly report.
         ('', False) = not this case, or unreadable: the wait stands."""
         ci = outcome.extra.get("ci_change")
-        if outcome.kind != "pipeline" or not ci or ci.get("jobs") or self.gitlab is None:
+        if outcome.kind != "pipeline" or not ci or ci.get("jobs") or ci.get("attempt") or self.gitlab is None:
             return "", False
         target = outcome.target
         try:
@@ -11476,7 +11482,7 @@ class AgentRunner:
         on a ``manual`` head (a reviewer may still label the MR or start its jobs)."""
         if kind not in ("pipeline", "mr") or self.gitlab is None:
             return ""
-        if ci and ci.get("jobs"):
+        if ci and (ci.get("jobs") or ci.get("attempt")):
             return ""                           # read from its jobs, not the aggregate: _jobs_wait_problem
         if kind == "pipeline" and (parked or not ci):
             # parked: a failed pipeline can still be retried in place by anyone; its evaluator wakes then
@@ -11769,13 +11775,36 @@ class AgentRunner:
                     break                       # this card's newest verdict on the head
         return newest is not None and newest[1] == "SHIP"
 
+    def _bind_ci_attempt(self, outcome: Outcome, at: str) -> Outcome:
+        """Capture job identity once, before declaration checks or wait persistence.
+
+        Mesh's wait id is the generation; fallback provenance also survives a
+        repeated settlement of the same outcome after a process restart.
+        """
+        ci = outcome.extra.get("ci_change")
+        if outcome.kind not in ("pipeline", "mr") or not ci or ci.get("attempt") or self.gitlab is None:
+            return outcome
+        generation = outcome.typed.get("wait_id") or outcome.typed.get("id") or at
+        if not generation:
+            return outcome
+        try:
+            attempt = ci_attempt_baseline(self.gitlab, outcome.kind, outcome.target, ci, at, generation)
+        except Exception as exc:  # retry identity capture from the same persisted baseline
+            log.warning("%s: CI wait check failed, wait kept: attempt baseline unavailable for %s: %s",
+                        self.agent.name, outcome.target, type(exc).__name__)
+            attempt = {"generation": generation, "since": at, "pending": True}
+        bound = {**ci, "generation": generation}
+        if attempt:
+            bound["attempt"] = attempt
+        return dataclasses.replace(outcome, extra={**outcome.extra, "ci_change": bound})
+
     def _forget_spent_ci_delivery(self, a: Attempt, outcome: Outcome) -> None:
         """A retried pipeline keeps its id and returns to a state the agent was already told about
         (failed, retried, failed again). The durable delivery of the earlier result would swallow the
         second one: when the accepted wait's baseline is the current observation and the stored
         delivery is a different result, that delivery is spent and is dropped."""
         ci = outcome.extra.get("ci_change")
-        if outcome.kind not in ("pipeline", "mr") or not ci or self.gitlab is None:
+        if outcome.kind not in ("pipeline", "mr") or not ci or ci.get("attempt") or self.gitlab is None:
             return
         try:
             sha, pid, status = ci_observation(self.gitlab, outcome.kind, outcome.target)
