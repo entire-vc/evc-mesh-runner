@@ -8052,7 +8052,7 @@ class AgentRunner:
         return gi.ended_instructions(grant, why)
 
     def _maintenance_request(self, request: dict) -> dict:
-        """Open or close the maintenance window of one exact waiting lease. Runs on the owning tick,
+        """Open a waiting lease's window, or close it while waiting or ready. Runs on the owning tick,
         the same serialization as admission, wake, suspend, capture, restore and free; the hold row is
         committed before the ready receipt, and a refusal changes no lease, WAIT or data."""
         def done(status: str, barrier: str, reason: str = '') -> dict:
@@ -8062,8 +8062,9 @@ class AgentRunner:
             return maintenance.receipt(request, status, barrier, reason)
 
         a = self.store.get(request['attempt'])
+        allowed_states = ('waiting', 'ready') if request['op'] == 'finish' else ('waiting',)
         if (a is None or a.agent != self.agent.name or a.task_id != request['task']
-                or a.state != 'waiting'):
+                or a.state not in allowed_states):
             return done('rejected_identity_or_state', 'none')
         if workspace_requests.generation(a) != request['generation']:
             return done('rejected_wait_generation', 'none')

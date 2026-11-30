@@ -52,9 +52,10 @@ environment. For Kimi Code CLI 2.6.1, a fresh start adds `--agent-file` pointing
 `adapters/kimi_metadata_read_only.md` package resource. Its `${base_prompt}` preserves the effective
 system and workspace instructions. Its explicit allowlist exposes `Read`, `Grep`, `Glob`, and Mesh
 read, answer, comment and turn-outcome tools under the `evc-mesh` and `evc_mesh` server names. Other
-MCP operations and future tools are excluded by default. `Bash`, `Write`, `Edit`, `Agent`,
-`AgentSwarm`, and `select_tools` are also denied explicitly; the last tool has a separate disclosure
-policy in Kimi. Local subagent execution and Mesh `hand_off` work transfer are unavailable.
+MCP operations and future tools are excluded by default. `Bash`, `Write`, `Edit`, `Agent`
+and `AgentSwarm` are also denied explicitly. `select_tools` is allowed so that deferred Mesh tools
+can be loaded with `mcp.default_deferred=true`; selection remains scoped to the same allowlist and
+cannot restore removed tools. Local subagent execution and Mesh `hand_off` work transfer are unavailable.
 Mesh `ask_agent` and `ask_human` remain available for questions and decisions under the Mesh
 contract; they do not grant local executor tools. The native tool policy rejects disallowed calls
 before tool execution.
@@ -70,13 +71,19 @@ turn. Ordinary Kimi turns keep their existing argv and tool policy.
 
 The native CLI contract smoke uses an isolated fixture home, a loopback provider, and a local Mesh
 MCP stand-in; it needs no provider credentials. It exercises real fresh and resumed CLI processes,
-successful Mesh read/answer/question calls, rejected command/write/subagent/work-handoff calls,
+`select_tools` followed by successful deferred Mesh read/answer/question calls, rejected
+selection and execution of command/write/subagent/work-handoff tools,
 and an ordinary session that can perform those same local writes and reach the local handoff
 stand-in as positive controls:
 
 ```sh
 KIMI_TEST_BINARY=/path/to/kimi PYTHONPATH=src:tests python3 -m unittest test_kimi_native_read_only
 ```
+
+For a live read-only check, also set `KIMI_TEST_MESH_CONFIG` to the current caller's MCP config
+and `KIMI_TEST_TASK_ID` to a readable task. This opt-in case reads only the `evc-mesh` server entry
+and exercises fresh and resumed `select_tools` → `get_task`; it never calls a mutating MCP tool.
+`KIMI_TEST_TRACE_DIR` optionally retains native JSONL and provider request traces for either case.
 
 See the official [command reference](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html)
 and [custom agent reference](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/agents.html).

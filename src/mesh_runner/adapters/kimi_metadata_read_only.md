@@ -5,6 +5,7 @@ tools:
   - Read
   - Grep
   - Glob
+  - select_tools
   - mcp__evc-mesh__get_task
   - mcp__evc-mesh__list_tasks
   - mcp__evc-mesh__get_my_tasks
@@ -67,7 +68,6 @@ disallowedTools:
   - Write
   - Agent
   - AgentSwarm
-  - select_tools
 subagents: []
 ---
 

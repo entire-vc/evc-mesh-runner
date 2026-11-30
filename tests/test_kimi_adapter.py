@@ -82,6 +82,8 @@ class KimiArgv(unittest.TestCase):
     def test_metadata_allows_decision_questions_but_excludes_work_handoff(self):
         from mesh_runner.adapters.kimi import read_only_policy
         tools = read_only_policy()["tools"]
+        self.assertIn("select_tools", tools)
+        self.assertNotIn("select_tools", read_only_policy()["disallowedTools"])
         for server in ("evc-mesh", "evc_mesh"):
             with self.subTest(server=server):
                 for name in ("answer_decision", "ask_agent", "ask_human"):
