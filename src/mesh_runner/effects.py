@@ -328,6 +328,8 @@ def runtime_state(a: Attempt, lane: str, *, hold_reason: str = "") -> dict | Non
     kind = w.get("kind")
     if kind == "blocking":
         return {"kind": "stopped", "reason_code": "human_gate", "reason": "waits for a human answer"}
+    if kind == "manual":
+        return {"kind": "stopped", "reason": "waits for manual input"}
     if kind == "card":
         out = {"kind": "waiting", "ref": f"card:#{w.get('target')}"}
     elif kind in ("pipeline", "mr"):

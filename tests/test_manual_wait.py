@@ -4,6 +4,7 @@ labelled `wake:manual`.
 No observer exists for it, so it has no timer and no age re-check: only a comment by someone
 else (or the owner's own typed continue_next) resumes the session. Without the label, or naming another card,
 it is refused like any unreadable outcome, so it never becomes a silent park."""
+import copy
 import datetime as dt
 import unittest
 
@@ -11,6 +12,8 @@ from fakes import FakeMesh, calls, task, typed, wait_manual, write_replies
 from test_runner import Bench
 
 from mesh_runner.outcome import MANUAL_WAIT_GUIDANCE, TIME_WAIT_GUIDANCE, from_typed
+from mesh_runner.effects import Effects, runtime_state
+from mesh_runner.store import Attempt
 from mesh_runner.wake import check
 
 NOW = dt.datetime(2026, 11, 10, 18, 0, tzinfo=dt.timezone.utc)
@@ -87,6 +90,37 @@ class Settlement(Bench):
     def line(self, t, target=None):
         return wait_manual("вход: новый attachment-артефакт")
 
+    def test_publication_replaces_stale_working_without_changing_a_legacy_wait(self):
+        t = task(1, labels=["wake:manual"])
+        mesh = FakeMesh([t], max_concurrent=1)
+        write_replies(self.replies, {t["id"][:8]: self.line(t)})
+        r = self.runner(mesh)
+        r.tick()
+        self.assertEqual(mesh.runtime[t["id"]], {"kind": "working", "lane": self.agent.name})
+        self.settle_all(r)
+        a = r.store.by_state(self.agent.name, ("waiting",))[0]
+        self.assertEqual(a.wait["kind"], "manual")
+        self.assertNotIn(t["id"], mesh.checkouts)
+        # A legacy wait stays valid for display even without today's admission label.
+        mesh.tasks[t["id"]]["labels"] = []
+        mesh.tasks[t["id"]]["human_gate"] = True
+        mesh.runtime[t["id"]] = {"kind": "working", "lane": self.agent.name}
+
+        def authoritative_state():
+            return copy.deepcopy((r.store.get(a.id), mesh.tasks, mesh.checkouts,
+                                  mesh.active_wait(t["id"], r.me["id"]), mesh.comment_log,
+                                  getattr(mesh, "resolved", []), getattr(mesh, "declared", []),
+                                  calls(self.calls)))
+
+        before = authoritative_state()
+        self.assertIsNotNone(before[3])
+        # A fresh publisher models installing the fix over a persisted manual wait.
+        effects = Effects(mesh, r.cats, self.agent.name, store=r.store)
+        effects.publish([a])
+        self.assertEqual(mesh.runtime[t["id"]], {"kind": "stopped", "reason": "waits for manual input"})
+        effects.publish([a])
+        self.assertEqual(authoritative_state(), before)
+
     def test_a_labelled_card_sleeps_until_someone_else_writes(self):
         t = task(1, labels=["passive-wait", "wake:manual"])
         mesh = FakeMesh([t], max_concurrent=1)
@@ -137,6 +171,17 @@ class Settlement(Bench):
         self.assertEqual((a.state, a.no_outcome), ("ready", 1))
         self.assertIn("wake:manual", a.wake_text)
         self.assertEqual(r.store.by_state(self.agent.name, ("waiting",)), [])
+
+
+class RuntimeProjection(unittest.TestCase):
+    def test_manual_waits_with_or_without_typed_metadata_are_stopped(self):
+        for w in ({"kind": "manual"}, wait(), wait(mesh_wait_id="w-1", note="input needed")):
+            with self.subTest(wait=w):
+                a = Attempt(id="a", agent="lane", task_id="abcdef12", harness="x", state="waiting", wait=w)
+                before = copy.deepcopy(a)
+                self.assertEqual(runtime_state(a, "lane"),
+                                 {"kind": "stopped", "reason": "waits for manual input"})
+                self.assertEqual(a, before)
 
 
 if __name__ == "__main__":

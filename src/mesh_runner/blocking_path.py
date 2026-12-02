@@ -101,13 +101,20 @@ class BlockingPath:
         paths, gates, addressees = [], [], []
         visited = set()
 
+        def fetch(endpoint, chain_ids):
+            try:
+                return budget.get(self.mesh, endpoint)
+            except MeshError as error:
+                chain = ' -> '.join('#' + x[:8] for x in [attempt.task_id] + chain_ids)
+                raise Incomplete(f'HTTP {error.status}: {chain}') from error
+
         def walk(value, ancestry):
             if len(ancestry) >= MAX_DEPTH:
                 raise Incomplete('depth cut')
             if not isinstance(value, str) or not (UUID.fullmatch(value) or SHORT.fullmatch(value)):
                 raise Incomplete('invalid card identity')
             endpoint = '/tasks/' + (value if UUID.fullmatch(value) else 'by-short-id/' + value)
-            row = budget.get(self.mesh, endpoint)
+            row = fetch(endpoint, ancestry + [value])
             if isinstance(row, dict):
                 row = row.get('task', row)
             if not isinstance(row, dict) or not isinstance(row.get('id'), str) or not UUID.fullmatch(row['id']):
@@ -125,7 +132,7 @@ class BlockingPath:
             budget.nodes += 1
             visited.add(tid)
             category = row.get('status_category')
-            if category not in ('todo', 'in_progress', 'review', 'done', 'cancelled', 'backlog'):
+            if category not in ('triage', 'todo', 'in_progress', 'review', 'done', 'cancelled', 'backlog'):
                 raise Incomplete('status unknown')
             if category in ('done', 'cancelled'):
                 paths.append(path)
@@ -133,7 +140,7 @@ class BlockingPath:
             gate = row.get('human_gate')
             if gate is not True and gate is not False:
                 raise Incomplete('human gate unknown')
-            deps = budget.get(self.mesh, '/tasks/' + tid + '/dependencies')
+            deps = fetch('/tasks/' + tid + '/dependencies', path)
             if not isinstance(deps, dict) or not isinstance(deps.get('outgoing'), list):
                 raise Incomplete('dependency shape')
             rows = deps['outgoing']
@@ -158,6 +165,8 @@ class BlockingPath:
                 child = dep.get('depends_on_task_id')
                 if not isinstance(child, str) or not UUID.fullmatch(child):
                     raise Incomplete('dependency identity')
+                if dep.get('condition_satisfied') is True:
+                    continue
                 children.append(child)
             if gate:
                 info = row.get('human_gate_info')

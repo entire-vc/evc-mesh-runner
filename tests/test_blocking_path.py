@@ -325,6 +325,90 @@ class BlockingPathTests(unittest.TestCase):
         self.assertIn('addressee=unknown', reason)
         self.assertNotIn('Director', reason)
 
+    def test_triage_status_with_human_gate_builds_blocking_path(self):
+        self.c.update(status_category='triage', human_gate=True, human_gate_info={'owner_agent_id': 'asker-id'})
+        mesh = Reads([self.b, self.c], {self.b['id']: [edge(self.c)]})
+        reason = self.resolver(mesh).resolve(self.a, Budget())
+        self.assertNotIn('UNKNOWN', reason)
+        self.assertIn('#' + self.a.task8 + ' -> #' + self.b['id'][:8] + ' -> #' + self.c['id'][:8], reason)
+        self.assertIn('human_gate=true gate_owner=asker-id', reason)
+        self.assertIn('addressee=unknown', reason)
+
+    def test_unknown_invalid_status_remains_unknown(self):
+        for status in ('doing', 'unknown', '', None, 123):
+            with self.subTest(status=status):
+                self.store.mark('lane', self.a.task_id, MARK, '')
+                bad = node(2)
+                bad['status_category'] = status
+                mesh = Reads([bad])
+                reason = self.resolver(mesh).resolve(self.a, Budget())
+                self.assertIn('UNKNOWN (status unknown)', reason)
+
+    def test_satisfied_branch_to_cycle_or_403_is_skipped_and_open_path_succeeds(self):
+        self.c.update(assignee_name='Director')
+        forbidden = node(4)
+        for kind, target in (('cycle', self.b), ('403', forbidden)):
+            with self.subTest(kind=kind):
+                self.store.mark('lane', self.a.task_id, MARK, '')
+                mesh = Reads([self.b, self.c], {
+                    self.b['id']: [
+                        {'dependency_type': 'blocks', 'depends_on_task_id': target['id'], 'condition_satisfied': True},
+                        {'dependency_type': 'blocks', 'depends_on_task_id': self.c['id'], 'condition_satisfied': False},
+                    ],
+                })
+                reason = self.resolver(mesh).resolve(self.a, Budget())
+                self.assertNotIn('UNKNOWN', reason)
+                self.assertIn('#' + self.a.task8 + ' -> #' + self.b['id'][:8] + ' -> #' + self.c['id'][:8], reason)
+                self.assertIn('addressee=Director', reason)
+                self.assertEqual(len(mesh.calls), 4)
+        # Non-bool truthy condition_satisfied must not skip the edge.
+        for non_bool in ('true', 1):
+            with self.subTest(non_bool=non_bool):
+                self.store.mark('lane', self.a.task_id, MARK, '')
+                mesh = Reads([self.b, self.c], {
+                    self.b['id']: [
+                        {'dependency_type': 'blocks', 'depends_on_task_id': self.b['id'], 'condition_satisfied': non_bool},
+                    ],
+                })
+                self.assertIn('UNKNOWN (cycle)', self.resolver(mesh).resolve(self.a, Budget()))
+        # If all outgoing blocking edges are satisfied, the current open node is the blocker.
+        self.store.mark('lane', self.a.task_id, MARK, '')
+        self.b.update(assignee_name='owner')
+        mesh = Reads([self.b], {
+            self.b['id']: [{'dependency_type': 'blocks', 'depends_on_task_id': forbidden['id'], 'condition_satisfied': True}],
+        })
+        reason = self.resolver(mesh).resolve(self.a, Budget())
+        self.assertNotIn('UNKNOWN', reason)
+        self.assertIn('addressee=owner', reason)
+        self.assertEqual(len(mesh.calls), 2)
+
+    def test_unsatisfied_403_reports_exact_reason_with_public_ref(self):
+        forbidden = node(4)
+        # Direct target 403
+        mesh = Reads([self.b])
+        mesh.fail = 403
+        reason = self.resolver(mesh).resolve(self.a, Budget())
+        self.assertIn('UNKNOWN', reason)
+        self.assertIn('HTTP 403', reason)
+        self.assertIn('#' + self.a.task8 + ' -> #' + self.b['id'][:8], reason)
+        self.assertIn('addressee=unknown', reason)
+        # Unsatisfied child edge 403
+        self.store.mark('lane', self.a.task_id, MARK, '')
+        mesh = Reads([self.b], {
+            self.b['id']: [{'dependency_type': 'blocks', 'depends_on_task_id': forbidden['id'], 'condition_satisfied': False}],
+        })
+        orig = mesh.bounded_get
+        def get_with_403(path, *, timeout):
+            if forbidden['id'] in path:
+                raise MeshError(403, 'cross-workspace forbidden')
+            return orig(path, timeout=timeout)
+        mesh.bounded_get = get_with_403
+        reason = self.resolver(mesh).resolve(self.a, Budget())
+        self.assertIn('UNKNOWN', reason)
+        self.assertIn('HTTP 403', reason)
+        self.assertIn('#' + self.a.task8 + ' -> #' + self.b['id'][:8] + ' -> #' + forbidden['id'][:8], reason)
+        self.assertIn('addressee=unknown', reason)
+
     def test_only_card_waits_get_diagnostics_no_normal_get_fallback(self):
         mesh = Reads([self.b])
         fx = Effects(mesh,None,'lane',store=self.store)

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.159 — 2026-12-02
+
+- Manual waits now display as stopped instead of retaining a stale working status; their wake conditions remain unchanged.
+- **Blocking path diagnostics now resolve triage tasks, skip satisfied dependency edges, and report public task refs on HTTP fetch errors.** Cross-workspace 403 and other read failures show the exact failing dependency chain without exhausting the request budget on already satisfied branches.
+
 ## 0.2.158 — 2026-11-30
 
 - Bind a new GitLab CI wait to its active job attempts and wait generation, so a previous success in the same pipeline cannot suppress the new result. Preserve the result across restart and admission failures while excluding stale or unrelated job results.
