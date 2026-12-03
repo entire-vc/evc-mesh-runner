@@ -22,11 +22,12 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--model")
+parser.add_argument("--add-dir", action="append", default=[])
+parser.add_argument("--read-only", action="store_true")
 parser.add_argument("--session-id")
 parser.add_argument("--resume")
-parser.add_argument("--read-only", action="store_true")
 a = parser.parse_args()
-assert not a.read_only
+assert a.read_only == (os.environ.get("FIXTURE_EXPECT_READ_ONLY", "0") == "1")
 assert os.environ["MESH_RUNNER_TASK"] == os.environ["FIXTURE_TASK"]
 assert os.environ["MESH_RUNNER_LANE"] == os.environ["FIXTURE_LANE"]
 prompt = sys.stdin.read()
@@ -42,11 +43,20 @@ if a.resume:
 else:
     (root / "session").write_text(session)
 with (root / "sessions.jsonl").open("a") as fh:
-    fh.write(json.dumps({"session": session, "resume": bool(a.resume), "prompt": prompt}) + "\n")
+    payment_env = {key: value for key, value in os.environ.items()
+                   if key.startswith("MESH_RUNNER_GATE_") or key in
+                   ("MESH_RUNNER_AGENT_ID", "MESH_RUNNER_ATTEMPT", "MESH_RUNNER_MODE",
+                    "MESH_RUNNER_NEUROHUB_PAYMENT_CONTEXT")}
+    fh.write(json.dumps({"session": session, "resume": bool(a.resume), "prompt": prompt,
+                         "dirs": a.add_dir, "read_only": a.read_only,
+                         "scope": os.environ.get("MESH_RUNNER_NEUROHUB_SCOPE"),
+                         "role_context": bool(os.environ.get("MESH_RUNNER_NEUROHUB_ROLE_CONTEXT")),
+                         "payment_env": payment_env}) + "\n")
 
 print(json.dumps({"type": "session", "session_id": session}))
 usage = {"input_tokens": 140, "output_tokens": 9, "cached_input_tokens": 120, "reasoning_output_tokens": 2}
-model = "deepseek-v4-pro" if os.environ.get("MESH_RUNNER_NEUROHUB_ACCOUNT") == "deepseek/neurohub" else "qwen4-max"
+model = (os.environ.get("FIXTURE_MODEL")
+         or ("deepseek-v4-pro" if os.environ.get("MESH_RUNNER_NEUROHUB_ACCOUNT") == "deepseek/neurohub" else "qwen4-max"))
 receipt = {"type": "model_call", "request_id": "call-1", "model": model,
            "usage": usage, "cost_usd": 0.0015}
 print(json.dumps(receipt))
@@ -85,7 +95,11 @@ if case == "bare_ack":
     sys.exit(0)
 if phase == "reserve":
     print("RES_ID=5684a97d-e226-4146-a109-b5159b5ca4c3")
-    actual_profile = harness + "/neurohub/api"
+    actual_profile = (
+        case.removeprefix("pi:") + "/api"
+        if harness == "pi" and case.startswith("pi:")
+        else harness + "/neurohub/api"
+    )
     profile = "grok/neurohub/api" if case == "wrong_profile" else actual_profile
     print("RES_PROFILE=" + profile)
     print("RES_TASK_ROUTE_GENERATION=" + ("1234.5" if harness == "qwen" else "1234.6"))
@@ -330,16 +344,152 @@ class NeuroHubDelivery(Bench):
         self.assertTrue(self.r._start_one(card))
         started, = self.r.store.by_state(self.agent.name, ("running",))
         self.assertEqual((started.task_id, started.harness, started.workspaces), (card["id"], "qwen", []))
-        self.r.procs[started.id].wait(timeout=10)
+        self.assertEqual(self.r.procs[started.id].wait(timeout=10), 0, Path(started.log_path).read_text())
         self.r.settle_finished()
         self.assertEqual(len(self.mesh.reports), 1)
         self.assertEqual(self.mesh.report_turns[0]["account_ref"], "qwen/neurohub")
+
+    def test_spawn_passes_exact_parent_payment_fence(self):
+        self.run_turn()
+        record = json.loads((self.root / "sessions.jsonl").read_text().splitlines()[0])
+        evidence = record['payment_env']
+        self.assertEqual(evidence['MESH_RUNNER_GATE_RES_PROFILE'], 'qwen/neurohub/api')
+        self.assertEqual(evidence['MESH_RUNNER_GATE_RES_BACKEND'], 'server')
+        self.assertEqual(evidence['MESH_RUNNER_GATE_RES_CONSUMED'], '1')
+        self.assertEqual(evidence['MESH_RUNNER_GATE_RES_TASK_ROUTE_GENERATION'], '1234.5')
+        self.assertEqual(evidence['MESH_RUNNER_AGENT_ID'], self.r.agent_id)
+        self.assertEqual(evidence['MESH_RUNNER_ATTEMPT'], self.a.id)
+        context = json.loads(evidence['MESH_RUNNER_NEUROHUB_PAYMENT_CONTEXT'])
+        self.assertEqual(context['task_id'], self.a.task_id)
+        self.assertEqual(context['project_id'], 'p1')
+        self.assertEqual(context['vcs'], [])
 
     def repo_lane(self):
         self.agent.repos = self.configured_repos
         self.agent.inline_env.update(MESH_RUNNER_TASK=self.a.task_id, MESH_RUNNER_LANE=self.agent.name)
         self.r = self.runner(self.mesh)
         self.r.refresh_me()
+
+    def working_repo_lane(self):
+        self.agent.neurohub_work_tasks = True
+        self.agent.inline_env.update(MESH_RUNNER_NEUROHUB_WORK="1",
+                                    MESH_RUNNER_NEUROHUB_ROLE_CONTEXT='{"synthetic_role":true}')
+        self.repo_lane()
+        self.r.store.update(self.current(), state="aborted")
+
+    def test_working_start_passes_only_writer_issued_git_scope(self):
+        self.working_repo_lane()
+        self.assertTrue(self.r._start_one(self.mesh.tasks[self.a.task_id]))
+        started, = self.r.store.by_state(self.agent.name, ("running",))
+        self.r.procs[started.id].wait(timeout=10)
+        record = json.loads((self.root / "sessions.jsonl").read_text().splitlines()[0])
+        scope = json.loads(record['scope'])
+        self.assertEqual(record['dirs'], scope['workspaces'])
+        self.assertEqual(len(record['dirs']), 1)
+        self.assertNotIn(str(self.agent.profile_dir), record['dirs'])
+        self.assertEqual(scope['git_scopes'], [self.r.pool.native_scope(started.id, started.workspaces[0])])
+        self.assertEqual(scope['task_id'], started.task_id)
+        self.assertEqual(scope['attempt_id'], started.id)
+        self.assertEqual(scope['checkout_generation'], str(started.checkout['generation']))
+        self.assertEqual(scope['checkout_request'], started.checkout['request_id'])
+        self.assertEqual(scope['checkout_session'], started.checkout['session_id'])
+        self.assertEqual(scope['lane'], self.agent.name)
+        self.assertFalse(scope['read_only'])
+        self.assertTrue(record['role_context'])
+
+    def test_working_marker_cannot_bypass_disabled_runner_rule(self):
+        self.working_repo_lane()
+        self.agent.neurohub_work_tasks = False
+        self.assertFalse(self.r._start_one(self.mesh.tasks[self.a.task_id]))
+        self.assertFalse((self.root / "sessions.jsonl").exists())
+
+    def test_working_intake_evidence_allows_vcs_but_preserves_legacy(self):
+        self.agent.neurohub_work_tasks = True
+        self.mesh.tasks[self.a.task_id]['labels'] = ['kind:code']
+        self.mesh.links = {self.a.task_id: [{'link_type': 'pr', 'url': 'https://forge.example/a/1'}]}
+        key = 'MESH_RUNNER_NEUROHUB_WORK_ELIGIBLE'
+        self.assertEqual(self.r._hook_env(self.a.task_id, 'work', 'reserve').get(key), '1')
+        self.r.store.update(self.current(), turns=1)
+        self.assertNotIn(key, self.r._hook_env(self.a.task_id, 'work', 'reserve'))
+        self.r.store.mark(self.agent.name, self.a.task_id, 'neurohub_work_rule', self.a.id)
+        self.assertEqual(self.r._hook_env(self.a.task_id, 'work', 'reserve').get(key), '1')
+        self.assertNotIn(key, self.r._hook_env(self.a.task_id, 'work', 'end'))
+
+    def test_working_intake_survives_closed_review_and_own_work_while_refusing_legacy(self):
+        self.agent.neurohub_work_tasks = True
+        key = 'MESH_RUNNER_NEUROHUB_WORK_ELIGIBLE'
+        # Prior closed review attempt by another lane must not block working intake.
+        rev = self.r.store.create('reviewer-1', self.a.task_id, 'codex', mode='review')
+        self.r.store.update(rev, state='completed', turns=1)
+        self.assertEqual(self.r._hook_env(self.a.task_id, 'work', 'reserve').get(key), '1')
+        # An open foreign attempt still blocks.
+        foreign_open = self.r.store.create('other-lane', self.a.task_id, 'codex', mode='work')
+        self.r.store.update(foreign_open, state='waiting')
+        self.assertNotIn(key, self.r._hook_env(self.a.task_id, 'work', 'reserve'))
+        self.r.store.update(foreign_open, state='completed')
+        # Simulate an earlier neurohub_work_rule attempt that finished review and returned as a new attempt.
+        first = self.current()
+        self.r.store.update(first, turns=1, state='completed', workspaces=['/tmp/slot-old'])
+        self.r.store.mark(self.agent.name, self.a.task_id, 'neurohub_work_rule', first.id)
+        self.r.store.mark(self.agent.name, self.a.task_id, f'neurohub_work_rule:{first.id}', '1')
+        second = self.r.store.create(self.agent.name, self.a.task_id, 'qwen', mode='work')
+        self.r.store.update(second, state='ready')
+        self.assertEqual(self.r._hook_env(self.a.task_id, 'work', 'reserve').get(key), '1')
+        # An unmarked legacy attempt still refuses adoption once open work is closed.
+        self.r.store.update(second, state='completed')
+        legacy = self.r.store.create(self.agent.name, self.a.task_id, 'codex', mode='work')
+        self.r.store.update(legacy, state='completed', turns=1, workspaces=['/tmp/slot-legacy'])
+        self.assertNotIn(key, self.r._hook_env(self.a.task_id, 'work', 'reserve'))
+        self.assertEqual(second.task_id, self.a.task_id)
+
+    def test_working_intake_evidence_refuses_unreadable_or_revoked_scope(self):
+        self.agent.neurohub_work_tasks = True
+        key = 'MESH_RUNNER_NEUROHUB_WORK_ELIGIBLE'
+        task = self.mesh.tasks[self.a.task_id]
+        task['human_gate'] = True
+        self.assertNotIn(key, self.r._hook_env(self.a.task_id, 'work', 'reserve'))
+        task['human_gate'] = False
+        self.mesh.links = {self.a.task_id: [{'url': 'missing type'}]}
+        self.assertNotIn(key, self.r._hook_env(self.a.task_id, 'work', 'reserve'))
+        self.mesh.links = {}
+        self.agent.neurohub_work_tasks = False
+        self.assertNotIn(key, self.r._hook_env(self.a.task_id, 'work', 'reserve'))
+
+    def test_payment_context_normalizes_mesh_links_and_refuses_conflicting_alias(self):
+        task = self.mesh.tasks[self.a.task_id]
+        url = 'https://forge.example/a/1'
+        canonical = neurohub.payment_context(task, [{'link_type': 'pr', 'url': url}])
+        self.assertEqual(canonical, neurohub.payment_context(task, [{'type': 'pr', 'url': url}]))
+        self.assertEqual(canonical['vcs'], [{'type': 'pr', 'url': url}])
+        with self.assertRaises(ValueError):
+            neurohub.payment_context(task, [{'link_type': 'pr', 'type': 'branch', 'url': url}])
+
+    def test_working_answer_without_mesh_command_holds_and_preserves_diff(self):
+        self.working_repo_lane()
+        self.assertTrue(self.r._start_one(self.mesh.tasks[self.a.task_id]))
+        started, = self.r.store.by_state(self.agent.name, ("running",))
+        path = Path(self.r.pool.issue(started.id, started.workspaces[0])) / 'pending-diff.txt'
+        path.write_text('preserve pending code\n')
+        self.assertEqual(self.r.procs[started.id].wait(timeout=10), 0)
+        self.r.settle_finished()
+        held = self.r.store.get(started.id)
+        self.assertEqual(held.state, 'waiting')
+        self.assertEqual(held.wait['kind'], 'neurohub-result')
+        receipt = json.loads(Path(held.wait['receipt']).read_text())
+        self.assertEqual(receipt['calls'][0]['request_id'], 'call-1')
+        self.assertEqual(receipt['model'], 'qwen4-max')
+        self.assertEqual(path.read_text(), 'preserve pending code\n')
+        self.assertEqual(self.r.pool.leased_to(held.id), started.workspaces)
+        self.r.tick()
+        self.assertEqual(len((self.root / 'sessions.jsonl').read_text().splitlines()), 1)
+        self.assertEqual(len(self.mesh.reports), 1)
+
+    def test_standing_env_drops_parent_only_working_context(self):
+        incoming = {"MESH_RUNNER_NEUROHUB_WORK": "1",
+                    "MESH_RUNNER_NEUROHUB_ROLE_CONTEXT": "synthetic context",
+                    "MESH_RUNNER_NEUROHUB_SCOPE": "stale writer"}
+        clean, _, _ = self.r._route_env(incoming)
+        self.assertFalse(any(k in clean for k in incoming))
 
     def test_text_pilot_start_and_resume_on_repo_lane(self):
         self.repo_lane()
@@ -355,6 +505,58 @@ class NeuroHubDelivery(Bench):
         self.run_turn()
         self.assertEqual(self.r.pool.leased_to(started.id), [])
         self.assertEqual(len(self.mesh.reports), 2)
+
+    def auto_rule(self):
+        self.repo_lane()
+        self.agent.neurohub_text_tasks = True
+        self.agent.inline_env["MESH_RUNNER_NEUROHUB_TEXT_RULE"] = "1"
+        self.mesh.tasks[self.a.task_id]["labels"] = ["runner:text-only"]
+
+    def test_auto_rule_requires_explicit_type_and_lane_optin(self):
+        self.auto_rule()
+        for enabled, labels in ((False, ["runner:text-only"]), (True, []),
+                                (True, ["runner:text-only", "runner:workspace-required"])):
+            with self.subTest(enabled=enabled, labels=labels):
+                self.agent.neurohub_text_tasks = enabled
+                self.mesh.tasks[self.a.task_id]["labels"] = labels
+                self.r._resume_one(self.current())
+                self.assertEqual(self.current().state, "ready")
+                self.assertFalse((self.root / "sessions.jsonl").exists())
+                self.assertEqual(self.r.pool.leased_to(self.a.id), [])
+                self.r._clear_resume_hold(self.a.id)
+
+    def test_auto_rule_context_excludes_review_unreadable_and_legacy(self):
+        self.auto_rule()
+        self.assertTrue(self.r._neurohub_rule_eligible(self.a.task_id))
+        self.assertFalse(self.r._neurohub_rule_eligible(self.a.task_id, "review"))
+        self.mesh.links = {self.a.task_id: [{"link_type": "pr"}]}
+        self.assertFalse(self.r._neurohub_rule_eligible(self.a.task_id))
+        self.mesh.links = {}
+        self.r.store.update(self.current(), turns=1)
+        self.assertFalse(self.r._neurohub_rule_eligible(self.a.task_id))
+
+    def test_auto_rule_answer_waits_without_paid_correction(self):
+        self.auto_rule()
+        self.run_turn()
+        accepted = self.current()
+        self.assertEqual(accepted.state, "waiting")
+        self.assertEqual(accepted.wait["kind"], "neurohub-result")
+        receipt = json.loads(Path(accepted.wait["receipt"]).read_text())
+        self.assertEqual(receipt["text"], "No quota change")
+        self.assertEqual(receipt["attempt"], self.a.id)
+        self.assertEqual(receipt["calls"][0]["request_id"], "call-1")
+        self.assertEqual(len(receipt["calls"]), 1)
+        self.assertTrue(any("No quota change" in c["body"]
+                            for c in self.mesh.comment_log[self.a.task_id]))
+        # A new Runner instance reads the durable wait, even after the rule is off.
+        self.agent.neurohub_text_tasks = False
+        self.r = self.runner(self.mesh)
+        self.addCleanup(self.r.store.db.close)
+        self.r.refresh_me()
+        for _ in range(3):
+            self.r.tick()
+        self.assertEqual(len((self.root / "sessions.jsonl").read_text().splitlines()), 1)
+        self.assertEqual(len(self.mesh.reports), 1)
 
     def test_text_pilot_refuses_required_repo_before_lease_or_native(self):
         self.repo_lane()
@@ -404,10 +606,11 @@ class NeuroHubDelivery(Bench):
         self.assertEqual(self.r.pool.leased_to(self.a.id), [path])
         self.assertFalse((self.root / "sessions.jsonl").exists())
 
-    def test_adapter_rejects_nonempty_scope(self):
+    def test_adapter_rejects_nonempty_pilot_scope(self):
         for method in (self.adapter.start_argv, self.adapter.resume_argv):
+            argv = method("12345678-1234-1234-1234-123456789abc", self.root, [self.root])
             with self.assertRaisesRegex(ValueError, "empty repository scope"):
-                method("12345678-1234-1234-1234-123456789abc", self.root, [self.root])
+                self.adapter.with_runner_env(argv, {})
 
     def test_second_exact_card_deepseek_text_start_on_repo_lane(self):
         self.r.store.update(self.current(), state="aborted")
@@ -573,3 +776,115 @@ class NeuroHubDelivery(Bench):
                 argv = adapter.with_model(argv, "second")
                 self.assertEqual(argv[-2:], ["--model", "second"])
                 self.assertEqual(launch_route(harness, argv).harness, harness)
+
+    def test_pi_harness_routes_claude_review_and_gemini_work_with_decoupled_providers(self):
+        from mesh_runner.config import HARNESSES as CONFIG_HARNESSES
+        self.assertIn("pi", neurohub.HARNESSES)
+        self.assertIn("pi", CONFIG_HARNESSES)
+        self.assertIn("neurohub/claude/api", neurohub.PROFILE_REFS)
+        self.assertIn("neurohub/gemini/api", neurohub.PROFILE_REFS)
+        self.assertEqual(launch_facts("pi", {neurohub.ACCOUNT_VAR: "deepseek/neurohub"}), {})
+        self.assertEqual(launch_facts("pi", {neurohub.ACCOUNT_VAR: "neurohub/claude"})["provider"], "anthropic")
+        self.assertEqual(launch_facts("pi", {neurohub.ACCOUNT_VAR: "neurohub/gemini"})["provider"], "google")
+
+        for idx, (acct, mode, model, want_provider, ro) in enumerate((
+            ("neurohub/claude", "review", "claude-sonnet-5-5", "anthropic", True),
+            ("neurohub/gemini", "work", "gemini-4-neon", "google", False),
+        )):
+            with self.subTest(account=acct, mode=mode):
+                (self.root / "sessions.jsonl").unlink(missing_ok=True)
+                self.agent.harness = "pi"
+                self.agent.binary = str(self.root / "mesh-neurohub-qwen")
+                self.agent.neurohub_work_tasks = True
+                self.route.write_text("pi")
+                self.gate_variant.write_text(f"pi:{acct}")
+                card = task(997 + idx, cat="review" if ro else "in_progress")
+                if ro:
+                    card["_mode"] = "review"
+                self.mesh = FakeMesh([card])
+                self.agent.inline_env.update({
+                    neurohub.ACCOUNT_VAR: acct,
+                    neurohub.ROUTE_GENERATION_VAR: "1234.6",
+                    neurohub.WORK_VAR: "1",
+                    neurohub.ROLE_CONTEXT_VAR: '{"synthetic_role":true}',
+                    "FIXTURE_MODEL": model,
+                    "FIXTURE_TASK": card["id"],
+                    "FIXTURE_EXPECT_READ_ONLY": "1" if ro else "0",
+                    "MESH_RUNNER_TASK": card["id"],
+                    "MESH_RUNNER_LANE": self.agent.name,
+                })
+                self.agent.repos = self.configured_repos
+                self.adapter = make_adapter(self.agent)
+                self.r = self.runner(self.mesh)
+                self.addCleanup(self.r.store.db.close)
+                self.r.store.update(self.current(), state="aborted")
+                self.r.refresh_me()
+                self.assertTrue(self.r._start_one(card))
+                started, = self.r.store.by_state(self.agent.name, ("running",))
+                self.assertEqual(self.r.procs[started.id].wait(timeout=10), 0)
+                self.r.settle_finished()
+                rec = json.loads((self.root / "sessions.jsonl").read_text().splitlines()[0])
+                scope = json.loads(rec["scope"])
+                self.assertEqual(scope["read_only"], ro)
+                self.assertEqual(rec["read_only"], ro)
+                self.assertEqual(self.mesh.reports[0]["model"], model)
+                self.assertEqual(self.mesh.report_turns[0]["provider"], want_provider)
+                self.assertEqual(self.mesh.report_turns[0]["account_ref"], acct)
+
+        # Negative control: grok remains refused for working scope
+        self.agent.harness = "grok"
+        self.route.write_text("grok")
+        self.agent.inline_env.update({neurohub.ACCOUNT_VAR: "grok/neurohub"})
+        self.adapter = make_adapter(self.agent)
+        self.r = self.runner(self.mesh)
+        self.addCleanup(self.r.store.db.close)
+        a_grok = self.r.store.create(self.agent.name, task(999)["id"], "grok")
+        with self.assertRaisesRegex(Exception, "NeuroHub working scope no longer admitted"):
+            self.r._neurohub_work_scope(a_grok, self.agent.inline_env)
+
+    def test_pi_quota_switch_and_delivery_unknown(self):
+        native = self.agent.binary
+        self.agent.harness = "pi"
+        self.agent.binary = native
+        self.route.write_text("pi")
+        self.gate_variant.write_text("pi:neurohub/claude")
+        on_limit = self.root / "pi-limit.py"
+        on_limit.write_text(
+            "import os, sys\nfrom pathlib import Path\n"
+            "assert os.environ['MESH_RUNNER_LIMIT_SOURCE'] == 'neurohub_quota'\n"
+            "assert os.environ['MESH_RUNNER_LIMIT_ACCOUNT'] == 'neurohub/claude'\n"
+            "assert os.environ['MESH_RUNNER_LIMIT_ROUTE_GENERATION'] == '1234.6'\n"
+            "Path(sys.argv[1]).write_text('switched')\n"
+        )
+        switch_flag = self.root / "pi-switched"
+        self.agent.on_limit_command = [sys.executable, str(on_limit), str(switch_flag)]
+        self.agent.inline_env.update({
+            neurohub.ACCOUNT_VAR: "neurohub/claude",
+            neurohub.ROUTE_GENERATION_VAR: "1234.6",
+            "FIXTURE_MODEL": "claude-sonnet-5-5",
+            "FIXTURE_STATUS": "quota",
+        })
+        self.adapter = make_adapter(self.agent)
+        self.r = self.runner(self.mesh)
+        self.addCleanup(self.r.store.db.close)
+        self.r.refresh_me()
+        self.r.store.update(self.current(), harness="pi")
+        self.r._resume_one(self.current())
+        a = self.current()
+        self.assertEqual((a.state, a.harness), ("running", "pi"))
+        self.r.procs[a.id].wait(timeout=10)
+        self.r.settle_finished()
+        self.assertEqual(switch_flag.read_text(), "switched")
+        refused = self.current()
+        self.assertEqual((refused.state, refused.turns), ("ready", 0))
+        self.assertTrue(refused.wait["interactive_prompt_intent"].get("prompt"))
+        self.assertFalse(self.mesh.reports)
+
+        # Delivery unknown on pi keeps input without automatic retry or double spend
+        self.r.store.update(refused, wait={})
+        self.r._clear_resume_hold(refused.id)
+        self.r.store.mark(self.agent.name, refused.task_id, "quota_admission_required", "")
+        code, unk = self.run_turn(status="delivery_unknown")
+        self.assertEqual((code, unk.state), (1, "unknown"))
+        self.assertEqual(unk.wait["interactive_prompt_intent"]["resolution"], "headless-native-delivery-unknown")
+        self.assertFalse(self.mesh.reports)

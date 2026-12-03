@@ -274,10 +274,23 @@ class Launch(unittest.TestCase):
     def test_provider_from_the_model_else_from_a_single_provider_harness(self):
         cases = [("claude-opus-5-5", "claude", "anthropic"), ("gpt-6.1-sol", "codex", "openai"),
                  ("glm-5.3", "claude", "zai"), ("kimi-k3", "claude", "moonshot"), ("", "codex", "openai"),
-                 ("", "kimi", "moonshot"), ("", "zcode", "zai"), ("fake-model", "claude", "")]
+                 ("", "kimi", "moonshot"), ("", "zcode", "zai"), ("fake-model", "claude", ""),
+                 ("claude-sonnet-5-5", "pi", "anthropic"), ("gemini-4-neon", "pi", "google"),
+                 ("fake-model", "pi", ""), ("", "pi", "")]
         for model, harness, want in cases:
             with self.subTest(model=model, harness=harness):
                 self.assertEqual(turn_usage.provider(model, harness), want)
+
+    def test_pi_launch_facts_decouple_provider_from_harness(self):
+        self.assertEqual(
+            self.facts("pi", MESH_RUNNER_NEUROHUB_ACCOUNT="neurohub/claude", MESH_RUNNER_NEUROHUB_ROUTE_GENERATION="12.5"),
+            {"billing_mode": "api", "provider": "anthropic", "account_ref": "neurohub/claude", "route_generation": "12.5"},
+        )
+        self.assertEqual(
+            self.facts("pi", MESH_RUNNER_NEUROHUB_ACCOUNT="neurohub/gemini", MESH_RUNNER_NEUROHUB_ROUTE_GENERATION="12.6"),
+            {"billing_mode": "api", "provider": "google", "account_ref": "neurohub/gemini", "route_generation": "12.6"},
+        )
+        self.assertEqual(self.facts("pi", MESH_RUNNER_NEUROHUB_ACCOUNT="deepseek/neurohub"), {})
 
     def test_a_negative_duration_sends_no_times(self):
         fields = turn_usage.turn_fields("a:1", {}, "claude-opus-5-5", "claude",

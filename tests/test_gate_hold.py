@@ -7,6 +7,18 @@ from mesh_runner.runner import gate_hold_reason, GATE_HOLD_SECONDS, TASK_HOLD_SE
 
 
 class PublicReason(unittest.TestCase):
+    def test_typed_independent_route_refusal_preserves_only_exact_safe_tag(self):
+        reason = 'qa_no_selection:independent_route_temporarily_unavailable'
+        for prefix in ('', 'route: '):
+            self.assertEqual(gate_hold_reason(prefix + reason + ' profile=SECRET trace=PRIVATE'), reason)
+            for suffix in (':extra', '_future', 'suffix'):
+                self.assertEqual(gate_hold_reason(prefix + reason + suffix + ' trace=PRIVATE'),
+                                 'qa_no_selection: review admission unavailable')
+        for reason in ('strict_independent_review_unavailable',
+                       'reviewer_is_author_or_identity_unknown', 'exact_sha_provenance_unavailable'):
+            self.assertEqual(gate_hold_reason('route: qa_refused:' + reason + ' trace=PRIVATE'),
+                             'qa_refused: review admission unavailable')
+
     def test_equals_in_legacy_route_is_classified_without_copying_values(self):
         for prefix, expected in (
             ('route: unavailable', 'runtime profile unavailable'),

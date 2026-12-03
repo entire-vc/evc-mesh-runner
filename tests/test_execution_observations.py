@@ -4,6 +4,8 @@ import unittest
 import os
 import tempfile
 
+from mesh_runner.adapters import neurohub
+from mesh_runner.turn_usage import launch_facts
 from mesh_runner.execution_observations import (DENY_SECONDS, HEARTBEAT_SECONDS, Identity, Publisher,
                                                 ResolvedRoute, Router, RunnerHook, Transport, binding_lookup,
                                                 iso, launch_route)
@@ -81,6 +83,63 @@ def rows(server):
     return [a for r in server.reports for a in r["attempts"]]
 
 
+class NeuroHubRouteTest(unittest.TestCase):
+    def test_pi_route_identity_survives_publication_for_both_accounts(self):
+        for account, provider, model in (("neurohub/claude", "anthropic", "claude-sonnet-5-5"),
+                                         ("neurohub/gemini", "google", "gemini-4-neon")):
+            with self.subTest(account=account):
+                env = {neurohub.ACCOUNT_VAR: account, neurohub.ROUTE_GENERATION_VAR: "185.1"}
+                facts = launch_facts("pi", env)
+                self.assertEqual(facts["provider"], provider)  # positive control: trusted launch route
+                pub, srv, _ = make()
+                route = launch_route("pi", ["pi", "--model", model], env=env)
+                turn = pub.begin_turn(ident(), harness="pi", resolved=route)
+                self.assertEqual(pub.flush(), "sent")
+                self.assertIsNone(rows(srv)[-1]["observed"]["model"])
+                self.assertTrue(pub.observe("attempt-1", turn, model=model))
+                self.assertEqual(pub.flush(), "sent")
+                row = rows(srv)[-1]
+                self.assertEqual(row["observed"]["model"], model)
+                for field in ("provider", "account_ref", "route_generation"):
+                    self.assertEqual(row["resolved_route"][field], facts[field])
+                    self.assertNotIn(field, row["observed"])  # launch evidence, not adapter confirmation
+
+    def test_resume_replaces_route_identity_and_rejects_late_evidence(self):
+        pub, srv, _ = make()
+        env = {neurohub.ACCOUNT_VAR: "neurohub/claude", neurohub.ROUTE_GENERATION_VAR: "185"}
+        old = pub.begin_turn(ident(), harness="pi", resolved=launch_route("pi", [], env=env))
+        pub.observe("attempt-1", old, model="claude-sonnet-5-5")
+        self.assertEqual(pub.flush(), "sent")
+        env = {neurohub.ACCOUNT_VAR: "neurohub/gemini", neurohub.ROUTE_GENERATION_VAR: "186"}
+        new = pub.begin_turn(ident(), harness="pi", resolved=launch_route("pi", [], env=env))
+        self.assertNotEqual(old, new)
+        self.assertFalse(pub.observe("attempt-1", old, model="claude-sonnet-5-5"))
+        self.assertEqual(pub.flush(), "sent")
+        row = rows(srv)[-1]
+        self.assertIsNone(row["observed"]["model"])
+        self.assertEqual({k: row["resolved_route"][k] for k in ("provider", "account_ref", "route_generation")},
+                         {"provider": "google", "account_ref": "neurohub/gemini", "route_generation": "186"})
+        pub.begin_turn(ident(), harness="codex", resolved=launch_route("codex", []))
+        self.assertEqual(pub.flush(), "sent")
+        self.assertFalse({"provider", "account_ref", "route_generation"} & rows(srv)[-1]["resolved_route"].keys())
+
+    def test_invalid_or_foreign_route_metadata_is_not_published(self):
+        for env in ({}, {neurohub.ACCOUNT_VAR: "neurohub/other", neurohub.ROUTE_GENERATION_VAR: "185"},
+                    {neurohub.ACCOUNT_VAR: "neurohub/claude", neurohub.ROUTE_GENERATION_VAR: "secret value"}):
+            route = launch_route("pi", [], env=env).wire()
+            self.assertNotIn("route_generation", route)
+            if env.get(neurohub.ACCOUNT_VAR) != "neurohub/claude":
+                self.assertNotIn("provider", route)
+                self.assertNotIn("account_ref", route)
+        route = ResolvedRoute("runner_launch", harness="pi", provider="google", account_ref="neurohub/claude",
+                              route_generation="185").wire()
+        self.assertFalse({"provider", "account_ref", "route_generation"} & route.keys())
+        for harness in ("deepseek", "qwen", "grok"):
+            env = {neurohub.ACCOUNT_VAR: f"{harness}/neurohub", neurohub.ROUTE_GENERATION_VAR: "185"}
+            route = launch_route(harness, [], env=env).wire()
+            self.assertFalse({"provider", "account_ref", "route_generation"} & route.keys())
+
+
 class NoUsageTest(unittest.TestCase):
     def test_no_observation_publishes_null_unknown_never_the_configured_model(self):
         pub, srv, _ = make()
@@ -150,11 +209,17 @@ class ResumeTest(unittest.TestCase):
         pub, srv, _ = make()
         ta = pub.begin_turn(ident(1), harness="claude")
         tb = pub.begin_turn(ident(2), harness="codex")
+        tp = pub.begin_turn(ident(3), harness="pi")
         pub.observe("attempt-1", ta, model="model-a")
         pub.observe("attempt-2", tb, model="model-b")
+        pub.observe("attempt-3", tp, model="claude-sonnet-5-5")
         pub.flush()
         got = {a["attempt_id"]: (a["observed"]["harness"], a["observed"]["model"]) for a in rows(srv)}
-        self.assertEqual(got, {"attempt-1": ("claude", "model-a"), "attempt-2": ("codex", "model-b")})
+        self.assertEqual(got, {
+            "attempt-1": ("claude", "model-a"),
+            "attempt-2": ("codex", "model-b"),
+            "attempt-3": ("pi", "claude-sonnet-5-5"),
+        })
 
 
 class IdentityAndLifecycleTest(unittest.TestCase):

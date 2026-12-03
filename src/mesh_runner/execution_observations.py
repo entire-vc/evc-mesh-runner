@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from .adapters.neurohub import PROVIDERS as NEUROHUB_PROVIDERS
+from .adapters import neurohub
 
 log = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ SEND_BACKOFF = (0.5, 2.0)          # sleeps between the (at most 3) sends of one
 DENY_SECONDS = 600.0               # a scope Mesh refused (403) is not reported again before this
 TERMINAL = ("stopped", "completed", "failed")
 STATES = ("starting", "running", "waiting") + TERMINAL
-HARNESSES = ("claude", "codex", *NEUROHUB_PROVIDERS)
+HARNESSES = ("claude", "codex", "kimi", "zcode", "agy", *neurohub.HARNESSES)
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -97,6 +97,9 @@ class ResolvedRoute:
     harness: str | None = None
     model: str | None = None
     effort: str | None = None
+    provider: str | None = None
+    account_ref: str | None = None
+    route_generation: str | None = None
 
     def wire(self) -> dict:
         out = {"source": _safe(_ID, self.source) or "unknown"}
@@ -107,6 +110,15 @@ class ResolvedRoute:
             value = _safe(pattern, getattr(self, key))
             if value:
                 out[key] = value
+        # A route marker names one of the metered accounts admitted for this harness. Never
+        # serialize arbitrary environment values or infer a provider from a requested model.
+        account = (neurohub.account_ref(self.harness, {neurohub.ACCOUNT_VAR: self.account_ref})
+                   if self.harness == "pi" else "")
+        if account and self.provider == neurohub.account_provider(self.harness, account):
+            out.update(provider=self.provider, account_ref=account)
+            generation = neurohub.route_generation({neurohub.ROUTE_GENERATION_VAR: self.route_generation})
+            if generation:
+                out["route_generation"] = generation
         return out
 
 
@@ -540,7 +552,8 @@ def binding_lookup(catalog_dir, workspace_id: str):
     return lookup
 
 
-def launch_route(harness: str, argv: list[str], profile_model: str = "") -> ResolvedRoute:
+def launch_route(harness: str, argv: list[str], profile_model: str = "", *,
+                 env: dict[str, str] | None = None) -> ResolvedRoute:
     """The model and effort the runner put on the native command line of this turn (the lane's
     configured args after every override): what it asked for, not what the harness confirmed."""
     model = effort = None
@@ -563,8 +576,12 @@ def launch_route(harness: str, argv: list[str], profile_model: str = "") -> Reso
                 effort = value
             i += 1
         i += 1
+    account = neurohub.account_ref(harness, env or {}) if harness == "pi" else ""
     return ResolvedRoute(source="runner_launch", harness=harness if harness in HARNESSES else None,
-                         model=model or profile_model or None, effort=effort)
+                         model=model or profile_model or None, effort=effort,
+                         provider=neurohub.account_provider(harness, account) if account else None,
+                         account_ref=account or None,
+                         route_generation=neurohub.route_generation(env or {}) if account else None)
 
 
 class Router:

@@ -1,4 +1,4 @@
-"""Headless bridge for native DeepSeek, Qwen and Grok CLI processes.
+"""Headless bridge for native NeuroHub and Pi CLI processes.
 
 The bridge reads the prompt on stdin and writes one session record, complete assistant
 messages, per-request usage receipts, and one terminal result to stdout as JSONL.
@@ -14,10 +14,21 @@ from pathlib import Path
 from .base import Adapter, TurnResult, read_events
 
 PROVIDERS = {"deepseek": "deepseek", "qwen": "alibaba", "grok": "xai"}
-PROFILE_REFS = tuple(f"{harness}/neurohub/api" for harness in PROVIDERS)
+PI_ACCOUNTS = {"neurohub/claude": "anthropic", "neurohub/gemini": "google"}
+HARNESSES = (*PROVIDERS, "pi")
+WORK_HARNESSES = ("qwen", "deepseek", "pi")
+PROFILE_REFS = (*(f"{harness}/neurohub/api" for harness in PROVIDERS), *(f"{acct}/api" for acct in PI_ACCOUNTS))
 ACCOUNT_VAR = "MESH_RUNNER_NEUROHUB_ACCOUNT"
 PILOT_VAR = "MESH_RUNNER_NEUROHUB_PILOT"
+TEXT_RULE_VAR = "MESH_RUNNER_NEUROHUB_TEXT_RULE"
+TEXT_ELIGIBLE_VAR = "MESH_RUNNER_NEUROHUB_TEXT_ELIGIBLE"
+TEXT_LABEL = "runner:text-only"
 ROUTE_GENERATION_VAR = "MESH_RUNNER_NEUROHUB_ROUTE_GENERATION"
+PAYMENT_CONTEXT_VAR = "MESH_RUNNER_NEUROHUB_PAYMENT_CONTEXT"
+WORK_VAR = "MESH_RUNNER_NEUROHUB_WORK"
+WORK_ELIGIBLE_VAR = "MESH_RUNNER_NEUROHUB_WORK_ELIGIBLE"
+ROLE_CONTEXT_VAR = "MESH_RUNNER_NEUROHUB_ROLE_CONTEXT"
+SCOPE_VAR = "MESH_RUNNER_NEUROHUB_SCOPE"
 _RETRY_MAX_SECONDS = 86400
 STATUSES = ("ok", "auth", "rate_limit", "quota", "unavailable", "error", "session_missing", "delivery_unknown")
 _USAGE = ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")
@@ -37,8 +48,20 @@ _ERRORS = {
 
 def account_ref(harness: str, env: dict[str, str]) -> str:
     """A trusted routing marker for this harness's metered NeuroHub profile."""
-    if harness in PROVIDERS and env.get(ACCOUNT_VAR) == f"{harness}/neurohub":
-        return env[ACCOUNT_VAR]
+    acct = env.get(ACCOUNT_VAR, "")
+    if harness in PROVIDERS and acct == f"{harness}/neurohub":
+        return acct
+    if harness == "pi" and acct in PI_ACCOUNTS:
+        return acct
+    return ""
+
+
+def account_provider(harness: str, account: str = "") -> str:
+    """Upstream developer provider for a verified NeuroHub account route."""
+    if harness in PROVIDERS:
+        return PROVIDERS[harness]
+    if harness == "pi":
+        return PI_ACCOUNTS.get(account, "")
     return ""
 
 
@@ -48,6 +71,29 @@ def route_generation(env: dict[str, str]) -> str:
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}(?:\.[0-9]{1,16})?", value) and float(value) > 0:
         return value
     return ""
+
+
+def payment_context(task: dict, links: list) -> dict:
+    """Nonsecret scope snapshot, re-read by the start gate before each payment."""
+    labels = task.get('labels')
+    if (not isinstance(task.get('id'), str) or not task['id']
+            or not isinstance(task.get('project_id'), str) or not task['project_id']
+            or not isinstance(labels, list) or any(not isinstance(x, str) for x in labels)
+            or not isinstance(links, list)):
+        raise ValueError('neurohub_payment_context_invalid')
+    vcs = []
+    for link in links:
+        if not isinstance(link, dict):
+            raise ValueError('neurohub_payment_context_invalid')
+        kind = link.get('link_type', link.get('type'))
+        if (not isinstance(kind, str) or not kind
+                or not isinstance(link.get('url'), str) or not link['url']
+                or 'type' in link and link['type'] != kind):
+            raise ValueError('neurohub_payment_context_invalid')
+        vcs.append({'type': kind, 'url': link['url']})
+    return {'version': 1, 'task_id': task['id'], 'project_id': task['project_id'],
+            'labels': sorted(set(labels)), 'vcs': sorted(vcs, key=lambda x: (x['type'], x['url'])),
+            'repo_intent': task.get('repo_intent'), 'repository_intent': task.get('repository_intent')}
 
 
 def _counter(value):
@@ -87,9 +133,8 @@ class NeuroHubAdapter(Adapter):
     def _argv(self, flag: str, session_id: str, add_dirs: list[Path]) -> list[str]:
         if not _SESSION_ID.fullmatch(session_id):
             raise ValueError("expected a Runner session id")
-        if add_dirs:
-            raise ValueError("NeuroHub native CLI requires empty repository scope")
-        return [self.binary, *self.extra_args, flag, session_id]
+        return [self.binary, *self.extra_args, flag, session_id,
+                *[arg for path in add_dirs for arg in ("--add-dir", str(path))]]
 
     def with_model(self, argv: list[str], model: str) -> list[str]:
         args = iter(argv[1:])
@@ -103,6 +148,12 @@ class NeuroHubAdapter(Adapter):
 
     def with_read_only(self, argv: list[str]) -> list[str]:
         return [*argv, "--read-only"]
+
+    def with_runner_env(self, argv: list[str], env: dict) -> list[str]:
+        if '--add-dir' in argv and (env.get(WORK_VAR) != '1'
+                                    or not env.get(SCOPE_VAR) or not env.get(ROLE_CONTEXT_VAR)):
+            raise ValueError('NeuroHub native CLI requires empty repository scope without a working grant')
+        return argv
 
     def stream_opened(self, events: list[dict]) -> bool:
         return any(e.get("type") in ("session", "model_call", "assistant", "tool") for e in events)

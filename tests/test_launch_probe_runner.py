@@ -36,6 +36,51 @@ class ProbeWiring(HeadlessFixture):
         path = self.root / 'runs.log'
         return len(path.read_text().split()) if path.exists() else 0
 
+    def working_intake(self, *, select_paid):
+        from mesh_runner.adapters.neurohub import NeuroHubAdapter
+        self.probe('blocked')
+        self.agent.api_optin = self.agent.neurohub_work_tasks = True
+        pin = self.root / 'working-pin'
+        # External boundary: the operator's route/env commands select a native CLI.
+        hook_body = "from pathlib import Path\n"
+        if select_paid:
+            hook_body += f"Path({str(pin)!r}).write_text('qwen')\n"
+        self.hook.write_text(hook_body + "print('ACCOUNT_CAPACITY_READY=1')\n")
+        env = self.root / 'route-env.py'
+        env.write_text("from pathlib import Path\n"
+                       f"if Path({str(pin)!r}).exists():\n"
+                       "    print('MESH_RUNNER_HARNESS=qwen')\n")
+        self.agent.env_command = [sys.executable, str(env)]
+        t = task(1101, cat='in_progress', labels=['kind:code'])
+        r = self.runner(FakeMesh([t]))
+        r.alt_adapters['qwen'] = NeuroHubAdapter('qwen', str(self.native))
+        r.refresh_me()
+        return r, t, pin
+
+    def test_working_intake_probes_the_selected_route_after_reserve(self):
+        r, t, pin = self.working_intake(select_paid=True)
+        reason, gate = r._gate('reserve', t['id'], 'work', require_capacity=True)
+        self.assertEqual(reason, '')
+        self.assertTrue(pin.exists())
+        self.assertEqual(gate['ACCOUNT_CAPACITY_READY'], '1')
+        self.assertEqual(r._routed_harness, 'qwen')
+        self.assertEqual(self.runs(), 0)  # The unrelated base Codex account is never observed.
+
+    def test_working_intake_without_a_paid_route_still_requires_base_probe(self):
+        r, t, pin = self.working_intake(select_paid=False)
+        reason, _ = r._gate('reserve', t['id'], 'work', require_capacity=True)
+        self.assertIn('quota_blocked', reason)
+        self.assertFalse(pin.exists())
+        self.assertEqual(self.runs(), 1)
+
+    def test_revoked_working_rule_preserves_early_probe_denial(self):
+        r, t, pin = self.working_intake(select_paid=True)
+        self.agent.neurohub_work_tasks = False
+        reason, _ = r._gate('reserve', t['id'], 'work', require_capacity=True)
+        self.assertIn('quota_blocked', reason)
+        self.assertFalse(pin.exists())
+        self.assertEqual(self.runs(), 1)
+
     def test_reserve_and_admit_share_one_early_capture_and_carry_only_opaque_facts(self):
         self.probe('ok')
         t = task(951, cat='in_progress')

@@ -16,6 +16,7 @@ import mesh_runner.store as store_clock
 
 
 REASON = 'qa_no_selection:sibling_evidence_unknown'
+TEMPORARY_ROUTE = 'qa_no_selection:independent_route_temporarily_unavailable'
 DETAILED_REASON = REASON + ' cause:pool_unverified next:pool-owner'
 GATE = '''import json, os, pathlib, sys
 mode = pathlib.Path(sys.argv[1]).read_text().strip()
@@ -23,6 +24,9 @@ with pathlib.Path(sys.argv[2]).open('a') as out:
     out.write(json.dumps({'phase': os.environ['MESH_RUNNER_PHASE'], 'mode': mode}) + '\\n')
 if mode == 'allow':
     raise SystemExit(0)
+if mode == 'capacity':
+    print('HOLD_REASON_CODE=capacity')
+    raise SystemExit(75)
 print('route: ' + mode + ('' if ' cause:' in mode else ' trace=synthetic-profile:pool_evidence_unknown'))
 raise SystemExit(76)
 '''
@@ -58,6 +62,24 @@ class Clock:
 
 
 class SiblingEvidenceRetry(Bench):
+    def test_temporary_independent_route_recovers_after_restart_without_card_edit(self):
+        self.public_case('allow', initial=TEMPORARY_ROUTE, saved_reason=TEMPORARY_ROUTE)
+
+    def test_temporary_route_recovery_still_refuses_unknown_author(self):
+        self.public_case('qa_refused:exact_sha_provenance_unavailable',
+                         initial=TEMPORARY_ROUTE, saved_reason=TEMPORARY_ROUTE)
+
+    def test_temporary_route_recovery_still_refuses_self_review(self):
+        self.public_case('qa_refused:reviewer_is_author_or_identity_unknown',
+                         initial=TEMPORARY_ROUTE, saved_reason=TEMPORARY_ROUTE)
+
+    def test_temporary_route_recovery_still_refuses_reviewer_absence(self):
+        self.public_case('qa_refused:strict_independent_review_unavailable',
+                         initial=TEMPORARY_ROUTE, saved_reason=TEMPORARY_ROUTE)
+
+    def test_temporary_route_recovery_waits_for_capacity_before_one_launch(self):
+        self.public_case('capacity', initial=TEMPORARY_ROUTE, saved_reason=TEMPORARY_ROUTE)
+
     def test_recovery_after_restart_without_card_edit(self):
         self.public_case('allow')
 
@@ -140,9 +162,20 @@ class SiblingEvidenceRetry(Bench):
                 parked(r, 3)
                 clock.elapsed = 152 * 60 + 2
                 r.start_new(1)
-                if recovered == 'allow':
+                if recovered == 'capacity':
+                    parked(r, 4)
+                    self.assertIn('runtime capacity unavailable', r.hold_reason(t, 'review'))
+                    self.assertFalse(r.store.mark(self.agent.name, t['id'], 'review_unstartable')[0])
+                    mode.write_text('allow')
+                    for second in range(152 * 60 + 3, 152 * 60 + 23):
+                        clock.elapsed = second
+                        r.start_new(1)
+                    parked(r, 4)
+                    clock.elapsed = 155 * 60 + 2
+                    r.start_new(1)
+                if recovered in ('allow', 'capacity'):
                     self.assertEqual([row['phase'] for row in rows()[-2:]], ['reserve', 'admit'])
-                    self.assertEqual(len(rows()), 5)
+                    self.assertEqual(len(rows()), 6 if recovered == 'capacity' else 5)
                     finished = self.finish_turn(r)
                     self.assertEqual((finished.state, finished.mode, finished.turns), ('waiting', 'review', 1))
                     self.assertEqual(len(calls(self.calls)), 1)
@@ -180,9 +213,12 @@ class SiblingEvidenceRetry(Bench):
     def test_only_exact_sibling_unknown_tag_is_added(self):
         for prefix in ('', 'route: '):
             self.assertTrue(mod.AgentRunner._qa_infra_refusal(prefix + REASON))
+            self.assertTrue(mod.AgentRunner._qa_infra_refusal(prefix + TEMPORARY_ROUTE))
         for reason in ('qa_no_selection:attempt_limit',
                        'qa_refused:reviewer_is_author_or_identity_unknown',
                        'qa_refused:strict_independent_review_unavailable',
+                       TEMPORARY_ROUTE + ':extra', TEMPORARY_ROUTE + 'suffix',
+                       TEMPORARY_ROUTE + '_future',
                        REASON + ':extra', REASON + 'suffix', 'prefix ' + REASON,
                        'qa_no_selection:sibling_evidence_unknown_future'):
             self.assertFalse(mod.AgentRunner._qa_infra_refusal(reason), reason)

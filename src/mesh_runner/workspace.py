@@ -1998,6 +1998,25 @@ class WorkspacePool:
             raise WorkspaceError(f"issue {path}: git toplevel {top} is not {real}")
         return real
 
+    def native_scope(self, attempt_id: str, path: str) -> dict[str, str]:
+        """Fresh lease authority for a native client's external OS boundary.
+
+        A checkout's .git file alone is never authority to expose a host directory.
+        Resolve the configured repository through the exact live lease, then prove
+        reciprocal admin ownership even when ``issue`` did not need to relocate it.
+        No metadata or lease is changed.
+        """
+        issued = Path(self.issue(attempt_id, path))
+        rows = [r for r in self.rows() if r["path"] == path]
+        repo = self.repos.get(rows[0]["pool"].split("/", 1)[1])
+        if repo is None:
+            raise WorkspaceError(f"native scope {path}: repository is not configured")
+        why, admin = self._admin_check(issued, repo)
+        if why:
+            raise WorkspaceError(f"native scope {path}: {why}")
+        return {"workspace": os.path.realpath(issued), "git_dir": admin,
+                "git_common_dir": self._common_dir(repo)}
+
     def leased_to(self, attempt_id: str) -> list[str]:
         return [r[0] for r in self.store.db.execute(
             "SELECT path FROM slots WHERE attempt=? AND state IN ('leased','held')", (attempt_id,))]

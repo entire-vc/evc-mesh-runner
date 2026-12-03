@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import sys
+import unittest
 from unittest import mock
 
 from fakes import AGENT_ID, FakeMesh, task, calls, write_replies
@@ -20,6 +21,99 @@ def queued_job(source):
                inputs={k: "/immutable/input/" + k for k in ("contract", "package", "files_root", "brief")})
     job["job_id"] = hashlib.sha256(json.dumps(job, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return job
+
+
+def contract_job(source):
+    from mesh_runner.source_review import job_id
+    unit = queued_job(source)
+    unit.update(version=2, input_mode="metadata-only", inputs={"contract": "/immutable/contract.json"})
+    for key in ("package_sha256", "criteria_sha256", "manifest_sha256"):
+        del unit[key]
+    unit["job_id"] = job_id(unit)
+    return unit
+
+
+class SourceReviewUnitTest(unittest.TestCase):
+    def test_contract_only_unit_and_existing_admission_are_accepted(self):
+        from mesh_runner.source_review import job_id, validate
+        unit = contract_job(task(1, assignee_id="delivery-owner"))
+        self.assertEqual(validate(unit, AGENT_ID, "builder"), unit)
+        unit.update(purpose="verify-admission", existing_note_id=51254)
+        unit["job_id"] = job_id(unit)
+        self.assertEqual(validate(unit, AGENT_ID, "builder"), unit)
+
+    def test_contract_unit_rejects_bad_schema_even_with_recomputed_digest(self):
+        from mesh_runner.source_review import job_id, validate
+        baseline = contract_job(task(1, assignee_id="delivery-owner"))
+        changes = [
+            {"version": value} for value in (True, "2", 0, 3)
+        ] + [
+            {"input_mode": value} for value in (None, "package", "metadata", 2)
+        ] + [
+            {"inputs": value} for value in (None, {}, [], {"contract": "relative.json"},
+                {"contract": "/immutable/../contract.json"}, {"contract": 42},
+                {"contract": "/immutable/contract\x00.json"},
+                {"contract": "/immutable/contract.json", "package": "/immutable/package.json"})
+        ] + [
+            {"scope": "code-review"}, {"purpose": "code-review"},
+            {"reviewer_id": "other"}, {"reviewer_lane": "other"},
+            {"delivery_owner_id": AGENT_ID}, {"delivery_owner_id": ""},
+            {"project_id": ["p1"]}, {"project_id": ""},
+            {"source_task_id": "invalid"}, {"head_sha": "a" * 39},
+            {"head_sha": int("1" * 40)}, {"mr_url": "http://git.test/g/p/-/merge_requests/8"},
+            {"mr_url": "https://" + "user:pass" + "@git.test/g/p/-/merge_requests/8"},
+            {"mr_url": "https://git.test/g/p/-/merge_requests/8?override=1"},
+            {"existing_note_id": None}, {"existing_note_id": 51254},
+            {"purpose": "verify-admission"},
+            {"purpose": "verify-admission", "existing_note_id": True},
+            {"purpose": "verify-admission", "existing_note_id": 0},
+            {"purpose": "verify-admission", "existing_note_id": "51254"},
+            {"extra": "unsupported"},
+        ]
+        for key in ("binding_sha256", "contract_sha256", "source_context_sha256"):
+            changes.extend({key: value} for value in (None, "", "a" * 63, "A" * 64, int("1" * 64)))
+        changes.extend({key: "d" * 64} for key in
+                       ("package_sha256", "criteria_sha256", "manifest_sha256"))
+        for change in changes:
+            with self.subTest(change=change):
+                unit = dict(baseline, **change)
+                unit["job_id"] = job_id(unit)
+                with self.assertRaises(ValueError):
+                    validate(unit, AGENT_ID, "builder")
+        for key in baseline:
+            with self.subTest(missing=key):
+                unit = {k: v for k, v in baseline.items() if k != key}
+                if key != "job_id":
+                    unit["job_id"] = job_id(unit)
+                with self.assertRaises(ValueError):
+                    validate(unit, AGENT_ID, "builder")
+
+    def test_contract_unit_rejects_stale_digest_for_every_pin(self):
+        from mesh_runner.source_review import validate
+        baseline = contract_job(task(1, assignee_id="delivery-owner"))
+        for key, value in (("head_sha", "1" * 40), ("binding_sha256", "1" * 64),
+                           ("contract_sha256", "1" * 64), ("source_context_sha256", "1" * 64),
+                           ("inputs", {"contract": "/immutable/other.json"}),
+                           ("job_id", "1" * 64)):
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                validate(dict(baseline, **{key: value}), AGENT_ID, "builder")
+
+    def test_contract_prompt_names_only_metadata_command(self):
+        from mesh_runner.source_review import job_id, prompt
+        unit = contract_job(task(1, assignee_id="delivery-owner"))
+        text = prompt(unit)
+        self.assertIn("review-source-refresh --task " + unit["source_task_id"] +
+                      " --project g/external --iid 8 --inspection ", text)
+        self.assertIn(" --output ", text)
+        self.assertIn("Do not review the delivery card's merged MR", text)
+        self.assertIn("same text/version", text)
+        self.assertIn("author/source_time", text)
+        for forbidden in ("--package", "--files-root", "--brief"):
+            self.assertNotIn(forbidden, text)
+        unit.update(purpose="verify-admission", existing_note_id=51254)
+        unit["job_id"] = job_id(unit)
+        self.assertIn("--verify JOB_ID", prompt(unit))
+        self.assertNotIn("review-source-refresh --task", prompt(unit))
 
 
 class SourceReviewQueueTest(Bench):
@@ -146,6 +240,67 @@ class SourceReviewQueueTest(Bench):
         phases = [json.loads(line)["phase"] for line in (self.root / "helper-calls.jsonl").read_text().splitlines()]
         self.assertEqual(phases.count("result"), 1)
         self.assertGreaterEqual(phases.count("check"), 3)
+
+    def test_contract_only_unit_runs_through_v1_helper_without_owning_source(self):
+        source = task(1, assignee_id="delivery-owner", human_gate=True)
+        before = copy.deepcopy(source)
+        unit = contract_job(source)
+        self.enable_queue([unit])
+        mesh = FakeMesh([source])
+        r = self.runner(mesh)
+        candidate = r.candidates()[0]
+        self.assertEqual(candidate["_source_review"], unit)
+        self.assertTrue(r._start_one(candidate))
+        a = self.finish_turn(r)
+        self.assertEqual(a.state, "completed")
+        self.assertEqual(a.mode, "source-review")
+        self.assertEqual(a.workspaces, [])
+        self.assertEqual(mesh.tasks[source["id"]], before)
+        self.assertEqual(mesh.created, [])
+        self.assertEqual(r.candidates(), [])
+        requests = [json.loads(line) for line in
+                    (self.root / "helper-calls.jsonl").read_text().splitlines()]
+        self.assertTrue(all(req["version"] == 1 for req in requests))
+        self.assertEqual({req["phase"] for req in requests}, {"list", "check", "result"})
+        self.assertTrue(all(req["unit"] == unit for req in requests if req["phase"] != "list"))
+        self.assertIn("review-source-refresh --task", calls(self.calls)[0]["prompt"])
+
+    def test_contract_verify_admission_on_completed_source_preserves_original_note(self):
+        from mesh_runner.source_review import job_id
+        source = task(1, cat="done", assignee_id="delivery-owner", human_gate=True)
+        unit = contract_job(source)
+        unit.update(purpose="verify-admission", existing_note_id=51254)
+        unit["job_id"] = job_id(unit)
+        self.enable_queue([unit])
+        mesh = FakeMesh([source])
+        r = self.runner(mesh)
+        self.assertTrue(r._start_one(r.candidates()[0]))
+        self.assertEqual(self.finish_turn(r).state, "completed")
+        self.assertEqual(mesh.tasks[source["id"]], source)
+
+    def test_contract_helper_refusal_blocks_worker_with_valid_v2_schema(self):
+        source = task(1, assignee_id="delivery-owner")
+        unit = contract_job(source)
+        self.enable_queue([unit], check="refused")
+        r = self.runner(FakeMesh([source]))
+        candidate = r.candidates()[0]
+        self.assertFalse(r._start_one(candidate))
+        self.assertEqual(calls(self.calls), [])
+        self.assertEqual(r.candidates(), [])
+
+    def test_contract_verification_refuses_another_note_even_after_worker_success(self):
+        from mesh_runner.source_review import job_id
+        source = task(1, cat="done", assignee_id="delivery-owner")
+        unit = contract_job(source)
+        unit.update(purpose="verify-admission", existing_note_id=51255)
+        unit["job_id"] = job_id(unit)
+        self.enable_queue([unit])  # Helper returns a different note, 51254.
+        mesh = FakeMesh([source])
+        r = self.runner(mesh)
+        self.assertTrue(r._start_one(r.candidates()[0]))
+        self.assertEqual(self.finish_turn(r).state, "failed")
+        self.assertEqual(mesh.tasks[source["id"]], source)
+        self.assertEqual(r.candidates(), [])
 
     def test_failed_worker_or_unverified_result_is_not_replayed(self):
         source = task(1, assignee_id="delivery-owner")
