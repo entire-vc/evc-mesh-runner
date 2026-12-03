@@ -178,7 +178,7 @@ def harness_rules(harness: str) -> str:
 
 def start_prompt(task: dict, agent_name: str, workspaces: list[str], comments: list[dict],
                  preamble: str = "", merge: bool = False, harness: str = "", stopped: str = "",
-                 evidence: str = "") -> str:
+                 evidence: str = "", named_result: bool = False) -> str:
     """``stopped``: the ``where_you_stopped_block`` of a fresh session on a card this lane worked on;
     ``evidence``: the ``evidence_edges_block`` of the card ('' when nothing waits on it)."""
     short = task["id"][:8]
@@ -198,7 +198,7 @@ read it only for a concrete gap ({FETCH_HINT}).
 Latest comments:
 {_comments_block(comments)}
 {evidence}
-{contract(merge)}{delivery_note(task)}""".strip() + "\n"
+{contract(merge, named_result=named_result)}{delivery_note(task)}""".strip() + "\n"
 
 
 CLOSING_COMMENT_MAX = 4000
@@ -348,7 +348,7 @@ def new_comments_block(comments: list[dict], limit: int = 8, size: int = 1500) -
 
 
 def no_outcome_prompt(task: dict, line: str = "", why: str = "", merge: bool = False,
-                      full: bool = False) -> str:
+                      full: bool = False, named_result: bool = False) -> str:
     if line:
         # the agent did declare something: say exactly what was not understood,
         # or it will post the same line again
@@ -362,7 +362,7 @@ def no_outcome_prompt(task: dict, line: str = "", why: str = "", merge: bool = F
     if full:
         return head + f"""End the turn now with ONE Mesh turn command: call it, do not write it as a line. Text is
 never read as an outcome; if Mesh refused the command, fix what it names and call again.
-{contract(merge)}{delivery_note(task)}"""
+{contract(merge, named_result=named_result)}{delivery_note(task)}"""
     return head + f"""End the turn now with ONE Mesh turn command (wait_for, continue_next, ask_agent, ask_human,
 finish_task or hand_off): call it, do not write it as a line. Text is never read as an outcome; if Mesh
 refused the command, fix what it names and call again. The commands and their arguments are in the outcome

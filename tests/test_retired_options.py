@@ -31,7 +31,9 @@ RETIRED = ("mention_requests", "turn_cap_continue_on_progress", "queue_wait_fres
 # 48: agy_context_rotate_tokens, the agy context control: the owner asked for a configurable
 # threshold below 250k; 0 turns the rotation off without a release.
 # 49: context_rotate_tokens extends the per-call control to Claude and Codex, independently of agy.
-MAX_RUNNER_OPTIONS = 49
+# 50: named_result_wait_prompts keeps result-wait advertising off during the consumer-first rollout;
+# enable it only after the API and MCP contract is installed (docs/named-result-wait.md).
+MAX_RUNNER_OPTIONS = 50
 RUNNER_OPTIONS = frozenset("""
 agy_context_rotate_tokens announce_controllers archive_require_mount archive_root basic_auth_file cardless_question_lanes checkout_fence
 comment_wake completion_comment context_rotate_tokens
@@ -41,7 +43,7 @@ gmail_watch_reader gmail_watch_v1 hold_labels host_ramp_seconds host_ramp_start_
 host_release_settle_seconds idempotency_keys interactive_idle_minutes interactive_max_sessions load_hold_per_cpu
 load_release_per_cpu login_ask_check max_compactions memory_hold_free_pct memory_hold_swap_mb
 memory_release_free_pct memory_release_swap_mb merge_command merge_command_cwd merge_rerun_minutes mesh_url
-min_free_gb poll_seconds repo_access_contacts review_own_hold_hours
+min_free_gb named_result_wait_prompts poll_seconds repo_access_contacts review_own_hold_hours
 reviewer_select_command state_dir time_wait_ignore_names tmux_binary turn_first_output_minutes turn_idle_minutes
 workspace_wait_release_minutes
 """.split())
@@ -98,6 +100,7 @@ def _settable(tmp: str) -> dict:
         "merge_rerun_minutes": ("6.5", "merge_rerun_minutes", 6.5),
         "mesh_url": ('"http://mesh.other"', "mesh_url", "http://mesh.other"),
         "min_free_gb": ("1.5", "min_free_gb", 1.5),
+        "named_result_wait_prompts": ("true", "named_result_wait_prompts", True),
         "poll_seconds": ("21", "poll_seconds", 21),
         "review_own_hold_hours": ("2.5", "review_own_hold_hours", 2.5),
         "reviewer_select_command": ('["select", "{author}"]', "reviewer_select_command", ("select", "{author}")),
@@ -224,7 +227,7 @@ class RunnerOptions(Base):
 
     def test_the_option_count_is_capped(self):
         self.assertLessEqual(len(RUNNER_OPTIONS), MAX_RUNNER_OPTIONS)
-        self.assertEqual(len(RUNNER_OPTIONS), 49)
+        self.assertEqual(len(RUNNER_OPTIONS), 50)
 
     def test_retired_and_settable_do_not_overlap(self):
         retired = set(config_mod.RETIRED_RUNNER_OPTIONS)
