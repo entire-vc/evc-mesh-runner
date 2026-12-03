@@ -454,6 +454,9 @@ def _lifecycle_wait(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args_in = sys.argv[1:] if argv is None else argv
+    if args_in and args_in[0] == "unsent-owner-pause":
+        from .unsent_owner_pause import command
+        return command(args_in[1:])
     if args_in and args_in[0] == "recheck-delivery":
         from .delivery_requests import command
         return command(args_in[1:])

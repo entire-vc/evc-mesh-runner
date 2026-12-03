@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.166 — 2026-12-03
+
+- Add an owner-tick recovery command for an exact, proven-unsent interactive prompt whose driver is still running. It verifies the attempt, turn, intent, process identity and evidence before stopping the driver, proves the group is gone, rechecks for a send race and uses normal writer release. The pending prompt and wake remain intact behind a durable operator pause until explicit normal-admission resume.
+
 ## 0.2.165 — 2026-12-03
 
 - **Add typed named-result waits without completion dependencies.** Observe exact

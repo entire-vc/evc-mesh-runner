@@ -74,6 +74,7 @@ from . import repo_access
 from . import git_index_admission
 from . import maintenance
 from . import delivery_requests
+from . import unsent_owner_pause
 from . import headless_acceptance
 from . import workspace_requests
 from . import workspace_readiness
@@ -10760,6 +10761,9 @@ class AgentRunner:
         return True
 
     def _resume_one(self, a: Attempt) -> None:
+        if unsent_owner_pause.held(self, a):
+            self._log_hold("resume", a.task8, "exact unsent owner prompt is operator-paused")
+            return
         if a.mode == source_review.MODE:
             # A source unit is one bounded execution. A crash/ambiguous launch
             # must be inspected, never resumed as a delivery owner's task turn.
@@ -15732,6 +15736,9 @@ class AgentRunner:
         self.retry_gate_releases()
         self.release_stale_gates()
         delivery_requests.consume(self.cfg.state_dir, self.agent.name, self._delivery_recheck_request)
+        workspace_requests.consume(self.cfg.state_dir, self.agent.name,
+            lambda request: unsent_owner_pause.handle(self, request),
+            unsent_owner_pause.SPOOL, unsent_owner_pause.validate)
         self._step("settle")
         self.settle_finished()
         self.reap_interactive()
