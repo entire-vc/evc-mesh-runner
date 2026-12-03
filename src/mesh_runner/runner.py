@@ -46,6 +46,7 @@ from . import effort_policy
 from . import profile_runtime
 from . import api_mode
 from . import pricing
+from . import prechange_verdict
 from . import turn_usage
 from . import checkout_fence
 from . import chat_diag
@@ -243,7 +244,7 @@ PROVIDER_OUTAGE_HINT = re.compile(
 OUTAGE_OWNER, OUTAGE_TASK, OUTAGE_PAUSE_KEY = "_runtime", "_provider_outage", "pause_until"
 # The host's egress to a provider is down (agy: the Google tunnel wrapper refused the launch, exit 69).
 # Retried like a provider outage, but it never pauses other lanes: their harnesses use other routes.
-AUTH_HARNESSES = ("claude", "codex", "agy", *neurohub.PROVIDERS)
+AUTH_HARNESSES = ("claude", "codex", "agy", *neurohub.HARNESSES)
 AGY_AUTH_UNSENT = "agy-auth-unsent"
 NEUROHUB_AUTH_UNSENT = "neurohub-auth-unsent"
 NEUROHUB_BACKOFF_UNSENT = "neurohub-backoff-unsent"
@@ -391,6 +392,10 @@ PROFILE_VAR = "MESH_RUNNER_PROFILE"
 TASK_ROUTE_PREFIX = "runner-harness:"       # card label selecting a permitted alt harness for that card only
 HARNESS_VAR = "MESH_RUNNER_HARNESS"         # env command: the harness this agent is routed to now
 TASK_HARNESS_VAR = "MESH_RUNNER_TASK_HARNESS"   # to the env command: the harness this one card is routed to
+TASK_PROFILE_VAR = "MESH_RUNNER_TASK_PROFILE"   # from env command: task-scoped profile resolved for this card
+PRECHANGE_DIGEST_VAR = "MESH_RUNNER_PRECHANGE_DIGEST"   # from env command: bound object+profile+policy digest
+PRECHANGE_TASK_MARK = "prechange_task"                  # durable mark: card requires task-scoped PRE-CHANGE gate
+PRECHANGE_KNOWN_MARK = "prechange_v2_known"             # task-wide durable mark: card is typed PRE-CHANGE v2
 # to the env command, on the standing chat's read only: the chat harnesses it can run, home first, so an
 # operator route may answer with one of them instead of a card-only harness (agy, kimi); a request, never env
 STANDING_CHAT_VAR = "MESH_RUNNER_STANDING_CHAT_HARNESSES"
@@ -467,7 +472,7 @@ def make_adapter(agent: AgentConfig) -> Adapter:
     if agent.harness == "agy":
         return AgyAdapter(agent.binary or "agy", agent.args, admission_commands=agent.admission_commands,
                           mcp_allow=agent.mcp_allow)
-    if agent.harness in neurohub.PROVIDERS:
+    if agent.harness in neurohub.HARNESSES:
         return neurohub.NeuroHubAdapter(agent.harness, agent.binary or f"mesh-neurohub-{agent.harness}", agent.args)
     return ClaudeAdapter(agent.binary or "claude", agent.args)
 
@@ -485,7 +490,7 @@ def make_alt_adapter(harness: str, spec: dict) -> Adapter:
         return AgyAdapter(spec.get("binary") or "agy", list(spec.get("args") or []),
                           admission_commands=list(spec.get("admission_commands") or []),
                           mcp_allow=list(spec.get("mcp_allow") or []))
-    if harness in neurohub.PROVIDERS:
+    if harness in neurohub.HARNESSES:
         return neurohub.NeuroHubAdapter(harness, spec.get("binary") or f"mesh-neurohub-{harness}",
                                         list(spec.get("args") or []))
     raise ValueError(f"unknown harness {harness}")
@@ -747,6 +752,36 @@ def _writer_reason(m: re.Match) -> str:
 # Holds that a changed pool state or runtime route can make stale. Human, auth and
 # ownership holds are never in this set.
 CAPACITY_CLASS_REASONS = frozenset({GATE_PUBLIC_REASONS["capacity"], GATE_PUBLIC_REASONS["profile"]})
+POOL_HOLD_REF = re.compile(
+    r"\b(?:pool_(?:exhausted|transfer|threshold|full)|reserve_refused:pool_full):([A-Za-z0-9][A-Za-z0-9_.:/-]*)")
+
+
+def pool_hold_ref(text: str, gate: dict | None = None) -> str:
+    """Return the specific pool/profile named by a pool-scoped gate refusal, else ''.
+
+    Global refusals (missing controller, generic capacity/profile/host holds, or legacy
+    unqualified slot refusals without a reserved profile) return '' so they stay lane-wide.
+    """
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    non_kv = [line for line in lines if not re.match(r"[A-Z][A-Z0-9_]{0,40}=", line)]
+    for line in non_kv:
+        if m := POOL_HOLD_REF.search(line):
+            return m.group(1)
+    profile = str((gate or {}).get("RES_PROFILE") or "")
+    if profile and any(LEGACY_CAPACITY_REFUSAL.match(line) for line in non_kv):
+        return profile
+    return ""
+
+
+def _is_capacity_hold_reason(reason: str) -> bool:
+    return reason in CAPACITY_CLASS_REASONS or bool(pool_hold_ref(reason))
+
+
+def _quota_only_gate_refusal(out: str) -> bool:
+    """True when the gate refused only because MESH_RUNNER_REQUIRE_ACCOUNT_CAPACITY=1 was
+    asked; those holds stay on the quota-requiring attempt instead of pausing the whole lane."""
+    low = (out or "").lower()
+    return "account capacity" in low or "fresh_capacity_required" in low
 
 
 def gate_hold_reason(text: str) -> str:
@@ -781,10 +816,11 @@ def gate_hold_reason(text: str) -> str:
         if qa:
             # Preserve the finite QA tag used by review_gate_hold_pattern, never
             # profile IDs, trace payloads or arbitrary reason suffixes.
-            sibling = re.match(r"(?:route: )?(qa_no_selection:(?:sibling_evidence_unknown|no_available_route))"
+            retryable = re.match(r"(?:route: )?(qa_no_selection:(?:sibling_evidence_unknown|no_available_route|"
+                               r"independent_route_temporarily_unavailable))"
                                r"(?:\s|$)", line)
-            if sibling:
-                return sibling[1]
+            if retryable:
+                return retryable[1]
             return qa[1] + ": review admission unavailable"
         if re.match(r"route: (?:binding_denied|unavailable)(?:\s|$)", line):
             return GATE_PUBLIC_REASONS["profile"]
@@ -850,7 +886,8 @@ class AgentRunner:
         self._gate_implementations: dict[str, str] = {}      # bytes observed before the refused hook ran
         self._neurohub_admits: dict[str, tuple] = {}         # fresh paid admit, consumed once by _spawn
         self._agent_gate_hold: tuple[str, float, str] | None = None
-        self._gate_failures: dict[tuple[str, str], int] = {}
+        self._pool_gate_hold: dict[str, dict] = {}
+        self._gate_failures: dict[tuple, int] = {}
         self._launch_obs: dict[str, tuple[str, float, launch_probe.Observation]] = {}   # task -> early candidate observation
         self._resume_hold: dict[str, float] = {}              # attempt -> until
         self._resume_hold_reason: dict[str, str] = {}         # attempt -> last hold reason while ready
@@ -876,6 +913,7 @@ class AgentRunner:
         # very deadline is the task's current backoff (any later backoff replaces it)
         self._budget_backoff: dict[str, float] = {}
         self._gate_task_only = False                          # the last gate hold was for one task only
+        self._gate_pool_held = ""                             # pool ref of the last pool-scoped gate hold
         self._mentions_at = -1e18
         self._mention_fails: dict[str, int] = {}
         self.chat: ChatKeeper | None = None
@@ -931,6 +969,11 @@ class AgentRunner:
         self._settle_armed = False               # this tick's settle step ran: the passes may act
         self._gate_returned: set[tuple[str, int]] = set()   # (attempt, turn): gate back before its settle
         self._held_ended: set[tuple[str, int]] = set()      # (attempt, turn): ended, the settle step decides
+        self._prechange_end_meta: dict[str, dict[str, str]] = {}   # attempt id -> attested actual model/family
+        self._task_profile = ""
+        self._prechange_digest = ""
+        self._env_task_id = ""
+        self._prechange_tasks: dict[str, str] = {}
         self._ship_declared: set[str] = set()    # cards a pass declared during this start phase (stale feed rows)
         self._last_beat: dict[str, float] = {}
         self._closed_seen: set[str] = set()      # attempts whose closed card the beat saw once
@@ -1048,7 +1091,7 @@ class AgentRunner:
         if task_id and not route:
             self._start_route_back(task_id)     # before the read: account routing reads the lane's record
         env = self._read_env(task_id, route, reason=reason or ("start" if task_id else "lane"))
-        return self._apply_env(env, route)
+        return self._apply_env(env, route, task_id=task_id)
 
     def _start_route_back(self, task_id: str) -> None:
         """A lane its routing moved off a held harness (``start_hold``: ``moved``) comes back to it once the
@@ -1167,14 +1210,19 @@ class AgentRunner:
             # never reaches a chat or card-less read
             cmd_env = {k: v for k, v in os.environ.items() if k not in ("MESH_RUNNER_TASK", "MESH_RUNNER_LANE")}
             cmd_env.pop(TASK_HARNESS_VAR, None)
+            cmd_env.pop(TASK_PROFILE_VAR, None)
+            cmd_env.pop(PRECHANGE_DIGEST_VAR, None)
             cmd_env.pop(STANDING_CHAT_VAR, None)
             cmd_env.pop(ENV_REASON_VAR, None)
+            cmd_env.pop(neurohub.TEXT_ELIGIBLE_VAR, None)
             if reason:
                 cmd_env[ENV_REASON_VAR] = reason
             if chat_harnesses:
                 cmd_env[STANDING_CHAT_VAR] = ",".join(chat_harnesses)
             if task_id:
                 cmd_env.update(MESH_RUNNER_TASK=task_id, MESH_RUNNER_LANE=self.agent.name)
+                if self._neurohub_rule_eligible(task_id):
+                    cmd_env[neurohub.TEXT_ELIGIBLE_VAR] = "1"
                 if task_harness:
                     # the card runs on its own harness (_task_route): the env command builds that harness's env
                     cmd_env[TASK_HARNESS_VAR] = task_harness
@@ -1203,6 +1251,11 @@ class AgentRunner:
         env.pop(neurohub.ACCOUNT_VAR, None)
         env.pop(neurohub.PILOT_VAR, None)
         env.pop(neurohub.ROUTE_GENERATION_VAR, None)
+        env.pop(neurohub.TEXT_RULE_VAR, None)
+        env.pop(neurohub.TEXT_ELIGIBLE_VAR, None)
+        env.pop(neurohub.WORK_VAR, None)
+        env.pop(neurohub.ROLE_CONTEXT_VAR, None)
+        env.pop(neurohub.SCOPE_VAR, None)
         # the env command may route the lane to another harness profile (a Codex
         # profile on another account); it is an argument, not session env
         profile = env.pop(PROFILE_VAR, "")
@@ -1213,11 +1266,12 @@ class AgentRunner:
             return env, harness, None
         return env, harness, profile or getattr(target, "_base_profile", target.profile)   # not sticky
 
-    def _apply_env(self, env: dict[str, str], task_route: str = "") -> dict[str, str]:
+    def _apply_env(self, env: dict[str, str], task_route: str = "", *, task_id: str = "") -> dict[str, str]:
         """Take a read env for the lane: the harness and profile it routes to are set on the shared adapter
         (quick; the slow part is ``_read_env``)."""
         self._api_routed = str(env.get(api_mode.PROFILE_VAR, "") or "")
-        neurohub_vars = (neurohub.ACCOUNT_VAR, neurohub.PILOT_VAR, neurohub.ROUTE_GENERATION_VAR)
+        neurohub_vars = (neurohub.ACCOUNT_VAR, neurohub.PILOT_VAR, neurohub.ROUTE_GENERATION_VAR,
+                         neurohub.TEXT_RULE_VAR, neurohub.WORK_VAR, neurohub.ROLE_CONTEXT_VAR)
         neurohub_env = {k: env[k] for k in neurohub_vars if k in env}
         env, harness, profile = self._route_env(env)
         if task_route:
@@ -1227,8 +1281,15 @@ class AgentRunner:
             profile = getattr(target, "_base_profile", getattr(target, "profile", None))
         if neurohub.account_ref(harness, neurohub_env):
             env.update(neurohub_env)
+        task_profile = str(env.get(TASK_PROFILE_VAR, "") or "").strip()
+        prechange_digest = str(env.get(PRECHANGE_DIGEST_VAR, "") or "").strip()
+        self._env_task_id = task_id
+        if task_id and (task_profile or prechange_digest):
+            self._remember_prechange_task(task_id, task_profile, prechange_digest, harness)
+        self._task_profile = task_profile
+        self._prechange_digest = prechange_digest
         self._routed_harness = harness
-        self._card_routed = bool(task_route)     # the card's own harness (label, refusal), not the lane's
+        self._card_routed = bool(task_route or task_profile)     # the card's own harness/profile, not the lane's
         target = self.adapter_for(harness)
         if hasattr(target, "profile"):
             if not hasattr(target, "_base_profile"):
@@ -2414,25 +2475,64 @@ class AgentRunner:
             base = getattr(adapter, "base", adapter)
             profile_model = base.profile_model() if a.harness == "codex" and hasattr(base, "profile_model") else ""
             self.observations.turn_started(a.id, a.task_id, self.agent_id, a.harness,
-                                           launch_route(a.harness, list(native_argv), profile_model or ""),
+                                           launch_route(a.harness, list(native_argv), profile_model or "", env=env),
                                            project_id=project or None)
         except Exception as e:                    # telemetry never touches the attempt
             log.debug("%s: execution observation start skipped: %s", self.agent.name, type(e).__name__)
 
     def _keep_launch_home(self, a: Attempt, env: dict) -> None:
-        """The HOME/CODEX_HOME a turn launched with (nothing else of its env): where Codex wrote the
-        rollout the settled turn's model is read from."""
-        self._obs_home[a.id] = {k: env[k] for k in ("HOME", "CODEX_HOME") if isinstance(env.get(k), str)}
+        """The runtime directories a turn launched with (nothing else of its env): where the
+        settled turn's attested model is read from."""
+        self._obs_home[a.id] = {k: env[k] for k in ("HOME", "CODEX_HOME", "ZCODE_DATA_BASE_DIR",
+                                                    "KIMI_CODE_HOME", "AGY_HOME")
+                                if isinstance(env.get(k), str)}
 
     def _observed_turn(self, a: Attempt, r: TurnResult) -> tuple[dict, str]:
-        """``(context, source)``: the model the harness itself recorded for the turn (Claude's stream,
-        Codex's turn_context), never the configured one."""
+        """``(context, source)``: the model the harness itself recorded for the turn (stream
+        or session context/SQLite telemetry), never the configured one."""
+        started_at = ""
+        if getattr(self, "store", None) is not None or "_turn_wall_start" in getattr(self, "__dict__", {}):
+            started_at = self._turn_wall_start(a)
         if a.harness == "codex":
             codex = self.adapter_for("codex")
             ctx = getattr(codex, "base", codex).observed_context(r.session_id or a.session_id,
                                                                   self._obs_home.get(a.id) or {})
+            if ctx and started_at and ctx.get("at"):
+                ctx_at = parse_time(str(ctx["at"]))
+                turn_at = parse_time(str(started_at))
+                if ctx_at is not None and turn_at is not None and ctx_at < turn_at:
+                    return {}, "adapter_turn_context"
             return ctx or {}, "adapter_turn_context"
-        return ({"model": r.model} if r.model else {}), "adapter_stream"
+        if r.model:
+            return {"model": r.model}, "adapter_stream"
+        if a.harness in ("zcode",):
+            try:
+                adapter = self.adapter_for(a.harness)
+            except Exception:
+                adapter = None
+            base = getattr(adapter, "base", adapter) if adapter is not None else None
+            if base is not None and hasattr(base, "observed_context"):
+                if not started_at:
+                    return {}, "adapter_turn_context"
+                ctx = base.observed_context(r.session_id or a.session_id,
+                                            self._obs_home.get(a.id) or {}, started_at)
+                return ctx or {}, "adapter_turn_context"
+        return {}, "adapter_stream"
+
+    @staticmethod
+    def _prechange_attestation(a: Attempt, r: TurnResult,
+                               observed: tuple[dict, str] | None) -> dict[str, str]:
+        ctx, src = observed if observed is not None else ({}, "")
+        model = str((ctx or {}).get("model") or "").strip()
+        if not model:
+            return {"actual_model": "", "actual_provider": "", "actual_family": "", "actual_source": ""}
+        provider_name, family_name = turn_usage.attested_identity(model)
+        return {
+            "actual_model": model,
+            "actual_provider": provider_name,
+            "actual_family": family_name,
+            "actual_source": str(src or "adapter_stream"),
+        }
 
     def _sync_profile_runtime(self, a: Attempt, r: TurnResult, observed: tuple[dict, str] | None = None) -> None:
         """A turn settled: the lane's directory entry (agent_type/model) shows the harness and model it
@@ -2679,6 +2779,78 @@ class AgentRunner:
             self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, note)
             self._log_hold("task environment", a.task8, note)
 
+    def _neurohub_rule_eligible(self, task_id: str, mode: str = "work") -> bool:
+        """Fresh, fail-closed scope evidence for the start gate; never paid admission."""
+        if not self.agent.neurohub_text_tasks or not self.agent.api_optin or mode != "work":
+            return False
+        try:
+            task = self._task(task_id)
+            if not self._still_ours(task, mode) or task.get("human_gate"):
+                return False
+            labels = task.get("labels")
+            if (not isinstance(labels, list) or not all(isinstance(x, str) for x in labels)
+                    or neurohub.TEXT_LABEL not in labels or "runner:workspace-required" in labels
+                    or "kind:code" in labels):
+                return False
+            links = self.mesh.vcs_links(task_id)
+            if not isinstance(links, list) or links:
+                return False
+            receipt = self.store.mark(self.agent.name, task_id, "neurohub_text_rule")
+            for previous in self.store.on_task(task_id):
+                if previous.agent != self.agent.name:
+                    return False
+                if (previous.mode != "work" or previous.workspaces
+                        or self.pool.leased_to(previous.id) or self.pool._checkpoint_rows(previous.id)):
+                    return False
+                if (previous.turns or previous.log_path) and (not receipt or receipt[0] != previous.id):
+                    return False
+            return True
+        except (MeshError, OSError, ValueError, TypeError):
+            return False
+
+    def _neurohub_work_rule_eligible(self, task_id: str, mode: str) -> bool:
+        """New working intake or this rule's existing attempt; never adopt legacy sessions."""
+        if (not self.agent.neurohub_work_tasks or not self.agent.api_optin
+                or mode not in ('work', 'review', 'source-review')):
+            return False
+        try:
+            task = self._task(task_id)
+            if not self._still_ours(task, mode) or task.get('human_gate'):
+                return False
+            neurohub.payment_context(task, self.mesh.vcs_links(task_id))
+            receipt = self.store.mark(self.agent.name, task_id, 'neurohub_work_rule')
+            for previous in self.store.on_task(task_id):
+                if previous.agent != self.agent.name:
+                    if previous.state in OPEN:
+                        return False
+                    continue
+                if previous.mode != mode:
+                    return False
+                if (previous.turns or previous.log_path or previous.workspaces
+                        or self.pool.leased_to(previous.id) or self.pool._checkpoint_rows(previous.id)):
+                    marked = ((receipt and receipt[0] == previous.id)
+                              or bool(self.store.mark(self.agent.name, task_id, f'neurohub_work_rule:{previous.id}')))
+                    if not marked:
+                        return False
+            return True
+        except (MeshError, OSError, ValueError, TypeError):
+            return False
+
+    def _neurohub_work_scope(self, a: Attempt, env: dict) -> bool:
+        if env.get(neurohub.WORK_VAR) != '1':
+            return False
+        harness = self._routed_harness
+        role = env.get(neurohub.ROLE_CONTEXT_VAR)
+        if (not self.agent.neurohub_work_tasks or not self.agent.api_optin
+                or harness not in neurohub.WORK_HARNESSES or not neurohub.account_ref(harness, env)
+                or env.get(neurohub.PILOT_VAR) != '1' or not neurohub.route_generation(env)
+                or env.get('MESH_RUNNER_TASK') != a.task_id
+                or env.get('MESH_RUNNER_LANE') != self.agent.name
+                or a.mode not in ('work', 'review', 'source-review')
+                or not isinstance(role, str) or not role or len(role.encode()) > 131072):
+            raise TaskEnvHeld('NeuroHub working scope no longer admitted')
+        return True
+
     def _neurohub_text_scope(self, a: Attempt, task: dict, env: dict) -> bool:
         """The operator's fresh exact-card pilot grant permits only empty Git scope.
 
@@ -2687,9 +2859,14 @@ class AgentRunner:
         and existing repository evidence is retained for ordinary recovery.
         """
         harness = self._routed_harness
-        if (harness not in neurohub.PROVIDERS or not self.agent.api_optin
+        if self._neurohub_work_scope(a, env):
+            return False
+        if (harness not in neurohub.HARNESSES or not self.agent.api_optin
                 or not neurohub.account_ref(harness, env) or env.get(neurohub.PILOT_VAR) != "1"):
             return False
+        if env.get(neurohub.TEXT_RULE_VAR) == "1":
+            if harness not in neurohub.WORK_HARNESSES or not self._neurohub_rule_eligible(a.task_id, a.mode):
+                raise TaskEnvHeld("NeuroHub text rule no longer admits this request")
         if (env.get("MESH_RUNNER_TASK") != a.task_id or task.get("id") != a.task_id
                 or env.get("MESH_RUNNER_LANE") != self.agent.name
                 or not neurohub.route_generation(env)):
@@ -2711,6 +2888,8 @@ class AgentRunner:
                        and (self.pool.leased_to(previous.id) or self.pool._checkpoint_rows(previous.id))
                        for previous in self.store.on_task(a.task_id))):
             raise TaskEnvHeld("NeuroHub text scope refuses existing repository evidence")
+        if env.get(neurohub.TEXT_RULE_VAR) == "1":
+            self.store.mark(self.agent.name, a.task_id, "neurohub_text_rule", a.id)
         return True
 
     def _workspace_free_candidate(self, task: dict, mode: str) -> bool:
@@ -2745,6 +2924,221 @@ class AgentRunner:
         return (not account or not generation or gate.get("RES_PROFILE") != profile
                 or gate.get("RES_TASK_ROUTE") != profile or gate.get("RES_TASK_ROUTE_GENERATION") != generation)
 
+    @staticmethod
+    def _is_prechange_gate(gate: dict | None) -> bool:
+        """True when gate reservation carries any task-scoped PRE-CHANGE marker."""
+        if not isinstance(gate, dict):
+            return False
+        return any(
+            str(gate.get(k) or "").strip()
+            for k in ("RES_PRECHANGE_PROFILE", "RES_PRECHANGE_HARNESS", "RES_PRECHANGE_DIGEST")
+        )
+
+    def _remember_prechange_v2_known(self, task_id: str) -> None:
+        if not task_id:
+            return
+        store = getattr(self, "store", None)
+        if store is not None:
+            prev = store.mark(TASK_WIDE, task_id, PRECHANGE_KNOWN_MARK)
+            if not prev or prev[0] != "1":
+                store.mark(TASK_WIDE, task_id, PRECHANGE_KNOWN_MARK, "1")
+
+    def _has_durable_prechange_mark(self, task_id: str) -> bool:
+        """True when in-memory or SQLite marks classify ``task_id`` as typed PRE-CHANGE v2."""
+        if not task_id:
+            return False
+        if task_id in (getattr(self, "_prechange_tasks", None) or {}):
+            return True
+        store = getattr(self, "store", None)
+        if store is None:
+            return False
+        agent_name = getattr(getattr(self, "agent", None), "name", "")
+        if agent_name:
+            mark = store.mark(agent_name, task_id, PRECHANGE_TASK_MARK)
+            if mark and mark[0]:
+                return True
+            gate_row = store.mark(agent_name, task_id, "gate")
+            if gate_row and gate_row[0]:
+                try:
+                    if self._is_prechange_gate(json.loads(gate_row[0])):
+                        return True
+                except ValueError:
+                    pass
+        for wide_key in (PRECHANGE_KNOWN_MARK, PRECHANGE_TASK_MARK):
+            wide = store.mark(TASK_WIDE, task_id, wide_key)
+            if wide and wide[0]:
+                return True
+        if hasattr(store, "mark_holders"):
+            if store.mark_holders(task_id, PRECHANGE_TASK_MARK):
+                return True
+            for raw_gate in store.mark_holders(task_id, "gate").values():
+                try:
+                    if self._is_prechange_gate(json.loads(raw_gate)):
+                        return True
+                except ValueError:
+                    pass
+        return False
+
+    def _remember_prechange_task(self, task_id: str, profile: str = "", digest: str = "",
+                                 harness: str = "", mode: str = "") -> None:
+        if not task_id or mode == "work":
+            return
+        tasks = getattr(self, "_prechange_tasks", None)
+        if tasks is None:
+            tasks = {}
+            self._prechange_tasks = tasks
+        tasks[task_id] = digest or profile or harness or tasks.get(task_id) or "1"
+        if getattr(self, "store", None) is not None and getattr(self, "agent", None) is not None:
+            payload = json.dumps({"digest": digest, "profile": profile, "harness": harness}, sort_keys=True)
+            prev = self.store.mark(self.agent.name, task_id, PRECHANGE_TASK_MARK)
+            if not prev or prev[0] != payload:
+                self.store.mark(self.agent.name, task_id, PRECHANGE_TASK_MARK, payload)
+        self._remember_prechange_v2_known(task_id)
+
+    def _prechange_task_status(self, task_id: str, mode: str = "", *,
+                               task: dict | None = None,
+                               comments: list[dict] | None = None) -> tuple[str, str]:
+        """Classify ``task_id`` as ('yes' | 'no' | 'unknown', reason) for typed PRE-CHANGE."""
+        if mode == "work" or not task_id:
+            return "no", ""
+        if task_id in (getattr(self, "_prechange_tasks", None) or {}):
+            return "yes", ""
+        if getattr(self, "store", None) is not None and getattr(self, "agent", None) is not None:
+            mark = self.store.mark(self.agent.name, task_id, PRECHANGE_TASK_MARK)
+            if mark and mark[0]:
+                return "yes", ""
+            gate_row = self.store.mark(self.agent.name, task_id, "gate")
+            if gate_row and gate_row[0]:
+                try:
+                    if self._is_prechange_gate(json.loads(gate_row[0])):
+                        return "yes", ""
+                except ValueError:
+                    pass
+        if mode != "review":
+            return "no", ""
+        home = prechange_verdict.resolve_home(getattr(self, "cfg", None), task=task)
+        route_record, store_error = prechange_verdict.load_route_record(task_id, home)
+        route_known, known_err = prechange_verdict.is_known_route_task(task_id, home)
+        store_error = store_error or known_err
+        if store_error:
+            return "unknown", store_error
+        agent_name = getattr(getattr(self, "agent", None), "name", "")
+        me_id = (getattr(self, "me", None) or {}).get("id", "")
+        if isinstance(route_record, dict):
+            if route_record.get("lane") == agent_name or (me_id and route_record.get("agent_id") == me_id):
+                self._remember_prechange_task(
+                    task_id,
+                    str(route_record.get("profile_id") or ""),
+                    str(route_record.get("prechange_digest") or ""),
+                    str(route_record.get("harness") or ""),
+                    mode,
+                )
+                return "yes", ""
+        mesh = getattr(self, "mesh", None)
+        if comments is None:
+            if mesh is None:
+                return "unknown", "prechange task state unavailable: Mesh client missing"
+            try:
+                comments = mesh.comments(task_id)
+            except MeshError:
+                return "unknown", "prechange task state unavailable: Mesh comments unreadable"
+            if not isinstance(comments, list):
+                return "unknown", "prechange task state unavailable: Mesh comments unreadable"
+            if (not prechange_verdict.has_prechange_marker(comments)
+                    and len(comments) >= 20 and hasattr(mesh, "comments_all")):
+                try:
+                    full_comments = mesh.comments_all(task_id)
+                except MeshError:
+                    return "unknown", "prechange task state unavailable: Mesh comments unreadable"
+                if isinstance(full_comments, list):
+                    comments = full_comments
+        elif not isinstance(comments, list):
+            return "unknown", "prechange task state unavailable: Mesh comments unreadable"
+        has_marker = prechange_verdict.has_prechange_marker(comments)
+        durable_v2 = self._has_durable_prechange_mark(task_id) or route_known
+        if not has_marker and route_record is None and not durable_v2:
+            return "no", ""
+        if task is None and mesh is not None:
+            try:
+                task = self._task(task_id)
+            except MeshError:
+                return "unknown", "prechange task state unavailable: Mesh task unreadable"
+        contract, result_comment, contract_err = prechange_verdict.extract_contract_with_comment(
+            comments, task=task, route_record=route_record,
+        )
+        is_legacy_v1 = bool(contract is not None and contract_err == "v1"
+                            and route_record is None and not store_error and not durable_v2)
+        if is_legacy_v1:
+            return "no", ""
+        if (isinstance(route_record, dict)
+                or (isinstance(contract, dict) and contract.get("version") == 2)):
+            self._remember_prechange_v2_known(task_id)
+        is_author = bool(isinstance(route_record, dict) and me_id and route_record.get("author_id") == me_id)
+        if is_author:
+            valid = any(
+                prechange_verdict.validate_verdict(
+                    None if contract_err else contract, route_record, c,
+                    task=task, result_comment=result_comment, store_error=store_error or contract_err,
+                )[0]
+                for c in reversed(comments or ()) if isinstance(c, dict)
+            )
+            return ("no", "") if valid else ("yes", "")
+        if me_id and not (isinstance(task, dict) and task.get("pre_review_assignee_id") == me_id):
+            self._remember_prechange_task(
+                task_id,
+                str((route_record or {}).get("profile_id") or ""),
+                str((route_record or {}).get("prechange_digest") or ""),
+                str((route_record or {}).get("harness") or ""),
+                mode,
+            )
+        return "yes", ""
+
+    def _is_prechange_task(self, task_id: str, mode: str = "", *,
+                           task: dict | None = None, comments: list[dict] | None = None) -> bool:
+        """True when ``task_id`` is a typed PRE-CHANGE review (or its state could not be verified)."""
+        return self._prechange_task_status(task_id, mode, task=task, comments=comments)[0] != "no"
+
+    def _prechange_env_mismatch(self, gate: dict | None, env: dict[str, str] | None, harness: str,
+                                *, task_id: str = "", mode: str = "") -> str:
+        """Task-scoped PRE-CHANGE binding must match between gate reservation and launch env."""
+        gate = gate or {}
+        env = env or {}
+        exp_profile = str(gate.get("RES_PRECHANGE_PROFILE") or "").strip()
+        exp_harness = str(gate.get("RES_PRECHANGE_HARNESS") or "").strip()
+        exp_digest = str(gate.get("RES_PRECHANGE_DIGEST") or "").strip()
+        got_profile = str(env.get(TASK_PROFILE_VAR) or "").strip()
+        got_digest = str(env.get(PRECHANGE_DIGEST_VAR) or "").strip()
+        has_gate = self._is_prechange_gate(gate)
+        env_task_id = str(getattr(self, "_env_task_id", "") or "")
+        in_mem_known = (not task_id or not env_task_id) and bool(
+            str(getattr(self, "_prechange_digest", "") or "").strip()
+            or str(getattr(self, "_task_profile", "") or "").strip()
+        )
+        if not has_gate:
+            if got_profile or got_digest:
+                return "prechange task env lacks matching gate reservation"
+            if in_mem_known and mode != "work":
+                return "prechange task lacks matching gate reservation"
+            if task_id:
+                status, reason = self._prechange_task_status(task_id, mode)
+                if status == "unknown":
+                    return reason or "prechange task state unavailable"
+                if status == "yes":
+                    return "prechange task lacks matching gate reservation"
+            return ""
+        if not (exp_profile and exp_harness and exp_digest):
+            return "incomplete prechange gate binding"
+        permitted = {self.agent.harness, *getattr(self, "alt_adapters", {})}
+        if exp_harness not in permitted:
+            return f"prechange harness not permitted: {exp_harness}"
+        if harness != exp_harness:
+            return f"prechange harness mismatch: {harness} != {exp_harness}"
+        if got_profile != exp_profile:
+            return f"prechange profile mismatch: {got_profile or 'none'} != {exp_profile}"
+        if got_digest != exp_digest:
+            return "prechange digest mismatch"
+        return ""
+
     def _spawn(self, a: Attempt, prompt_text: str, resume: bool, expect: tuple[str, ...],
                first_prompt=None, before_spawn=None, env=None, prompt_is_complete=False,
                handoff_guard=None) -> bool:
@@ -2755,6 +3149,10 @@ class AgentRunner:
             return False
         if self._neurohub_route_changed(a, env):
             self._hold_task_env(a, NEUROHUB_ROUTE_CHANGED, expect)
+            return False
+        if mismatch := self._prechange_env_mismatch(
+                self._gate_of(a), env, self._routed_harness, task_id=a.task_id, mode=a.mode):
+            self._hold_task_env(a, f"prechange route drifted: {mismatch}", expect)
             return False
         if not self._launch_ready(a, env, expect):
             return False
@@ -2774,9 +3172,9 @@ class AgentRunner:
                             + json.dumps([p for p, i in zip(a.workspaces, issued) if p != i])
                             + " are aliases of them and are not available to you.\n")
         routed = self._routed_harness
-        lane_route = not getattr(self, "_card_routed", False) and routed not in neurohub.PROVIDERS
+        lane_route = not getattr(self, "_card_routed", False) and routed not in neurohub.HARNESSES
         fresh_admit = self._neurohub_admits.pop(a.id, None)
-        if routed in neurohub.PROVIDERS:
+        if routed in neurohub.HARNESSES:
             account = neurohub.account_ref(routed, env)
             route_bound = bool(self.agent.api_optin and account and env.get(neurohub.PILOT_VAR) == "1"
                                and neurohub.route_generation(env))
@@ -2785,6 +3183,12 @@ class AgentRunner:
                 refusal = "requires per-lane API opt-in and scoped pilot route"
             elif not reservation or reservation != fresh_admit:
                 refusal = "requires a consumed server reservation for the exact paid profile"
+            elif env.get(neurohub.WORK_VAR) == '1':
+                refusal = ''
+                try:
+                    self._neurohub_work_scope(a, env)
+                except TaskEnvHeld as exc:
+                    refusal = str(exc)
             elif a.workspaces:
                 refusal = "native CLI requires empty repository scope"
             else:
@@ -2863,7 +3267,7 @@ class AgentRunner:
             resume, prompt_text, guard_file = False, first_prompt(), ""
         turn_name = f"{a.id}.turn{a.turns + 1}"
         log_path = self.log_dir() / f"{turn_name}.{a.harness}.jsonl"
-        if a.harness in neurohub.PROVIDERS and log_path.exists():
+        if a.harness in neurohub.HARNESSES and log_path.exists():
             # A typed refusal restores the prior turn count. Keep that launch's log as
             # durable evidence and give the new child an empty stream of its own.
             log_path = self.log_dir() / f"{turn_name}-retry{uuid.uuid4().hex}.{a.harness}.jsonl"
@@ -2877,6 +3281,8 @@ class AgentRunner:
         def build_argv() -> list[str]:
             argv = (adapter.resume_argv if resume else adapter.start_argv)(
                 sid, self.agent.profile_dir, workspaces)
+            if env.get(neurohub.WORK_VAR) == '1' and a.mode != 'work':
+                argv = adapter.with_read_only(argv)
             return self._with_override_marks(adapter, argv, a.task_id, a.harness)
 
         argv = build_argv()
@@ -3052,10 +3458,28 @@ class AgentRunner:
                 raise RuntimeError("attempt state changed while starting; session stopped")
 
         launch_env = self._writer_launch_env(a, env, expect)
-        if routed in neurohub.PROVIDERS and (launch_env.get("MESH_RUNNER_TASK") != a.task_id
+        if routed in neurohub.HARNESSES and (launch_env.get("MESH_RUNNER_TASK") != a.task_id
                 or launch_env.get("MESH_RUNNER_LANE") != self.agent.name
                 or launch_env.get("MESH_RUNNER_CHECKOUT_GENERATION") != str(a.checkout.get("generation"))):
             return self._deny_launch(a, intent, pending_wait, "neurohub_writer_changed")
+        if routed in neurohub.HARNESSES:
+            try:
+                context = neurohub.payment_context(self._task(a.task_id), self.mesh.vcs_links(a.task_id))
+                launch_env.update(self._hook_env(a.task_id, a.mode, 'paid-recheck', a, self._gate_of(a)))
+                launch_env[neurohub.PAYMENT_CONTEXT_VAR] = json.dumps(context, sort_keys=True)
+                if self._neurohub_work_scope(a, env):
+                    scope = dict(version=1, task_id=a.task_id, attempt_id=a.id,
+                                 lane=self.agent.name, mode=a.mode,
+                                 checkout_request=a.checkout['request_id'],
+                                 checkout_session=a.checkout['session_id'],
+                                 checkout_generation=str(a.checkout['generation']),
+                                 read_only='--read-only' in argv, workspaces=issued,
+                                 git_scopes=[self.pool.native_scope(a.id, p) for p in a.workspaces])
+                    launch_env[neurohub.SCOPE_VAR] = json.dumps(scope, sort_keys=True)
+                    self.store.mark(self.agent.name, a.task_id, "neurohub_work_rule", a.id)
+                    self.store.mark(self.agent.name, a.task_id, f"neurohub_work_rule:{a.id}", "1")
+            except (MeshError, OSError, ValueError, TypeError, WorkspaceError, TaskEnvHeld):
+                return self._deny_launch(a, intent, pending_wait, 'neurohub_payment_context_unreadable')
         # Codex hands its MCP children an allowlisted env: name the carrier for the Mesh MCP.
         # Before the probe, so the observed argv is the one Popen receives.
         argv = adapter.with_runner_env(argv, launch_env)
@@ -3818,12 +4242,34 @@ class AgentRunner:
             self._settling = None
 
     def _settle(self, a: Attempt) -> None:
-        if (a.id, a.turns) in self._gate_returned:
-            self._gate_returned.discard((a.id, a.turns))   # given back when the turn's end was seen
+        gate = self._gate_of(a)
+        prechange_gate = self._is_prechange_gate(gate)
+        if prechange_gate:
+            try:
+                result = (self.adapter_for(a.harness).parse_turn(Path(a.log_path), self._obs_home.get(a.id) or {},
+                                                               self._turn_wall_start(a)) if a.log_path else TurnResult())
+            except Exception:
+                result = TurnResult()
+            try:
+                observed = self._observed_turn(a, result)
+            except Exception as e:
+                log.debug("%s: observed turn unreadable: %s", self.agent.name, type(e).__name__)
+                observed = None
+            self._prechange_end_meta[a.id] = self._prechange_attestation(a, result, observed)
+            try:
+                if (a.id, a.turns) in self._gate_returned:
+                    self._gate_returned.discard((a.id, a.turns))
+                else:
+                    self._release_gate(a, "turn-end")
+            finally:
+                self._prechange_end_meta.pop(a.id, None)
         else:
-            self._release_gate(a, "turn-end")
-        result = (self.adapter_for(a.harness).parse_turn(Path(a.log_path), self._obs_home.get(a.id) or {},
-                                                       self._turn_wall_start(a)) if a.log_path else TurnResult())
+            if (a.id, a.turns) in self._gate_returned:
+                self._gate_returned.discard((a.id, a.turns))   # given back when the turn's end was seen
+            else:
+                self._release_gate(a, "turn-end")
+            result = (self.adapter_for(a.harness).parse_turn(Path(a.log_path), self._obs_home.get(a.id) or {},
+                                                           self._turn_wall_start(a)) if a.log_path else TurnResult())
         stderr = ""
         if a.log_path:
             try:
@@ -3836,11 +4282,12 @@ class AgentRunner:
         base = self._report_spend(a, result)
         self._settle_api(a, result, base)
         self._record_rate_limit(a, result)
-        try:
-            observed = self._observed_turn(a, result)
-        except Exception as e:                    # an unreadable rollout never fails a settle
-            log.debug("%s: observed turn unreadable: %s", self.agent.name, type(e).__name__)
-            observed = None                       # each consumer retries and skips on its own
+        if not prechange_gate:
+            try:
+                observed = self._observed_turn(a, result)
+            except Exception as e:                    # an unreadable rollout never fails a settle
+                log.debug("%s: observed turn unreadable: %s", self.agent.name, type(e).__name__)
+                observed = None                       # each consumer retries and skips on its own
         self._sync_profile_runtime(a, result, observed)
         if self.observations is not None:
             self._observe_settle(a, result, observed)
@@ -3940,7 +4387,7 @@ class AgentRunner:
             if result.provider_status == "unavailable":
                 self._provider_outage(a, task, result.error, fleet_pause=False)
                 return
-            text = (result.error if a.harness in neurohub.PROVIDERS else
+            text = (result.error if a.harness in neurohub.HARNESSES else
                     f"{result.error_details or result.error} {result.final_text} {stderr[-500:]}")
             public_error = public_harness_error(text)
             if EGRESS_HINT.search(result.error_details or result.error):
@@ -4014,6 +4461,38 @@ class AgentRunner:
                 self.store.event(a.id, "open_mr_time_wait_refused", refusal.splitlines()[1][:200])
                 outcome = dataclasses.replace(outcome, kind="unparsed", until=None, extra={}, note=refusal)
         self._count_outcome(a, read, outcome)
+        rules = [self.store.mark(self.agent.name, a.task_id, key)
+                 for key in ("neurohub_text_rule", "neurohub_work_rule")]
+        if ((outcome is None or outcome.kind == "unparsed")
+                and a.harness in neurohub.WORK_HARNESSES
+                and any(rule and rule[0] == a.id for rule in rules)
+                and result.finished and not result.is_error and result.final_text):
+            # The CLI has delivered a billable answer. A missing Mesh command is
+            # an operator acceptance step, never another model request.
+            receipt = self.cfg.state_dir / f"neurohub-result-{a.id}-{a.turns}.json"
+            calls = {}
+            for event in read_events(Path(a.log_path)):
+                if event.get("type") == "model_call" and event.get("request_id"):
+                    calls[event["request_id"]] = event
+            data = {"task": a.task_id, "attempt": a.id, "turn": a.turns,
+                    "model": result.model, "text": result.final_text, "calls": list(calls.values())}
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.cfg.state_dir, delete=False) as stream:
+                json.dump(data, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(stream.name, receipt)
+            self._release_gate(a, "neurohub-result")
+            self._release_checkout(a)
+            self.life.to_waiting(a, wait={"kind": "neurohub-result", "since": iso(),
+                                         "receipt": str(receipt)}, wake_text="", no_outcome=0)
+            self.store.event(a.id, "neurohub_result", str(receipt))
+            requests = ", ".join(calls) or "not reported"
+            self._comment(a.task_id,
+                f"NeuroHub answer awaits operator acceptance. Attempt `{a.id}`, turn {a.turns}, "
+                f"model `{result.model}`, request(s): `{requests}`. "
+                f"Full answer and usage receipt: `{receipt}`. No automatic paid continuation.\n\n"
+                + result.final_text[:12000], key=f"neurohub-result|{a.id}|{a.turns}")
+            return
         # Mesh already asked: the agent through a decision request (`ask_agent`), or the person through
         # the `❓ Blocking` comment and the human gate it armed (`ask_human`). The runner posts nothing,
         # converts nothing and routes nothing. A question to an agent still gets its request card from
@@ -4920,15 +5399,16 @@ class AgentRunner:
         if not self.agent.on_limit_command:
             return None
         env = dict(os.environ, MESH_RUNNER_AGENT=self.agent.name, MESH_RUNNER_TASK=a.task_id, MESH_RUNNER_MODE=a.mode)
-        if a.harness in neurohub.PROVIDERS:
+        if a.harness in neurohub.HARNESSES:
             launch = self.store.mark(self.agent.name, a.task_id, "turn_launch")
             try:
                 facts = json.loads(launch[0]) if launch and launch[0] else {}
             except ValueError:
                 facts = {}
-            account = f"{a.harness}/neurohub"
+            account = facts.get("account_ref") if isinstance(facts, dict) else ""
+            expected = neurohub.account_ref(a.harness, {neurohub.ACCOUNT_VAR: account or ""})
             if (not isinstance(facts, dict) or facts.get("attempt") != a.id or facts.get("turn") != a.turns
-                    or facts.get("account_ref") != account or facts.get("billing_mode") != "api"):
+                    or not expected or account != expected or facts.get("billing_mode") != "api"):
                 return False
             generation = neurohub.route_generation({neurohub.ROUTE_GENERATION_VAR: facts.get("route_generation")})
             if not generation:
@@ -6377,7 +6857,7 @@ class AgentRunner:
         admission, as a pre-send quota failure is.
         ``result``: the adapter's reading of the intent's log, when the caller already has it."""
         harness = intent.get("harness")
-        if intent.get("kind") != "headless" or harness not in ("kimi", *neurohub.PROVIDERS):
+        if intent.get("kind") != "headless" or harness not in ("kimi", *neurohub.HARNESSES):
             return False
         try:
             if hashlib.sha256(intent["prompt"].encode("utf-8")).hexdigest() != intent.get("sha256"):
@@ -6392,7 +6872,7 @@ class AgentRunner:
             adapter = self.adapter_for(harness)
             if result is None:
                 result = adapter.parse(path)
-            if harness in neurohub.PROVIDERS:
+            if harness in neurohub.HARNESSES:
                 return self._neurohub_unsent(adapter, read_events(path), result, journal) == HEADLESS_QUOTA_UNBOUND
             # every terminal failure the log names, when the CLI can name more than one: a limit line
             # beside a different typed failure is contradictory evidence, not proof
@@ -6563,7 +7043,7 @@ class AgentRunner:
         adapter = self.adapter_for(a.harness)
         result = adapter.parse(path)
         events = read_events(path)
-        if a.harness in neurohub.PROVIDERS:
+        if a.harness in neurohub.HARNESSES:
             disposition = self._neurohub_unsent(adapter, events, result, journal)
             if disposition == NEUROHUB_SESSION_MISSING and not intent.get("resume"):
                 return HEADLESS_START_UNSENT, ""
@@ -6666,7 +7146,7 @@ class AgentRunner:
                         self.store.other_sessions(a.id))
             except (OSError, ValueError, KeyError, TypeError):
                 resolution = "native-evidence-unreadable"
-            if (intent.get("harness") in neurohub.PROVIDERS and intent.get("resolution") == NEUROHUB_DELIVERY_UNKNOWN
+            if (intent.get("harness") in neurohub.HARNESSES and intent.get("resolution") == NEUROHUB_DELIVERY_UNKNOWN
                     and resolution != "completed"):
                 # Losing the original log or journal cannot establish that the paid request was unsent.
                 resolution = NEUROHUB_DELIVERY_UNKNOWN
@@ -6763,7 +7243,7 @@ class AgentRunner:
             if self.life.to_unknown(a, marks={}, expect=a.state, expect_wait=a.wait, wait=wait,
                                  note="mandatory delivery pending: " + resolution + "; native evidence or owner resolution required"):
                 self.store.event(a.id, "prompt_delivery_unknown", resolution)
-                if a.harness in neurohub.PROVIDERS and a.log_path == intent.get("log_path"):
+                if a.harness in neurohub.HARNESSES and a.log_path == intent.get("log_path"):
                     partial = self.adapter_for(a.harness).parse(Path(a.log_path))
                     if partial.usage or partial.cost_usd is not None:
                         self._report_spend(a, partial)
@@ -7093,7 +7573,7 @@ class AgentRunner:
         intent = (a.wait or {}).get("interactive_prompt_intent")
         if a.state != "unknown" or not isinstance(intent, dict):
             return
-        if intent.get("harness") in neurohub.PROVIDERS and intent.get("resolution") == NEUROHUB_DELIVERY_UNKNOWN:
+        if intent.get("harness") in neurohub.HARNESSES and intent.get("resolution") == NEUROHUB_DELIVERY_UNKNOWN:
             # Time cannot establish whether the paid request reached the gateway.
             return
         unsent = bool(intent.get("retryable"))
@@ -7183,6 +7663,11 @@ class AgentRunner:
         evidence that ``_reconcile_interactive_prompt`` turns into that acknowledgement. Anything
         else may keep the card's authority, and its writer slot, in UNKNOWN: the release waits for
         the settle step to decide."""
+        gate = (self._gate_of(a) if (getattr(self, "store", None) is not None
+                                     or "_gate_of" in getattr(self, "__dict__", {}))
+                else {}) or {}
+        if self._is_prechange_gate(gate):
+            return False
         intent = (a.wait or {}).get("interactive_prompt_intent")
         if not isinstance(intent, dict):
             return True
@@ -9295,7 +9780,7 @@ class AgentRunner:
         if a.wait.get("kind") == "card" and a.wait.get("server_observed") is True:
             self._wake_server_card(a, task)
             return
-        if a.wait.get("kind") == "ops-review":
+        if a.wait.get("kind") in ("ops-review", "neurohub-result"):
             # Retired observer: preserve any legacy wait without a generic comment/time wake.
             return
         if a.wait.get("kind") == "native":
@@ -10416,6 +10901,11 @@ class AgentRunner:
         for feed in (1, 2):
             reason, gate = self._gate("reserve", a.task_id, a.mode, a, require_capacity=bool(legacy_candidate or scope_recovery))
             if not reason:
+                if held := self._matching_pool_hold(a.task_id, gate, env_checked=True):
+                    reason = held["reason"]
+                    self._gate_task_only = False
+                    self._gate_pool_held = held["pool"]
+                    break
                 if not a.checkout.get("token") and not self._acquire(a):
                     self._turn_end(a.task_id, a.mode, a, gate, "not-started")
                     self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, "checkout refused")
@@ -10436,8 +10926,9 @@ class AgentRunner:
             if a.checkout.get("token"):            # nobody heartbeats a held checkout
                 self._release_checkout(a)
             self._note_resume_human_hold(a, task, reason, gate)
-            self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, reason)
-            if reason in CAPACITY_CLASS_REASONS:
+            until, _ = self._shared_gate_hold(GATE_HOLD_SECONDS, a.task_id)
+            self._set_resume_hold(a, until, reason)
+            if _is_capacity_hold_reason(reason):
                 self._capacity_resume.add(a.id)
             else:
                 self._capacity_resume.discard(a.id)
@@ -10467,6 +10958,10 @@ class AgentRunner:
             raise
         if self._neurohub_route_changed(a, env):
             self._hold_task_env(a, NEUROHUB_ROUTE_CHANGED, ("ready",))
+            return
+        if mismatch := self._prechange_env_mismatch(
+                self._gate_of(a), env, self._routed_harness, task_id=a.task_id, mode=a.mode):
+            self._hold_task_env(a, f"prechange route drifted: {mismatch}", ("ready",))
             return
         try:
             text_only = self._neurohub_text_scope(a, self._task(a.task_id), env)
@@ -10685,7 +11180,7 @@ class AgentRunner:
                 native_handoff = False
                 missing_session = False
                 pending_prompt = retry.get("prompt")
-                if (retry.get("kind") == "headless" and retry.get("harness") in neurohub.PROVIDERS and not a.pid
+                if (retry.get("kind") == "headless" and retry.get("harness") in neurohub.HARNESSES and not a.pid
                         and isinstance(pending_prompt, str)
                         and hashlib.sha256(pending_prompt.encode("utf-8")).hexdigest() == retry.get("sha256")):
                     native_route = dataclasses.replace(a, harness=retry["harness"])
@@ -11044,10 +11539,19 @@ class AgentRunner:
             if since:
                 fresh = foreign_comments(comments, self.agent_id, since)
                 news = prompts.new_comments_block(fresh)
-            return prompts.review_prompt(task, self.agent.name, paths, comments, self.preamble, protocol,
-                                         changed=changed.get("event", ""), news=news, news_comments=fresh,
-                                         unreviewed_hours=changed.get("unreviewed_hours"),
-                                         harness=self._routed_harness)
+            out = prompts.review_prompt(task, self.agent.name, paths, comments, self.preamble, protocol,
+                                        changed=changed.get("event", ""), news=news, news_comments=fresh,
+                                        unreviewed_hours=changed.get("unreviewed_hours"),
+                                        harness=self._routed_harness)
+            pre_digest = str(getattr(self, "_prechange_digest", "") or "").strip()
+            if pre_digest:
+                out += (
+                    "\n[runner] PRE-CHANGE v2 review: to SHIP, the first line of your verdict comment must be "
+                    "`Verify: SHIP @<40-hex head_sha>` and the body must include `artifact_id=<uuid>`, "
+                    "`artifact_sha256=<64-hex>`, and `prechange_digest="
+                    f"{pre_digest}`.\n"
+                )
+            return out
         stopped = self._where_you_stopped(task, paths, comments, attempt_id) if attempt_id else ""
         return prompts.start_prompt(task, self.agent.name, paths, comments, self.preamble,
                                     merge=self.merge_enabled, harness=self._routed_harness, stopped=stopped,
@@ -11173,20 +11677,75 @@ class AgentRunner:
         raw = getattr(self.cfg, key) if raw is None else raw
         return re.compile(raw, re.I | re.M) if raw else None
 
-    def _verdict_event(self, comments: list[dict], since: dt.datetime, heads, hit: list | None = None) -> str:
-        """The newest review verdict written at or after ``since`` by anyone (the author
-        may run the reviewer itself and post the verdict as its own comment, then it is
-        the anchor of ``since``): after SHIP the author merges, after DO-NOT-SHIP it fixes.
-        A verdict naming a commit counts only on the head of a linked merge request when
-        those heads are known (``heads()``: shas, empty = no linked MR, None = cannot tell now).
-        ``hit``, when given, receives the comment that carries the verdict."""
-        theirs, mine = self._verdict_re(), self._verdict_re(own=True)
+    def _has_verdict_candidate(self, comments: list[dict], since: dt.datetime, theirs, mine) -> bool:
         for c in reversed(comments):
             at = parse_time(c.get("created_at"))
             if at is None or at < since:
                 break
             body = c.get("body") or ""
-            if body.startswith("[runner"):
+            if body.lstrip().startswith(("[runner", "[fiddler]", "🤖 auto:")):
+                continue
+            author = c.get("author_id") or (c.get("author") or {}).get("id")
+            pattern = mine if author == self.agent_id else theirs
+            if pattern is None:
+                continue
+            if any(not ENUMERATED_VERDICTS.search(verdict_line(body, m)[0]) for m in pattern.finditer(body)):
+                return True
+        return False
+
+    def _verdict_event(self, comments: list[dict], since: dt.datetime, heads, hit: list | None = None,
+                       task: dict | None = None) -> str:
+        """The newest review verdict written at or after ``since`` by anyone (the author
+        may run the reviewer itself and post the verdict as its own comment, then it is
+        the anchor of ``since``): after SHIP the author merges, after DO-NOT-SHIP it fixes.
+        A verdict naming a commit counts only on the head of a linked merge request when
+        those heads are known (``heads()``: shas, empty = no linked MR, None = cannot tell now).
+        For task-scoped no-MR PRE-CHANGE reviews, SHIP must pass ``prechange_verdict.validate_verdict``
+        (exact contract, route record, actor and native execution attestation).
+        ``hit``, when given, receives the comment that carries the verdict."""
+        theirs, mine = self._verdict_re(), self._verdict_re(own=True)
+        has_marker = prechange_verdict.has_prechange_marker(comments)
+        tid = prechange_verdict.infer_task_id(comments, task=task)
+        home = prechange_verdict.resolve_home(getattr(self, "cfg", None), task=task)
+        route_record, store_error = prechange_verdict.load_route_record(tid, home)
+        route_known, known_err = prechange_verdict.is_known_route_task(tid, home)
+        store_error = store_error or known_err
+        durable_prechange = self._has_durable_prechange_mark(tid) or route_known
+        contract_comments = comments
+        if (not has_marker and tid and len(comments) >= 20
+                and (route_record is not None or durable_prechange
+                     or self._has_verdict_candidate(comments, since, theirs, mine))):
+            mesh = getattr(self, "mesh", None)
+            if mesh is not None and hasattr(mesh, "comments_all"):
+                try:
+                    full_comments = mesh.comments_all(tid)
+                except MeshError:
+                    store_error = store_error or "prechange task state unavailable: Mesh comments unreadable"
+                else:
+                    if isinstance(full_comments, list) and full_comments and prechange_verdict.has_prechange_marker(full_comments):
+                        has_marker = True
+                        contract_comments = full_comments
+        contract, result_comment, contract_err = (
+            prechange_verdict.extract_contract_with_comment(contract_comments, task=task, route_record=route_record)
+            if (has_marker or route_record is not None or durable_prechange)
+            else (None, None, "")
+        )
+        is_legacy_v1 = bool(contract is not None and contract_err == "v1"
+                            and route_record is None and not store_error and not durable_prechange)
+        is_prechange_v2 = (not is_legacy_v1) and bool(
+            has_marker or route_record is not None or store_error or durable_prechange
+        )
+        if not is_legacy_v1 and tid and (
+                isinstance(route_record, dict)
+                or (isinstance(contract, dict) and contract.get("version") == 2)):
+            self._remember_prechange_v2_known(tid)
+
+        for c in reversed(comments):
+            at = parse_time(c.get("created_at"))
+            if at is None or at < since:
+                break
+            body = c.get("body") or ""
+            if body.lstrip().startswith(("[runner", "[fiddler]", "🤖 auto:")):
                 continue
             author = c.get("author_id") or (c.get("author") or {}).get("id")
             pattern = mine if author == self.agent_id else theirs
@@ -11198,12 +11757,31 @@ class AgentRunner:
             m = found[-1]
             groups = m.groupdict()
             sha = (groups.get("sha") or "").lower()
-            if sha:
+            if sha and not is_prechange_v2:
                 known = heads()
                 if known is None:
                     continue                    # cannot tell the head now: next pass
                 if known and not any(h.startswith(sha) or sha.startswith(h) for h in known):
                     continue                    # a verdict on an older commit
+            if is_prechange_v2:
+                verdict_token = str(groups.get("verdict") or m.group(0)).upper()
+                if "DO-NOT-SHIP" in verdict_token or "DO-NOT-SHIP" in m.group(0).upper():
+                    ok, why = prechange_verdict.validate_rejection(
+                        None if contract_err else contract, route_record, c,
+                        sha=sha, result_comment=result_comment,
+                        store_error=store_error or contract_err,
+                    )
+                else:
+                    ok, why = prechange_verdict.validate_verdict(
+                        None if contract_err else contract, route_record, c,
+                        task=task, result_comment=result_comment,
+                        store_error=store_error or contract_err,
+                    )
+                if not ok:
+                    log.warning("%s: #%s prechange verdict rejected (%s)",
+                                getattr(getattr(self, "agent", None), "name", "runner"),
+                                (tid or "?")[:8], why)
+                    continue
             who = c.get("author_name") or (c.get("author") or {}).get("name") or "someone"
             line = verdict_line(body, m)[1].strip() or m.group(0).strip()
             if hit is not None:
@@ -11267,7 +11845,7 @@ class AgentRunner:
 
     def _ship_since(self, task: dict, comments: list[dict], since: dt.datetime) -> bool:
         """A SHIP verdict on the current head was posted after ``since``."""
-        return self._verdict_event(comments, since, lambda: self._task_heads(task["id"])).startswith(
+        return self._verdict_event(comments, since, lambda: self._task_heads(task["id"]), task=task).startswith(
             "review verdict SHIP ")
 
     def _stale_ci_baseline(self, a, wait: dict) -> str:
@@ -11749,9 +12327,17 @@ class AgentRunner:
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
             return False
         theirs, mine = self._verdict_re(), self._verdict_re(own=True)
+        home = prechange_verdict.resolve_home(getattr(self, "cfg", None))
         newest: tuple[dt.datetime, str] | None = None
         for tid in [a.task_id] + self._mr_cards_elsewhere(a, row, target):
-            for c in reversed(self.mesh.comments(tid, limit=100)):
+            route_rec, store_err = prechange_verdict.load_route_record(tid, home)
+            route_known, known_err = prechange_verdict.is_known_route_task(tid, home)
+            if self._has_durable_prechange_mark(tid) or route_rec is not None or route_known or store_err or known_err:
+                return False
+            card_comments = self.mesh.comments(tid, limit=100)
+            if prechange_verdict.has_prechange_marker(card_comments):
+                return False
+            for c in reversed(card_comments):
                 body = c.get("body") or ""
                 if body.startswith("[runner"):
                     continue
@@ -12054,7 +12640,7 @@ class AgentRunner:
             links = []
         gl = _GitLabReads(self) if self.gitlab else None
         targets = [("mr", t) for t in gitlab_mr_targets(links, self.gitlab.base_url)] if gl else []
-        event = self._verdict_event(comments, since, lambda: self._heads(targets, gl))
+        event = self._verdict_event(comments, since, lambda: self._heads(targets, gl), task=task)
         if event:
             return event
         c = foreign_comment(comments, self.agent_id, since)
@@ -12105,8 +12691,11 @@ class AgentRunner:
         # Finite machine tags only: unknown classes are not reviewer/capacity verdicts.
         # A route sibling's missing pool/controller evidence can recover off-card, and so can a
         # route/quota refusal (a routing rule change, a restored pool, a quota reset).
+        # Only the route's explicit temporary class is retryable; the generic strict
+        # independence refusal and its diagnostic trace do not prove a temporary cause.
         return bool(re.match(
-            r"^(?:route: )?(?:qa_no_selection:(?:sibling_evidence_unknown|no_available_route)(?:\s|$)"
+            r"^(?:route: )?(?:qa_no_selection:(?:sibling_evidence_unknown|no_available_route|"
+            r"independent_route_temporarily_unavailable)(?:\s|$)"
             r"|qa_(?:artifact_unresolved|fail_closed):)", reason))
 
     def _unstartable_hold(self, task: dict, comments: list[dict]) -> str:
@@ -12275,7 +12864,7 @@ class AgentRunner:
         if since is None:
             return False
         hit: list = []
-        event = self._verdict_event(comments, since, lambda: self._task_heads(tid), hit)
+        event = self._verdict_event(comments, since, lambda: self._task_heads(tid), hit, task=task)
         if not event.startswith(SHIP_PREFIX) or not hit or (fed and event != fed):
             return False
         verdict = hit[0]
@@ -12892,7 +13481,7 @@ class AgentRunner:
         return bool(mark and mark[0] == a.id)
 
     def _hook_env(self, task_id: str, mode: str, phase: str, attempt: Attempt | None = None,
-                  gate: dict | None = None) -> dict:
+                  gate: dict | None = None, attestation: dict[str, str] | None = None) -> dict:
         """Hooks get the allowlisted environment (no runner or lane secrets), what the
         task and turn are, the Mesh checkout (writer identity) once there is one, and
         everything the gate said so far as MESH_RUNNER_GATE_<KEY>."""
@@ -12901,6 +13490,10 @@ class AgentRunner:
                    MESH_RUNNER_TASK=task_id, MESH_RUNNER_MODE=mode, MESH_RUNNER_PHASE=phase,
                    MESH_RUNNER_HARNESS=attempt.harness if attempt else self.agent.harness,
                    MESH_RUNNER_ATTEMPT=attempt.id if attempt else "")
+        if phase in ("reserve", "admit") and self._neurohub_rule_eligible(task_id, mode):
+            env[neurohub.TEXT_ELIGIBLE_VAR] = "1"
+        if phase == 'reserve' and self._neurohub_work_rule_eligible(task_id, mode):
+            env[neurohub.WORK_ELIGIBLE_VAR] = '1'
         if mode == source_review.MODE:
             unit = source_review.unit_for(self, task_id, attempt)
             if unit:
@@ -12916,6 +13509,20 @@ class AgentRunner:
                        MESH_RUNNER_CHECKOUT_SESSION=str(co.get("session_id") or ""))
         for k, v in (gate or {}).items():
             env[f"MESH_RUNNER_GATE_{k}"] = v
+        if phase == "end":
+            att = dict(attestation) if isinstance(attestation, dict) else {}
+            if not any(att.values()) and attempt is not None:
+                att = dict(self._prechange_end_meta.get(attempt.id) or {})
+            if not any(att.values()):
+                att = self._pending_attestation(task_id, gate)
+            for src_key, env_key in (
+                ("actual_model", "MESH_RUNNER_ACTUAL_MODEL"),
+                ("actual_provider", "MESH_RUNNER_ACTUAL_PROVIDER"),
+                ("actual_family", "MESH_RUNNER_ACTUAL_FAMILY"),
+                ("actual_source", "MESH_RUNNER_ACTUAL_SOURCE"),
+            ):
+                if att.get(src_key):
+                    env[env_key] = att[src_key]
         return env
 
     LAUNCH_OBS_TTL = 60.0
@@ -13031,14 +13638,30 @@ class AgentRunner:
             self._neurohub_admits.pop(attempt.id, None)
         if phase != "transport":
             self._gate_task_only = False
+            self._gate_pool_held = ""
         from . import access_recovery
         if phase in ("reserve", "admit") and access_recovery.held(self.store, self.agent.name, task_id):
             self._gate_task_only = True
             return access_recovery.REASON, gate
         quota_required = phase in ("reserve", "admit") and (require_capacity or self._quota_admission_required(attempt))
+        prechange_status, prechange_reason = (
+            self._prechange_task_status(task_id, mode)
+            if phase in ("reserve", "admit")
+            else ("no", "")
+        )
+        prechange_required = prechange_status == "yes"
         if not self.agent.start_gate_command:
+            if prechange_status == "unknown":
+                self._gate_task_only = True
+                return prechange_reason or "prechange task state unavailable", gate
+            if prechange_required:
+                self._gate_task_only = True
+                return "prechange task requires a capable start gate", gate
             return ("account capacity admission requires a capable start gate", gate) if quota_required else ("", gate)
-        if phase in ("reserve", "admit") and self.agent.launch_probe_command:
+        # A new working rule selects its task profile during reserve. Observing the
+        # lane's base account first could deny a different, fully admitted route.
+        probe_after_route = phase == "reserve" and self._neurohub_work_rule_eligible(task_id, mode)
+        if phase in ("reserve", "admit") and self.agent.launch_probe_command and not probe_after_route:
             obs = self._capture_launch(task_id, attempt)
             if quota_required and obs is not None and not obs.available:
                 # bounded local cadence (the caller's resume/start hold); never a task WAIT or lane park
@@ -13056,6 +13679,8 @@ class AgentRunner:
         implementation = self._gate_implementation() if phase in ("reserve", "admit") else None
         rc, out, err = self._run_hook(self.agent.start_gate_command,
                                       hook_env, timeout=15 if phase == "transport" else 120)
+        post_route_obs = (self._capture_launch(task_id, attempt)
+                          if probe_after_route and self.agent.launch_probe_command else None)
         if phase in ("reserve", "admit"):
             self._gate_implementations.pop(task_id, None)
             if rc != 0 and implementation is not None:
@@ -13063,10 +13688,25 @@ class AgentRunner:
         if rc == 0:
             fresh = self._kv(out)
             gate.update(fresh)
+            if quota_required and post_route_obs is not None and not post_route_obs.available:
+                return self._launch_hold_reason(post_route_obs), gate
             if quota_required and fresh.get("ACCOUNT_CAPACITY_READY") != "1":
                 return "account capacity admission was not confirmed by the start gate", gate
+            if prechange_status == "unknown" and not self._is_prechange_gate(gate):
+                self._gate_task_only = True
+                return prechange_reason or "prechange task state unavailable", gate
+            if prechange_required or self._is_prechange_gate(gate):
+                if not (str(gate.get("RES_PRECHANGE_PROFILE") or "").strip()
+                        and str(gate.get("RES_PRECHANGE_HARNESS") or "").strip()
+                        and str(gate.get("RES_PRECHANGE_DIGEST") or "").strip()):
+                    self._gate_task_only = True
+                    return "prechange task admission was not confirmed by the start gate", gate
+                if phase == "admit" and fresh.get("RES_PRECHANGE_ADMITTED") != "1":
+                    self._gate_task_only = True
+                    return "prechange task admit was not confirmed by the start gate", gate
             if phase == "admit":
                 self._clear_agent_gate_hold()
+                self._clear_pool_gate_hold_for_admit(task_id, gate)
                 if (attempt is not None and fresh.get("RES_CONSUMED") == "1"
                         and fresh.get("RES_ADMITTED") == "1" and fresh.get("RES_GENERATION")):
                     if receipt := self._neurohub_reservation(attempt, gate):
@@ -13087,14 +13727,21 @@ class AgentRunner:
                 # another lane still writes this card: hold the card, never the lane's other starts
                 self._gate_task_only = True
                 return reason, gate
-            if rc == GATE_HOLD and phase in ("reserve", "admit") and not quota_required:
-                key = ("agent", reason)
-                failures = min(self._gate_failures.get(key, 0) + 1, 4)
-                self._gate_failures = {key: failures}
-                until = time.monotonic() + min(GATE_HOLD_SECONDS * 2 ** (failures - 1), TASK_HOLD_SECONDS)
-                self._agent_gate_hold = (reason, until, task_id)
-                self._gate_hold[task_id] = (reason, until)
-                self._hold_route = self._routed_harness
+            if rc == GATE_HOLD and phase in ("reserve", "admit"):
+                pool_ref = pool_hold_ref(out, gate)
+                if pool_ref:
+                    self._record_pool_hold(pool_ref, reason, task_id, phase, out, gate)
+                elif not quota_required or (phase == "admit" and not _quota_only_gate_refusal(out)):
+                    key = ("agent", reason)
+                    failures = min(self._gate_failures.get(key, 0) + 1, 4)
+                    self._gate_failures = {
+                        **{k: v for k, v in self._gate_failures.items() if k[0] != "agent"},
+                        key: failures,
+                    }
+                    until = time.monotonic() + min(GATE_HOLD_SECONDS * 2 ** (failures - 1), TASK_HOLD_SECONDS)
+                    self._agent_gate_hold = (reason, until, task_id)
+                    self._gate_hold[task_id] = (reason, until)
+                    self._hold_route = self._routed_harness
             return reason, gate
         log.warning("%s: start gate %s #%s rc=%s: %s", self.agent.name, phase, task_id[:8], rc,
                     (err or out).strip()[:200])
@@ -13124,13 +13771,14 @@ class AgentRunner:
                                      now=at, repeat_hours=math.inf, incident="route_hold",
                                      lane=self.agent.name, reason=reason[:300])
 
-    def _turn_end(self, task_id: str, mode: str, attempt: Attempt | None, gate: dict, outcome: str, *, require_confirmation: bool = False) -> bool:
+    def _turn_end(self, task_id: str, mode: str, attempt: Attempt | None, gate: dict, outcome: str,
+                  *, require_confirmation: bool = False, attestation: dict[str, str] | None = None) -> bool:
         """Tell the operator's hook a turn is over (release what the gate reserved)."""
         if not gate:
             return True
         if not self.agent.turn_end_command:
             return False
-        env = self._hook_env(task_id, mode, "end", attempt, gate)
+        env = self._hook_env(task_id, mode, "end", attempt, gate, attestation=attestation)
         env["MESH_RUNNER_OUTCOME"] = outcome
         rc, out, err = self._run_hook(self.agent.turn_end_command, env, timeout=60)
         # a reservation is released only when the hook confirms it; until then it stays pending
@@ -13140,6 +13788,10 @@ class AgentRunner:
             # A local writer released real capacity: ask the gate again, never
             # treat the event itself as authorization to start another writer.
             self._clear_agent_gate_hold()
+        if confirmed and outcome in CAPACITY_RELEASING_OUTCOMES and getattr(self, "_pool_gate_hold", None):
+            profile = str((gate or {}).get("RES_PROFILE") or "")
+            if profile and (held := self._pool_gate_hold.get(profile)) and held.get("slot_only"):
+                self._clear_pool_gate_hold(profile)
         if rc != 0:
             log.warning("%s: turn-end hook #%s rc=%s: %s", self.agent.name, task_id[:8], rc,
                         (err or out).strip()[:200])
@@ -13151,6 +13803,14 @@ class AgentRunner:
             self._release_gate(a, "superseded")      # never overwrite a live reservation
         if gate:
             self.store.mark(self.agent.name, a.task_id, "gate", json.dumps(gate))
+            if self._is_prechange_gate(gate):
+                self._remember_prechange_task(
+                    a.task_id,
+                    str(gate.get("RES_PRECHANGE_PROFILE") or ""),
+                    str(gate.get("RES_PRECHANGE_DIGEST") or ""),
+                    str(gate.get("RES_PRECHANGE_HARNESS") or ""),
+                    a.mode,
+                )
 
     def _gate_of(self, a: Attempt) -> dict:
         got = self.store.mark(self.agent.name, a.task_id, "gate")
@@ -13194,14 +13854,20 @@ class AgentRunner:
                 self._ship_handed_back(a)      # no writer slot was held: the card is free now
             return
         res = str(gate.get("RES_ID") or "")
+        att = {k: str(v) for k, v in (getattr(self, "_prechange_end_meta", {}).get(a.id) or {}).items()
+               if isinstance(v, str) and v}
         need_confirm = _requires_release_confirmation(gate)
         if need_confirm:
             first = now()
-            self._put_pending(a.task_id, {
+            entry = {
                 "gate": gate, "mode": a.mode, "attempt": a.id, "outcome": outcome, "tries": 0,
-                "first_at": iso(first), "next_at": iso(first + dt.timedelta(seconds=RELEASE_RETRY_SECONDS[0]))})
+                "first_at": iso(first), "next_at": iso(first + dt.timedelta(seconds=RELEASE_RETRY_SECONDS[0]))}
+            if att:
+                entry["attestation"] = att
+            self._put_pending(a.task_id, entry)
         self.store.mark(self.agent.name, a.task_id, "gate", "")
-        confirmed = self._turn_end(a.task_id, a.mode, a, gate, outcome, require_confirmation=need_confirm)
+        confirmed = self._turn_end(a.task_id, a.mode, a, gate, outcome,
+                                   require_confirmation=need_confirm, attestation=att or None)
         if need_confirm and confirmed:
             self._drop_pending(a.task_id, res)
         if not need_confirm or confirmed:
@@ -13232,6 +13898,15 @@ class AgentRunner:
 
     def _drop_pending(self, task_id: str, res: str) -> None:
         self._save_pending(task_id, [x for x in self._pending_releases(task_id) if x["gate"]["RES_ID"] != res])
+
+    def _pending_attestation(self, task_id: str, gate: dict | None) -> dict[str, str]:
+        res_id = str((gate or {}).get("RES_ID") or "")
+        if not res_id or getattr(self, "store", None) is None:
+            return {}
+        for pend in self._pending_releases(task_id):
+            if pend.get("gate", {}).get("RES_ID") == res_id and isinstance(pend.get("attestation"), dict):
+                return {str(k): str(v) for k, v in pend["attestation"].items() if isinstance(v, str) and v}
+        return {}
 
     def _escalate_gate_release(self, task_id: str, pend: dict, tries: int, at: dt.datetime) -> None:
         res_id = str((pend.get("gate") or {}).get("RES_ID") or "")
@@ -13268,7 +13943,8 @@ class AgentRunner:
                     try:
                         attempt = self.store.get(pend.get("attempt") or "")
                         self._turn_end(task_id, pend.get("mode") or "work", attempt, gate,
-                                       pend.get("outcome") or "turn-end", require_confirmation=False)
+                                       pend.get("outcome") or "turn-end", require_confirmation=False,
+                                       attestation=pend.get("attestation"))
                     except Exception as e:
                         log.warning("%s: non-admitted gate cleanup #%s: %s",
                                     self.agent.name, task_id[:8], type(e).__name__)
@@ -13289,7 +13965,8 @@ class AgentRunner:
                 try:
                     attempt = self.store.get(pend.get("attempt") or "")
                     if self._turn_end(task_id, pend.get("mode") or "work", attempt, gate,
-                                      pend.get("outcome") or "turn-end", require_confirmation=True):
+                                      pend.get("outcome") or "turn-end", require_confirmation=True,
+                                      attestation=pend.get("attestation")):
                         log.info("%s: #%s gate release confirmed on retry %d", self.agent.name, task_id[:8],
                                  existing_tries + 1)
                         if attempt is not None and (pend.get("outcome") or "turn-end") == "turn-end":
@@ -13358,12 +14035,142 @@ class AgentRunner:
             if merged != gate:
                 self.store.mark(self.agent.name, a.task_id, "gate", json.dumps(merged))
 
+    def _current_adapter_profile(self, harness: str) -> str:
+        target = self.adapter_for(harness)
+        return str(getattr(target, "profile", "") or "") if hasattr(target, "profile") else ""
+
+    def _base_adapter_profile(self, harness: str) -> str:
+        target = self.adapter_for(harness)
+        if not hasattr(target, "profile"):
+            return ""
+        return str(getattr(target, "_base_profile", getattr(target, "profile", "")) or "")
+
+    def _record_pool_hold(self, pool_ref: str, reason: str, task_id: str,
+                          phase: str, out: str, gate: dict) -> None:
+        """Record a pool-scoped hold with bounded exponential backoff without blocking
+        tasks routed to other pools."""
+        existing = self._pool_gate_hold.get(pool_ref)
+        now_mono = time.monotonic()
+        if existing and now_mono < existing["until"]:
+            existing["tasks"].add(task_id)
+            self._gate_pool_held = pool_ref
+            self._gate_hold[task_id] = (reason, existing["until"])
+            return
+        key = ("pool", pool_ref, reason)
+        failures = min(self._gate_failures.get(key, 0) + 1, 4)
+        self._gate_failures = {
+            **{k: v for k, v in self._gate_failures.items()
+               if not (len(k) >= 2 and k[0] == "pool" and k[1] == pool_ref)},
+            key: failures,
+        }
+        until = now_mono + min(GATE_HOLD_SECONDS * 2 ** (failures - 1), TASK_HOLD_SECONDS)
+        task_override = self._task_route(task_id)
+        res_profile = str(gate.get("RES_PROFILE") or "")
+        res_task_route = str(gate.get("RES_TASK_ROUTE") or "")
+        if phase == "admit":
+            harness = self._routed_harness
+            profile = self._current_adapter_profile(harness)
+        elif not self.agent.env_command:
+            harness = task_override or self.agent.harness
+            profile = self._base_adapter_profile(harness)
+        else:
+            harness, profile = "", ""
+        self._gate_pool_held = pool_ref
+        self._pool_gate_hold[pool_ref] = {
+            "pool": pool_ref,
+            "reason": reason,
+            "until": until,
+            "source": task_id,
+            "tasks": {task_id},
+            "res_profile": res_profile,
+            "res_task_route": res_task_route,
+            "harness": harness,
+            "profile": profile,
+            "card_routed": bool(task_override or res_task_route),
+            "slot_only": any(LEGACY_CAPACITY_REFUSAL.match(line.strip()) or "pool_full:" in line
+                             for line in out.splitlines() if line.strip()),
+        }
+        self._gate_hold[task_id] = (reason, until)
+
+    def _clear_pool_gate_hold(self, pool_ref: str, *, keep_streak: bool = False) -> None:
+        held = self._pool_gate_hold.pop(pool_ref, None)
+        if held:
+            for tid in held.get("tasks", (held["source"],)):
+                self._gate_hold.pop(tid, None)
+                self._gate_implementations.pop(tid, None)
+        if not keep_streak:
+            self._gate_failures = {
+                k: v for k, v in self._gate_failures.items()
+                if not (len(k) >= 2 and k[0] == "pool" and k[1] == pool_ref)
+            }
+
+    def _clear_pool_gate_hold_for_admit(self, task_id: str, gate: dict) -> None:
+        """Clear only the pool hold matching an admitted task's own route."""
+        if not self._pool_gate_hold:
+            return
+        res_profile = str(gate.get("RES_PROFILE") or "")
+        res_task_route = str(gate.get("RES_TASK_ROUTE") or "")
+        task_override = self._task_route(task_id)
+        card_routed = bool(task_override or res_task_route)
+        harness = self._routed_harness
+        profile = self._current_adapter_profile(harness)
+        for pool_ref, held in list(self._pool_gate_hold.items()):
+            if res_profile:
+                if res_profile == pool_ref or (held["res_profile"] and res_profile == held["res_profile"]):
+                    self._clear_pool_gate_hold(pool_ref)
+            elif (not held["res_profile"] and held["harness"] == harness
+                  and held["profile"] == profile and held["card_routed"] == card_routed):
+                self._clear_pool_gate_hold(pool_ref)
+
+    def _matching_pool_hold(self, task_id: str, gate: dict | None, *, env_checked: bool) -> dict | None:
+        """Return an active pool hold if ``task_id`` uses the held pool/route, else None."""
+        now_mono = time.monotonic()
+        for pool_ref in [k for k, v in self._pool_gate_hold.items() if now_mono >= v["until"]]:
+            self._pool_gate_hold.pop(pool_ref, None)
+        if not self._pool_gate_hold:
+            return None
+        cand_res_profile = str((gate or {}).get("RES_PROFILE") or "")
+        cand_res_task_route = str((gate or {}).get("RES_TASK_ROUTE") or "")
+        cand_task_route = self._task_route(task_id)
+        cand_card_routed = bool(cand_task_route or cand_res_task_route)
+        for held in self._pool_gate_hold.values():
+            if cand_task_route and held["harness"] and cand_task_route != held["harness"]:
+                continue
+            if cand_res_profile:
+                if cand_res_profile == held["pool"] or (held["res_profile"] and cand_res_profile == held["res_profile"]):
+                    return held
+                continue
+            if cand_res_task_route:
+                if cand_res_task_route == held["pool"] or (
+                        held["res_task_route"] and cand_res_task_route == held["res_task_route"]):
+                    return held
+                continue
+            if env_checked:
+                cand_harness = self._routed_harness
+                cand_profile = self._current_adapter_profile(cand_harness)
+                cand_routed = self._card_routed or cand_card_routed
+            elif not self.agent.env_command:
+                cand_harness = cand_task_route or self.agent.harness
+                cand_profile = self._base_adapter_profile(cand_harness)
+                cand_routed = cand_card_routed
+            else:
+                continue
+            if cand_profile and (cand_profile == held["pool"]
+                                 or (held["res_profile"] and cand_profile == held["res_profile"])):
+                return held
+            if held["res_profile"]:
+                continue
+            if (held["harness"] == cand_harness and held["profile"] == cand_profile
+                    and held["card_routed"] == cand_routed):
+                return held
+        return None
+
     def _clear_agent_gate_hold(self) -> None:
         if self._agent_gate_hold:
             self._gate_hold.pop(self._agent_gate_hold[2], None)
             self._gate_implementations.pop(self._agent_gate_hold[2], None)
         self._agent_gate_hold = None
-        self._gate_failures.clear()
+        self._gate_failures = {k: v for k, v in self._gate_failures.items() if k[0] != "agent"}
 
     def _lift_overflow_hold(self, task_id: str) -> None:
         """The slot refusal that asked for overflow held this card (and, without account capacity,
@@ -13372,6 +14179,9 @@ class AgentRunner:
         self._gate_implementations.pop(task_id, None)
         if self._agent_gate_hold and self._agent_gate_hold[2] == task_id:
             self._clear_agent_gate_hold()
+        for pool_ref, held in list(self._pool_gate_hold.items()):
+            if held["source"] == task_id:
+                self._clear_pool_gate_hold(pool_ref)
 
     def invalidate_capacity_holds(self, why: str) -> bool:
         """A confirmed change of pool state or runtime route makes a cached capacity/profile
@@ -13380,10 +14190,14 @@ class AgentRunner:
         Human, auth, ownership and task-only holds stay; a new refusal starts a fresh backoff."""
         lifted = False
         held = self._agent_gate_hold
-        if held and held[0] in CAPACITY_CLASS_REASONS:
+        if held and _is_capacity_hold_reason(held[0]):
             self._clear_agent_gate_hold()
             lifted = True
-        for tid in [t for t, h in self._gate_hold.items() if h and h[0] in CAPACITY_CLASS_REASONS]:
+        if self._pool_gate_hold:
+            for pool_ref in list(self._pool_gate_hold):
+                self._clear_pool_gate_hold(pool_ref)
+            lifted = True
+        for tid in [t for t, h in self._gate_hold.items() if h and _is_capacity_hold_reason(h[0])]:
             self._gate_hold.pop(tid, None)
             lifted = True
         for aid in list(self._capacity_resume):
@@ -13447,6 +14261,9 @@ class AgentRunner:
             self._gate_implementations.pop(task["id"], None)
             if self._agent_gate_hold and self._agent_gate_hold[2] == task["id"]:
                 self._clear_agent_gate_hold()
+            if changed:
+                for pool_ref in list(self._pool_gate_hold):
+                    self._clear_pool_gate_hold(pool_ref)
 
     def hold_reason(self, task: dict, mode: str, log_change: bool = True) -> str:
         """Every reason not to start this task now ('' = start). Shared by the
@@ -13959,6 +14776,39 @@ class AgentRunner:
         self._pool_hold = hold
         return bool(hold)
 
+    def _shared_gate_hold(self, default_ttl: float, task_id: str = "") -> tuple[float, dict | None]:
+        """Deadline and active pool-hold record for the latest non-task-only gate refusal."""
+        now_mono = time.monotonic()
+        pool_held = (self._pool_gate_hold.get(self._gate_pool_held)
+                     if not self._gate_task_only and self._gate_pool_held else None)
+        if pool_held and now_mono < pool_held["until"]:
+            if task_id:
+                pool_held["tasks"].add(task_id)
+            return pool_held["until"], pool_held
+        if not self._gate_task_only and self._agent_gate_hold and now_mono < self._agent_gate_hold[1]:
+            return self._agent_gate_hold[1], None
+        return now_mono + default_ttl, None
+
+    def _record_gate_hold(self, task: dict, reason: str, gate: dict) -> None:
+        """Record the task/pool/lane hold and set ``_start_held`` identically at reserve and admit."""
+        wake = hold_wake(gate) if self._gate_task_only else None
+        if wake:
+            ttl = HOLD_WAKE_GUARD_SECONDS        # a declared wait on its wake file (_gate_event)
+        else:
+            ttl = (TASK_HOLD_SECONDS if self._gate_task_only and not route_pending_hold(reason)
+                   else GATE_HOLD_SECONDS)
+        until, pool_held = self._shared_gate_hold(ttl, task["id"])
+        self._gate_hold[task["id"]] = (reason, until, task.get("updated_at") or "", *([wake] if wake else []))
+        self._start_held = not self._gate_task_only and not bool(pool_held)
+
+    def _hold_matching_pool(self, task: dict, mode: str, held: dict, gate: dict, log_kind: str = "start") -> None:
+        self._gate_task_only = False
+        self._gate_pool_held = held["pool"]
+        self._record_gate_hold(task, held["reason"], gate)
+        self._log_hold(log_kind, task["id"][:8], held["reason"])
+        if mode == "review":
+            self._review_gate_refused(task, held["reason"])
+
     def _start_one(self, task: dict, *, overflow_retry: bool = False) -> bool:
         if task.get("_mode") == source_review.MODE:
             return source_review.start(self, task)
@@ -14006,19 +14856,14 @@ class AgentRunner:
             self._turn_end(task["id"], mode, None, gate, "held")
             # a hold of this one task (a human gate on it) must not stop the agent's other starts;
             # it stands until the task changes (an answer lifts the gate) or 10 min pass
-            wake = hold_wake(gate) if self._gate_task_only else None
-            if wake:
-                ttl = HOLD_WAKE_GUARD_SECONDS        # a declared wait on its wake file (_gate_event)
-            else:
-                ttl = (TASK_HOLD_SECONDS if self._gate_task_only and not route_pending_hold(reason)
-                       else GATE_HOLD_SECONDS)
-            until = (self._agent_gate_hold[1] if not self._gate_task_only and self._agent_gate_hold
-                     else time.monotonic() + ttl)
-            self._gate_hold[task["id"]] = (reason, until, task.get("updated_at") or "", *([wake] if wake else []))
-            self._start_held = not self._gate_task_only
+            self._record_gate_hold(task, reason, gate)
             self._log_hold("start", task["id"][:8], reason)
             if mode == "review":
                 self._review_gate_refused(task, reason)
+            return False
+        if held := self._matching_pool_hold(task["id"], gate, env_checked=False):
+            self._turn_end(task["id"], mode, None, gate, "held")
+            self._hold_matching_pool(task, mode, held, gate)
             return False
         self._clear_hold_log(task["id"][:8], "start")
         try:
@@ -14120,6 +14965,14 @@ class AgentRunner:
         try:
             env = self._fresh_env(a.task_id)
             self._start_mark("env")
+            if mismatch := self._prechange_env_mismatch(
+                    self._gate_of(a), env, self._routed_harness, task_id=a.task_id, mode=a.mode):
+                self._hold_task_env(a, f"prechange route drifted: {mismatch}", ("starting",))
+                return False
+            if held := self._matching_pool_hold(a.task_id, self._gate_of(a), env_checked=True):
+                self._hold_matching_pool(task, mode, held, self._gate_of(a))
+                self._finish(a, "aborted", f"held: {held['reason']}")
+                return False
             if not self._launch_ready(a, env, ("starting",)):
                 return False
             text_only = self._neurohub_text_scope(a, task, env)
@@ -14266,6 +15119,14 @@ class AgentRunner:
         self._start_mark("admit")
         if gate:
             self.store.mark(self.agent.name, a.task_id, "gate", json.dumps(gate))
+            if self._is_prechange_gate(gate):
+                self._remember_prechange_task(
+                    a.task_id,
+                    str(gate.get("RES_PRECHANGE_PROFILE") or ""),
+                    str(gate.get("RES_PRECHANGE_DIGEST") or ""),
+                    str(gate.get("RES_PRECHANGE_HARNESS") or ""),
+                    mode,
+                )
         if reason and overflow_requested(gate) and self._overflow_feed is None:
             self._overflow_feed = task["id"]          # _start_one feeds it again at once
             self._overflow_reason = reason
@@ -14274,8 +15135,7 @@ class AgentRunner:
             self._finish(a, "aborted", OVERFLOW_SUPERSEDED, emit=False)
             return False
         if reason:
-            self._gate_hold[task["id"]] = (reason, time.monotonic() + GATE_HOLD_SECONDS)
-            self._start_held = not writer_hold(reason)     # a writer hold is this card's alone
+            self._record_gate_hold(task, reason, gate)
             self._log_hold("start at admit", a.task8, reason)
             self._finish(a, "aborted", f"held: {reason}")
             if mode == "review":

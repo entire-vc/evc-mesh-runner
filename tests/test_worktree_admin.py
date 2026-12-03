@@ -74,6 +74,32 @@ class AdminLink(unittest.TestCase):
         return a2, b2
 
     # -- detect and hold ------------------------------------------------------------------------
+    def test_native_scope_contains_only_exact_leased_worktree_and_its_git_dirs(self):
+        slot = self.a.lease("a-work", "app")
+        self.b.lease("b-work", "app")
+        scope = self.a.native_scope("a-work", str(slot))
+        self.assertEqual(scope, {"workspace": str(slot.resolve()),
+                                 "git_dir": str(admin_of(slot)),
+                                 "git_common_dir": str(self.common)})
+        self.assertEqual(self.a.leased_paths("a-work"), [str(slot)])
+
+    def test_native_scope_refuses_foreign_and_released_leases(self):
+        slot = self.a.lease("a-work", "app")
+        with self.assertRaisesRegex(WorkspaceError, "not leased to this attempt"):
+            self.a.native_scope("b-work", str(slot))
+        self.a._set(slot, "app", "free")
+        with self.assertRaisesRegex(WorkspaceError, "not leased to this attempt"):
+            self.a.native_scope("a-work", str(slot))
+
+    def test_native_scope_revalidates_admin_even_for_plain_physical_path(self):
+        slot = self.a.lease("a-work", "app")
+        other = self.b.lease("b-work", "app")
+        (slot / ".git").write_text((other / ".git").read_text())
+        before = (admin_of(other) / "index").read_bytes()
+        with self.assertRaisesRegex(WorkspaceError, "belongs to another worktree"):
+            self.a.native_scope("a-work", str(slot))
+        self.assertEqual((admin_of(other) / "index").read_bytes(), before)
+
     def test_slot_sharing_another_agents_admin_dir_is_held_not_leased(self):
         a2, b2 = self.shared_admin()
         leases = [self.a.lease("x1", "app"), self.a.lease("x2", "app")]

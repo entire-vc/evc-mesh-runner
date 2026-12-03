@@ -71,8 +71,18 @@ def launch_facts(harness: str, env: dict[str, str], api_account: str = "", alias
             out["account_ref"] = api_account
         return out
     if routed_account := neurohub.account_ref(harness, env):
-        return {"billing_mode": "api", "provider": neurohub.PROVIDERS[harness], "account_ref": routed_account,
-                "route_generation": neurohub.route_generation(env)}
+        return {"billing_mode": "api", "provider": neurohub.account_provider(harness, routed_account),
+                "account_ref": routed_account, "route_generation": neurohub.route_generation(env)}
+    if harness == "zcode":
+        task_profile = (env.get("MESH_RUNNER_TASK_PROFILE") or "").strip()
+        if task_profile:
+            parts = task_profile.split("/")
+            account_ref = "/".join(parts[:2]) if len(parts) >= 2 else ""
+            mode = "api" if len(parts) >= 3 and parts[2] == "api" else "subscription"
+            out = {"billing_mode": mode, "provider": _HARNESS_PROVIDERS.get("zcode", "zai")}
+            if auth.ACCOUNT_REF.fullmatch(account_ref):
+                out["account_ref"] = account_ref
+            return out
     if harness not in _API_KEY_VARS:
         return {}                               # its own login, which the runner does not read
     if harness == "claude" and ((env.get("ANTHROPIC_BASE_URL") or "").strip() not in _ANTHROPIC_URLS
@@ -100,6 +110,29 @@ def provider(model: str, harness: str, launch: dict | None = None) -> str:
         if name and pattern.search(name):
             return family
     return _HARNESS_PROVIDERS.get(harness, "")
+
+
+_PROVIDER_FAMILIES = {
+    "anthropic": "claude",
+    "openai": "codex",
+    "moonshot": "kimi",
+    "zai": "glm",
+    "google": "gemini",
+    "deepseek": "deepseek",
+    "alibaba": "qwen",
+    "xai": "grok",
+}
+
+
+def attested_identity(model: str) -> tuple[str, str]:
+    """Derive ``(provider, family)`` strictly from an attested model name, never falling back to config."""
+    name = (model or "").strip().lower()
+    if not name:
+        return "", ""
+    for pattern, prov in _MODEL_PROVIDERS:
+        if pattern.search(name):
+            return prov, _PROVIDER_FAMILIES.get(prov, prov)
+    return "", ""
 
 
 def _count(usage: dict, key: str):

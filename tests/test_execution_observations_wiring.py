@@ -13,7 +13,9 @@ from unittest import mock
 from mesh_runner import runner as runner_mod
 from mesh_runner.adapters.base import TurnResult
 from mesh_runner.config import load
-from mesh_runner.execution_observations import Router
+from mesh_runner.execution_observations import Router, RunnerHook
+from mesh_runner.adapters import neurohub
+from test_execution_observations import make, rows
 
 WS = "11111111-2222-3333-4444-555555555555"
 WS2 = "99999999-2222-3333-4444-555555555555"
@@ -140,6 +142,22 @@ class AgentHooksTest(unittest.TestCase):
         self.assertEqual((kind, args[:4]), ("start", ("attempt-1", TASK, AGENT, "claude")))
         self.assertEqual((args[4].model, args[4].effort, kw["project_id"]), ("claude-opus-5-5", "high", PROJECT))
         self.assertEqual(ar.fetched, 1)
+
+    def test_pi_launch_environment_reaches_the_published_route(self):
+        pub, srv, _ = make()
+        router = Router([RunnerHook(pub, WS, {AGENT: "lane-a"}.get)])
+        ar = self.runner(router)
+        for account, provider, model in (("neurohub/claude", "anthropic", "claude-sonnet-5-5"),
+                                         ("neurohub/gemini", "google", "gemini-4-neon")):
+            with self.subTest(account=account):
+                env = {neurohub.ACCOUNT_VAR: account, neurohub.ROUTE_GENERATION_VAR: "185"}
+                ar._observe_start(self.attempt("pi"), SimpleNamespace(), ["pi", "--model", model], env)
+                ar._observe_settle(self.attempt("pi"), TurnResult(model=model))
+                self.assertEqual(pub.flush(), "sent")
+                row = rows(srv)[-1]
+                self.assertEqual(row["observed"]["model"], model)
+                self.assertEqual({k: row["resolved_route"][k] for k in ("provider", "account_ref", "route_generation")},
+                                 {"provider": provider, "account_ref": account, "route_generation": "185"})
 
     def test_unbound_lane_costs_no_mesh_call(self):
         router = RecordingRouter(bound=False)

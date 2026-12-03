@@ -20,8 +20,12 @@ status and business code), no result line, ``Error: …`` on stderr and exit 1.
 """
 from __future__ import annotations
 
+import datetime as dt
+import math
 import re
+import sqlite3
 from pathlib import Path
+from urllib.parse import quote
 
 from .base import Adapter, TurnResult, read_events
 
@@ -91,6 +95,8 @@ class ZCodeAdapter(Adapter):
             payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
             if ev.get("sessionId"):
                 r.session_id = str(ev["sessionId"])
+            if model := self._event_model(ev, payload):
+                r.model = model
             if kind == "tool.updated":
                 worked = True
             elif kind == "session.updated" and payload.get("type") == "model_request_failed":
@@ -124,6 +130,73 @@ class ZCodeAdapter(Adapter):
             r.error = r.error_details[:300] or "turn failed"
             r.auth_only = r.auth_failed and not worked
         return r
+
+    @staticmethod
+    def _event_model(ev: dict, payload: dict) -> str:
+        for src in (payload, ev):
+            for key in ("model", "modelId"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return ""
+
+    @staticmethod
+    def observed_context(session_id: str, env: dict[str, str] | None = None,
+                         started_at: str = "") -> dict:
+        """Read ZCode's own SQLite model_usage table read-only for the current turn."""
+        if not session_id or not started_at:
+            return {}
+        try:
+            since = dt.datetime.fromisoformat(str(started_at).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return {}
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=dt.timezone.utc)
+        since_ms = round(since.timestamp() * 1000)
+        env = env or {}
+        base = str(env.get("ZCODE_DATA_BASE_DIR") or "").strip()
+        if base:
+            db_path = Path(base) / "cli" / "db" / "db.sqlite"
+        elif home := str(env.get("HOME") or "").strip():
+            db_path = Path(home) / ".zcode" / "cli" / "db" / "db.sqlite"
+        else:
+            return {}
+        if not db_path.is_file():
+            return {}
+        uri = f"file:{quote(str(db_path))}?mode=ro"
+        conn = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            conn.execute("PRAGMA query_only = ON")
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(model_usage)")}
+            if not {"session_id", "model_id", "started_at", "status"}.issubset(cols):
+                return {}
+            row = conn.execute(
+                "SELECT model_id, started_at FROM model_usage WHERE session_id = ? "
+                "AND status = 'completed' "
+                "AND started_at IS NOT NULL AND typeof(started_at) IN ('integer', 'real') "
+                "AND started_at >= ? "
+                "AND model_id IS NOT NULL AND TRIM(model_id) != '' "
+                "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                (session_id, since_ms),
+            ).fetchone()
+        except (sqlite3.Error, OSError):
+            return {}
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+        if (not row or not isinstance(row[0], str) or not row[0].strip()
+                or not isinstance(row[1], (int, float)) or isinstance(row[1], bool)
+                or not math.isfinite(float(row[1])) or float(row[1]) < since_ms):
+            return {}
+        return {
+            "model": row[0].strip(),
+            "at": dt.datetime.fromtimestamp(float(row[1]) / 1000.0, tz=dt.timezone.utc).isoformat(
+                timespec="milliseconds"),
+        }
 
     @staticmethod
     def _failure(err: dict, attr: dict, provider: dict) -> str:

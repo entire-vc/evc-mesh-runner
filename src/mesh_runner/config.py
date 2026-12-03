@@ -72,7 +72,7 @@ from pathlib import Path
 from . import asks, catalog_launch, effort_policy
 from . import api_mode as _api_mode
 from . import pricing as _pricing
-from .adapters.neurohub import PROVIDERS as NEUROHUB_PROVIDERS
+from .adapters.neurohub import HARNESSES as NEUROHUB_HARNESSES
 from .selection import Policy
 from .workspace import RepoSpec
 
@@ -308,6 +308,8 @@ class AgentConfig:
     # API mode (api_mode.py): consent, the explicit primary <account>/api profile, and the providers whose
     # API profile the lane's route may use as a reserve. Without consent no turn runs under a key.
     api_optin: bool = False
+    neurohub_text_tasks: bool = False   # explicit text-only admission; default preserves pilot routes
+    neurohub_work_tasks: bool = False   # native tools confined to the card's issued workspace
     api_primary_profile: str = ""
     api_reserve_providers: list[str] = field(default_factory=list)
     decision_wake: str = ""            # "" inherits RunnerConfig.decision_wake; "any" or "answer"
@@ -731,7 +733,7 @@ class RunnerConfig:
 
 
 LAUNCH_MODES = ("interactive", "headless")
-HARNESSES = ("claude", "codex", "kimi", "zcode", "agy", *NEUROHUB_PROVIDERS)
+HARNESSES = ("claude", "codex", "kimi", "zcode", "agy", *NEUROHUB_HARNESSES)
 
 
 def _probe_version(value, name: str) -> int:
@@ -1188,6 +1190,8 @@ def load(path: str | Path) -> RunnerConfig:
             chat=dict(a.get("chat") or {}),
             launch_mode=_launch_mode(a.get("launch_mode", ""), f"agent {a['name']}", allow_empty=True),
             api_optin=_flag(a.get("api_optin", False), "api_optin", a["name"]),
+            neurohub_text_tasks=_flag(a.get("neurohub_text_tasks", False), "neurohub_text_tasks", a["name"]),
+            neurohub_work_tasks=_flag(a.get("neurohub_work_tasks", False), "neurohub_work_tasks", a["name"]),
             api_primary_profile=_api_profile(a.get("api_primary_profile", ""), a["name"]),
             api_reserve_providers=_str_list(a.get("api_reserve_providers", []), "api_reserve_providers", a["name"]),
             decision_wake=_decision_wake(a.get("decision_wake", ""), f"agent {a['name']}", allow_empty=True),

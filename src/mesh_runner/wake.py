@@ -1584,6 +1584,10 @@ def check(mesh: MeshClient, cats: StatusCategories, gitlab: GitLab | None, task:
         return str(wait["settled"])          # the awaited result was final when the wait began
     since = parse_time(wait.get("since")) or now
     kind = wait.get("kind")
+    if kind == "neurohub-result":
+        # An accepted paid answer waits for operator acceptance of the card.
+        # Comments, missing turn commands and Runner restarts never send it again.
+        return ""
     foreign = foreign_comments(comments, agent_id, since)
     if kind == "blocking" and task.get("human_gate"):
         # Under a standing human_gate, agent/bot notes (alerts, @-mentions, bystander remarks)

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.164 — 2026-12-03
+
+- Preserve an explicit temporary independent review route refusal for bounded retries on unchanged cards, including after a restart. Unknown authors, self-review and generic independence refusals remain closed.
+
+## 0.2.163 — 2026-12-03
+
+- Support the shared `pi` OpenAI-compatible NeuroHub harness across runner adapter validation, launch/usage provider mapping, quota limit routing, and execution observations.
+- Keep `provider`, model family, and account identity (`neurohub/claude`, `neurohub/gemini`) decoupled from the harness name across working, read-only review, retry, and `delivery_unknown` paths.
+- Preserve validated provider, account and route generation in published resolved routes, including resumed turns.
+
+## 0.2.162 — 2026-12-02
+
+- Run CI checks and tests on Docker runners, cancel obsolete default-branch runs, and skip draft or held merge requests. Release tags and schedules retain their results; `RUN_DRAFT_CI=1` enables draft checks.
+- Accept strictly pinned contract-only metadata source-review units alongside the existing package route, with bounded delta instructions and the unchanged helper protocol.
+
+## 0.2.161 — 2026-12-02
+
+- Task-scoped PRE-CHANGE profile routing now fails closed on harness, profile, or digest drift, captures ZCode/CLI model telemetry readback for turn-end attestation without mutating lane-wide directory state, and includes native CLI harnesses in execution observations.
+- Add opt-in native NeuroHub work environments for Qwen and DeepSeek, using the issued workspace and role context with fresh payment admission on each request.
+- Retain task-scoped profile bindings across resume and preserve accepted answers without automatically repeating a paid request when the turn outcome is missing.
+- Keep explicit text-only intake available without allocating a Git workspace, and hold unreadable or changed task scope before launch.
+
+## 0.2.160 — 2026-12-02
+
+- **Scoped `admit` gate holds to the task or pool that failed.** Final `admit` refusals now honour task-only gate holds (`GATE_HOLD_TASK`, matching `reserve`) and scope pool-specific quota or slot refusals to that pool/route, allowing subsequent candidates with a different verified task-local route to start without altering the lane's pinned route while preserving bounded backoff and avoiding extra checkouts/acquires for global holds and same-pool queues.
+
 ## 0.2.159 — 2026-12-02
 
 - Manual waits now display as stopped instead of retaining a stale working status; their wake conditions remain unchanged.
