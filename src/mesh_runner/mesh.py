@@ -464,6 +464,11 @@ class MeshClient:
         body = {"resolution": resolution, "cause": (cause or resolution)[:200]}
         return self.request("POST", f"/tasks/{task_id}/waits/{wait_id}/resolve", body) or {}
 
+    def resolve_named_result(self, task_id: str, wait_id: str, claim: dict, resolution: str = "met") -> dict:
+        """Seal v1: server atomically checks source revision and receiver before delivery."""
+        body = {"resolution": resolution, "cause": "named result claimed", "result_claim": claim}
+        return self.request("POST", f"/tasks/{task_id}/waits/{wait_id}/resolve", body) or {}
+
     def next_action(self, task_id: str) -> dict:
         return self.request("GET", f"/tasks/{task_id}/next-action") or {}
 

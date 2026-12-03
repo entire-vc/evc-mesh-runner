@@ -536,7 +536,7 @@ mesh-runner status --config runner.toml   # local view of attempts
 
 ### `[runner]` options
 
-The `[runner]` table has 49 options; every other key in it is either one of the two native-result
+The `[runner]` table has 50 options; every other key in it is either one of the two native-result
 adoption paths or a retired option. All are optional except `mesh_url`.
 
 | group | keys |
@@ -544,7 +544,7 @@ adoption paths or a retired option. All are optional except `mesh_url`.
 | Mesh and state | `mesh_url`, `state_dir`, `basic_auth_file`, `poll_seconds`, `announce_controllers`, `idempotency_keys` ([repeat-safe writes](docs/idempotent-writes.md)), `checkout_fence` ([checkout fence](docs/checkout-fence.md)), `completion_comment` (below) |
 | Daily budgets and caps | `daily_start_cap`, `daily_next_budget`, `daily_wait_budget`, `daily_step_budget`, `max_compactions`, `context_rotate_tokens`, `agy_context_rotate_tokens` (below) |
 | Interactive sessions | `tmux_binary`, `interactive_idle_minutes`, `interactive_max_sessions`, `turn_first_output_minutes`, `turn_idle_minutes` ([turn watchdog](docs/turn-watchdog.md)) |
-| Waits and wakes | `comment_wake`, `comment_wake_always_from`, `hold_labels` (below), `time_wait_ignore_names`, `deploy_inventory` (below), `workspace_wait_release_minutes`, `gmail_watch_v1`, `gmail_watch_reader` ([Gmail watch](docs/gmail-watch.md)) |
+| Waits and wakes | `comment_wake`, `comment_wake_always_from`, `hold_labels` (below), `time_wait_ignore_names`, `deploy_inventory` (below), `workspace_wait_release_minutes`, `gmail_watch_v1`, `gmail_watch_reader` ([Gmail watch](docs/gmail-watch.md)), `named_result_wait_prompts` ([named results](docs/named-result-wait.md)) |
 | Questions and reviews | `login_ask_check`, `repo_access_contacts` ([repository access](docs/repository-access.md)), `decision_request_metadata_only_recipients` ([metadata producer](docs/decision-metadata-producer.md)), `cardless_question_lanes` (answer desk, below), `review_own_hold_hours`, `reviewer_select_command` ([reviewer merge](docs/reviewer-merge.md)) |
 | Merge waits | `merge_command`, `merge_command_cwd`, `merge_rerun_minutes` |
 | Host gates | `min_free_gb`, `archive_root`, `archive_require_mount`, `memory_hold_free_pct`, `memory_release_free_pct`, `memory_hold_swap_mb`, `memory_release_swap_mb`, `load_hold_per_cpu`, `load_release_per_cpu`, `host_release_settle_seconds`, `host_ramp_seconds`, `host_ramp_start_interval_seconds` |
@@ -553,6 +553,10 @@ adoption paths or a retired option. All are optional except `mesh_url`.
 continued automatically by a starvation or queue wake, like a card labelled `no-runner`,
 `rescue-exhausted` or `park:*`. Set it to the label your team puts on a card that waits for a person;
 the list replaces the default.
+
+`named_result_wait_prompts` (default `false`): advertise named-result waits in ordinary start and
+correction prompts. Keep it off during the consumer-first rollout; enable it after compatible API
+and MCP support is installed. Disabling it removes the guidance without changing existing waits.
 
 `completion_comment` (default `true`): when an attempt completes, the runner writes one line on the
 task: `[runner] ✅ completed in ~<minutes>m · session=<id> · <turns> turns · <harness or cost> · <token

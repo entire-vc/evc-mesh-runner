@@ -96,6 +96,7 @@ from . import queue_wait
 from . import queue_order
 from . import wait_roots
 from . import native_result_wait, native_result_resume, native_result_rebind, native_result_config
+from . import named_result_wait
 from . import receipt_wait
 from . import gmail_watch
 from . import lifecycle
@@ -2421,8 +2422,11 @@ class AgentRunner:
                 return False
             # Persist the lease first: until the token is on the attempt, the pending ids are the
             # only way back to it (a crash or a failed update here must not lose both).
-            self.store.update(a, checkout={"token": co.token, "generation": co.generation,
-                                           "session_id": co.session_id, "request_id": co.request_id})
+            incarnation = json.dumps({"attempt": a.id, "generation": co.generation,
+                                      "session_id": co.session_id, "request_id": co.request_id}, sort_keys=True)
+            self.store.update_with_marks(a, {named_result_wait.CHECKOUT_INCARNATION: incarnation},
+                checkout={"token": co.token, "generation": co.generation,
+                          "session_id": co.session_id, "request_id": co.request_id})
             self.store.mark(self.agent.name, a.task_id, CHECKOUT_PENDING, "")
             if self._read_pending(a.task_id) is not None:
                 self._write_pending(a.task_id, None)      # a new lease: the old token is dead for good
@@ -4770,6 +4774,10 @@ class AgentRunner:
             wait.update(kind="queue", until="", queue_request=queue_wait.new_request(a.task_id, queue_contract))
         if native_receiver is not None:
             wait["native_receiver"] = native_receiver
+        if outcome.kind == "result":
+            wait["result_binding"] = outcome.extra["result_binding"]
+            wait["result_receiver_session_id"] = outcome.extra["result_receiver_session_id"]
+            wait["result_fence"] = named_result_wait.fence(self, a)
         if outcome.typed.get("wait_id"):
             # the Mesh wait this attempt now observes: resolved on Mesh when the attempt leaves it
             # (``_resolve_left_wait``); kept on the attempt so it survives a restart
@@ -5004,7 +5012,7 @@ class AgentRunner:
         # a review session's first prompt carries the review protocol, not the outcome contract: the
         # pointer to "the contract in this session's first prompt" would point at nothing there
         prompt = prompts.no_outcome_prompt(task, line, outcome.note if outcome else "", merge=self.merge_enabled,
-                                           full=compacted or a.mode == "review")
+                                           full=compacted or a.mode == "review", named_result=self.cfg.named_result_wait_prompts)
         if late:
             self.store.event(a.id, "late_outcome_refused", line.strip()[:200])
             self.life.to_ready(a, marks={NO_OUTCOME_WINDOW: json.dumps(
@@ -9764,6 +9772,8 @@ class AgentRunner:
     def _wake_one(self, a: Attempt) -> None:
         if self._maintenance_held(a):
             return                           # WAIT stays exactly as declared until the owner finishes
+        if a.wait.get("kind") == "result" and not named_result_wait.current(self, a, a.wait):
+            return
         task = self._task(a.task_id)
         if not self._still_ours(task, a.mode):
             queue_wait.cancel(self.store, a)
@@ -9779,6 +9789,9 @@ class AgentRunner:
             return
         if a.wait.get("kind") == "card" and a.wait.get("server_observed") is True:
             self._wake_server_card(a, task)
+            return
+        if a.wait.get("kind") == "result":
+            named_result_wait.observe(self, a, task)
             return
         if a.wait.get("kind") in ("ops-review", "neurohub-result"):
             # Retired observer: preserve any legacy wait without a generic comment/time wake.
@@ -11555,7 +11568,8 @@ class AgentRunner:
         stopped = self._where_you_stopped(task, paths, comments, attempt_id) if attempt_id else ""
         return prompts.start_prompt(task, self.agent.name, paths, comments, self.preamble,
                                     merge=self.merge_enabled, harness=self._routed_harness, stopped=stopped,
-                                    evidence=self._evidence_edges(task["id"], task["id"][:8]))
+                                    evidence=self._evidence_edges(task["id"], task["id"][:8]),
+                                    named_result=self.cfg.named_result_wait_prompts)
 
     # Why a fresh session started on a card this lane worked on, in the words the agent reads. Keys are the
     # restart reasons the launch records (``_record_launch``: restore_session, ownership_return,

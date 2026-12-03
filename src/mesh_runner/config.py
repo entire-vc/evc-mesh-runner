@@ -19,7 +19,7 @@ written inline: ``key_file`` / ``key_env`` for the Mesh agent key and
     # context_rotate_tokens = 200000       # Claude/Codex: per-call context rotation (< 250k, 0 = off)
     # agy_context_rotate_tokens = 200000   # independent agy limit, compatible with existing configs
 
-    # The [runner] table has 49 operator options (README "[runner] options") plus native_result_dir /
+    # The [runner] table has 50 operator options (README "[runner] options") plus native_result_dir /
     # native_result_channels_dir, which the native-result adoption protocol reads from this file
     # (docs/native-result-config.md). Keys that used to be options are listed in RETIRED_RUNNER_OPTIONS
     # below: a file that still sets one loads with a warning, and the value stays fixed.
@@ -575,6 +575,7 @@ class RunnerConfig:
     # every service is a thread of the runner, as before (top-level key, see service_process.py)
     service_processes: tuple = ()
     metrics_file: Path | None = None   # Prometheus textfile (node_exporter textfile collector)
+    named_result_wait_prompts: bool = False  # enable after API and MCP support result waits
     mesh_effects: bool = True          # runtime state, schedules, edges, decision requests
     decision_request_metadata_only_recipients: list[str] = field(default_factory=list)  # resolved agent UUIDs; new requests only
     # lanes whose questions from other lanes of this runner are answered without a request card
@@ -1243,6 +1244,7 @@ def load(path: str | Path) -> RunnerConfig:
         archive_require_mount=_path(r.get("archive_require_mount")),
         workspace_wait_release_minutes=float(r.get("workspace_wait_release_minutes", 0.0)),
         gmail_watch_v1=r.get("gmail_watch_v1") is True,
+        named_result_wait_prompts=_bool(r.get("named_result_wait_prompts", False), "named_result_wait_prompts"),
         checkout_fence=_bool(r.get("checkout_fence", True), "checkout_fence"),
         gmail_watch_reader=_argv(r.get("gmail_watch_reader"), "gmail_watch_reader"),
         time_wait_ignore_names=[str(n) for n in (r.get("time_wait_ignore_names") or [])],

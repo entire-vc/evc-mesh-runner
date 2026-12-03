@@ -108,6 +108,20 @@ class TurnContract(unittest.TestCase):
         self.assertLessEqual(len(CONTRACT), 4513)            # 0.2.3's contract(False)
         self.assertLessEqual(len(contract(True)), 4749)
 
+    def test_result_command_is_off_until_api_and_mcp_are_available(self):
+        for enabled in (False, True):
+            texts = (contract(named_result=enabled),
+                     prompts.start_prompt(task(1), "Lane", ["/fixture"], [], named_result=enabled),
+                     prompts.no_outcome_prompt(task(1), full=True, named_result=enabled))
+            for text in texts:
+                self.assertEqual("wait_for on=result" in text, enabled)
+            if enabled:
+                text = contract(named_result=True)
+                for field in ("target_task_id", "result_name", "result_head_sha", "result_preview_ref", "result_publisher_id"):
+                    self.assertIn(field + "=", text)
+                self.assertLessEqual(len(text), 4513)
+                self.assertLessEqual(len(contract(True, named_result=True)), 4749)
+
     def test_the_corrections_ask_for_the_command_first(self):
         t = task(1)
         for text in (prompts.no_outcome_prompt(t), prompts.no_outcome_prompt(t, "⏳ WAIT 2h", "relative")):

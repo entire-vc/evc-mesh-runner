@@ -156,7 +156,7 @@ class Outcome:
 
     @property
     def is_wait(self) -> bool:
-        return self.kind in {"pipeline", "mr", "merge", "card", "decision", "time", "queue", "receipt", "lifecycle", "recovery", "stall", "native", "gmail", "manual"}
+        return self.kind in {"pipeline", "mr", "merge", "card", "result", "decision", "time", "queue", "receipt", "lifecycle", "recovery", "stall", "native", "gmail", "manual"}
 
 
 GITHUB_MR_CI_UNSUPPORTED = (
@@ -544,10 +544,32 @@ def _typed_manual(row: dict, wait: dict, now: dt.datetime, task8: str) -> Outcom
     return Outcome("manual", own, note=note, line=f"⏳ WAIT manual:#{own}" + _tail(note))
 
 
+def _typed_result(row: dict, wait: dict, now: dt.datetime, task8: str) -> Outcome:
+    from .named_result_wait import binding, wait_id
+    try:
+        identities = [wait_id(source[key]) for source, key in ((wait, "id"), (row, "wait_id"))
+                      if key in source]
+        if not identities:
+            wait_id(None)
+        if len(set(identities)) != 1:
+            raise ValueError("named result wait ID differs from outcome wait ID")
+        bound = binding(wait, task8)
+        session = wait.get("session_id")
+        if session is not None and (not isinstance(session, str) or not 1 <= len(session) <= 200):
+            raise ValueError("invalid named-result receiver session")
+    except ValueError as exc:
+        return typed_unparsed(row, wait, str(exc))
+    note = _typed_note(row, wait)
+    return Outcome("result", bound["target_task_id"], note=note,
+                   line="Named result wait: " + bound["result_name"],
+                   extra={"result_binding": bound, "result_receiver_session_id": session})
+
+
 # Mesh wait kind -> builder. A new kind on the server is one entry here; until it has one, a wait of that
 # kind is a precise `unparsed`, never no outcome.
 TYPED_WAITS = {
     "card": _typed_card,
+    "result": _typed_result,
     "mr": _typed_mr,
     "pipeline": _typed_pipeline,
     "merge": _typed_merge,
@@ -562,6 +584,9 @@ TYPED_WAITS = {
 def _typed_wait(row: dict, wait: dict | None, now: dt.datetime, task8: str) -> Outcome:
     if not isinstance(wait, dict):
         return typed_unparsed(row, wait, "its wait record could not be found")
+    if wait.get("kind") != "result" and any(key.startswith("result_") and value not in (None, "")
+                                           for key, value in wait.items()):
+        return typed_unparsed(row, wait, "result fields belong only to kind=result")
     build = TYPED_WAITS.get(str(wait.get("kind") or ""))
     if build is None:
         return typed_unparsed(row, wait, f"wait kind `{wait.get('kind') or 'missing'}` is not supported "
@@ -642,7 +667,7 @@ so fix what it names and call again.
   wait_for on=card target_task_id=<card> [target_condition=shipped|deployed|accepted|artifact_published]
       — another card must close (or reach that state); artifact_published criterion=<named result>: one part
       it posts, not its closure
-  wait_for on=mr project_path=<group>/<project> mr_iid=<iid> until=merged|green|changed [provider=github]
+@@RESULT_WAIT@@  wait_for on=mr project_path=<group>/<project> mr_iid=<iid> until=merged|green|changed [provider=github]
       — a merge request is merged, gets a new successful head pipeline, or a new head pipeline result
   wait_for on=pipeline project_path=<group>/<project> pipeline_id=<id> until=finished|green|changed
       — a CI pipeline; a GitHub Actions run: provider=github project_path=<owner>/<repo> pipeline_id=<run id>
@@ -684,9 +709,16 @@ MERGE_WAIT_GUIDANCE = (
     "      blocked. Do not re-run the merge gate in a loop yourself.\n")
 
 
-def contract(merge: bool = False) -> str:
-    """The outcome contract text; ``merge``: include the merge wait."""
-    return _CONTRACT_TEMPLATE.replace("@@MERGE_WAIT@@", MERGE_WAIT_GUIDANCE if merge else "")
+RESULT_WAIT_GUIDANCE = (
+    "  wait_for on=result target_task_id=<source UUID> result_name=<exact name> result_head_sha=<lowercase SHA>\n"
+    "      result_preview_ref=<https URL|artifact:UUID> result_publisher_id=<source owner UUID>\n"
+    "      — approved/rejected artifact; no completion dependency or merge permission.\n")
+
+
+def contract(merge: bool = False, *, named_result: bool = False) -> str:
+    """Advertise optional commands only after their API and MCP are installed."""
+    return (_CONTRACT_TEMPLATE.replace("@@MERGE_WAIT@@", MERGE_WAIT_GUIDANCE if merge else "")
+            .replace("@@RESULT_WAIT@@", RESULT_WAIT_GUIDANCE if named_result else ""))
 
 
 CONTRACT = contract()

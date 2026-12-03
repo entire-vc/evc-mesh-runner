@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.165 — 2026-12-03
+
+- **Add typed named-result waits without completion dependencies.** Observe exact
+authenticated artifact bindings through bounded server snapshots and atomic
+claim/manifest proofs, with explicit rejection and conflict wakes. Persist
+once-only delivery fenced by the current wait, session and checkout generation.
+Preserve existing wait kinds and document inspection, cancellation and the
+installed-module fixture.
+
 ## 0.2.164 — 2026-12-03
 
 - Preserve an explicit temporary independent review route refusal for bounded retries on unchanged cards, including after a restart. Unknown authors, self-review and generic independence refusals remain closed.
