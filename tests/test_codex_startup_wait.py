@@ -86,6 +86,31 @@ class StartupWait(unittest.TestCase):
         d, _, _ = self.driver(lambda e: IDLE)
         self.assertEqual((d.t["ready"], d.t["startup_wait"]), (180, 300))
 
+    def test_idle_history_with_completed_rollout_sends_exactly_once(self):
+        idle = "• runtime=working (get_task 19:09Z)\n• Worked for 13s\n\n" + IDLE
+        d = None
+
+        def screen(elapsed):
+            if elapsed is not None and elapsed >= 1 and not d.events.exists():
+                d.events.write_text(json.dumps({"type": "agent-turn-complete", "thread-id": "t", "turn-id": "x",
+                                                "input-messages": [PROMPT], "last-assistant-message": "ok"}) + "\n")
+            return idle if elapsed is None or elapsed >= 1 else WORKING
+
+        d, tmux, _ = self.driver(screen, settle=0.1, busy_wait=1800)
+        rollout = self.root / "rollout.jsonl"
+        rollout.write_text(json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}) + "\n")
+        d.rollout = str(rollout)
+        start = self.clock.now
+        self.assertTrue(d.wait_idle(1800))
+        self.assertLess(self.clock.now - start, 1)
+        done = d.turn(PROMPT)
+        self.assertEqual(done["event"]["last-assistant-message"], "ok")
+        self.assertLess(tmux.pasted_at - start, 2)
+        self.assertLess(self.clock.now - start, 30)
+        self.assertEqual(len([c for c in tmux.calls if c[0] == "paste-buffer"]), 1)
+        self.assertEqual(len(tmux.keys("Enter")), 1)
+
+
     def test_marker_shown_for_two_minutes_then_cleared_takes_the_prompt(self):
         d = None
 

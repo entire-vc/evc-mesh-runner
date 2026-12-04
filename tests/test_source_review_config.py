@@ -21,6 +21,13 @@ class SourceReviewConfig(unittest.TestCase):
 
     def test_off_by_default(self):
         self.assertEqual(self.config().source_review_command, [])
+        self.assertFalse(self.config().manifest_review_enabled)
+
+    def test_native_manifest_consumer_is_strict_opt_in(self):
+        self.assertTrue(self.config('manifest_review_enabled=true\n').manifest_review_enabled)
+        for value in ('"true"', '1', '[]'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'manifest_review_enabled'):
+                self.config('manifest_review_enabled=' + value + '\n')
 
     def test_explicit_helper_and_timeout(self):
         agent = self.config('source_review_command=["python3", "helper.py"]\n'

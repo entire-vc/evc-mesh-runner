@@ -25,3 +25,13 @@ class NamedResultConfig(unittest.TestCase):
         for value in ('"true"', '1', '[]'):
             with self.assertRaisesRegex(ConfigError, "named_result_wait_prompts"):
                 self.config("named_result_wait_prompts=" + value + "\n")
+
+    def test_shared_consumer_and_advertisement_require_separate_boolean_opt_ins(self):
+        for option in ("shared_result_waits", "shared_result_wait_prompts",
+                       "shared_result_native_readback", "shared_result_native_readback_prompts"):
+            self.assertFalse(getattr(self.config(), option))
+            self.assertTrue(getattr(self.config(option + "=true\n"), option))
+            self.assertFalse(getattr(self.config(option + "=false\n"), option))
+            for value in ('"true"', '1', '[]'):
+                with self.subTest(option=option, value=value), self.assertRaisesRegex(ConfigError, option):
+                    self.config(option + "=" + value + "\n")

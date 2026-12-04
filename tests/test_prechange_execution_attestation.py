@@ -19,6 +19,8 @@ from mesh_runner import execution_observations as eo
 from mesh_runner import prechange_verdict
 from mesh_runner import runner as runner_mod
 from mesh_runner import turn_usage
+from mesh_runner.config import RunnerConfig
+from mesh_runner.store import Store
 from mesh_runner.adapters.base import proc_stamp
 from mesh_runner.adapters.codex import CodexAdapter
 from mesh_runner.adapters.zcode import ZCodeAdapter
@@ -202,6 +204,7 @@ class ZCodeModelAttestationTests(unittest.TestCase):
         log.write_text('{"type":"turn.completed","sessionId":"sess_z_1","payload":{"response":"ok"}}\n')
 
         ar = runner_mod.AgentRunner.__new__(runner_mod.AgentRunner)
+        ar.cfg = RunnerConfig(mesh_url="", state_dir=self.dir, agents=[])
         ar.agent = SimpleNamespace(harness="codex", name="common-reviewer-codex", alt={"zcode": ZCodeAdapter()},
                                    turn_end_command="true", policy=SimpleNamespace(), cfg=None)
         ar.adapter = SimpleNamespace()
@@ -286,6 +289,7 @@ class ZCodeModelAttestationTests(unittest.TestCase):
         log.write_text('{"type":"turn.completed","sessionId":"sess_old","payload":{"response":"ok"}}\n')
 
         ar = runner_mod.AgentRunner.__new__(runner_mod.AgentRunner)
+        ar.cfg = RunnerConfig(mesh_url="", state_dir=self.dir, agents=[])
         ar.agent = SimpleNamespace(harness="codex", name="common-reviewer-codex", alt={"zcode": ZCodeAdapter()},
                                    turn_end_command="true", policy=SimpleNamespace(), cfg=None)
         ar.adapter = SimpleNamespace()
@@ -380,6 +384,10 @@ class ZCodeModelAttestationTests(unittest.TestCase):
 
     def test_spawn_refuses_prechange_drift_without_executing_child(self):
         ar = runner_mod.AgentRunner.__new__(runner_mod.AgentRunner)
+        ar.cfg = RunnerConfig(mesh_url="", state_dir=self.dir, agents=[])
+        ar._writer_lock = None
+        ar.store = Store(self.dir / "runner.sqlite")
+        self.addCleanup(ar.store.db.close)
         ar.agent = SimpleNamespace(harness="codex", name="common-reviewer-codex", alt={"zcode": ZCodeAdapter()},
                                    start_gate_command="true", turn_end_command="")
         ar.adapter = SimpleNamespace()
@@ -394,7 +402,7 @@ class ZCodeModelAttestationTests(unittest.TestCase):
         }
         ar._gate_of = lambda a: gate_doc
         ar._hold_task_env = lambda a, note, expect: held.append((note, expect))
-        attempt = SimpleNamespace(id="att-2", task_id=TASK, task8=TASK[:8], harness="codex", mode="review", workspaces=())
+        attempt = SimpleNamespace(id="att-2", task_id=TASK, task8=TASK[:8], harness="codex", mode="review", workspaces=(), wait={})
         with mock.patch("subprocess.Popen", side_effect=AssertionError("must never launch drifted harness")):
             ok = ar._spawn(attempt, "review prompt", resume=False, expect=("starting",), env={"HOME": "/tmp"})
         self.assertFalse(ok)
@@ -403,6 +411,10 @@ class ZCodeModelAttestationTests(unittest.TestCase):
 
     def test_spawn_refuses_prechange_env_without_gate_even_when_start_gate_unset(self):
         ar = runner_mod.AgentRunner.__new__(runner_mod.AgentRunner)
+        ar.cfg = RunnerConfig(mesh_url="", state_dir=self.dir, agents=[])
+        ar._writer_lock = None
+        ar.store = Store(self.dir / "runner.sqlite")
+        self.addCleanup(ar.store.db.close)
         ar.agent = SimpleNamespace(harness="codex", name="common-reviewer-codex", alt={"zcode": ZCodeAdapter()},
                                    start_gate_command="", turn_end_command="")
         ar.adapter = SimpleNamespace()
@@ -412,7 +424,7 @@ class ZCodeModelAttestationTests(unittest.TestCase):
         held = []
         ar._gate_of = lambda a: {}
         ar._hold_task_env = lambda a, note, expect: held.append((note, expect))
-        attempt = SimpleNamespace(id="att-2b", task_id=TASK, task8=TASK[:8], harness="codex", mode="review", workspaces=())
+        attempt = SimpleNamespace(id="att-2b", task_id=TASK, task8=TASK[:8], harness="codex", mode="review", workspaces=(), wait={})
         env = {
             "HOME": "/tmp",
             runner_mod.TASK_PROFILE_VAR: "glm-zcode/account-1/subscription",

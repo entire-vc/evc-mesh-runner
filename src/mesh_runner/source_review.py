@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from .queue_order import run_helper
+from . import manifest_review
 
 log = logging.getLogger("mesh_runner")
 MODE = "source-review"
@@ -47,6 +48,8 @@ def job_id(unit: dict) -> str:
 
 def validate(unit: dict, agent_id: str, lane: str) -> dict:
     """Reject malformed, cross-identity and accidentally repinned units before task reads."""
+    if isinstance(unit, dict) and unit.get("type") == "manifest-review":
+        return manifest_review.validate(unit, agent_id, lane)
     if not isinstance(unit, dict) or type(unit.get("version")) is not int or unit["version"] not in (1, 2):
         raise ValueError("invalid review unit version")
     contract_only = unit["version"] == 2
@@ -153,6 +156,12 @@ def request(runner, unit: dict, phase: str, **facts) -> dict:
     A queue entry and a successful process exit are never acceptance receipts.
     Only the helper's fresh exact-unit check/result can authorize/complete work.
     """
+    if unit.get("type") == "manifest-review":
+        if phase == "check":
+            return manifest_review.check(runner, unit)
+        if phase == "result":
+            return manifest_review.result(runner, unit, facts["attempt_id"])
+        raise ValueError("unsupported manifest review phase")
     argv = runner.agent.source_review_command
     if not argv:
         raise ValueError("source review helper is disabled")
@@ -193,7 +202,9 @@ def hold(runner, task: dict) -> str:
     return ""
 
 
-def prompt(unit: dict) -> str:
+def prompt(unit: dict, config_path: str = "") -> str:
+    if unit.get("type") == "manifest-review":
+        return manifest_review.prompt(unit, config_path)
     instructions = ""
     if unit["version"] == 2:
         instructions = (
@@ -233,6 +244,8 @@ def start(runner, task: dict) -> bool:
         request(runner, unit, "check")
     except (ValueError, RuntimeError, TypeError):
         runner.store.mark(runner.agent.name, task["id"], mark_key(unit), "validation-refused")
+        if unit.get("type") == "manifest-review":
+            manifest_review.refuse(runner, unit)
         return False
     reason, gate = runner._gate("reserve", task["id"], MODE)
     if reason:
@@ -241,7 +254,8 @@ def start(runner, task: dict) -> bool:
         return False
     try:
         a = runner.store.create(runner.agent.name, task["id"], runner.agent.harness,
-                                "External source refresh: " + unit["mr_url"], mode=MODE)
+                                ("Manifest scope review: " + unit["subject"] if unit.get("type") == "manifest-review"
+                                 else "External source refresh: " + unit["mr_url"]), mode=MODE)
     except sqlite3.IntegrityError:
         runner._turn_end(task["id"], MODE, None, gate, "not-started")
         return False
@@ -265,6 +279,8 @@ def start(runner, task: dict) -> bool:
             if not source_allowed(runner, unit, runner._task(a.task_id)):
                 raise ValueError("source changed before spawn")
             request(runner, unit, "check")
+            if unit.get("type") == "manifest-review":
+                manifest_review.consume(runner, unit, a)
             runner.store.mark(runner.agent.name, a.task_id, mark_key(unit),
                               json.dumps({"state": "launch-intent", "attempt": a.id}))
             runner.store.event(a.id, "source_review_launch_intent", unit["job_id"])
@@ -272,14 +288,19 @@ def start(runner, task: dict) -> bool:
         # No product checkouts: the pinned inputs are the entire review scope.
         # _spawn still enforces account/auth, host resources, a real Mesh writer,
         # durable prompt outbox, process supervision and execution observations.
-        started = runner._spawn(a, prompt(unit), False, ("starting",), env=env,
+        started = runner._spawn(a, prompt(unit, runner.cfg.config_path), False, ("starting",), env=env,
                                 before_spawn=consume, prompt_is_complete=True)
         if started:
+            if unit.get("type") == "manifest-review":
+                manifest_review.started(runner, unit, runner.store.get(a.id) or a)
             runner.store.event(a.id, "source_review_started", json.dumps(
-                {"job_id": unit["job_id"], "subject": unit["mr_url"], "head_sha": unit["head_sha"]}))
+                {"job_id": unit["job_id"], "subject": unit.get("subject", unit.get("mr_url")),
+                 "head_sha": unit.get("source_sha", unit.get("head_sha"))}))
         return started
     except (ValueError, RuntimeError, TypeError):
         runner.store.mark(runner.agent.name, a.task_id, mark_key(unit), "validation-refused")
+        if unit.get("type") == "manifest-review":
+            manifest_review.refuse(runner, unit)
         return False
     finally:
         if not started:
@@ -301,4 +322,5 @@ def settle(runner, a, result) -> None:
     runner.store.mark(runner.agent.name, a.task_id, mark_key(unit), json.dumps(
         {"state": "verified", "attempt": a.id, "note_id": reply["note_id"]}))
     runner.store.event(a.id, "source_review_verified", json.dumps(reply))
-    runner._finish(a, "completed", "external source admission verified: " + str(reply["note_id"]))
+    kind = "manifest scope result delivered: " if unit.get("type") == "manifest-review" else "external source admission verified: "
+    runner._finish(a, "completed", kind + str(reply["note_id"]))

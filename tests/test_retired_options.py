@@ -33,7 +33,11 @@ RETIRED = ("mention_requests", "turn_cap_continue_on_progress", "queue_wait_fres
 # 49: context_rotate_tokens extends the per-call control to Claude and Codex, independently of agy.
 # 50: named_result_wait_prompts keeps result-wait advertising off during the consumer-first rollout;
 # enable it only after the API and MCP contract is installed (docs/named-result-wait.md).
-MAX_RUNNER_OPTIONS = 50
+# 51: workspace_pool_root retains the absolute leased pool across a scoped identity transfer;
+# it defaults to state_dir/worktrees and grants no filesystem access (docs/runtime-identity.md).
+# 52-55: shared-result consumer/prompt and native-readback consumer/prompt opt-ins are independent;
+# all default off until their API/MCP contracts and consent gates are installed.
+MAX_RUNNER_OPTIONS = 55
 RUNNER_OPTIONS = frozenset("""
 agy_context_rotate_tokens announce_controllers archive_require_mount archive_root basic_auth_file cardless_question_lanes checkout_fence
 comment_wake completion_comment context_rotate_tokens
@@ -45,11 +49,15 @@ load_release_per_cpu login_ask_check max_compactions memory_hold_free_pct memory
 memory_release_free_pct memory_release_swap_mb merge_command merge_command_cwd merge_rerun_minutes mesh_url
 min_free_gb named_result_wait_prompts poll_seconds repo_access_contacts review_own_hold_hours
 reviewer_select_command state_dir time_wait_ignore_names tmux_binary turn_first_output_minutes turn_idle_minutes
-workspace_wait_release_minutes
+shared_result_waits shared_result_wait_prompts shared_result_native_readback shared_result_native_readback_prompts
+workspace_pool_root workspace_wait_release_minutes
 """.split())
 # Not operator options: the native-result adoption protocol reads and CAS-checks these two keys in the
 # file itself (native_result_config.py, docs/native-result-config.md), so the loader keeps reading them.
 PROTOCOL_KEYS = frozenset(native_result_config.FIELDS)
+# Structured installation identity pin, independently validated before any secret read;
+# not a tunable scalar option. Covered by test_runtime_identity.
+INSTALLATION_TABLES = frozenset({"runtime_identity"})
 
 RECIPIENT = "66666666-7777-8888-9999-000000000000"
 
@@ -101,10 +109,15 @@ def _settable(tmp: str) -> dict:
         "mesh_url": ('"http://mesh.other"', "mesh_url", "http://mesh.other"),
         "min_free_gb": ("1.5", "min_free_gb", 1.5),
         "named_result_wait_prompts": ("true", "named_result_wait_prompts", True),
+        "workspace_pool_root": (f'"{tmp}/retained-pool"', "workspace_pool_root", Path(tmp) / "retained-pool"),
         "poll_seconds": ("21", "poll_seconds", 21),
         "review_own_hold_hours": ("2.5", "review_own_hold_hours", 2.5),
         "reviewer_select_command": ('["select", "{author}"]', "reviewer_select_command", ("select", "{author}")),
         "state_dir": (f'"{tmp}/state"', "state_dir", Path(tmp) / "state"),
+        "shared_result_waits": ("true", "shared_result_waits", True),
+        "shared_result_wait_prompts": ("true", "shared_result_wait_prompts", True),
+        "shared_result_native_readback": ("true", "shared_result_native_readback", True),
+        "shared_result_native_readback_prompts": ("true", "shared_result_native_readback_prompts", True),
         "time_wait_ignore_names": ('["nightly"]', "time_wait_ignore_names", ["nightly"]),
         "deploy_inventory": ('"/srv/deploy-versions.json"', "deploy_inventory", Path("/srv/deploy-versions.json")),
         "tmux_binary": ('"/usr/bin/tmux"', "tmux_binary", "/usr/bin/tmux"),
@@ -207,12 +220,12 @@ class RunnerOptions(Base):
                 self.assertLogs("mesh_runner", "WARNING"):
             config_mod.load(p)
         self.assertEqual(len(tables), 1)
-        self.assertEqual(tables[0].asked, RUNNER_OPTIONS | PROTOCOL_KEYS)
+        self.assertEqual(tables[0].asked, RUNNER_OPTIONS | PROTOCOL_KEYS | INSTALLATION_TABLES)
 
     def test_the_source_reads_no_other_runner_key(self):
         source = Path(config_mod.__file__).read_text()
         read = set(re.findall(r'\br\.get\("([a-z0-9_]+)"', source)) | set(re.findall(r'\br\["([a-z0-9_]+)"\]', source))
-        self.assertEqual(read, RUNNER_OPTIONS | PROTOCOL_KEYS)
+        self.assertEqual(read, RUNNER_OPTIONS | PROTOCOL_KEYS | INSTALLATION_TABLES)
 
     def test_every_option_lands_on_its_field(self):
         p, values = self.full()
@@ -227,7 +240,7 @@ class RunnerOptions(Base):
 
     def test_the_option_count_is_capped(self):
         self.assertLessEqual(len(RUNNER_OPTIONS), MAX_RUNNER_OPTIONS)
-        self.assertEqual(len(RUNNER_OPTIONS), 50)
+        self.assertEqual(len(RUNNER_OPTIONS), 55)
 
     def test_retired_and_settable_do_not_overlap(self):
         retired = set(config_mod.RETIRED_RUNNER_OPTIONS)

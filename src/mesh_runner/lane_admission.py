@@ -1,0 +1,224 @@
+"""Bound target admission, without OS provisioning or native stop authority.
+
+An owner supplies an independently reviewed source-retirement digest. This
+module checks exact bookkeeping and selected bytes; it cannot authenticate that
+owner, inspect credentials, prove complete quiescence or test native compatibility.
+Those operational gates must precede activation. Old releases remain unsupported.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+from . import config_receipt, runtime_identity
+from .lane_capsule import (_constant, _current, _directory, _hex, _pairs,
+                           _read_private, read_metadata, validate_binding)
+from .lane_import import _verify_staged
+from .lane_native import (_encode, _manifest, _prior_receipt, _receipt,
+                          _RECEIPT_COLUMNS, _verify_files)
+from .lane_transfer import Refused, _owned_file, fence_record
+from .lane_writer_lock import WriterLock, _no_acl
+from .store import iso
+
+
+_SCHEMA = '''CREATE TABLE IF NOT EXISTS lane_transfer_admissions (
+    lane TEXT PRIMARY KEY, transfer TEXT NOT NULL, grant_json TEXT NOT NULL
+)'''
+
+
+def _json(raw):
+    if not isinstance(raw, (str, bytes)) or len(raw) > 1024 * 1024:
+        raise Refused('invalid_admission_record')
+    try:
+        return json.loads(raw, object_pairs_hook=_pairs, parse_constant=_constant)
+    except (ValueError, UnicodeError, RecursionError):
+        raise Refused('invalid_admission_record') from None
+
+
+def _target_binding(binding: dict) -> None:
+    validate_binding(binding)
+    if binding['version'] != 2:
+        raise Refused('writer_lock_binding_required')
+    source, target = binding['source'], binding['target']
+    a, b = Path(source['home']), Path(target['home'])
+    if (source['uid'] == target['uid'] or a.is_relative_to(b) or b.is_relative_to(a)):
+        raise Refused('distinct_target_identity_required')
+    _current(target)
+    for key in ('home', 'state_dir', 'native_home'):
+        path = Path(target[key])
+        _directory(path)
+        _no_acl(path)
+
+
+def _state(store, binding: dict) -> None:
+    path = Path(binding['target']['state_dir']) / 'runner.sqlite'
+    if store.path != path or store.path.resolve() != path:
+        raise Refused('target_state_binding_mismatch')
+    _owned_file(path)
+    _no_acl(path)
+
+
+def _prior_grant(store, lane: str) -> dict | None:
+    db = store.db
+    found = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                       "AND name='lane_transfer_admissions'").fetchone()
+    if not found:
+        return None
+    columns = list(db.execute('PRAGMA table_info(lane_transfer_admissions)'))
+    if (set(r['name'] for r in columns) != {'lane', 'transfer', 'grant_json'}
+            or [r['name'] for r in columns if r['pk']] != ['lane']
+            or db.execute("SELECT 1 FROM sqlite_master WHERE tbl_name='lane_transfer_admissions' "
+                          "AND type='trigger' LIMIT 1").fetchone()):
+        raise Refused('unsupported_admission_schema')
+    row = db.execute('SELECT * FROM lane_transfer_admissions WHERE lane=?', (lane,)).fetchone()
+    if row is None:
+        return None
+    grant = _json(row['grant_json'])
+    if (not isinstance(grant, dict)
+            or set(grant) != {'version', 'binding', 'receipt', 'source_seal_sha256'}
+            or type(grant['version']) is not int or grant['version'] != 1
+            or not _hex(grant['source_seal_sha256'], 64)):
+        raise Refused('invalid_admission_record')
+    binding, receipt = grant['binding'], grant['receipt']
+    _target_binding(binding)
+    if (binding['lane'] != lane or binding['transfer'] != row['transfer']
+            or not isinstance(receipt, dict) or set(receipt) != set(_RECEIPT_COLUMNS)
+            or receipt['lane'] != lane or receipt['transfer'] != row['transfer']
+            or any(not _hex(receipt[k], 64) for k in _RECEIPT_COLUMNS[2:])
+            or receipt['binding_sha256'] != hashlib.sha256(_encode(binding)).hexdigest()):
+        raise Refused('invalid_admission_record')
+    _state(store, binding)
+    _prior_receipt(db, receipt, required=True)
+    return grant
+
+
+def _active(store, lane: str) -> dict | None:
+    record = fence_record(store, lane)
+    if record is None:
+        # A detached grant must not silently become an unfenced legacy lane.
+        if _prior_grant(store, lane) is not None:
+            raise Refused('admission_fence_required')
+        return None
+    if record['phase'] != 'active':
+        raise Refused('lane_fenced')
+    grant = _prior_grant(store, lane)
+    if grant is None or grant['binding']['transfer'] != record['transfer']:
+        raise Refused('admission_record_required')
+    return grant['binding']
+
+
+def preflight(store, cfg, agent) -> None:
+    """Validate before environment helpers; this does not acquire or grant a lock."""
+    binding = _active(store, agent.name)
+    if binding is None:
+        return
+    target, source = binding['target'], binding['source']
+    pin = cfg.runtime_identity
+    if (len(cfg.agents) != 1 or cfg.agents[0] is not agent or pin is None
+            or (pin.uid, pin.gid, list(pin.groups), pin.home, pin.source_uid)
+            != (target['uid'], target['gid'], target['groups'], target['home'], source['uid'])
+            or str(cfg.state_dir) != target['state_dir']
+            or str(cfg.pool_root) != binding['pool_root']
+            or str(agent.profile_dir) != binding['cwd']
+            or agent.profile_dir.resolve() != Path(binding['cwd'])
+            or agent.harness != binding['harness']
+            or (agent.launch_mode or cfg.launch_mode) != binding['launch_mode']
+            or agent.codex_profile != binding['codex_profile']
+            or str(agent.writer_lock) != binding['writer_lock']['path']
+            or agent.alt or agent.task_route_harnesses or agent.api_optin or agent.chat
+            or config_receipt.digest(cfg) != target['config_sha256']):
+        raise Refused('admission_config_mismatch')
+    try:
+        import os
+        runtime_identity.check(pin, os.environ)
+        check_env(store, agent.name, os.environ)
+        check_env(store, agent.name, {
+            key: agent.env.get(key, os.environ.get(key)) for key in ('HOME', 'CODEX_HOME')})
+    except ValueError:
+        raise Refused('admission_identity_mismatch') from None
+
+
+def check(store, lane: str, *, writer_lock, pool_root) -> None:
+    binding = _active(store, lane)
+    if binding is None:
+        return
+    if not isinstance(writer_lock, WriterLock):
+        raise Refused('admission_writer_lock_required')
+    if writer_lock.identity() != binding['writer_lock']:
+        raise Refused('writer_lock_binding_mismatch')
+    if pool_root is None or str(pool_root) != binding['pool_root']:
+        raise Refused('admission_pool_mismatch')
+
+
+def check_env(store, lane: str, env) -> None:
+    binding = _active(store, lane)
+    if binding is None:
+        return
+    target = binding['target']
+    home = env.get('HOME')
+    native = env.get('CODEX_HOME') or str(Path(target['home']) / '.codex')
+    if (home != target['home'] or native != target['native_home']
+            or Path(native).resolve() != Path(target['native_home'])):
+        raise Refused('admission_native_home_mismatch')
+
+
+def _activate(offline, *, binding: dict, manifest: dict, metadata_path: Path,
+              native_sha256: str, source_seal_path: Path, source_seal_sha256: str, guard) -> dict:
+    """Private atomic core; public entry supplies a strict protected WriterLock."""
+    _target_binding(binding)
+    if offline.store is None:
+        raise Refused('offline_lock_required')
+    _state(offline.store, binding)
+    if guard.identity() != binding['writer_lock']:
+        raise Refused('writer_lock_binding_mismatch')
+    document = read_metadata(metadata_path, expected_sha256=manifest['metadata_sha256'], binding=binding)
+    _manifest(manifest, document['snapshot'])
+    expected = _receipt(binding, manifest, native_sha256)
+    seal = _json(_read_private(source_seal_path, source_seal_sha256))
+    if (not isinstance(seal, dict) or seal.get('retired_only') is not True
+            or seal != dict(format='mesh-runner-source-retirement-v1', binding=binding,
+                            receipt=expected, retired_only=True)):
+        raise Refused('source_retirement_seal_mismatch')
+    grant = dict(version=1, binding=binding, receipt=expected, source_seal_sha256=source_seal_sha256)
+    db = offline.store.db
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        record = fence_record(offline.store, binding['lane'])
+        if (not record or record['transfer'] != binding['transfer']
+                or record['phase'] not in ('staged', 'active')):
+            raise Refused('target_staging_required')
+        prior = _prior_grant(offline.store, binding['lane'])
+        if (prior is not None and prior != grant) or (record['phase'] == 'active' and prior is None):
+            raise Refused('admission_record_mismatch')
+        _prior_receipt(db, expected, required=True)
+        _verify_staged(offline, document, manifest['metadata_sha256'], phases=('staged', 'active'))
+        _verify_files(binding, manifest)
+        _target_binding(binding)
+        if guard.identity() != binding['writer_lock']:
+            raise Refused('writer_lock_binding_mismatch')
+        if prior is None:
+            db.execute(_SCHEMA)
+            db.execute('INSERT INTO lane_transfer_admissions VALUES (?,?,?)',
+                       (binding['lane'], binding['transfer'], _encode(grant).decode()))
+        if record['phase'] != 'active':
+            db.execute('UPDATE lane_transfers SET phase=?,updated_at=? WHERE lane=?',
+                       ('active', iso(), binding['lane']))
+        db.execute('COMMIT')
+    except BaseException:
+        db.execute('ROLLBACK')
+        raise
+    return dict(version=1, phase='active', transfer=binding['transfer'],
+                source_seal_sha256=source_seal_sha256)
+
+
+def activate(offline, *, binding: dict, manifest: dict, metadata_path: Path,
+             native_sha256: str, source_seal_path: Path, source_seal_sha256: str) -> dict:
+    _target_binding(binding)
+    guard = WriterLock.claim(binding['writer_lock']['path'])
+    try:
+        return _activate(offline, binding=binding, manifest=manifest, metadata_path=metadata_path,
+            native_sha256=native_sha256, source_seal_path=source_seal_path,
+            source_seal_sha256=source_seal_sha256, guard=guard)
+    finally:
+        guard.close()

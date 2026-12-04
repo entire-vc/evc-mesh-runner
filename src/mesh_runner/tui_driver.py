@@ -252,12 +252,33 @@ def _claude_live_start(lines: list[str]) -> int:
     return box
 
 
+def _codex_live_start(lines: list[str]) -> int:
+    """The last Codex composer, plus its immediately preceding running status.
+
+    Prior prompts and replies are transcript. Keep the active Working timer or interrupt
+    hint above the composer, and every footer below it. Without a composer read the whole
+    screen, including dialogs and clipped running statuses.
+    """
+    filled = [i for i, line in enumerate(lines) if line.strip()]
+    for n in range(len(filled) - 1, -1, -1):
+        i = filled[n]
+        if re.match(r"\s*›(?:\s|$)", lines[i]):
+            if n:
+                above = filled[n - 1]
+                if re.match(r"\s*(?:•\s*)?Working \(", lines[above], re.I) or re.fullmatch(
+                        r"\s*(?:esc to interrupt|esc to cancel)\s*", lines[above], re.I) or re.fullmatch(
+                        r"\s*• [^()]{1,100}\(\d+[smh][^)]*esc to interrupt\)\s*", lines[above], re.I):
+                    return above
+            return i
+    return 0
+
+
 def is_busy(text: str) -> bool:
     """A running turn on the screen. A usage-limit notice is not one, whatever hint it carries, and
-    neither is a busy hint quoted in the conversation above Claude Code's status line and input box."""
+    neither is a busy hint quoted in the conversation above the live status and composer."""
     quota_footer = _quota_menu_footer(text)
     lines = text.splitlines()
-    live = _claude_live_start(lines)
+    live = max(_claude_live_start(lines), _codex_live_start(lines))
     return bool(BUSY_RE.search("\n".join(x for i, x in enumerate(lines) if i >= live
                                        and i != quota_footer and not LIMIT_NOTICE_RE.search(x))))
 
@@ -1360,6 +1381,11 @@ class Driver:
         # the session may still be working although its last turn ended (it continues on
         # its own when a background task finishes): paste into an idle session
         if not self.wait_idle(self.t["busy_wait"]):     # no busy marker AND a settled transcript
+            if self.prompt_intent:
+                journal = read_delivery(self.dir, self.key)
+                if journal.get("phase") not in ("reserved", "received"):
+                    raise DriverError("busy timeout cannot prove this prompt was unsent")
+                self.delivery_phase("pre-send-failed", harness=self.harness, failure_kind="busy")
             raise DriverError("the session stayed busy: " + self.tail())
         busy_before = self.busy()
         # Codex: read the rollout from where it stands before the prompt goes in, never from where it stands

@@ -454,8 +454,24 @@ def _lifecycle_wait(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args_in = sys.argv[1:] if argv is None else argv
+    if args_in and args_in[0] == "lane-transfer":
+        from .lane_transfer_cli import command
+
+        return command(args_in[1:])
+    if args_in and args_in[0] == "codex-launch-binding":
+        from .codex_launch_binding import command
+        return command(args_in[1:])
+    if args_in and args_in[0] == "single-start":
+        from .single_start import command
+        return command(args_in[1:])
+    if args_in and args_in[0] == "manifest-review":
+        from .manifest_review import command
+        return command(args_in[1:])
     if args_in and args_in[0] == "unsent-owner-pause":
         from .unsent_owner_pause import command
+        return command(args_in[1:])
+    if args_in and args_in[0] == "mention-replay":
+        from .mention_replay import command
         return command(args_in[1:])
     if args_in and args_in[0] == "recheck-delivery":
         from .delivery_requests import command
@@ -505,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "workspace-readiness":
         return _workspace_readiness(args_in[1:])
     p = argparse.ArgumentParser(prog="mesh-runner")
-    p.add_argument("command", choices=["run", "once", "status", "plan", "slots", "free-slot", "quarantine-list", "quarantine-restore", "pool", "suspend-wait-workspace", "admit-workspace-repo", "admit-git-index", "workspace-maintenance", "clear-auth-hold", "rearm-cap", "rearm-review", "api-budget"])
+    p.add_argument("command", choices=["run", "once", "status", "plan", "slots", "free-slot", "quarantine-list", "quarantine-restore", "pool", "suspend-wait-workspace", "admit-workspace-repo", "admit-git-index", "workspace-maintenance", "clear-auth-hold", "rearm-cap", "rearm-review", "rearm-native-resume", "api-budget"])
     p.add_argument("--config", required=True)
     p.add_argument("--path", help="slot path for free-slot / quarantine-list / quarantine-restore")
     p.add_argument("--run", help="quarantine-restore: quarantine run name (see quarantine-list)")
@@ -517,6 +533,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent")
     p.add_argument("--task")
     p.add_argument("--attempt")
+    p.add_argument("--session-id", help="rearm-native-resume: exact retained native session ID")
+    p.add_argument("--hold-sha256", help="rearm-native-resume: exact refusal generation from dry run")
     p.add_argument("--reason")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--wait-generation")
@@ -564,6 +582,26 @@ def main(argv: list[str] | None = None) -> int:
             from .fork_notice import quiet_fork_stack_logging_notice
             logging.getLogger("mesh_runner.fork_notice").info(
                 "fork notice: %s", quiet_fork_stack_logging_notice())
+
+    if args.command == 'rearm-native-resume':
+        from . import runtime_identity, lane_transfer
+        if not all((args.agent, args.task, args.attempt, args.session_id, args.reason)):
+            p.error('rearm-native-resume requires --agent, --task, --attempt, --session-id and --reason')
+        if args.apply and args.dry_run:
+            p.error('choose --apply or --dry-run')
+        cfg = config_mod.load(args.config)
+        if cfg.runtime_identity is None or args.agent not in {a.name for a in cfg.agents}:
+            p.error('an exact configured lane with pinned runtime_identity is required')
+        try:
+            with lane_transfer.Offline(cfg.state_dir) as offline:
+                result = runtime_identity.rearm_resume(offline.store, args.agent, args.task,
+                    args.attempt, args.session_id, args.reason, apply=args.apply,
+                    hold_sha256=args.hold_sha256 or '')
+        except (ValueError, OSError, lane_transfer.Refused) as exc:
+            print(json.dumps({'eligible': False, 'reason': str(exc)}))
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0
 
     if args.command == "rearm-cap":
         from . import cap_rearm

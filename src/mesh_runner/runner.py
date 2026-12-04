@@ -42,6 +42,12 @@ from types import SimpleNamespace
 from pathlib import Path
 
 from . import answer_desk
+from . import runtime_identity
+from . import lane_transfer
+from . import lane_admission
+from . import lane_writer_lock
+from . import merge_job
+from . import __version__
 from . import effort_policy
 from . import profile_runtime
 from . import api_mode
@@ -53,6 +59,7 @@ from . import chat_diag
 from . import op_pause
 from . import progress
 from . import spend
+from . import receipt_spend
 from . import operator_alert
 from . import harness_hold
 from . import start_hold
@@ -60,6 +67,7 @@ from . import op_resolve
 from . import asks
 from . import card_wait_reconcile
 from . import limit_hold
+from .limit_routing import LimitRequest, LimitRouter
 from . import deploy_inventory
 from . import next_action
 from . import merge_order
@@ -73,8 +81,9 @@ from . import repo_requirements
 from . import repo_access
 from . import git_index_admission
 from . import maintenance
-from . import delivery_requests
+from . import delivery_requests, mention_replay
 from . import unsent_owner_pause
+from . import single_start
 from . import headless_acceptance
 from . import workspace_requests
 from . import workspace_readiness
@@ -98,6 +107,8 @@ from . import queue_order
 from . import wait_roots
 from . import native_result_wait, native_result_resume, native_result_rebind, native_result_config
 from . import named_result_wait
+from . import shared_result_wait
+from . import shared_result_resume
 from . import receipt_wait
 from . import gmail_watch
 from . import lifecycle
@@ -837,7 +848,24 @@ def _turn_number(path: Path) -> int:
 
 class AgentRunner:
     def __init__(self, cfg: RunnerConfig, agent: AgentConfig, store: Store, mesh: MeshClient | None = None,
-                 adapter: Adapter | None = None, gitlab: GitLab | None = None):
+                 adapter: Adapter | None = None, gitlab: GitLab | None = None,
+                 *, limit_router: LimitRouter | None = None):
+        lane_admission.preflight(store, cfg, agent)
+        self._writer_lock = (lane_writer_lock.WriterLock.claim(agent.writer_lock)
+                             if agent.writer_lock is not None else None)
+        try:
+            lane_transfer.assert_admitted(store, agent.name, writer_lock=self._writer_lock,
+                                          pool_root=cfg.pool_root)
+            self._limit_router = limit_router
+            self._limit_released: dict[str, tuple] = {}   # in-memory proof; never reconstructed from marks
+            self._initialize(cfg, agent, store, mesh, adapter, gitlab)
+        except BaseException:
+            if self._writer_lock is not None:
+                self._writer_lock.close()
+            raise
+
+    def _initialize(self, cfg: RunnerConfig, agent: AgentConfig, store: Store, mesh: MeshClient | None,
+                    adapter: Adapter | None, gitlab: GitLab | None):
         self.cfg, self.agent, self.store = cfg, agent, store
         self.mesh = mesh or MeshClient(cfg.mesh_url, agent.key, basic_auth=cfg.mesh_basic_auth,
                                        bearer=cfg.extension_token)
@@ -873,6 +901,7 @@ class AgentRunner:
         self._api_routed = ""                    # the API profile the last env read routed to (api_mode)
         self.gitlab = gitlab
         self.env = agent_env(agent)
+        lane_admission.check_env(store, agent.name, self.env)
         # one gate per runner process (Runner shares it); a lone AgentRunner builds its own
         self.memgate = MemoryGate(Thresholds(cfg.memory_hold_free_pct, cfg.memory_release_free_pct,
                                              cfg.memory_hold_swap_mb, cfg.memory_release_swap_mb),
@@ -950,7 +979,8 @@ class AgentRunner:
                                   owner=agent.name, min_free_gb=cfg.min_free_gb,
                                   checkpoint_exclude_names=cfg.checkpoint_exclude_names,
                                   archive_root=cfg.archive_root,
-                                  archive_require_mount=cfg.archive_require_mount)
+                                  archive_require_mount=cfg.archive_require_mount,
+                                  writer_lock=self._writer_lock)
         self.pool.between = self._between_repos
         # Mesh repository_access, last-known-good from the Store (survives a restart during an outage)
         self.access = repo_access.AccessKeeper(store, agent.name)
@@ -1007,6 +1037,7 @@ class AgentRunner:
         self._hold_deadline: dict[str, float] = {}   # task -> monotonic time a cached hold must be re-read
         self._review_why: dict[str, dict] = {}   # task -> why its own work is fed back (event/since/unreviewed_hours)
         self._merge_jobs: dict[str, dict] = {}      # attempt id -> a merge gate run (thread, result)
+        self._merge_job_service = False     # run_forever delegates pinned job waits to their own observer
         self._parked_checked: dict[str, int] = {}   # attempt:wait generation -> parked re-check tries (0 = done)
         self._read_failures: dict[str, dict] = {}   # attempt id -> consecutive wake read failures
         self._gitlab_down_until = 0.0
@@ -1088,12 +1119,29 @@ class AgentRunner:
             return self.adapter
         return got
 
+    def _check_lane_admission(self) -> None:
+        lane_admission.preflight(self.store, self.cfg, self.agent)
+        lane_transfer.assert_admitted(self.store, self.agent.name, writer_lock=self._writer_lock,
+                                      pool_root=self.cfg.pool_root)
+        if self._writer_lock is not None:
+            self._writer_lock.check()
+
+    def _check_runtime_identity(self, env) -> None:
+        try:
+            runtime_identity.check(self.cfg.runtime_identity, env)
+            lane_admission.check_env(self.store, self.agent.name, env)
+        except (ValueError, lane_transfer.Refused) as exc:
+            raise TaskEnvHeld(str(exc)) from None
+
     def _fresh_env(self, task_id: str = "", reason: str = "") -> dict[str, str]:
+        self._check_runtime_identity(os.environ)
         route = self._task_route(task_id) if task_id else ""
         if task_id and not route:
             self._start_route_back(task_id)     # before the read: account routing reads the lane's record
         env = self._read_env(task_id, route, reason=reason or ("start" if task_id else "lane"))
-        return self._apply_env(env, route, task_id=task_id)
+        result = self._apply_env(env, route, task_id=task_id)
+        self._check_runtime_identity(result)
+        return result
 
     def _start_route_back(self, task_id: str) -> None:
         """A lane its routing moved off a held harness (``start_hold``: ``moved``) comes back to it once the
@@ -1820,6 +1868,12 @@ class AgentRunner:
         if not self.pool._checkpoint_rows(a.id) and (
                 not source_rows or (source is not None and sorted(r["source"] for r in source_rows)
                                     != sorted(source.workspaces))):
+            if self.access.mesh:
+                missing = sorted({Path(p).parent.name for p in (source.workspaces if source else
+                                                                               note.get('workspaces', []))}
+                                 - {r['repo'] for r in source_rows})
+                raise InventoryError(f"ownership checkpoint: {', '.join(missing) or 'source'}: "
+                                     'snapshot inventory incomplete; recover the original journal before retrying')
             # Nothing whole is left to adopt (an older checkpoint pass removed all or some of the
             # snapshots): refusing would refuse forever. Start from the preferred paths as a legacy note does, say it on the card.
             note["checkpointed"], note["checkpoint_lost"] = False, a.id
@@ -1836,9 +1890,52 @@ class AgentRunner:
             from .checkpoint_admission import repository_names
             names = repository_names(source_rows,
                 [*self.cfg.host_repositories, *self.agent.repos], self.lane_repos,
-                self.pool._checkpoints(), self.pool.repos, self.pool.env)
+                self.pool._checkpoints(), self.pool.repos, self.pool.env, access=self.access.current)
         elif {r["repo"] for r in source_rows} - {r.name for r in self.lane_repos}:
             raise InventoryError("ownership checkpoint: repository no longer admitted")
+        if any(name is None for name in names.values()):
+            if (note.get('task') != a.task_id or note.get('lane') != self.agent.name or not source
+                    or sorted(note.get('workspaces', [])) != sorted(source.workspaces)):
+                raise InventoryError('ownership checkpoint: loss note task/owner/snapshot binding differs; '
+                                     'recover the original ownership note before retrying')
+            expected = self.access.current
+            def validate():
+                from .checkpoint_admission import clone_identity, required_repositories
+                separated = ', '.join(sorted(k for k, v in names.items() if v is None))
+                try:
+                    fresh = self.mesh.me()
+                    fresh = fresh.get('agent', fresh)
+                    grant = repo_access.parse(fresh.get('repository_access'))
+                    if (fresh.get('id') != self.agent_id or grant != expected
+                            or self.access.current != expected):
+                        raise InventoryError('admission changed; refresh the current grant and retry')
+                    saved = self.store.mark(self.agent.name, repo_access.STORE_TASK, repo_access.STORE_KEY)
+                    if not saved or repo_access.parse(json.loads(saved[0])) != expected:
+                        raise InventoryError('persisted admission changed; refresh the current grant and retry')
+                    fresh_task = self._task(a.task_id)
+                    if not self._still_ours(fresh_task, a.mode):
+                        raise InventoryError('task owner/status changed; return the task to its owner before retrying')
+                    if self.store.mark(self.agent.name, a.task_id, self.OWNERSHIP_LOSS) != raw:
+                        raise InventoryError('ownership note changed; retry from the current source')
+                    required = required_repositories(self.mesh.vcs_links(a.task_id))
+                    configured = [*self.cfg.host_repositories, *self.agent.repos]
+                    specs = {spec.name: spec for spec in configured}
+                    for name, target in names.items():
+                        if target is None and clone_identity(specs[name], self.pool.env) in required:
+                            raise InventoryError(f'{name}: required by a live VCS link; '
+                                                 'an authorized owner must recover the required repository')
+                    fresh_names = repository_names(source_rows, configured, self.lane_repos,
+                        self.pool._checkpoints(), self.pool.repos, self.pool.env, access=grant)
+                    if fresh_names != names:
+                        raise InventoryError('inventory binding changed; retry with the current inventory')
+                    return self.access.stamp()
+                except InventoryError as e:
+                    raise InventoryError(f'ownership checkpoint: {separated}: {e}') from e
+                except (MeshError, OSError, ValueError, KeyError, TypeError) as e:
+                    raise InventoryError(f'ownership checkpoint: {separated}: fresh admission/VCS '
+                                         f'proof unavailable; restore that evidence before retrying ({type(e).__name__})') from e
+            validate()
+            return self.pool.adopt_checkpoints(note['attempt'], a.id, repo_names=names, validate=validate)
         return self.pool.adopt_checkpoints(note["attempt"], a.id, repo_names=names)
 
     TURN_CAP_CARRY = "turn_cap_carry"
@@ -2437,6 +2534,10 @@ class AgentRunner:
     def _finish(self, a: Attempt, state: str, note: str = "", report: bool = False,
                 lock_lost: bool = False, emit: bool = True) -> None:
         self._release_gate(a, state)            # no-op unless a gate is still held (crash paths)
+        if a.mode == source_review.MODE and state != "completed":
+            unit = source_review.unit_for(self, a.task_id, a)
+            if unit and unit.get("type") == "manifest-review":
+                source_review.manifest_review.fail(self, unit, a.id)
         if a.wait and a.mode != source_review.MODE:
             wait = dict(a.wait)
             self.effects.on_end(a, wait, f"the attempt is {state}", close_request=False)
@@ -2566,6 +2667,46 @@ class AgentRunner:
         except Exception as e:
             log.debug("%s: execution observation settle skipped: %s", self.agent.name, type(e).__name__)
 
+    def _report_native_spend(self, a: Attempt, r: TurnResult) -> None:
+        """Native final receipts account for executions, not replayed occurrences in turn logs.
+
+        One report per execution permits late final on an already settled UNKNOWN turn. It carries
+        no whole-turn duration: several tool executions must not multiply that duration. The proof
+        stays local; the accepted Mesh fields and the estimated list price retain their meanings.
+        """
+        for execution, event in r.usage_receipts.items():
+            try:
+                usage = receipt_spend.usage(event)
+                if event["request_id"] != execution:
+                    raise ValueError("native execution key mismatch")
+                report_id = "neurohub:tokens:" + execution
+                fields = (self._turn_fields(a, dataclasses.replace(r, model=event["model"]), report_id, usage)
+                          if self.cfg.spend_report_turn_fields else None)
+                if fields:
+                    fields = {k: v for k, v in fields.items() if k not in ("started_at", "ended_at", "provider")}
+                    provider = turn_usage.provider(event["model"], "pi")
+                    if provider:
+                        fields["provider"] = provider
+                receipt_spend.claim(self.store, self.agent.name, a.task_id, event,
+                    dict(tokens_in=event["usage"]["input_tokens"], tokens_out=usage["output_tokens"],
+                         model=event["model"], cost=pricing.estimate(usage, event["model"], self.cfg.prices),
+                         report_id=report_id, turn=fields, keyed=self.cfg.idempotency_keys))
+            except ValueError:
+                log.warning("%s: #%s native usage proof conflicts with its stored report", self.agent.name, a.task8)
+        # A previous execution need not appear in the next log. Its original owner drains the
+        # durable outbox on every settle, including after a restart or a different task's turn.
+        for execution, task_id, report in receipt_spend.pending(self.store, self.agent.name):
+            try:
+                # Turning keys off cannot safely resend a previously keyed, unacknowledged write.
+                if report["keyed"] != self.cfg.idempotency_keys:
+                    continue
+                if not report["keyed"] and not receipt_spend.mark_sent(self.store, execution):
+                    continue
+                self.mesh.session_report(task_id, **{k: v for k, v in report.items() if k != "keyed"})
+                receipt_spend.mark_sent(self.store, execution)
+            except MeshError as exc:
+                log.warning("%s: native session report #%s: %s", self.agent.name, task_id[:8], exc)
+
     def _report_spend(self, a: Attempt, r: TurnResult) -> float | None:
         """The turn's tokens and cost on the agent's Mesh record, as the queue feeder reported
         them for its lanes (Mesh cost views read these). Never fails a settle. Returns the session
@@ -2573,8 +2714,12 @@ class AgentRunner:
         Claude's cost and ``modelUsage`` are session totals on a resumed turn: the turn reports
         their increment over the session's previous turn (``spend`` and ``turn_cost``)."""
         turn = f"{a.id}:{a.turns}"
+        if self.cfg.session_reports:
+            self._report_native_spend(a, r)
+            if r.usage_receipts and not r.unreceipted_usage:
+                return None
         if r.cost_is_turn:
-            cost, u, base = r.cost_usd, r.usage, None
+            cost, u, base = r.cost_usd, r.unreceipted_usage if r.usage_receipts else r.usage, None
         else:
             cost, u, base = spend.turn_spend(self.store, self.agent.name, a.task_id, a.id,
                                              r.session_id or a.session_id, turn, r.cost_usd, r.model_usage, r.usage)
@@ -2657,10 +2802,14 @@ class AgentRunner:
             cost += turn_cost or 0.0
             out_tok += int(u.get("output_tokens") or 0)
             cache_rd += int(u.get("cache_read_input_tokens") or u.get("cached_input_tokens") or 0)
-            tok_in += int(u.get("input_tokens") or 0)
+            tok_in += sum(int(u.get(key) or 0) for key in
+                          ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
         started = parse_time(a.created_at) or now()
         minutes = max(1, int((now() - started).total_seconds() // 60))
         head = f"[runner] ✅ completed in ~{minutes}m · session={a.session_id[:8]} · {a.turns} turns · "
+        if any(result.usage_receipts for result in results):
+            return (head + f"{a.harness} · in {tok_in / 1000:.1f}k tok, cached {cache_rd / 1000:.1f}k, "
+                    f"out {out_tok / 1000:.1f}k · cost unknown")
         if a.harness == "codex":
             return head + f"codex · in {tok_in / 1000:.1f}k tok, cached {cache_rd / 1000:.1f}k, out {out_tok / 1000:.1f}k"
         if not cost and self.launch_mode == "interactive":
@@ -3146,9 +3295,22 @@ class AgentRunner:
 
     def _spawn(self, a: Attempt, prompt_text: str, resume: bool, expect: tuple[str, ...],
                first_prompt=None, before_spawn=None, env=None, prompt_is_complete=False,
-               handoff_guard=None) -> bool:
+               handoff_guard=None, shared_permit=None) -> bool:
+        self._check_lane_admission()
+        if a.wait.get("kind") == "shared_result" and not shared_result_resume.allowed(
+                self, a, shared_permit, resume=resume, complete=prompt_is_complete):
+            shared_result_resume.hold(self, a, "shared-result native launch requires a fresh in-process permit")
+            return False
         try:
+            single_start.launch(self.store, a)
+        except single_start.Denied as exc:
+            # Do not mutate an existing intent, checkout or wake on a second launch.
+            self._log_hold("single start", a.task8, str(exc))
+            return False
+        try:
+            self._check_runtime_identity(os.environ)
             env = self._fresh_env(a.task_id, reason="resume" if resume else "start") if env is None else env
+            self._check_runtime_identity(env)
         except TaskEnvHeld as exc:
             self._hold_task_env(a, str(exc), expect)
             return False
@@ -3226,6 +3388,20 @@ class AgentRunner:
             return False
         if self._start_refusal_held(a, routed):
             return False
+        if self.cfg.runtime_identity is not None and runtime_identity.resume_held(self.store, a):
+            self._hold_task_env(a, runtime_identity.RESUME_NOTE, expect)
+            return False
+        if self.cfg.runtime_identity is not None and resume and a.session_id:
+            # A pinned runtime cannot silently replace a session or carry transcripts
+            # from an account sibling. Only local native-file inventory is inspected.
+            try:
+                present = self.adapter_for(a.harness).session_verified(
+                    a.session_id, self.agent.profile_dir, env)
+            except OSError:
+                present = False
+            if routed != a.harness or not present or self._context_overheated(a):
+                self._hold_task_env(a, "runtime-identity: native resume requires owner reconciliation", expect)
+                return False
         # Recheck under the Runner's existing single state-directory owner, after
         # workspace/auth checks and before changing session or durable outbox.
         if handoff_guard is not None and not handoff_guard():
@@ -3260,6 +3436,9 @@ class AgentRunner:
                                           "now continued in this fresh session:\n" + prompt_text)
         guard_file = self._path_guard_launch(a) if resume and a.session_id else ""
         if guard_file is None:
+            if self.cfg.runtime_identity is not None:
+                self._hold_task_env(a, "runtime-identity: moved native session requires owner reconciliation", expect)
+                return False
             # The session's working copies moved and nothing on this launch would refuse the old paths
             # (headless, another harness, the map not written): it must not continue that session.
             if first_prompt is None:
@@ -3294,7 +3473,7 @@ class AgentRunner:
         if disk_reason := self.pool.disk_hold():
             self._disk_hold_attempt(a, reason=disk_reason)
             return False
-        if resume and sid:
+        if resume and sid and self.cfg.runtime_identity is None:
             try:
                 note = adapter.prepare_resume(sid, self.agent.profile_dir, env)
             except OSError as e:
@@ -3325,6 +3504,7 @@ class AgentRunner:
         alias_prefix = '[runner] Explicit pool aliases: '
         prompt_text = '\n'.join(line for line in prompt_text.split('\n') if not line.startswith(alias_prefix))
         prompt_text += self._pool_alias_notice(a, issued, alias_prefix)
+        metadata_suffix = ""
         scope = self.store.mark(self.agent.name, a.task_id, RECEIPT_KEY)
         if (not workspaces and metadata_receipt(scope[0] if scope else None, a.id)
                 and not self.pool.leased_to(a.id)):
@@ -3339,7 +3519,8 @@ class AgentRunner:
             except MeshError:
                 sandboxed = True
             if not prompt_is_complete:
-                prompt_text += metadata_instructions(sandboxed)
+                metadata_suffix = metadata_instructions(sandboxed)
+                prompt_text += metadata_suffix
             if sandboxed:
                 try:
                     argv = adapter.read_only_argv(argv, env)  # enforced by the harness, not only the prompt
@@ -3421,6 +3602,19 @@ class AgentRunner:
             except (native_result_wait.Refused, OSError) as exc:
                 self._hold_native(a, str(exc))
                 return False
+        shared_launch_permit = None
+        if a.wait.get("kind") == "shared_result":
+            try:
+                prompt_text, shared_permit = shared_result_resume.prompt(self, a, shared_permit,
+                    resume=resume, complete=prompt_is_complete, session=sid, workspaces=issued)
+                prompt_text = git_index_admission.strip(prompt_text) + self._git_index_notice(a)
+                prompt_text += self._pool_alias_notice(a, issued, alias_prefix) + metadata_suffix
+                shared_launch_permit = shared_result_resume.seal(self, a, shared_permit, prompt_text)
+            except (ValueError, MeshError):
+                shared_result_resume.hold(self, a, "shared-result fresh native readback unavailable")
+                self._release_gate(a, "shared-result-readback-held")
+                self._release_checkout(a)
+                return False
         pending_wait = dict(a.wait or {})
         if native_grant is not None:
             pending_wait["native_grant"] = native_grant
@@ -3491,6 +3685,10 @@ class AgentRunner:
         if intent:
             launch_env["_MESH_RUNNER_PROMPT_INTENT"] = intent["token"]
             launch_env["_MESH_RUNNER_PROMPT_SHA256"] = intent["sha256"]
+            if routed in neurohub.HARNESSES:
+                # The supervisor consumes private delivery variables before native exec.
+                # The receipt journal needs this separate, non-secret caller-turn selector.
+                launch_env[neurohub.TURN_VAR] = intent["token"]
         if guard_file and resume:
             launch_env[interactive.PATH_GUARD_ENV] = guard_file     # the driver installs the guard from it
         probed = self._probe_adapter(a.harness) is not None
@@ -3575,6 +3773,11 @@ class AgentRunner:
             if before_spawn:
                 before_spawn()     # reservation may consume input only after the durable outbox exists
                 reserved = True
+            if a.wait.get("kind") == "shared_result" and not shared_result_resume.consume(
+                    self, a, shared_launch_permit, intent, prompt_text):
+                self._api_unspent(a, api_attempt)
+                return self._deny_launch(a, intent, pending_wait,
+                    "shared-result native permit changed before launch", before_spawn if reserved else None)
             proc = adapter.spawn(Launch(argv, self.agent.profile_dir,
                                        launch_env, prompt_text,
                                        registered, None if interactive_driver else interactive.delivery_path(
@@ -4105,7 +4308,8 @@ class AgentRunner:
                                                         "(met, superseded or cancelled since)")
                     self.store.event(a.id, "typed_outcome", f"{row.get('kind')}:{row.get('id') or ''}")
                     return outcome, row.get("created_at") or ""
-            outcome = from_typed(row, wait, now(), a.task8, merge=self.merge_enabled)
+            outcome = from_typed(row, wait, now(), a.task8, merge=self.merge_enabled,
+                                 shared_result=self.cfg.shared_result_waits)
             if outcome.extra.get("ci_default") or outcome.extra.get("mr_default"):
                 outcome = self._default_baseline(outcome)
             self.store.event(a.id, "typed_outcome", f"{row.get('kind')}:{row.get('id') or ''}")
@@ -4245,6 +4449,7 @@ class AgentRunner:
             self._settle(a)
         finally:
             self._settling = None
+            getattr(self, "_limit_released", {}).pop(a.id, None)
 
     def _settle(self, a: Attempt) -> None:
         gate = self._gate_of(a)
@@ -4281,7 +4486,11 @@ class AgentRunner:
                 stderr = Path(a.log_path).with_suffix(".stderr").read_text(errors="replace")[-4000:]
             except OSError:
                 pass
-        if result.session_id and result.session_id != a.session_id:
+        pinned_resume = self.cfg.runtime_identity is not None and bool(a.session_id) and a.turns > 1
+        # A pinned native resume must never adopt a replacement thread emitted
+        # by a refusing/changed harness. Reconcile it before any restart policy.
+        changed_session = bool(result.session_id and result.session_id != a.session_id)
+        if changed_session and not pinned_resume:
             self.store.update(a, session_id=result.session_id)
         self._note_context_overheat(a, result)
         base = self._report_spend(a, result)
@@ -4329,6 +4538,21 @@ class AgentRunner:
         if auth_profile is not None:
             self._end_limit_streak(a)                  # not a limit: a later one starts a new streak
             self._authentication_failed(a, auth_profile)
+            return
+        resume_details = f"{stderr} {result.error_details or result.error}"
+        refused_resume = ((not result.finished or result.is_error)
+                          and (NO_SESSION_HINT.search(resume_details)
+                               or UNSUPPORTED_RESUME_HINT.search(resume_details)
+                               or result.provider_status == 'session_missing'))
+        if pinned_resume and (refused_resume or changed_session):
+            # Durable across service restarts and retry deadlines; SID, local
+            # leases, wake text and guards stay. Only an exact operator rearm
+            # after reconciliation permits another same-session resume.
+            cause = 'session_changed' if changed_session else 'resume_refused'
+            if runtime_identity.hold_resume(self.store, a, cause):
+                self._release_checkout(a)
+                self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, runtime_identity.RESUME_NOTE)
+                self._log_hold('native resume', a.task8, runtime_identity.RESUME_NOTE)
             return
         stream_never_began = (not result.finished and not result.is_error and not result.final_text
                               and not result.session_id and bool(stderr.strip()))
@@ -4779,6 +5003,18 @@ class AgentRunner:
             wait["result_binding"] = outcome.extra["result_binding"]
             wait["result_receiver_session_id"] = outcome.extra["result_receiver_session_id"]
             wait["result_fence"] = named_result_wait.fence(self, a)
+        if outcome.kind == "shared_result":
+            receipt = dict(id=outcome.typed.get("wait_id"), task_id=a.task_id,
+                           agent_id=self.agent_id, kind="shared_result", **outcome.extra)
+            try:
+                if self.cfg.shared_result_waits is not True:
+                    raise ValueError("shared-result observer disabled")
+                wait.update(shared_result_wait.park(self, a, receipt))
+            except ValueError:
+                self._no_outcome(a, task, Outcome("unparsed", line="Shared result wait",
+                    note="Shared-result receiver incarnation is unavailable; repair the exact binding."),
+                    late=late_at, seen=at)
+                return
         if outcome.typed.get("wait_id"):
             # the Mesh wait this attempt now observes: resolved on Mesh when the attempt leaves it
             # (``_resolve_left_wait``); kept on the attempt so it survives a restart
@@ -5013,7 +5249,8 @@ class AgentRunner:
         # a review session's first prompt carries the review protocol, not the outcome contract: the
         # pointer to "the contract in this session's first prompt" would point at nothing there
         prompt = prompts.no_outcome_prompt(task, line, outcome.note if outcome else "", merge=self.merge_enabled,
-                                           full=compacted or a.mode == "review", named_result=self.cfg.named_result_wait_prompts)
+                                           full=compacted or a.mode == "review", named_result=self.cfg.named_result_wait_prompts,
+                                           **shared_result_resume.prompt_capabilities(self))
         if late:
             self.store.event(a.id, "late_outcome_refused", line.strip()[:200])
             self.life.to_ready(a, marks={NO_OUTCOME_WINDOW: json.dumps(
@@ -5400,14 +5637,15 @@ class AgentRunner:
         return bool(switched)
 
     def _switch_on_limit(self, a: Attempt, limit: dict | None = None) -> bool | None:
-        """Ask the operator's command to move the agent to another account or
-        profile. Exit 0 means it did (True); the next spawn reads the new environment. False: the
+        """Ask the in-process router or operator command to change the route.
+        A literal True or command exit 0 means it did; the next spawn reads the new environment. False: the
         command ran and switched nothing; None: no command, or it could not run.
         ``limit``: the provider's typed verdict of a headless turn (``rate_limit_event``); its window
         and reset time go to the command, so the account returns at ``resetsAt``, not by a guess."""
-        if not self.agent.on_limit_command:
+        if self._limit_router is None and not self.agent.on_limit_command:
             return None
         env = dict(os.environ, MESH_RUNNER_AGENT=self.agent.name, MESH_RUNNER_TASK=a.task_id, MESH_RUNNER_MODE=a.mode)
+        evidence = ()
         if a.harness in neurohub.HARNESSES:
             launch = self.store.mark(self.agent.name, a.task_id, "turn_launch")
             try:
@@ -5416,7 +5654,8 @@ class AgentRunner:
                 facts = {}
             account = facts.get("account_ref") if isinstance(facts, dict) else ""
             expected = neurohub.account_ref(a.harness, {neurohub.ACCOUNT_VAR: account or ""})
-            if (not isinstance(facts, dict) or facts.get("attempt") != a.id or facts.get("turn") != a.turns
+            if (not isinstance(facts, dict) or facts.get("attempt") != a.id
+                    or type(facts.get("turn")) is not int or facts.get("turn") != a.turns
                     or not expected or account != expected or facts.get("billing_mode") != "api"):
                 return False
             generation = neurohub.route_generation({neurohub.ROUTE_GENERATION_VAR: facts.get("route_generation")})
@@ -5427,11 +5666,19 @@ class AgentRunner:
                        MESH_RUNNER_LIMIT_ROUTE_GENERATION=generation)
             env.pop("MESH_RUNNER_LIMIT_WINDOW", None)
             env.pop("MESH_RUNNER_LIMIT_RESETS_AT", None)
+            evidence = (("source", "neurohub_quota"), ("account", account), ("attempt", a.id),
+                        ("turn", str(a.turns)), ("route_generation", generation))
         elif limit:
             env["MESH_RUNNER_LIMIT_SOURCE"] = "rate_limit_event"
             env["MESH_RUNNER_LIMIT_WINDOW"] = str(limit.get("rate_limit_type") or "")
             if limit.get("resets_at"):
                 env["MESH_RUNNER_LIMIT_RESETS_AT"] = str(int(limit["resets_at"]))
+            evidence = (("source", "rate_limit_event"),
+                        ("window", str(limit.get("rate_limit_type") or "")))
+            if limit.get("resets_at"):
+                evidence += (("resets_at", str(int(limit["resets_at"]))),)
+        if self._limit_router is not None:
+            return self._route_limit_in_process(a, evidence)
         try:
             res = progress.run(self.agent.on_limit_command, text=True, timeout=120, env=env)
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -5443,6 +5690,77 @@ class AgentRunner:
         log.info("%s: provider limit; on-limit command rc=%s %s", self.agent.name, res.returncode,
                  res.stdout.strip()[:120])
         return res.returncode == 0
+
+    @staticmethod
+    def _limit_scope(a: Attempt) -> tuple:
+        return (a.id, a.agent, a.task_id, a.turns, a.harness, a.mode, a.state,
+                a.pid, a.stamp, a.turn_started_at)
+
+    def _limit_writer_stopped(self, a: Attempt, proof: tuple | None) -> bool:
+        """Strictly re-read local writers; absence of a gate is not proof of release.
+
+        Unknown inventory, corrupt marks and a superseding attempt all hold. The
+        server's reservation read and the route store's atomic commit guard are
+        still the consumer's responsibility; this does not grant admission.
+        """
+        try:
+            if proof is None or self._limit_released.get(a.id) is not proof:
+                return False
+            scope, _reservation = proof
+            current = self.store.get(a.id)
+            if (current is None or self._limit_scope(current) != scope
+                    or self._limit_scope(a) != scope or a.agent != self.agent.name):
+                return False
+            if (not self.lanes or self not in self.lanes
+                    or {lane.agent.name for lane in self.lanes} != {x.name for x in self.cfg.agents}):
+                return False
+            for lane in self.lanes:
+                if any(self.store.get(attempt_id) is None for attempt_id in lane.procs):
+                    return False     # an untracked process cannot be assigned safely to another card
+            # Keep raw nonempty marks as holds: permissive readers may discard malformed JSON.
+            if (self.store.mark_holders(a.task_id, "gate")
+                    or self.store.mark_holders(a.task_id, GATE_RELEASE_PENDING)):
+                return False
+            attempts = self.store.on_task(a.task_id)
+            for other in attempts:
+                if other.id != a.id and other.state in OPEN:
+                    return False
+                if group_alive(other.pid, other.stamp):
+                    return False
+                for lane in self.lanes:
+                    proc = lane.procs.get(other.id)
+                    if proc is not None and proc.poll() is None:
+                        return False
+            return True
+        except Exception:
+            return False
+
+    def _route_limit_in_process(self, a: Attempt, evidence: tuple[tuple[str, str], ...]) -> bool:
+        attempt_id = a.id
+        proof = self._limit_released.get(attempt_id)
+        active = True
+
+        def stopped() -> bool:
+            return active and self._limit_writer_stopped(a, proof)
+
+        switched = False
+        try:
+            if stopped():
+                request = LimitRequest(self.agent.name, a.task_id, a.id, a.turns,
+                                       a.harness, a.mode, evidence, stopped)
+                switched = self._limit_router(request) is True and stopped()
+        except Exception as exc:
+            log.warning("%s: in-process limit router held (%s)", self.agent.name, type(exc).__name__)
+        finally:
+            active = False
+            self._limit_released.pop(attempt_id, None)
+        try:
+            self.store.event(attempt_id, "limit_switch", f"in-process switched={switched}")
+        except sqlite3.Error as exc:
+            log.warning("%s: limit router store unavailable (%s)", self.agent.name, type(exc).__name__)
+            switched = False
+        self.emit("limit", a, switched=switched, detail="in-process routing")
+        return switched
 
     def _hold_unswitched_limit(self, a: Attempt, limit: dict | None, text: str) -> None:
         """Account routing found no other account: resuming now meets the same exhausted one (21.11:
@@ -6945,6 +7263,13 @@ class AgentRunner:
         path = Path(intent["log_path"])
         text = self._start_refusal_text(path, self.adapter_for(a.harness).parse(path), typed_first=True)
         excerpt = startup_error_excerpt(text)
+        if single_start.hold(self.store, self.agent.name, a.task_id, resume=True):
+            # Preserve the exact unsent evidence. It requires operator resolution;
+            # neither the per-host fallback nor max_startup_failures may retry it.
+            if self.store.add_mark(self.agent.name, a.task_id, "single_start_refused:" + a.id,
+                                   str(intent.get("token") or "")):
+                self.store.event(a.id, "single_start_refused", excerpt)
+            return False
         # The host's view first (``start_hold``): this refusal is one (lane, card) observation of the
         # harness. With another card refused within the window the harness is held: the card is not the
         # cause, so it keeps its unsent prompt and its executor and its own run of refusals does not count.
@@ -7011,6 +7336,32 @@ class AgentRunner:
         self._give_up(a, task, f"the {a.harness} CLI did not start a session in {count} launches "
                                f"(it exited before it opened a conversation): {public_error}")
         return True
+
+    def _end_before_paste_busy(self, a: Attempt, intent: dict) -> None:
+        """The full idle wait expired before paste. End this attempt instead of retrying forever.
+
+        Keep the intent until the attempt ends: a crash during hand-up repeats the decision,
+        never an admission. Archive it without acknowledging its pending wake deliveries.
+        """
+        try:
+            task = self._task(a.task_id)
+        except MeshError:
+            return                          # retry the hand-up, with the outbox still fenced
+        archive = "busy_unsent_intent:" + a.id
+        if not self.store.mark(self.agent.name, a.task_id, archive):
+            self.store.mark(self.agent.name, a.task_id, archive,
+                            json.dumps({"intent": intent, "reason": "idle timeout before paste", "at": iso()}))
+            self.store.event(a.id, "prompt_ended_before_paste_busy", intent["token"])
+            self.emit("prompt_ended_before_paste_busy", a, delivery=intent["token"],
+                      launched_turn=intent.get("turn"), delivered=False)
+        if self._still_ours(task, a.mode):
+            self._give_up(a, task, f"the {a.harness} session stayed busy before paste; the prompt was not sent. "
+                                  "Automatic replay stopped; inspect the native session before resuming the card")
+        else:
+            self._finish(a, "completed", "idle timeout before paste; card left this attempt", lock_lost=True)
+        ended = self.store.get(a.id)
+        if ended.state not in ACTIVE:
+            self._retire_proven_unsent_intent(ended)
 
     def _recover_headless_prompt(self, a: Attempt, intent: dict) -> str:
         resolution, source = self._headless_verdict(a, intent)
@@ -7163,6 +7514,9 @@ class AgentRunner:
                 if self._end_after_start_refusals(a, intent):
                     return False
                 resolution = "unsent"           # below the limit: the exact prompt is kept for the next start
+            if resolution == "busy-unsent":
+                self._end_before_paste_busy(a, intent)
+                return False
             if resolution in ("unsent", "quota-unsent", HEADLESS_QUOTA_UNBOUND, AGY_AUTH_UNSENT,
                               NEUROHUB_AUTH_UNSENT, NEUROHUB_BACKOFF_UNSENT, NEUROHUB_SESSION_MISSING):
                 backoff = None
@@ -7205,7 +7559,9 @@ class AgentRunner:
                          wait=wait, pid=0, stamp="", leader_done_at="",
                          note=("the provider limit ended the native turn before it bound a session" if unbound
                                else "native send never began")
-                              + "; exact pending prompt will use normal admission", **prior):
+                              + ("; single-start fence requires operator recovery"
+                                 if single_start.hold(self.store, self.agent.name, a.task_id, resume=True)
+                                 else "; exact pending prompt will use normal admission"), **prior):
                     kind = "prompt_quota_unbound_reconciled" if unbound else "prompt_unsent_reconciled"
                     self.store.event(a.id, kind, intent["token"])
                     # not a start: names the launch it cancels (its ``start``/``resume`` carries the same
@@ -7822,7 +8178,7 @@ class AgentRunner:
                 if fails >= MENTION_MAX_FAILS:
                     self.store.mark(self.agent.name, key, "state", "gave-up")
 
-    def _mention(self, m: dict, desk_fallback: bool = False) -> bool:
+    def _mention(self, m: dict, desk_fallback: bool = False, *, replay: bool = False) -> bool:
         """Deliver a substantive address through the desk, retaining a card fallback for real work."""
         body = str(m.get("comment_body") or "")
         slug = str(m.get("mentioned_slug") or self.agent.name).lstrip("@")
@@ -7841,6 +8197,8 @@ class AgentRunner:
         source = next((c for c in self.mesh.comments_all(tid) if c.get("id") == m.get("comment_id")), None)
         if source is None:
             raise MeshError(0, "mention source comment is not readable")
+        if replay and (source.get("body") != body or source.get("author_id") != author):
+            return False
         if not refusal and (automation_comment(source) or not mention_request(body, slug)):
             return False
         # Already part of the conversation on that task (this agent commented there in the
@@ -7869,7 +8227,7 @@ class AgentRunner:
         elif owner:
             log.info("%s: mention by %s on #%s is addressed to its former owner: filed whatever the "
                      "conversation", self.agent.name, m.get("author_name") or "someone", tid[:8])
-        for c in ([] if refusal or owner or desk_fallback else self._comments(tid)):
+        for c in ([] if refusal or owner or desk_fallback or replay else self._comments(tid)):
             if automation_comment(c):
                 continue
             at = parse_time(c.get("created_at"))
@@ -7882,10 +8240,10 @@ class AgentRunner:
         desk = getattr(self.effects, "desk", None)
         ops = (self.agent_id in set(getattr(self.cfg, "decision_request_metadata_only_recipients", None) or [])
                and (refusal or is_ops_request(body)))
-        if not ops and not desk_fallback and desk is not None and desk.mention(self, task, m):
+        if not ops and not desk_fallback and not replay and desk is not None and desk.mention(self, task, m):
             return True
         todo = next((s["id"] for s in self.mesh.statuses(task["project_id"]) if s.get("category") == "todo"), None)
-        excerpt = body.strip()[:1500]
+        excerpt = body if replay else body.strip()[:1500]
         who = m.get("author_name") or "someone"
         title_line = next((l for l in body.splitlines() if addressed(l, slug)), body)[:80]
         fields = {"title": f"[mention] {who}: {title_line.strip()} (#{tid[:8]})",
@@ -7904,6 +8262,8 @@ class AgentRunner:
         if todo:
             fields["status_id"] = todo
         created = self.mesh.create_task(task["project_id"], fields)
+        if replay:
+            self.store.mark(self.agent.name, "_mention:" + m["comment_id"], "replay_task", created["id"])
         log.info("%s: mention by %s on #%s → request #%s", self.agent.name, who, tid[:8],
                  str(created.get("id", ""))[:8])
         return True
@@ -8031,6 +8391,8 @@ class AgentRunner:
                     if j["result"] is not None and k not in {w.id for w in waiting}]:
             del self._merge_jobs[key]              # a finished run of a wait that is gone
         for a in waiting:
+            if self._merge_job_service and merge_job.active(a.wait):
+                continue                      # the isolated fast observer owns this wait, including its gate job
             if mono - self._last_wake_check.get(a.id, 0) < self.cfg.wake_poll_seconds:
                 continue
             self._last_wake_check[a.id] = mono
@@ -9217,10 +9579,11 @@ class AgentRunner:
     def _wake_satisfied_card_edge(self, a: Attempt, task: dict) -> bool:
         """The edge this card WAIT created was narrowed by its owner to a typed condition
         (access_ready/contract_ready/artifact_published/shipped/deployed/accepted) and Mesh
-        reports that exact condition satisfied: wake the same attempt once. The target's own
+        reports that edge released: wake the same attempt once. Publication evidence and
+        closure without a result get distinct notes. The target's own
         state is deliberately not read: a typed condition is satisfied before the card closes, and a
         closed target is the ordinary observer's wake; both end in the one waiting->ready CAS, so
-        whichever comes first is the single wake. Only Mesh's own boolean counts (never prose, an LLM or another edge);
+        whichever comes first is the single wake. Only Mesh's own projection counts (never prose, an LLM or another edge);
         an unsatisfied, unknown, foreign or revoked verdict wakes nothing."""
         if a.state != "waiting" or not (a.wait.get("edge") or a.wait.get("observe_edge")):
             return False
@@ -9236,20 +9599,19 @@ class AgentRunner:
             return False
         expected = copy.deepcopy(a.wait)
         wait = copy.deepcopy(expected)
-        event = (f"the typed condition {edge['condition']} of your WAIT on #{wait.get('target')} is satisfied "
-                 "(Mesh's own verdict on the edge); the card itself may still be open: continue the work this "
-                 "condition releases; final acceptance gates that the card still holds are not released")
+        event = card_wait.legacy_edge_event(wait, edge)
 
         def still_satisfied():
             try:
                 again = card_wait_reconcile.satisfied_wait_edge(
                     self.mesh.dependencies(a.task_id), expected, a.task_id)
-                return bool(again) and again["id"] == edge["id"] and again["condition"] == edge["condition"]
+                return (bool(again) and again["id"] == edge["id"] and again["condition"] == edge["condition"]
+                        and card_wait.legacy_edge_event(expected, again) == event)
             except MeshError:
                 return False
         if self.life.to_ready(a, marks={key: edge["id"]}, expect="waiting", expect_wait=expected,
                 validate=still_satisfied, wait=wait, wake_text=prompts.wake_prompt(task, event)):
-            self.emit("wake", a, event="card edge condition satisfied", condition=edge["condition"])
+            self.emit("wake", a, event="card edge released", condition=edge["condition"])
         return True
 
     def _wake_prep_generation(self, a: Attempt, task: dict, comments: list[dict]) -> bool:
@@ -9399,6 +9761,10 @@ class AgentRunner:
         superseded by the agent's own NEXT. Mesh would end the wait anyway when the next outcome replaces it
         or the card closes; resolving it now keeps the card's runtime state honest in between."""
         current = self.store.get(attempt_id)
+        if current and (current.wait or {}).get("kind") == "shared_result":
+            # This protocol seals only with a durable claim. Generic met/cancel
+            # writes cannot assert proof or substitute for its cancellation API.
+            return
         if current is None or (current.state == "waiting"
                                and str((current.wait or {}).get("mesh_wait_id") or "") == wait_id):
             return                                # still observed (or a read failed): nothing ended
@@ -9773,6 +10139,16 @@ class AgentRunner:
     def _wake_one(self, a: Attempt) -> None:
         if self._maintenance_held(a):
             return                           # WAIT stays exactly as declared until the owner finishes
+        if a.wait.get("kind") == "shared_result":
+            if self.cfg.shared_result_waits is not True or not shared_result_wait.current(self, a, a.wait):
+                return
+            task = self._task(a.task_id)
+            if not self._still_ours(task, a.mode):
+                self._note_ownership_loss(a, task)
+                self._finish(a, "completed", "task left the agent while waiting")
+                return
+            shared_result_wait.observe(self, a, task)
+            return                           # no comments, card edges, time or legacy fallback
         if a.wait.get("kind") == "result" and not named_result_wait.current(self, a, a.wait):
             return
         task = self._task(a.task_id)
@@ -10092,6 +10468,8 @@ class AgentRunner:
             if job["target"] == target and job["sha"] == m["sha"]:
                 result = job["result"]
         if state == "merged":
+            if m.get("job_trigger"):
+                return self._merge_job_finished(a, wait, mr, result)
             wait["met"] = True
             at = mr.get("merge_commit_sha") or mr.get("squash_commit_sha") or mr.get("sha") or "unknown"
             return f"MR !{iid} ({project}) merged at {at}: deploy / verify as the task requires"
@@ -10100,7 +10478,7 @@ class AgentRunner:
         if state == "locked":
             return ""                          # GitLab is merging it right now
         head = str(mr.get("sha") or "")
-        if head != m["sha"] and re.fullmatch(r"[0-9a-f]{40,64}", head) \
+        if not m.get("job_trigger") and head != m["sha"] and re.fullmatch(r"[0-9a-f]{40,64}", head) \
                 and int(m.get("follows", 0) or 0) < MERGE_FOLLOWS:
             # A server rebase moved the head. Not a verdict: the gate re-reads the review evidence
             # and carries the SHIP over only when the MR's own diff is unchanged, else it refuses
@@ -10115,6 +10493,8 @@ class AgentRunner:
                     f"{m['sha'][:12]}); the review covers the old head, a new review is needed")
         if result is not None:
             return self._merge_result(a, wait, m, mr, result)
+        if m.get("job_trigger") and self.store.mark(merge_job.CLAIM_OWNER, a.task_id, merge_job.key(wait)):
+            return self._merge_job_finished(a, wait, mr, None)
         if m.get("delegate"):
             return self._merge_delegated(a, wait, m)
         return self._merge_start(a, wait, m, mr)
@@ -10140,6 +10520,10 @@ class AgentRunner:
 
     def _merge_result(self, a: Attempt, wait: dict, m: dict, mr: dict, result: tuple[int, str]) -> str:
         rc, tail = result
+        if m.get("job_trigger"):
+            # One source event buys one gate invocation, never a delayed CI retry, a
+            # rights handoff or a second dispatch after restart.
+            return self._merge_job_finished(a, wait, mr, result) + self._merge_tail(result)
         lines = [ln for ln in tail.splitlines() if ln.strip()]
         last = lines[-1] if lines else ""
         m["history"] = (list(m.get("history") or []) + [f"{iso()} exit {rc}: {last.strip()[:160]}"])[-MERGE_HISTORY:]
@@ -10419,6 +10803,32 @@ class AgentRunner:
             return refusal
         if self.paused():
             return ""                          # a token may have arrived during environment/identity reads
+        receipt = None
+        if m.get("job_trigger"):
+            source = m["job_trigger"]
+            try:
+                observed = merge_job.read(self.gitlab, source)
+                state, why = merge_job.condition(observed, wait.get("since", ""), now())
+            except ValueError as e:
+                return f"merge-on-job refused: {e}; no gate run, overlap=false"
+            except urllib.error.HTTPError as e:
+                if 400 <= e.code < 500 and e.code != 429:
+                    return f"merge-on-job refused: source HTTP {e.code}; no gate run, overlap=false"
+                raise
+            if state == "pending":
+                return ""
+            if state != "running":
+                return f"merge-on-job refused: {why}; no gate run, overlap=false"
+            receipt = {"phase": "claimed", "runner_version": __version__,
+                       "source": merge_job.reference(source),
+                       "target": wait["target"], "target_sha": m["sha"],
+                       "registered_at": wait.get("since"), "source_started_at": observed["started_at"],
+                       "observed_at": iso(), "overlap": False}
+            # Persist intent BEFORE creating any subprocess. Ambiguous crash outcomes
+            # fail closed instead of replaying the source event.
+            if not self.store.add_mark(merge_job.CLAIM_OWNER, a.task_id, merge_job.key(wait), json.dumps(receipt)):
+                return self._merge_job_finished(a, wait, mr, None)
+            m["job_receipt"] = receipt
         m["runs"], m["last_run"] = runs + 1, iso()
         m.setdefault("first_run", m["last_run"])
         m["obs"] = self._merge_obs(mr, m.get("pipeline"), m.get("obs"))
@@ -10427,15 +10837,54 @@ class AgentRunner:
 
         def work() -> None:
             try:
-                job["result"] = self._run_merge_command(argv, env)
+                result = self._run_merge_command(argv, env)
             except Exception as e:             # noqa: BLE001 - a result is always recorded
-                job["result"] = (-1, f"merge command crashed: {type(e).__name__}")
+                result = (-1, f"merge command crashed: {type(e).__name__}")
+            if receipt is not None:
+                # This thread has its own connection; never interleave a lane's
+                # transaction with the durable completion of an external effect.
+                try:
+                    store = Store(self.store.path)
+                    try:
+                        done = dict(receipt, phase="finished", rc=result[0], completed_at=iso())
+                        store.mark(merge_job.CLAIM_OWNER, a.task_id, merge_job.key(wait), json.dumps(done))
+                    finally:
+                        store.close()
+                except Exception:              # claim remains durable; never repeat an ambiguous dispatch
+                    result = (-1, "merge-job completion could not be persisted; inspect the merge request")
+            job["result"] = result              # publish only after durable completion
 
         job["thread"] = threading.Thread(target=work, name=f"merge-{a.task8}", daemon=True)
         self._merge_jobs[a.id] = job
         job["thread"].start()
         log.info("%s: #%s merge gate run %s for %s", self.agent.name, a.task8, m["runs"], wait["target"])
         return ""
+
+    def _merge_job_finished(self, a: Attempt, wait: dict, mr: dict,
+                            result: tuple[int, str] | None) -> str:
+        """The persisted invocation receipt plus fresh exact source and target evidence."""
+        mark = self.store.mark(merge_job.CLAIM_OWNER, a.task_id, merge_job.key(wait))
+        receipt = json.loads(mark[0]) if mark else {"phase": "not_dispatched", "overlap": False}
+        receipt.update(target=wait["target"], target_sha=wait["merge"]["sha"],
+                       source=merge_job.reference(wait["merge"]["job_trigger"]),
+                       target_state=mr.get("state"), actual_sha=mr.get("sha"),
+                       merged_at=mr.get("merged_at"), overlap=False)
+        if result is not None:
+            receipt.update(phase="finished", rc=result[0])
+        try:
+            source = merge_job.read(self.gitlab, wait["merge"]["job_trigger"])
+            receipt["source_result"] = source
+            receipt["overlap"] = merge_job.overlap(receipt, mr, source)
+        except (ValueError, OSError):
+            receipt["source_result"] = "unavailable: overlap not established"
+        wait["merge"]["job_receipt"] = receipt
+        if mark:
+            self.store.mark(merge_job.CLAIM_OWNER, a.task_id, merge_job.key(wait), json.dumps(receipt))
+        if mr.get("state") == "merged" and mr.get("sha") == wait["merge"]["sha"] and mark:
+            wait["met"] = True
+        return ("merge-on-job receipt: " + json.dumps(receipt, sort_keys=True)
+                + "; overlap=" + str(receipt["overlap"]).lower()
+                + ". This event is consumed; no automatic retry. Verify the result before registering a new source.")
 
     def _merge_order_hold(self, a: Attempt, m: dict) -> str | None:
         """The card's merge order before a gate run (``merge_order``): '' = none or met, None = held (the
@@ -10797,6 +11246,12 @@ class AgentRunner:
             return
         if self._late_outcome(a, task):
             return                               # the late command settled the turn: no correction on a dead lease
+        if self.cfg.runtime_identity is not None and runtime_identity.resume_held(self.store, a):
+            self._hold_task_env(a, runtime_identity.RESUME_NOTE, ('ready',))
+            return
+        if reason := single_start.hold(self.store, self.agent.name, a.task_id, resume=True):
+            self._log_hold("resume", a.task8, reason)
+            return
         if not a.wait.get("quota_wait_rejected") and self._schedule_hold_reason(a, task):
             # someone's future start_after: a ready attempt (NEXT, reprompt, wake) must not bypass it. The
             # gate owner's answer still has its one turn (the shared ``gate_held`` claim), as at the start;
@@ -10897,6 +11352,12 @@ class AgentRunner:
             return
         if not self._launch_ready(a, env, ("ready",)):
             return
+        if (a.wait.get("kind") == "shared_result" and self.cfg.shared_result_waits is True
+                and self.cfg.shared_result_native_readback is True):
+            # Only the ordinary durable journal can prove that native input did
+            # not begin. Retiring it grants no bytes: prepare/readback still run
+            # afresh below. An ambiguous send retains the intent and is held.
+            self._retire_proven_unsent_intent(a)
         retry = (a.wait or {}).get("interactive_prompt_intent") or {}
         scope_recovery = (a.wait or {}).get("unsent_scope_recovery") if not retry else None
         if scope_recovery and not self._restored_unsent_ready(a):
@@ -10915,6 +11376,11 @@ class AgentRunner:
             self._resume_hold[a.id] = time.monotonic() + GATE_HOLD_SECONDS
             self._log_hold("resume", a.task8, writer, episode="writer")
             return
+        shared_permit = None
+        if a.wait.get("kind") == "shared_result":
+            shared_permit = shared_result_resume.prepare(self, a)
+            if shared_permit is None:
+                return
         for feed in (1, 2):
             reason, gate = self._gate("reserve", a.task_id, a.mode, a, require_capacity=bool(legacy_candidate or scope_recovery))
             if not reason:
@@ -11079,6 +11545,10 @@ class AgentRunner:
                 # (path guard); anything else starts fresh with the old context carried into
                 # the prompt, and the reason is recorded.
                 keep, reason = self._restore_session_verdict(a, paths, restored)
+                if self.cfg.runtime_identity is not None and a.session_id and not keep:
+                    self._hold_task_env(a, "runtime-identity: checkpoint session requires owner reconciliation",
+                                        ("ready",))
+                    return
                 self.store.event(a.id, "restore_session", json.dumps(
                     {"task": a.task_id, "lane": self.agent.name, "attempt": a.id, "turn": a.turns + 1,
                      "intent": "resume" if keep else "start", "reason": reason,
@@ -11313,7 +11783,8 @@ class AgentRunner:
                 text = (moved + (a.wake_text or prompts.wake_prompt(task, "resumed")) + self._news_since_last_turn(a)
                         + (self._evidence_edges(a.task_id, a.task8) if a.mode == "work" else "")
                         + self._admission_notice(a))
-                started = self._spawn(a, text, resume=True, expect=("ready",), first_prompt=first, env=env)
+                started = self._spawn(a, text, resume=True, expect=("ready",), first_prompt=first, env=env,
+                                      shared_permit=shared_permit)
             if not started and fresh_paths:
                 current = self.store.get(a.id)
                 if (current and current.state == "ready" and current.pid == 0
@@ -11573,7 +12044,8 @@ class AgentRunner:
         return prompts.start_prompt(task, self.agent.name, paths, comments, self.preamble,
                                     merge=self.merge_enabled, harness=self._routed_harness, stopped=stopped,
                                     evidence=self._evidence_edges(task["id"], task["id"][:8]),
-                                    named_result=self.cfg.named_result_wait_prompts)
+                                    named_result=self.cfg.named_result_wait_prompts,
+                                    **shared_result_resume.prompt_capabilities(self))
 
     # Why a fresh session started on a card this lane worked on, in the words the agent reads. Keys are the
     # restart reasons the launch records (``_record_launch``: restore_session, ownership_return,
@@ -12620,7 +13092,7 @@ class AgentRunner:
         if not isinstance(wait, dict) or not wait.get("id"):
             return None
         declared = from_typed({"kind": "wait", "wait_id": wait["id"]}, wait, now(), task["id"][:8],
-                              merge=self.merge_enabled)
+                              merge=self.merge_enabled, shared_result=self.cfg.shared_result_waits)
         if declared.extra.get("ci_default") or declared.extra.get("mr_default"):
             declared = self._default_baseline(declared)
         return declared if declared.kind != "unparsed" else None
@@ -13871,6 +14343,10 @@ class AgentRunner:
             if outcome == "turn-end":
                 self._ship_handed_back(a)      # no writer slot was held: the card is free now
             return
+        router = getattr(self, "_limit_router", None)
+        if router is not None:
+            self._limit_released.pop(a.id, None)
+            release_scope = self._limit_scope(a)
         res = str(gate.get("RES_ID") or "")
         att = {k: str(v) for k, v in (getattr(self, "_prechange_end_meta", {}).get(a.id) or {}).items()
                if isinstance(v, str) and v}
@@ -13888,6 +14364,8 @@ class AgentRunner:
                                    require_confirmation=need_confirm, attestation=att or None)
         if need_confirm and confirmed:
             self._drop_pending(a.task_id, res)
+            if router is not None and outcome in ("turn-end", "pre-send-quota"):
+                self._limit_released[a.id] = (release_scope, res)
         if not need_confirm or confirmed:
             if outcome == "turn-end":
                 self._ship_handed_back(a)      # the writer slot is free: the author may take the card now
@@ -14323,6 +14801,8 @@ class AgentRunner:
         return reason
 
     def _hold_reason(self, task: dict, mode: str, reconcile: bool = False) -> str:
+        if reason := single_start.hold(self.store, self.agent.name, task["id"], resume=mode != "work"):
+            return reason
         if mode == source_review.MODE:
             return source_review.hold(self, task)
         if reason := self._assignment_scope_reason(task, mode, publish=reconcile):
@@ -14532,17 +15012,18 @@ class AgentRunner:
 
     def _source_review_candidates(self, held: set[str]) -> list[dict]:
         command = getattr(self.agent, "source_review_command", [])
-        if not command:
+        if not command and not self.agent.manifest_review_enabled:
             return []
         identity = getattr(self, "me", None)
         agent_id = identity.get("id") if isinstance(identity, dict) else None
         if not isinstance(agent_id, str) or not agent_id:
             return []  # no external admission without a known reviewer identity
         external = []
-        for unit in source_review.discover(command, agent_id, self.agent.name,
-                                          getattr(self.agent, "source_review_timeout_seconds", 3)):
+        units = source_review.manifest_review.pending(self) + source_review.discover(
+            command, agent_id, self.agent.name, getattr(self.agent, "source_review_timeout_seconds", 3))
+        for unit in units:
             tid = unit["source_task_id"]
-            if tid in held:
+            if tid in held or any(t["id"] == tid for t in external):
                 continue
             try:
                 task = self._task(tid)
@@ -14829,6 +15310,8 @@ class AgentRunner:
 
     def _start_one(self, task: dict, *, overflow_retry: bool = False) -> bool:
         if task.get("_mode") == source_review.MODE:
+            if self.hold_reason(task, source_review.MODE):
+                return False
             return source_review.start(self, task)
         if not overflow_retry:
             self._overflow_feed, self._overflow_reason = None, ""
@@ -14866,6 +15349,13 @@ class AgentRunner:
                     else:
                         self._start_cap(task, cap, fp)
                         return False
+        # Claim before reserve: a denial or a process crash is a spent permission,
+        # including a denial before there is an attempt row to count.
+        try:
+            single_start_ticket = single_start.claim(self.store, self.agent.name, task["id"])
+        except single_start.Denied as exc:
+            self._log_hold("start", task["id"][:8], str(exc))
+            return False
         self._gate_task_only = False
         self._gate_asked = True
         began = time.monotonic()
@@ -14894,6 +15384,11 @@ class AgentRunner:
         if overflow_retry:
             self._overflow_attempt = a.id
         self._remember_gate(a, gate)
+        try:
+            single_start.bind(self.store, a, single_start_ticket)
+        except single_start.Denied as exc:
+            self._hold_task_env(a, str(exc), ("starting",))
+            return False
         if mode == "work":
             self.store.mark(self.agent.name, task["id"], HANDBACK_WAIT, "")   # this start supersedes it
         if news:
@@ -15724,12 +16219,14 @@ class AgentRunner:
                                      lane=self.agent.name, reason=why)
 
     def tick(self) -> dict:
+        self._check_lane_admission()
         # progress.step names each phase: a lane bound by the runner republishes its row from
         # inside a long phase, and a slow tick is logged with the phases that took its time
         self._settle_armed = False                 # the mid-tick passes wait for this tick's settle step
         progress.step("refresh")
         self.refresh_me()
         progress.ready()          # the cap is known: a lane without a row of its own publishes one now
+        source_review.manifest_review.advertise(self)
         self.heartbeat()
         progress.step("releases")
         self.retry_releases()
@@ -15754,6 +16251,7 @@ class AgentRunner:
         git_index_admission.consume(self.cfg.state_dir, self.agent.name, self._git_index_request)
         maintenance.consume(self.cfg.state_dir, self.agent.name, self._maintenance_request)
         self._step("mentions")
+        mention_replay.consume(self)
         self.deliver_mentions()
         room = self.cap() - self.store.active_count(self.agent.name)
         self._claim_ramp(room)
@@ -16019,6 +16517,7 @@ class ShipDue:
 
 class Runner:
     def __init__(self, cfg: RunnerConfig, lock: bool = True):
+        runtime_identity.check(cfg.runtime_identity, os.environ)
         self.cfg = cfg
         native_result_config.state(cfg)
         os.umask(0o077)                    # stream logs and the registry hold task content and tokens
@@ -16039,6 +16538,11 @@ class Runner:
             # a read-mostly tool beside the service moves nothing: it reads any marker still there
             legacy_pause = {op_pause.EVERY}
         self.store = Store(cfg.state_dir / "runner.sqlite")
+        # Refuse the full old configuration before constructing any lane or
+        # invoking its account environment helper. A removed lane's historical
+        # rows and fence can remain in this registry without disabling others.
+        for agent in cfg.agents:
+            lane_admission.preflight(self.store, cfg, agent)
         github = GitHub(cfg.github_token, cfg.github_api_url, cfg.github_orgs) if (cfg.github_orgs or cfg.github_token) else None
         gitlab = GitLab(cfg.gitlab_url, cfg.gitlab_token, github) if (cfg.gitlab_url or github) else None
         # one sqlite connection per agent: each agent ticks in its own thread (run_forever)
@@ -16360,6 +16864,42 @@ class Runner:
                 row["error"] = failed
             self._latest[ar.agent.name] = (row, time.time())
 
+    def _merge_job_loop(self, ar: AgentRunner, stop: threading.Event) -> None:
+        """Pinned job waits have their own observer, independent of long lane ticks.
+
+        No starts, sessions or checkout acquisition. Each observer owns its SQLite
+        connection and in-flight gate jobs; the ordinary lane skips these waits.
+        """
+        store = None
+        observer = None
+        try:
+            store = Store(self.cfg.state_dir / "runner.sqlite")
+            while not stop.is_set():
+                try:
+                    waiting = [a for a in store.by_state(ar.agent.name, ("waiting",)) if merge_job.active(a.wait)]
+                    if waiting and observer is None:
+                        observer = AgentRunner(self.cfg, ar.agent, store, gitlab=ar.gitlab)
+                        observer.legacy_pause = ar.legacy_pause
+                        observer.lanes = self.agents
+                        observer.owners = self._task_owner
+                    if waiting:
+                        # Identity only: a source observer must never refresh repo
+                        # grants or otherwise operate the lane's workspace pool.
+                        me = observer.mesh.me()
+                        observer.me = me.get("agent", me)
+                        observer.effects.agent_id = observer.agent_id
+                        for a in waiting:
+                            observer._guard(a, "merge-job-wake", observer._wake_budgeted)
+                            if (store.get(a.id) or a).state != "waiting":
+                                self.wake([ar.agent.name])
+                except Exception as e:         # one unavailable read leaves the registration intact
+                    log.warning("%s: merge-job observer: %s", ar.agent.name, type(e).__name__)
+                stop.wait(merge_job.POLL_SECONDS)
+        finally:
+            ar._merge_job_service = False
+            if store is not None:
+                store.close()
+
     def _agent_loop(self, ar: AgentRunner, stop: threading.Event) -> None:
         """Each agent on its own cadence: a slow Mesh read or a long settle for one
         agent no longer delays every other agent's wakes and starts."""
@@ -16492,6 +17032,11 @@ class Runner:
         self._started = time.time()
         threads = [threading.Thread(target=self._agent_loop, args=(ar, stop), name=f"agent-{ar.agent.name}",
                                     daemon=True) for ar in self.agents]
+        for ar in self.agents:
+            if self.cfg.merge_command and ar.merge_enabled:
+                ar._merge_job_service = True
+                threads.append(threading.Thread(target=self._merge_job_loop, args=(ar, stop),
+                                                name=f"merge-job-{ar.agent.name}", daemon=True))
         self._start_catalog(stop)
         for t in threads:
             t.start()

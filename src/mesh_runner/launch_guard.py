@@ -26,6 +26,11 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+if __package__:
+    from . import runtime_identity
+else:  # the installed launcher is invoked by its absolute script path
+    import runtime_identity
+
 CAPABILITY = 1
 HANDOFF = '_MESH_RUNNER_GUARDED_LOCK'
 MARKER = 'activated-release.json'
@@ -67,7 +72,12 @@ def target_identity(release: Path) -> str:
 
 def configured_state(config: Path) -> tuple[Path, str]:
     raw = config.read_bytes()
-    setting = tomllib.loads(raw.decode())['runner'].get('state_dir')
+    runner = tomllib.loads(raw.decode())['runner']
+    try:
+        runtime_identity.check(runtime_identity.parse(runner.get('runtime_identity')), os.environ)
+    except ValueError as exc:
+        raise GuardRefused(str(exc)) from None
+    setting = runner.get('state_dir')
     # Supported activation must name its exact state; no HOME/default discovery.
     if not isinstance(setting, str) or not setting:
         raise GuardRefused('explicit-state-dir-required')

@@ -122,8 +122,14 @@ _JSON = {"workspaces", "checkout", "wait", "queue_order"}
 
 
 class Store:
-    def __init__(self, path: str | Path):
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, path: str | Path, *, initialize: bool = True):
+        """Open a registry; offline tooling may opt out of all schema changes.
+
+        With initialize=False the file must already exist. The caller owns the
+        supervisor lock and is responsible for validating the schema before use.
+        """
+        if initialize:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = Path(path)
         # created on the main thread, then used by exactly one thread (Runner.run_forever): a lane's
         # store by its agent thread, the runner's store by the status loop. Never iterate one
@@ -131,8 +137,12 @@ class Store:
         # and while the other thread's statement is open this connection holds a read snapshot, so
         # its next write fails at once with "database is locked": SQLite does not call the busy
         # handler for a connection that already reads. Another thread opens its own Store.
-        self.db = sqlite3.connect(str(path), isolation_level=None, timeout=30, check_same_thread=False)
+        location = str(path) if initialize else Path(path).absolute().as_uri() + '?mode=rw'
+        self.db = sqlite3.connect(location, uri=not initialize,
+                                  isolation_level=None, timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        if not initialize:
+            return
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         from .maintenance import SCHEMA as MAINTENANCE_SCHEMA

@@ -203,7 +203,8 @@ class ForeignScheduleHold(Bench):
         self.agent.policy.human_gate = True
         r = self.runner(FakeMesh([t], max_concurrent=1))
         r.tick()
-        self.assertEqual([c["resume"] for c in calls(self.calls)], [])       # the harness logs on exit
+        # A fast child may already have logged its call before tick returns.
+        self.assertEqual(len(r.store.by_state(self.agent.name, ("running",))), 1)
         self.finish_turn(r)
         self.assertEqual([c["resume"] for c in calls(self.calls)], [False])
 

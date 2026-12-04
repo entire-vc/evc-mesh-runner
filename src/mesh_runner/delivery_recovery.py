@@ -84,6 +84,15 @@ def proven_quota_unsent(directory: Path, key: str, intent: dict) -> bool:
         return False
 
 
+def _busy_unsent(journal: dict, intent: dict) -> bool:
+    """A typed idle timeout from before send-intent, bound to the exact prompt and harness."""
+    prompt = intent.get('prompt')
+    return (journal.get('phase') == 'pre-send-failed' and journal.get('failure_kind') == 'busy'
+            and journal.get('harness') in ('claude', 'codex')
+            and journal.get('harness') == intent.get('harness') and isinstance(prompt, str)
+            and hashlib.sha256(prompt.encode('utf-8')).hexdigest() == intent.get('sha256'))
+
+
 def legacy_journal_unsent(journal: dict, intent: dict) -> bool:
     """Exact legacy non-delivery proof, including the pending UTF-8 bytes."""
     try:
@@ -328,13 +337,13 @@ def journal_accepted(directory: Path, key: str, intent: dict) -> bool:
 
 def proven_unsent(directory: Path, key: str, intent: dict, other_sessions: frozenset = frozenset()) -> bool:
     """True only when the durable journal itself proves the native send never began for THIS intent: the
-    token/sha match and the phase precedes every paste (`reserved`/`received` or the typed pre-send quota failure), or the typed bootstrap proofs
+    token/sha match and the phase precedes every paste (`reserved`/`received` or a typed pre-send failure), or the typed bootstrap proofs
     of `unbound_bootstrap_proof` hold. A terminal row alone, an unreadable journal or a mismatch is not proof."""
     try:
         journal = read_delivery(directory, key)
         if journal.get('token') != intent.get('token') or journal.get('sha256') != intent.get('sha256'):
             return False
-        if journal.get('phase') in ('reserved', 'received') or _quota_unsent(journal, intent):
+        if journal.get('phase') in ('reserved', 'received') or _quota_unsent(journal, intent) or _busy_unsent(journal, intent):
             return True
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -370,6 +379,8 @@ def recover(directory: Path, key: str, intent: dict, agent: str, tmux: Tmux,
     if journal.get('phase') == 'pre-send-failed':
         if _quota_unsent(journal, intent):
             return 'quota-unsent'         # typed driver failure before any native paste; never an ACK
+        if _busy_unsent(journal, intent):
+            return 'busy-unsent'          # hand up, never return this prompt to the automatic retry path
         return 'pre-send-failure-unrecognized'
     if journal.get('phase') in ('reserved', 'received'):
         return 'unsent'                    # every paste is preceded by a durable send-intent

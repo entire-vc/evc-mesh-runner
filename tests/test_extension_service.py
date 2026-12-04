@@ -327,7 +327,7 @@ class WakeAndConfigTest(unittest.TestCase):
         ar = AgentRunner.__new__(AgentRunner)
         owners = TaskOwners()
         owners.set("gone", "a"), owners.set("other", "b")
-        ar.agent, ar.owners = NS(name="a", feed_review=False), owners
+        ar.agent, ar.owners = NS(name="a", feed_review=False, manifest_review_enabled=False), owners
         ar.store = NS(by_state=lambda *a: [NS(task_id="held")])
         ar.mesh = NS(my_tasks=lambda cat: [{"id": "t9"}] if "todo" in cat.split(",") else [])
         ar.cats = NS(category=lambda t: "todo")

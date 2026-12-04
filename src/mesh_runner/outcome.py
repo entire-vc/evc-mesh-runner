@@ -16,6 +16,8 @@ import datetime as dt
 import re
 from dataclasses import dataclass, field
 
+from . import merge_job
+
 # The typed conditions a card wait may name (Mesh ``target_condition``) instead of the broad task_done.
 CARD_CONDITIONS = ("access_ready", "contract_ready", "artifact_published", "shipped", "deployed", "accepted")
 
@@ -156,7 +158,7 @@ class Outcome:
 
     @property
     def is_wait(self) -> bool:
-        return self.kind in {"pipeline", "mr", "merge", "card", "result", "decision", "time", "queue", "receipt", "lifecycle", "recovery", "stall", "native", "gmail", "manual"}
+        return self.kind in {"pipeline", "mr", "merge", "card", "result", "shared_result", "decision", "time", "queue", "receipt", "lifecycle", "recovery", "stall", "native", "gmail", "manual"}
 
 
 GITHUB_MR_CI_UNSUPPORTED = (
@@ -434,8 +436,15 @@ def _typed_merge(row: dict, wait: dict, now: dt.datetime, task8: str) -> Outcome
                                          + ", ".join(extra_fields or ["required_jobs"]))
     note = _typed_note(row, wait)
     target = f"{project}!{iid}"
+    try:
+        trigger = merge_job.parse(note)
+    except ValueError as e:
+        return typed_unparsed(row, wait, str(e))
+    extra = {"sha": sha}
+    if trigger:
+        extra["job_trigger"] = trigger
     return Outcome("merge", target, note=note, line=f"⏳ WAIT merge:{target} after={sha}" + _tail(note),
-                   extra={"merge": {"sha": sha}})
+                   extra={"merge": extra})
 
 
 # A registered wait's sub-kind -> the shape of its reference and how the marker grammar spells it. The
@@ -565,11 +574,24 @@ def _typed_result(row: dict, wait: dict, now: dt.datetime, task8: str) -> Outcom
                    extra={"result_binding": bound, "result_receiver_session_id": session})
 
 
+def _typed_shared_result(row: dict, wait: dict, now: dt.datetime, task8: str) -> Outcome:
+    from .shared_result_wait import accepted
+    try:
+        fields = accepted(wait, task8)
+        if row.get("wait_id") != wait["id"]:
+            raise ValueError("shared-result outcome and receipt wait IDs differ")
+    except ValueError as exc:
+        return typed_unparsed(row, wait, str(exc))
+    return Outcome("shared_result", fields["disclosure_id"],
+                   line="Shared result wait", extra=fields)
+
+
 # Mesh wait kind -> builder. A new kind on the server is one entry here; until it has one, a wait of that
 # kind is a precise `unparsed`, never no outcome.
 TYPED_WAITS = {
     "card": _typed_card,
     "result": _typed_result,
+    "shared_result": _typed_shared_result,
     "mr": _typed_mr,
     "pipeline": _typed_pipeline,
     "merge": _typed_merge,
@@ -603,11 +625,14 @@ TYPED_OUTCOMES = {
 
 
 def from_typed(row: dict, wait: dict | None, now: dt.datetime, self_task8: str = "",
-               merge: bool = False) -> Outcome:
+               merge: bool = False, *, shared_result: bool = False) -> Outcome:
     """The Outcome a Mesh turn-outcomes ``row`` declares; ``wait`` is the task-wait row it points at
     (None for a continuation). Every row gives an Outcome: one this runner cannot act on is an
     ``unparsed`` whose note names the row and the part that was not understood. ``merge``: this runner
     runs the merge gate; without it a merge wait is refused (MERGE_NOT_ENABLED)."""
+    if (row.get("kind") == "wait" and isinstance(wait, dict) and wait.get("kind") == "shared_result"
+            and shared_result is not True):
+        return typed_unparsed(row, wait, "shared_result capability is disabled on this runner")
     build = TYPED_OUTCOMES.get(str(row.get("kind") or ""))
     if build is None:
         return typed_unparsed(row, wait, f"outcome kind `{row.get('kind') or 'missing'}` does not settle a "
@@ -667,7 +692,7 @@ so fix what it names and call again.
   wait_for on=card target_task_id=<card> [target_condition=shipped|deployed|accepted|artifact_published]
       — another card must close (or reach that state); artifact_published criterion=<named result>: one part
       it posts, not its closure
-@@RESULT_WAIT@@  wait_for on=mr project_path=<group>/<project> mr_iid=<iid> until=merged|green|changed [provider=github]
+@@RESULT_WAIT@@@@SHARED_RESULT_WAIT@@  wait_for on=mr project_path=<group>/<project> mr_iid=<iid> until=merged|green|changed [provider=github]
       — a merge request is merged, gets a new successful head pipeline, or a new head pipeline result
   wait_for on=pipeline project_path=<group>/<project> pipeline_id=<id> until=finished|green|changed
       — a CI pipeline; a GitHub Actions run: provider=github project_path=<owner>/<repo> pipeline_id=<run id>
@@ -706,7 +731,9 @@ error; the turn then ends without an outcome and the runner hands the card on.
 MERGE_WAIT_GUIDANCE = (
     "  wait_for on=merge project_path=<group>/<project> mr_iid=<iid> after_sha=<full head sha>  — after a SHIP\n"
     "      verdict on the current head: the runner runs the merge gate itself and wakes you when merged or\n"
-    "      blocked. Do not re-run the merge gate in a loop yourself.\n")
+    "      blocked. Do not re-run the merge gate in a loop yourself.\n"
+    "      note=\"merge-on-job: project/path#pipeline/job@sha\": arm once before the exact job's start. Same guards;\n"
+    "      pinned HEAD, no retries. See README.\n")
 
 
 RESULT_WAIT_GUIDANCE = (
@@ -715,10 +742,23 @@ RESULT_WAIT_GUIDANCE = (
     "      — approved/rejected artifact; no completion dependency or merge permission.\n")
 
 
-def contract(merge: bool = False, *, named_result: bool = False) -> str:
+SHARED_RESULT_GUIDANCE = (
+    "  wait_for on=shared_result disclosure_id=<grant UUID> shared_result_binding=<exact approved binding>\n"
+    "      — one consented owner export for this receiver; approved/rejected remain distinct.\n"
+    "      No source access or completion dependency. Never substitute card/manual/result.\n")
+
+SHARED_READBACK_GUIDANCE = (
+    "      Native resume after a checkout change requires separate native readback consent for the exact\n"
+    "      original release and receiver session. Readback is Runner-only, never a turn command or new READY.\n")
+
+
+def contract(merge: bool = False, *, named_result: bool = False, shared_result: bool = False,
+             shared_readback: bool = False) -> str:
     """Advertise optional commands only after their API and MCP are installed."""
     return (_CONTRACT_TEMPLATE.replace("@@MERGE_WAIT@@", MERGE_WAIT_GUIDANCE if merge else "")
-            .replace("@@RESULT_WAIT@@", RESULT_WAIT_GUIDANCE if named_result else ""))
+            .replace("@@RESULT_WAIT@@", RESULT_WAIT_GUIDANCE if named_result else "")
+            .replace("@@SHARED_RESULT_WAIT@@", (SHARED_RESULT_GUIDANCE
+                + (SHARED_READBACK_GUIDANCE if shared_readback else "")) if shared_result else ""))
 
 
 CONTRACT = contract()

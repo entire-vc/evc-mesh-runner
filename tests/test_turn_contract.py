@@ -122,6 +122,19 @@ class TurnContract(unittest.TestCase):
                 self.assertLessEqual(len(text), 4513)
                 self.assertLessEqual(len(contract(True, named_result=True)), 4749)
 
+    def test_shared_contract_is_additive_and_never_advertises_readback_as_a_turn_command(self):
+        for enabled in (False, True):
+            texts = (contract(shared_result=enabled, shared_readback=enabled),
+                prompts.start_prompt(task(1), "Lane", ["/fixture"], [],
+                    shared_result=enabled, shared_readback=enabled),
+                prompts.no_outcome_prompt(task(1), full=True,
+                    shared_result=enabled, shared_readback=enabled))
+            for text in texts:
+                self.assertEqual("wait_for on=shared_result" in text, enabled)
+                self.assertEqual("separate native readback consent" in text, enabled)
+                self.assertNotIn("wait_for on=readback", text)
+        self.assertNotIn("separate native readback consent", contract(shared_readback=True))
+
     def test_the_corrections_ask_for_the_command_first(self):
         t = task(1)
         for text in (prompts.no_outcome_prompt(t), prompts.no_outcome_prompt(t, "⏳ WAIT 2h", "relative")):

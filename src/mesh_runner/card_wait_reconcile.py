@@ -154,7 +154,8 @@ _TYPED_CONDITIONS = tuple(c for c in _DEPENDENCY_CONDITIONS if c != "task_done")
 
 def satisfied_wait_edge(rows: dict, wait: dict, task_id: str) -> dict | None:
     """The edge this exact WAIT created, if its owner narrowed it to a typed condition and
-    Mesh itself reports exactly that condition satisfied.
+    Mesh itself reports that edge released. For artifact_published this is not necessarily
+    result evidence: callers must distinguish released_by before describing the wake.
 
     Fails closed (None) on an unreadable/paginated/malformed edge set, on an edge that is not
     ours (id, task, blocks, target prefix), on a non-boolean verdict and on an unsatisfied

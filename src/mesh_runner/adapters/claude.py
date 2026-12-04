@@ -119,6 +119,12 @@ class ClaudeAdapter(Adapter):
         current, _ = self._config_dirs(env)
         return any((current / "projects").glob(f"*/{session_id}.jsonl"))
 
+    def session_verified(self, session_id: str, cwd: Path, env: dict) -> bool:
+        if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", session_id):
+            return False
+        current = Path(env.get("CLAUDE_CONFIG_DIR") or Path(env["HOME"]) / ".claude")
+        return self._confined_session_file(current, f"projects/*/{session_id}.jsonl")
+
     def prepare_resume(self, session_id: str, cwd: Path, env: dict) -> str:
         """Claude keeps sessions per config directory (CLAUDE_CONFIG_DIR). When the
         agent now runs under another account than the one that last ran the session
