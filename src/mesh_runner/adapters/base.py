@@ -18,6 +18,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -73,6 +74,7 @@ class Launch:
     prompt: str
     on_created: Callable[[subprocess.Popen], None] | None = None
     gate_path: Path | None = None
+    rendezvous: dict | None = None
 
 
 # Native loader failures differ by host (Darwin has distinct Mach-O errors).
@@ -175,6 +177,18 @@ class Adapter:
         """Enforce read-only using the final routed environment when session proof is needed."""
         return self.with_read_only(argv)
 
+    def metadata_rendezvous_argv(self, argv: list[str], env: dict[str, str],
+                                 spec: dict) -> list[str]:
+        """Confine a continuation to the exact supervisor handshake.
+
+        Filesystem read-only alone is insufficient: shell, MCP, apps and other
+        tools can still write to business APIs. An implementation must enforce
+        the single handshake independently of the prompt, against the final
+        routed argv/environment/configuration. Unsupported means no launch;
+        never fall back to ordinary writable or read-only capabilities.
+        """
+        raise NotImplementedError
+
     def with_slot_confined(self, argv: list[str]) -> list[str]:
         """argv for a session that may write, but only inside its cwd: enforced by the harness."""
         raise NotImplementedError
@@ -207,10 +221,34 @@ class Adapter:
 
     # -- shared process handling -----------------------------------------------------------
     def spawn(self, launch: Launch, log_path: Path) -> subprocess.Popen:
+        if launch.rendezvous is not None and launch.gate_path is None:
+            raise ValueError('rendezvous-requires-supervisor')
+        rendezvous_spec = None
+        if launch.rendezvous is not None:
+            from mesh_runner.rendezvous import validate
+            spec = launch.rendezvous
+            if (not isinstance(spec, dict) or set(spec) != {'endpoint', 'binding'}
+                    or not isinstance(spec['endpoint'], str)):
+                raise ValueError('invalid-rendezvous')
+            validate(spec['binding'])
+            # Validate serialization before opening logs or pipes.
+            rendezvous_spec = json.dumps(spec, separators=(',', ':'))
         log_path.parent.mkdir(parents=True, exist_ok=True)
         out = open(log_path, "ab")
         err = open(log_path.with_suffix(".stderr"), "ab")
         status_read = status_write = None
+        parent_read = parent_write = None
+        parent_lock = threading.Lock()
+        env = dict(launch.env)
+        env.pop('_MESH_RUNNER_RENDEZVOUS', None)
+
+        def cancel_rendezvous():
+            nonlocal parent_write
+            with parent_lock:
+                if parent_write is not None:
+                    os.close(parent_write)
+                    parent_write = None
+
         argv = launch.argv
         if launch.gate_path is not None:
             status_read, status_write = os.pipe()
@@ -218,13 +256,18 @@ class Adapter:
             argv = [sys.executable, str(gate), str(launch.gate_path),
                     launch.env['_MESH_RUNNER_PROMPT_INTENT'], launch.env['_MESH_RUNNER_PROMPT_SHA256'],
                     str(status_write), '--', *argv]
+        if rendezvous_spec is not None:
+            parent_read, parent_write = os.pipe()
+            env = dict(env, _MESH_RUNNER_RENDEZVOUS=json.dumps(
+                dict(json.loads(rendezvous_spec), parent_fd=parent_read), separators=(',', ':')))
         try:
             try:
-                proc = subprocess.Popen(argv, cwd=str(launch.cwd), env=launch.env,
+                proc = subprocess.Popen(argv, cwd=str(launch.cwd), env=env,
                                         stdin=subprocess.PIPE, stdout=out, stderr=err,
                                         start_new_session=True,
-                                        pass_fds=() if status_write is None else (status_write,))
+                                        pass_fds=tuple(fd for fd in (status_write, parent_read) if fd is not None))
             except BaseException as exc:
+                cancel_rendezvous()
                 if status_read is not None:
                     os.close(status_read)
                     status_read = None
@@ -236,6 +279,18 @@ class Adapter:
             err.close()
             if status_write is not None:
                 os.close(status_write)
+            if parent_read is not None:
+                os.close(parent_read)
+        if launch.rendezvous is not None:
+            # Only the original Runner retains the write end. Its crash/restart is
+            # EOF in the supervisor, never an authority to keep the child admitted.
+            proc.rendezvous_cancel = cancel_rendezvous
+
+            def close_after_exit():
+                proc.wait()
+                cancel_rendezvous()
+
+            threading.Thread(target=close_after_exit, daemon=True).start()
         assert proc.stdin is not None
         try:
             try:
@@ -265,6 +320,9 @@ class Adapter:
                     raise LaunchExecError(OSError(result['errno'], 'native-exec-denied'))
                 if result != {'exec_confirmed': True}:
                     raise RuntimeError('native-exec-handoff-unconfirmed')
+        except BaseException:
+            cancel_rendezvous()
+            raise
         finally:
             if status_read is not None:
                 os.close(status_read)

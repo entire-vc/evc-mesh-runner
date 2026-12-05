@@ -18,7 +18,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mesh_runner.adapters.base import proc_stamp
-from mesh_runner import launch_probe
+from mesh_runner import launch_probe, rendezvous
 from mesh_runner.interactive import read_delivery, write_delivery
 
 
@@ -47,6 +47,7 @@ def main(argv: list[str]) -> int:
     env.pop('_MESH_RUNNER_PROMPT_SHA256', None)
     helper = env.pop('_MESH_RUNNER_LAUNCH_PROBE', None)
     expect = env.pop('_MESH_RUNNER_LAUNCH_EXPECT', '')
+    rv_spec = env.pop('_MESH_RUNNER_RENDEZVOUS', None)
     facts = {}
     if helper:
         # The exact native argv/env/cwd that the Popen below receives, after transport removal.
@@ -65,6 +66,36 @@ def main(argv: list[str]) -> int:
                  'launch_fingerprint': obs.fingerprint,
                  'primary_used_percent': obs.primary_used_percent,
                  'secondary_used_percent': obs.secondary_used_percent}
+    window = None
+    parent_fd = None
+    if rv_spec is not None:
+        try:
+            spec = json.loads(rv_spec, object_pairs_hook=rendezvous._object)
+            if (not isinstance(spec, dict) or set(spec) != {'endpoint', 'binding', 'parent_fd'}
+                    or type(spec['parent_fd']) is not int or spec['parent_fd'] <= 2
+                    or spec['parent_fd'] == status_fd or not isinstance(spec['endpoint'], str)):
+                raise ValueError()
+            parent_fd = spec['parent_fd']
+            window = rendezvous.Window(Path(spec['endpoint']), spec['binding'], parent_fd=parent_fd)
+        except (ValueError, KeyError, TypeError, OSError):
+            if parent_fd is not None:
+                try:
+                    os.close(parent_fd)
+                except OSError:
+                    pass
+            phase('rendezvous-refused', rendezvous_outcome='invalid_window')
+            status(launch_denied='rendezvous_invalid_window')
+            return 1
+    try:
+        return supervise(native, env, prompt, phase, status, window, facts)
+    finally:
+        if window is not None:
+            window.close()
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def supervise(native, env, prompt, phase, status, window, facts):
     with tempfile.TemporaryFile() as stdin:
         stdin.write(prompt)
         stdin.seek(0)
@@ -77,6 +108,10 @@ def main(argv: list[str]) -> int:
             return 1
         phase('native-exec-confirmed', native_pid=proc.pid, native_stamp=proc_stamp(proc.pid), **facts)
         status(exec_confirmed=True)
+        if window is not None:
+            outcome = window.run(proc, on_held=lambda identity: phase(
+                'rendezvous-held', rendezvous_identity=identity))
+            phase('rendezvous-closed', rendezvous_outcome=outcome)
         code = proc.wait()
     # Native stdout is inherited from the original Adapter log descriptor.
     # Persist the result before publishing completion evidence.

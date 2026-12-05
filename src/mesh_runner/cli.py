@@ -454,6 +454,9 @@ def _lifecycle_wait(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args_in = sys.argv[1:] if argv is None else argv
+    if args_in and args_in[0] == "runtime-rendezvous":
+        from .rendezvous_requests import command
+        return command(args_in[1:])
     if args_in and args_in[0] == "lane-transfer":
         from .lane_transfer_cli import command
 

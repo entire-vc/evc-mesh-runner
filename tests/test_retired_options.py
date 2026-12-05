@@ -37,7 +37,9 @@ RETIRED = ("mention_requests", "turn_cap_continue_on_progress", "queue_wait_fres
 # it defaults to state_dir/worktrees and grants no filesystem access (docs/runtime-identity.md).
 # 52-55: shared-result consumer/prompt and native-readback consumer/prompt opt-ins are independent;
 # all default off until their API/MCP contracts and consent gates are installed.
-MAX_RUNNER_OPTIONS = 55
+# 56: source_preparation_enabled independently disables the private source authority channel;
+# it defaults off and does not itself admit an operation (docs/source-preparation-authority.md).
+MAX_RUNNER_OPTIONS = 56
 RUNNER_OPTIONS = frozenset("""
 agy_context_rotate_tokens announce_controllers archive_require_mount archive_root basic_auth_file cardless_question_lanes checkout_fence
 comment_wake completion_comment context_rotate_tokens
@@ -50,6 +52,7 @@ memory_release_free_pct memory_release_swap_mb merge_command merge_command_cwd m
 min_free_gb named_result_wait_prompts poll_seconds repo_access_contacts review_own_hold_hours
 reviewer_select_command state_dir time_wait_ignore_names tmux_binary turn_first_output_minutes turn_idle_minutes
 shared_result_waits shared_result_wait_prompts shared_result_native_readback shared_result_native_readback_prompts
+source_preparation_enabled
 workspace_pool_root workspace_wait_release_minutes
 """.split())
 # Not operator options: the native-result adoption protocol reads and CAS-checks these two keys in the
@@ -118,6 +121,7 @@ def _settable(tmp: str) -> dict:
         "shared_result_wait_prompts": ("true", "shared_result_wait_prompts", True),
         "shared_result_native_readback": ("true", "shared_result_native_readback", True),
         "shared_result_native_readback_prompts": ("true", "shared_result_native_readback_prompts", True),
+        "source_preparation_enabled": ("true", "source_preparation_enabled", True),
         "time_wait_ignore_names": ('["nightly"]', "time_wait_ignore_names", ["nightly"]),
         "deploy_inventory": ('"/srv/deploy-versions.json"', "deploy_inventory", Path("/srv/deploy-versions.json")),
         "tmux_binary": ('"/usr/bin/tmux"', "tmux_binary", "/usr/bin/tmux"),
@@ -240,7 +244,7 @@ class RunnerOptions(Base):
 
     def test_the_option_count_is_capped(self):
         self.assertLessEqual(len(RUNNER_OPTIONS), MAX_RUNNER_OPTIONS)
-        self.assertEqual(len(RUNNER_OPTIONS), 55)
+        self.assertEqual(len(RUNNER_OPTIONS), 56)
 
     def test_retired_and_settable_do_not_overlap(self):
         retired = set(config_mod.RETIRED_RUNNER_OPTIONS)
