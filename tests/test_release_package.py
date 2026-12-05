@@ -28,6 +28,14 @@ PRIVATE = re.compile(r"#[0-9a-f]{8}\b|Mesh Doc [0-9a-f]{8}|/Users/|/Volumes/|~/C
 
 
 class ReleasePackage(unittest.TestCase):
+    def test_source_files_fit_catalog_loader(self):
+        # The catalog loader rejects a source file above 1 MiB before publication.
+        # Check the package tree directly so newly extracted modules are included.
+        oversized = [(str(path.relative_to(ROOT)), path.stat().st_size)
+                     for path in sorted((ROOT / "src").rglob("*.py"))
+                     if path.stat().st_size > 1024 * 1024]
+        self.assertEqual(oversized, [], "source files exceed the catalog loader's per-file limit")
+
     def test_versions_agree(self):
         import mesh_runner
         py = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(), re.M).group(1)

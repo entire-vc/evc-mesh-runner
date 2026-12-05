@@ -4,6 +4,17 @@
 
 Entries wait in `changelog.d/` until the release commit (`docs/release-process.md`).
 
+## 0.2.179 — 2026-12-05
+
+- **CI can emit a structured failure summary without runtime payloads.** The optional
+  `--failure-summary-out` report contains source test references and fixed result types;
+  missing or invalid child reports fail closed. See `docs/ci-test-failure-summary.md`.
+- Keep runtime source files within the catalog loader's per-file limit by separating comment parsing and public diagnostics from the runner loop, and check that limit before release.
+
+## 0.2.178 — 2026-12-04
+
+- **Resume persisted human-gate owner waits once per pending decision.** A blocking work attempt can resume its existing session for the owner's bounded decision turn while preserving the human gate and decision ledger.
+
 ## 0.2.177 — 2026-12-04
 
 - **Add an optional programmatic limit-routing hook with a short-lived writer check.**
