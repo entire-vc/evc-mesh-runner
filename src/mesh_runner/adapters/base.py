@@ -59,6 +59,10 @@ class TurnResult:
     cost_is_turn: bool = False     # the provider reported this turn, rather than a cumulative session cost
     provider_status: str = ""      # terminal status reported by a structured print-mode bridge
     retry_after_seconds: int | None = None
+    # Validated native events keyed by execution id; local evidence, never sent as wire fields.
+    usage_receipts: dict = field(default_factory=dict, repr=False)
+    # When native receipts are present, keep old-format usage separate from their exact counters.
+    unreceipted_usage: dict = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -113,6 +117,21 @@ class Adapter:
         """False only when the harness certainly cannot resume ``session_id`` under ``env``
         (checked after ``prepare_resume``); a harness that cannot tell says True."""
         return True
+
+    def session_verified(self, session_id: str, cwd: Path, env: dict) -> bool:
+        """Positive local-file evidence for an identity-pinned resume. Unknown is false.
+
+        This checks native inventory, not transcript validity or provider acceptance.
+        """
+        return False
+
+    @staticmethod
+    def _confined_session_file(root: Path, pattern: str) -> bool:
+        """One regular file confined to the selected native home, without reading bytes."""
+        root = root.resolve()
+        matches = list(root.glob(pattern))
+        return (len(matches) == 1 and matches[0].is_file()
+                and matches[0].resolve().is_relative_to(root))
 
     def resume_argv(self, session_id: str, cwd: Path, add_dirs: list[Path]) -> list[str]:
         raise NotImplementedError
@@ -252,7 +271,7 @@ class Adapter:
         return proc
 
 
-def read_events(log_path: Path) -> list[dict]:
+def read_events(log_path: Path, *, decoder=json.loads) -> list[dict]:
     events = []
     try:
         with open(log_path, "rb") as fh:
@@ -261,7 +280,7 @@ def read_events(log_path: Path) -> list[dict]:
                 if not raw.startswith(b"{"):
                     continue
                 try:
-                    events.append(json.loads(raw))
+                    events.append(decoder(raw))
                 except ValueError:
                     continue
     except FileNotFoundError:

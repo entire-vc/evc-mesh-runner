@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 
 from fakes import FakeMesh, task
-from mesh_runner import interactive, source_review
+from mesh_runner import interactive, single_start, source_review
 from mesh_runner.adapters.agy import AgyAdapter
 from mesh_runner.adapters.base import proc_stamp
 from mesh_runner.adapters.codex import CodexAdapter
@@ -128,6 +128,32 @@ class HeadlessStartRefused(Bench):
 
     def verdict(self):
         return self.r._headless_verdict(self.r.store.get(self.a.id), self.intent)[0]
+
+    def test_single_start_refusal_keeps_evidence_and_cannot_resume_after_restart(self):
+        tid = task(2)["id"]
+        single_start.request(self.r.store, self.agent.name, tid, str(uuid.uuid4()),
+                             "https://control.test/decision", reason="one new intent", apply=True)
+        ticket = single_start.claim(self.r.store, self.agent.name, tid)
+        a = self.launch(REFUSED, REFUSED_STDERR)
+        single_start.bind(self.r.store, a, ticket)
+        single_start.launch(self.r.store, a)
+        native = Path(self.intent["log_path"]).read_bytes()
+        journal = interactive.read_delivery(self.directory, a.id)
+        self.assertEqual(self.verdict(), HEADLESS_START_UNSENT)
+        self.assertFalse(self.reconcile())
+        before = self.r.store.get(a.id)
+        self.assertEqual(before.state, "ready")
+        self.assertEqual(before.wait["interactive_prompt_intent"], dict(self.intent, retryable=True))
+        self.assertEqual(before.wait["ci_delivery"], self.pending["ci_delivery"])
+        self.assertEqual(len(self.details("single_start_refused")), 1)
+        self.assertEqual(self.details("headless_start_refused"), [])
+        restarted = self.runner(self.mesh)
+        restarted.me = self.mesh.me()
+        restarted._resume_one(restarted.store.get(a.id))
+        self.assertEqual(restarted.store.get(a.id), before)
+        self.assertEqual(Path(self.intent["log_path"]).read_bytes(), native)
+        self.assertEqual(interactive.read_delivery(self.directory, a.id), journal)
+        self.assertIsNone(self.r.store.mark(self.agent.name, tid, self.pending["ci_delivery"]["key"]))
 
     def reconcile(self):
         return self.r._reconcile_interactive_prompt(self.r.store.get(self.a.id))

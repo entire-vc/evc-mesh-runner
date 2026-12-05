@@ -1,4 +1,4 @@
-"""Server-observed card waits use only the receipt on their source card."""
+"""Card-wait wake notes distinguish an edge release from result evidence."""
 from __future__ import annotations
 
 
@@ -36,3 +36,24 @@ def closure_without_result(receipt: dict) -> str:
             f"result «{criterion}». The closure released your wait; it is not that result. Read its closing "
             "comment; if the result is not there, ask its owner (ask_agent) or wait on the card that will "
             "produce it.")
+
+
+def legacy_edge_event(wait: dict, edge: dict) -> str:
+    """The validated legacy edge releases the wait; only evidence attests publication.
+
+    Older or unknown projections still release the wait, without certifying a result.
+    Ordinary typed conditions retain their existing server-boolean contract.
+    """
+    if edge["condition"] == "artifact_published" and edge.get("released_by") != "evidence":
+        source = {"target_task_id": edge["depends_on_task_id"], "criterion": wait.get("card_criterion")}
+        if edge.get("released_by") == "closure_without_evidence":
+            return ("Mesh released the artifact_published dependency edge (closure_without_evidence): "
+                    + closure_without_result(source))
+        target = edge["depends_on_task_id"][:8]
+        criterion = " ".join(str(source["criterion"] or "").split()) or "(no criterion recorded)"
+        return (f"Mesh released the artifact_published dependency edge on card #{target} without a recognized "
+                f"evidence basis; the named result «{criterion}» is not attested. Read the source card and "
+                "its evidence before deciding the next step.")
+    return (f"the typed condition {edge['condition']} of your WAIT on #{wait.get('target')} is satisfied "
+            "(Mesh's own verdict on the edge); the card itself may still be open: continue the work this "
+            "condition releases; final acceptance gates that the card still holds are not released")

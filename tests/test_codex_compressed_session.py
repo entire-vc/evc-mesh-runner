@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from mesh_runner.adapters.codex import CodexAdapter
+from mesh_runner.interactive import InteractiveAdapter
 
 
 THREAD = "00000000-0000-4000-8000-000000000001"
@@ -28,6 +29,33 @@ class CompressedSession(unittest.TestCase):
                    + json.dumps({"type": "turn_context", "payload": {"model": "fixture"}}) + "\n").encode()
         path.write_bytes(gzip.compress(payload))
         return path, payload
+
+    def test_strict_resume_requires_one_confined_native_rollout(self):
+        env = {'HOME': str(self.home)}
+        self.assertTrue(self.adapter.session_known(THREAD, self.home, env))  # legacy unknown
+        self.assertFalse(self.adapter.session_verified(THREAD, self.home, env))
+
+        sessions = self.home / '.codex/sessions'
+        sessions.mkdir(parents=True)
+        native = sessions / ('rollout-fixture-' + THREAD + '.jsonl')
+        native.write_text('{}\n')
+        self.assertTrue(self.adapter.session_verified(THREAD, self.home, env))
+        self.assertFalse(self.adapter.session_verified(OTHER, self.home, env))
+        duplicate = sessions / ('rollout-duplicate-' + THREAD + '.jsonl')
+        duplicate.write_text('{}\n')
+        self.assertFalse(self.adapter.session_verified(THREAD, self.home, env))
+        duplicate.unlink()
+        native.unlink()
+        native.symlink_to(self.day / 'outside.jsonl')
+        (self.day / 'outside.jsonl').write_text('{}\n')
+        self.assertFalse(self.adapter.session_verified(THREAD, self.home, env))
+
+    def test_interactive_wrapper_uses_native_inventory_for_strict_resume(self):
+        adapter = InteractiveAdapter(self.adapter, 'fixture', self.home / 'state')
+        self.assertFalse(adapter.session_verified(THREAD, self.home, self.env))
+        native = self.day / ('rollout-fixture-' + THREAD + '.jsonl')
+        native.write_text('{}\n')
+        self.assertTrue(adapter.session_verified(THREAD, self.home, self.env))
 
     def test_retained_thread_is_restored_before_the_existing_resume_check(self):
         archive, payload = self.archive()

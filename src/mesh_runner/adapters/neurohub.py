@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 from .base import Adapter, TurnResult, read_events
+from .neurohub_receipt import ReceiptError, decode_event, validate_meter_event
 
 PROVIDERS = {"deepseek": "deepseek", "qwen": "alibaba", "grok": "xai"}
 PI_ACCOUNTS = {"neurohub/claude": "anthropic", "neurohub/gemini": "google"}
@@ -29,9 +30,11 @@ WORK_VAR = "MESH_RUNNER_NEUROHUB_WORK"
 WORK_ELIGIBLE_VAR = "MESH_RUNNER_NEUROHUB_WORK_ELIGIBLE"
 ROLE_CONTEXT_VAR = "MESH_RUNNER_NEUROHUB_ROLE_CONTEXT"
 SCOPE_VAR = "MESH_RUNNER_NEUROHUB_SCOPE"
+TURN_VAR = "MESH_RUNNER_NEUROHUB_TURN"
 _RETRY_MAX_SECONDS = 86400
 STATUSES = ("ok", "auth", "rate_limit", "quota", "unavailable", "error", "session_missing", "delivery_unknown")
 _USAGE = ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")
+_NATIVE_USAGE = ("cache_read_input_tokens", "cache_creation_input_tokens")
 _SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
@@ -159,7 +162,7 @@ class NeuroHubAdapter(Adapter):
         return any(e.get("type") in ("session", "model_call", "assistant", "tool") for e in events)
 
     def parse(self, log_path: Path) -> TurnResult:
-        events = read_events(log_path)
+        events = read_events(log_path, decoder=lambda raw: decode_event(raw, maximum=None))
         result = TurnResult(cost_is_turn=True)
         receipts = {}
         valid_usage = True
@@ -181,10 +184,35 @@ class NeuroHubAdapter(Adapter):
             elif event_type == "model_call":
                 model = event.get("model")
                 request_id = event.get("request_id")
-                if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
-                    valid_usage = False
-                    continue
-                call = (model, *_call(event))
+                raw = event.get("usage")
+                native = ("usage_receipt" in event or "meter" in event or isinstance(raw, dict)
+                          and any(key in raw for key in ("cache_read_tokens", "cache_creation_tokens")))
+                if native:
+                    try:
+                        verified = validate_meter_event(event)
+                    except ReceiptError:
+                        invalid = True
+                        continue
+                    if request_id in receipts:
+                        if result.usage_receipts.get(request_id) != verified:
+                            invalid = True
+                        continue
+                    usage = verified["usage"]
+                    # Mesh's Anthropic-style buckets keep fresh input apart from both cache parts.
+                    usage = dict(input_tokens=usage["input_tokens"] - usage["cache_read_tokens"]
+                                 - usage["cache_creation_tokens"], output_tokens=usage["output_tokens"],
+                                 cache_read_input_tokens=usage["cache_read_tokens"],
+                                 cache_creation_input_tokens=usage["cache_creation_tokens"])
+                    result.usage_receipts[request_id] = verified
+                    call = (model, usage, None)
+                else:
+                    if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
+                        valid_usage = False
+                        continue
+                    if request_id in result.usage_receipts:
+                        invalid = True
+                        continue
+                    call = (model, *_call(event))
                 if request_id in receipts:
                     if receipts[request_id] != call:
                         valid_usage = False
@@ -198,14 +226,22 @@ class NeuroHubAdapter(Adapter):
                 terminal = event
         if receipts and valid_usage:
             calls = tuple(receipts.values())
-            for key in _USAGE:
+            if result.usage_receipts:
+                legacy = [call for request, call in receipts.items() if request not in result.usage_receipts]
+                for key in (*_USAGE, *_NATIVE_USAGE):
+                    values = [usage.get(key) for _, usage, _ in legacy]
+                    if values and all(value is not None for value in values):
+                        result.unreceipted_usage[key] = sum(values)
+            for key in (*_USAGE, *_NATIVE_USAGE):
                 values = [usage.get(key) for _, usage, _ in calls]
                 if all(value is not None for value in values):
                     result.usage[key] = sum(values)
             costs = [cost for _, _, cost in calls]
             if all(cost is not None for cost in costs):
                 result.cost_usd = math.fsum(costs)
-            result.peak_context = max(usage.get("input_tokens") or 0 for _, usage, _ in calls)
+            result.peak_context = max((usage.get("input_tokens") or 0)
+                                     + sum(usage.get(k) or 0 for k in _NATIVE_USAGE)
+                                     for _, usage, _ in calls)
         if not valid_usage:
             result.model = ""
         if invalid or terminal is None or (terminal["status"] == "session_missing" and result.session_id):

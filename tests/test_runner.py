@@ -68,10 +68,22 @@ class Bench(unittest.TestCase):
         self.addCleanup(refused.stop)
 
     def tearDown(self):
+        # Merge gates own background threads and subprocesses outside r.procs.
+        # Join them while their scripts, logs and stores still exist. A single
+        # budget bounds teardown even when several runners have pending jobs.
+        deadline = time.monotonic() + 15
+        unfinished = []
+        for r in getattr(self, "_runners", []):
+            for job in r._merge_jobs.values():
+                worker = job["thread"]
+                worker.join(max(0, deadline - time.monotonic()))
+                if worker.is_alive():
+                    unfinished.append(worker.name)
         stuck = self.stop_live_groups()
-        if stuck:
+        if stuck or unfinished:
             # A writer is still alive: removing the tree now would race it. Leave the tree, fail loudly.
-            self.fail(f"teardown: process group(s) {stuck} survived _kill; temp tree {self.tmp.name} kept")
+            self.fail(f"teardown: process group(s) {stuck} survived _kill; "
+                      f"merge worker(s) {unfinished} unfinished; temp tree {self.tmp.name} kept")
         self.tmp.cleanup()
 
     def stop_live_groups(self, wait=5):

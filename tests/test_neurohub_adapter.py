@@ -32,6 +32,8 @@ assert os.environ["MESH_RUNNER_TASK"] == os.environ["FIXTURE_TASK"]
 assert os.environ["MESH_RUNNER_LANE"] == os.environ["FIXTURE_LANE"]
 prompt = sys.stdin.read()
 assert prompt and bool(a.session_id) != bool(a.resume)
+turn_token = os.environ["MESH_RUNNER_NEUROHUB_TURN"]
+assert len(turn_token) == 32 and all(c in "0123456789abcdef" for c in turn_token)
 root = Path(os.environ["FIXTURE_ROOT"])
 session = a.session_id or a.resume
 status = os.environ.get("FIXTURE_STATUS", "ok")
@@ -48,6 +50,7 @@ with (root / "sessions.jsonl").open("a") as fh:
                    ("MESH_RUNNER_AGENT_ID", "MESH_RUNNER_ATTEMPT", "MESH_RUNNER_MODE",
                     "MESH_RUNNER_NEUROHUB_PAYMENT_CONTEXT")}
     fh.write(json.dumps({"session": session, "resume": bool(a.resume), "prompt": prompt,
+                         "caller_turn": turn_token,
                          "dirs": a.add_dir, "read_only": a.read_only,
                          "scope": os.environ.get("MESH_RUNNER_NEUROHUB_SCOPE"),
                          "role_context": bool(os.environ.get("MESH_RUNNER_NEUROHUB_ROLE_CONTEXT")),
@@ -185,6 +188,9 @@ class NeuroHubDelivery(Bench):
         launches = [json.loads(line) for line in (self.root / "sessions.jsonl").read_text().splitlines()]
         self.assertEqual([(x["session"], x["resume"]) for x in launches],
                          [(initial.session_id, False), (initial.session_id, True)])
+        self.assertNotEqual(launches[0]["caller_turn"], launches[1]["caller_turn"])
+        directory = interactive.agent_dir(self.cfg.state_dir, self.agent.name)
+        self.assertEqual(launches[1]["caller_turn"], interactive.read_delivery(directory, self.a.id)["token"])
         self.assertEqual(self.mesh.report_ids, [f"{self.a.id}:1", f"{self.a.id}:2"])
         for report, turn in zip(self.mesh.reports, self.mesh.report_turns, strict=True):
             self.assertEqual((report["in"], report["out"], report["model"], report["cost"]),

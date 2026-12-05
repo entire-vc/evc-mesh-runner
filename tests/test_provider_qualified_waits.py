@@ -165,10 +165,12 @@ class NamedJobs(unittest.TestCase):
 
     def test_explicit_gitlab_jobs_are_read_from_gitlab_despite_allowlist(self):
         rows = [{"id": 1, "name": "a", "status": "success"}]
+        # mock: external boundary — GitLab jobs and bridges are separate HTTP endpoints.
         with mock.patch.object(GitHub, "get", side_effect=AssertionError("GitHub read")), \
-                mock.patch.object(GitLab, "get", return_value=rows) as g:
+                mock.patch.object(GitLab, "get", side_effect=[rows, []]) as g:
             self.assertEqual(target_jobs_state(self.gl, "gitlab:o/r#5", 5, ["a"])[0], "success")
-        self.assertIn("projects/o%2Fr/pipelines/5/jobs", g.call_args[0][0])
+        self.assertIn("projects/o%2Fr/pipelines/5/jobs", g.call_args_list[0][0][0])
+        self.assertIn("projects/o%2Fr/pipelines/5/bridges", g.call_args_list[1][0][0])
 
 
 class Namespace(unittest.TestCase):

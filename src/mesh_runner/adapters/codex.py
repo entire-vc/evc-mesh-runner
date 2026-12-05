@@ -118,6 +118,12 @@ class CodexAdapter(Adapter):
             return True
         return any(sessions.glob(f"**/rollout-*{session_id}*.jsonl"))
 
+    def session_verified(self, session_id: str, cwd: Path, env: dict) -> bool:
+        if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", session_id):
+            return False
+        home = Path(env.get("CODEX_HOME") or Path(env["HOME"]) / ".codex")
+        return self._confined_session_file(home, f"sessions/**/rollout-*-{session_id}.jsonl")
+
     def with_read_only(self, argv: list[str]) -> list[str]:
         """Codex's own read-only sandbox; a root option, so it goes before any subcommand."""
         return self._sandboxed(argv, "read-only")

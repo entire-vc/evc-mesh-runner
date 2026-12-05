@@ -17,9 +17,22 @@ from pathlib import Path
 
 from . import delivery_requests, interactive, workspace_requests as spool
 from .adapters.base import group_alive, interrupt_group, proc_stamp
+from .mesh import MeshError
 
 SPOOL = 'unsent-owner-pauses'
 FIELDS = delivery_requests.FIELDS | {'op', 'pid', 'stamp'}
+CHECKOUT_FIELD = 'checkout_sha256'
+
+
+def checkout_key(a):
+    return 'unsent_owner_checkout:' + a.id
+
+
+def checkout_sha(lease):
+    if not lease.get('token'):
+        return ''
+    identity = {k: lease.get(k) for k in ('token', 'generation', 'session_id', 'request_id')}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
 def key(a):
@@ -35,13 +48,17 @@ def snapshot(state, agent, attempt):
     out = delivery_requests.snapshot(state, agent, attempt)
     db = sqlite3.connect((state / 'runner.sqlite').resolve(strict=True).as_uri() + '?mode=ro', uri=True)
     try:
-        row = db.execute('SELECT pid,stamp,task_id,wake_text,wait FROM attempts WHERE id=? AND agent=?', (attempt, agent)).fetchone()
+        row = db.execute('SELECT pid,stamp,task_id,wake_text,wait,checkout FROM attempts WHERE id=? AND agent=?', (attempt, agent)).fetchone()
         if row is None:
             raise ValueError('attempt-not-owned-by-agent')
         pause = db.execute('SELECT value FROM marks WHERE agent=? AND task_id=? AND key=?',
                            (agent, row[2], 'unsent_owner_pause:' + attempt)).fetchone()
+        released = db.execute('SELECT value FROM marks WHERE agent=? AND task_id=? AND key=?',
+                              (agent, row[2], 'unsent_owner_checkout:' + attempt)).fetchone()
+        binding = json.loads(released[0]) if released and released[0] else {}
         pending = {k: v for k, v in json.loads(row[4]).items() if k != 'interactive_prompt_intent'}
         return {**out, 'pid': row[0], 'stamp': row[1], 'paused': bool(pause and pause[0]),
+                CHECKOUT_FIELD: checkout_sha(json.loads(row[5])) or binding.get(CHECKOUT_FIELD, ''),
                 'wake_sha256': hashlib.sha256(row[3].encode()).hexdigest(),
                 'pending_sha256': hashlib.sha256(json.dumps(pending, sort_keys=True).encode()).hexdigest()}
     finally:
@@ -49,8 +66,14 @@ def snapshot(state, agent, attempt):
 
 
 def validate(request, agent):
-    if set(request) != FIELDS or request['op'] not in ('pause', 'resume'):
+    fields = FIELDS | {CHECKOUT_FIELD} if request.get('op') == 'release-checkout' else FIELDS
+    if set(request) != fields or request['op'] not in ('pause', 'resume', 'release-checkout'):
         raise ValueError('request-schema-mismatch')
+    if CHECKOUT_FIELD in fields:
+        digest = request[CHECKOUT_FIELD]
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ValueError('invalid-checkout-identity')
+        int(digest, 16)
     delivery_requests.validate({k: request[k] for k in delivery_requests.FIELDS}, agent)
     if type(request['pid']) is not int or request['pid'] < 0 or not isinstance(request['stamp'], str):
         raise ValueError('invalid-process-identity')
@@ -58,7 +81,8 @@ def validate(request, agent):
 
 def submit(state, observed, op, request_id, ttl):
     moment = int(time.time())
-    request = {k: observed[k] for k in FIELDS - {'version', 'request_id', 'created', 'expires', 'op'}}
+    fields = FIELDS | {CHECKOUT_FIELD} if op == 'release-checkout' else FIELDS
+    request = {k: observed[k] for k in fields - {'version', 'request_id', 'created', 'expires', 'op'}}
     request.update(version=1, request_id=request_id, created=moment, expires=moment+ttl, op=op)
     validate(request, request['agent'])
     root = spool.directory(state, request['agent'], SPOOL)
@@ -66,7 +90,7 @@ def submit(state, observed, op, request_id, ttl):
     if path.exists():
         old = spool._read(path)
         validate(old, request['agent'])
-        if any(old[k] != request[k] for k in FIELDS - {'created', 'expires'}):
+        if set(old) != set(request) or any(old[k] != request[k] for k in fields - {'created', 'expires'}):
             raise ValueError('request-id-already-bound')
     else:
         if root.exists():
@@ -78,6 +102,85 @@ def submit(state, observed, op, request_id, ttl):
     receipt = root / (request_id + '.receipt.json')
     return {'request_id': request_id, 'request': request,
             'receipt': spool._read(receipt) if receipt.exists() else None}
+
+
+def release_checkout(runner, a, request, pause, result):
+    """Transfer only the stopped paused owner's exact lease, never resume its prompt.
+
+    The binding is durable before DELETE. Ordinary release_pending owns ambiguous
+    transport outcomes; a fresh request after its retry performs another Mesh GET.
+    Immutable receipts describe that request's observation, never promise a release.
+    """
+    failure = dict(checkout_released=False)
+    intent = a.wait['interactive_prompt_intent']
+    if (not pause or a.mode != 'work' or a.state != 'ready' or a.pid or a.stamp
+            or not intent.get('retryable')):
+        return result('rejected:not-paused-ready', **failure)
+    original = pause['request']
+    if any(original[k] != request[k] for k in delivery_requests.identity(a)):
+        return result('rejected:pause-identity', **failure)
+    if original['evidence_sha256'] != request['evidence_sha256']:
+        return result('rejected:pause-evidence-changed', **failure)
+    if not original['pid'] or not original['stamp'] or group_alive(original['pid'], original['stamp']):
+        return result('rejected:original-group-not-dead', **failure)
+    wake_sha = hashlib.sha256(a.wake_text.encode()).hexdigest()
+    pending_sha = hashlib.sha256(json.dumps(
+        {k: v for k, v in a.wait.items() if k != 'interactive_prompt_intent'}, sort_keys=True).encode()).hexdigest()
+    if wake_sha != pause['wake_sha256'] or pending_sha != pause['pending_sha256']:
+        return result('rejected:pending-state-changed', **failure)
+    saved = runner.store.mark(a.agent, a.task_id, checkout_key(a))
+    binding = json.loads(saved[0]) if saved and saved[0] else {}
+    lease = a.checkout
+    if lease:
+        if (checkout_sha(lease) != request[CHECKOUT_FIELD] or lease.get('session_id') != a.id
+                or type(lease.get('generation')) is not int or lease['generation'] < 1):
+            return result('rejected:checkout-identity', **failure)
+    elif not binding:
+        return result('rejected:checkout-identity', **failure)
+    if binding and binding[CHECKOUT_FIELD] != request[CHECKOUT_FIELD]:
+        return result('rejected:checkout-identity', **failure)
+    pending = runner._read_pending(a.task_id)
+    if pending and (pending.get('attempt') != a.id or checkout_sha(pending) != request[CHECKOUT_FIELD]):
+        return result('rejected:checkout-identity', **failure)
+
+    def remote():
+        task = runner.mesh.task(a.task_id)   # bypass the per-tick task cache
+        if not isinstance(task, dict) or not {
+                'checked_out_by', 'checkout_generation', 'checkout_session_id'} <= task.keys():
+            raise ValueError('checkout-readback-incomplete')
+        if task['checked_out_by'] and (not isinstance(task['checked_out_by'], str)
+                or not isinstance(task['checkout_session_id'], str) or not task['checkout_session_id']
+                or type(task['checkout_generation']) is not int or task['checkout_generation'] < 1):
+            raise ValueError('checkout-readback-invalid')
+        return {k: task[k] for k in ('checked_out_by', 'checkout_generation', 'checkout_session_id')}
+
+    try:
+        before = remote()
+        if not binding:
+            if before != dict(checked_out_by=runner.agent_id, checkout_generation=lease['generation'],
+                              checkout_session_id=a.id):
+                return result('rejected:checkout-identity', **failure)
+            binding = dict(checkout_sha256=request[CHECKOUT_FIELD], generation=lease['generation'],
+                           session_id=a.id, holder=runner.agent_id)
+            runner.store.mark(a.agent, a.task_id, checkout_key(a), json.dumps(binding, sort_keys=True))
+        if lease:
+            runner._release_checkout(a)
+        if runner._read_pending(a.task_id):
+            return result('unresolved:checkout-release-pending', **failure)
+        after = remote()
+        old_live = (after['checked_out_by'] == binding['holder']
+                    and after['checkout_generation'] == binding['generation']
+                    and after['checkout_session_id'] == binding['session_id'])
+        if old_live:
+            return result('unresolved:checkout-still-held', **failure)
+    except (MeshError, ValueError):
+        return result('unresolved:checkout-readback', **failure)
+    return result('released:owner-checkout', checkout_released=True, group_dead=True,
+                  checkout_sha256=binding[CHECKOUT_FIELD], checkout_generation=binding['generation'],
+                  checkout_session_id=binding['session_id'], mesh_readback=after,
+                  paused=True, prompt_preserved=True, wake_preserved=True,
+                  wake_sha256=wake_sha, pending_sha256=pending_sha,
+                  evidence_sha256=request['evidence_sha256'])
 
 
 def handle(runner, request):
@@ -133,6 +236,10 @@ def handle(runner, request):
                             raise ValueError('native-event-not-object')
                         if event.get('type') == 'mesh_runner.prompt_ack':
                             return result('rejected:contradictory-ack')
+        if request['op'] == 'release-checkout':
+            receipt = release_checkout(runner, a, request, pause, result)
+            runner.store.mark(a.agent, a.task_id, receipt_key, json.dumps({'request': request, 'receipt': receipt}))
+            return receipt
         if request['op'] == 'resume':
             if (not held(runner, a) or a.state != 'ready' or a.pid or not intent.get('retryable')):
                 return result('rejected:not-paused-ready')
@@ -199,13 +306,14 @@ def command(argv=None):
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--agent', required=True)
     parser.add_argument('--attempt', required=True)
-    parser.add_argument('--op', choices=('pause', 'resume'), default='pause')
+    parser.add_argument('--op', choices=('pause', 'resume', 'release-checkout'), default='pause')
     parser.add_argument('--task')
     parser.add_argument('--token')
     parser.add_argument('--turn', type=int)
     parser.add_argument('--pid', type=int)
     parser.add_argument('--stamp')
     parser.add_argument('--evidence-sha256')
+    parser.add_argument('--checkout-sha256')
     parser.add_argument('--request-id')
     parser.add_argument('--ttl-seconds', type=int, default=300)
     parser.add_argument('--submit', action='store_true')
@@ -225,6 +333,8 @@ def command(argv=None):
         elif args.submit:
             observed = snapshot(cfg.state_dir, args.agent, args.attempt)
             keys = ('task', 'token', 'turn', 'pid', 'stamp', 'evidence_sha256')
+            if args.op == 'release-checkout':
+                keys += (CHECKOUT_FIELD,)
             if any(getattr(args, k) != observed[k] for k in keys):
                 raise ValueError('observed-identity-or-evidence-changed')
             if not args.request_id:

@@ -159,7 +159,7 @@ class MeshClient:
 
     # -- transport -------------------------------------------------------------
     def request(self, method: str, path: str, body: Any = None, query: dict | None = None,
-                headers: dict | None = None, idem_key: str = "") -> Any:
+                headers: dict | None = None, idem_key: str = "", *, max_bytes: int | None = None) -> Any:
         """One API call. ``idem_key`` (a write) is sent as ``Idempotency-Key`` unless keys are off;
         a keyed write whose answer was lost is then sent again with the same key, and a repeat that
         finds the first send still running waits its Retry-After."""
@@ -171,7 +171,8 @@ class MeshClient:
         while True:
             progress.beat()                        # a tick of many Mesh reads shows its lane is alive
             try:
-                return self._request(method, path, body, query, headers=headers)
+                bounded = {} if max_bytes is None else {"max_bytes": max_bytes}
+                return self._request(method, path, body, query, headers=headers, **bounded)
             except MeshError as e:
                 # a write is repeated only when the server named a Retry-After: that header comes from
                 # the rate-limit middleware, a handler-level 429 might have applied side effects; a
@@ -188,7 +189,7 @@ class MeshClient:
                     if not budget.sleep_allowed(pause):
                         raise                      # the last real cause, not a synthetic timeout
                     time.sleep(pause)
-                elif e.status == 0 and delays:
+                elif e.status == 0 and e.kind != "response_bound" and delays:
                     if not budget.sleep_allowed(delays[0]):
                         raise
                     time.sleep(delays.pop(0))
@@ -282,7 +283,7 @@ class MeshClient:
             with budget.urlopen(self._open, req, allowed) as resp:
                 raw = budget.read(resp, None if max_bytes is None else max_bytes + 1)
                 if max_bytes is not None and len(raw) > max_bytes:
-                    raise MeshError(0, "diagnostic response bound")
+                    raise MeshError(0, "diagnostic response bound", kind="response_bound")
         except urllib.error.HTTPError as e:
             try:
                 raw = budget.read(e, None if max_bytes is None else max_bytes + 1) or b""
@@ -468,6 +469,78 @@ class MeshClient:
         """Seal v1: server atomically checks source revision and receiver before delivery."""
         body = {"resolution": resolution, "cause": "named result claimed", "result_claim": claim}
         return self.request("POST", f"/tasks/{task_id}/waits/{wait_id}/resolve", body) or {}
+
+    @staticmethod
+    def _shared_result_wait_path(task_id: str, wait_id: str) -> str:
+        from .named_result_wait import uuid as valid_uuid, wait_id as valid_wait_id
+        if not valid_uuid(task_id):
+            raise ValueError("shared-result receiver task must be a UUID")
+        return f"/tasks/{task_id}/waits/{valid_wait_id(wait_id)}"
+
+    def resolve_shared_result(self, task_id: str, wait_id: str, claim: dict, resolution: str = "met") -> dict:
+        """Seal a disclosed result; legacy result_claim never substitutes for consent."""
+        from .shared_result_wait import canonical_digest, MAX_BYTES
+        path = self._shared_result_wait_path(task_id, wait_id)
+        if not self.idempotency_keys:
+            raise ValueError("shared-result writes require idempotency keys")
+        body = {"resolution": resolution, "cause": "shared result claimed", "shared_result_claim": claim}
+        return self.request("POST", path + "/resolve", body, max_bytes=MAX_BYTES,
+                            idem_key=write_key("shared-result-claim", path, canonical_digest(body))) or {}
+
+    def deliver_shared_result(self, task_id: str, wait_id: str, release: dict) -> dict:
+        """Reauthorize disclosure after sealing, including every recovery attempt."""
+        path = self._shared_result_wait_path(task_id, wait_id)
+        if not self.idempotency_keys:
+            raise ValueError("shared-result writes require idempotency keys")
+        # A cached HTTP replay cannot authorize disclosure after revocation. Each
+        # call has a fresh key and no transport retry; the durable outbox and the
+        # server's unique release ledger deduplicate its logical delivery.
+        return self._request("POST", path + "/delivery", release, max_bytes=3 * 1024 * 1024,
+                             headers={"Idempotency-Key": str(uuid.uuid4())}) or {}
+
+    def shared_result_capabilities(self) -> dict:
+        return self.request("GET", "/shared-result-capabilities", max_bytes=4096)
+
+    def shared_result_receipt(self, task_id: str, wait_id: str) -> dict:
+        self._shared_result_wait_path(task_id, wait_id)
+        return self.request("GET", f"/tasks/{task_id}/wait", query={"wait_id": wait_id},
+                            max_bytes=1024 * 1024)
+
+    def shared_result_readback_capabilities(self) -> dict:
+        return self.request("GET", "/shared-result-readback-capabilities", max_bytes=4096)
+
+    def shared_result_readback_authorization(self, task_id: str, wait_id: str) -> dict:
+        """Discover exact C without bytes; this never authorizes a native resume."""
+        path = self._shared_result_wait_path(task_id, wait_id)
+        return self.request("GET", path + "/readback-authorization", max_bytes=16384)
+
+    def readback_shared_result(self, task_id: str, wait_id: str, body: dict, *, checkout: dict) -> dict:
+        """One physical fresh readback under a mandatory current live fence.
+
+        This path deliberately bypasses optional fence flags and transport
+        retries. A lost answer requires a new authorization, never cached bytes.
+        """
+        from .shared_result_readback import request as readback_request
+        from .shared_result_wait import positive_int, text
+        path = self._shared_result_wait_path(task_id, wait_id)
+        sent = readback_request(body)
+        if not self.idempotency_keys:
+            raise ValueError("shared-result readback requires idempotency keys")
+        if (not isinstance(checkout, dict) or not positive_int(checkout.get("generation"))
+                or not text(checkout.get("session_id"), 200)
+                or checkout["generation"] != sent["current_checkout_generation"]
+                or checkout["session_id"] != sent["receiver_session_id"]):
+            raise ValueError("shared-result readback requires matching current checkout")
+        token = checkout.get("token")
+        if token is not None and not isinstance(token, str):
+            raise ValueError("invalid shared-result readback checkout token")
+        headers = checkout_fence.headers(checkout)
+        if not headers:
+            raise ValueError("shared-result readback requires checkout headers")
+        sent["request_id"] = str(uuid.uuid4())
+        headers["Idempotency-Key"] = sent["request_id"]
+        return self._request("POST", path + "/readback", sent, headers=headers,
+                             max_bytes=3 * 1024 * 1024) or {}
 
     def next_action(self, task_id: str) -> dict:
         return self.request("GET", f"/tasks/{task_id}/next-action") or {}

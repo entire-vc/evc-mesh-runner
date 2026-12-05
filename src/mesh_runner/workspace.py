@@ -50,6 +50,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import progress
+from . import lane_transfer
 from .store import OPEN, Store, iso
 
 log = logging.getLogger("mesh_runner")
@@ -631,7 +632,12 @@ class WorkspacePool:
     def __init__(self, store: Store, root: Path, repos: list[RepoSpec], identity: tuple[str, str] | None = None,
                  env: dict[str, str] | None = None, owner: str = "default", min_free_gb: float = 0,
                  checkpoint_exclude_names: tuple | None = None,
-                 archive_root: Path | None = None, archive_require_mount: Path | None = None):
+                 archive_root: Path | None = None, archive_require_mount: Path | None = None,
+                 writer_lock=None):
+        lane_transfer.assert_admitted(store, owner, writer_lock=writer_lock, pool_root=root)
+        if writer_lock is not None:
+            writer_lock.check()
+        self._writer_lock = writer_lock
         # env: the agent's environment, so fetches use its credentials (e.g. GIT_SSH_COMMAND)
         self.store, self.identity, self.env, self.owner = store, identity, env, owner
         self.min_free_gb = min_free_gb
@@ -646,6 +652,12 @@ class WorkspacePool:
         # gives back the capacity reservations of turns that ended meanwhile (``between_repos``)
         self.between: Callable[[], None] | None = None
         store.db.executescript(SCHEMA)
+
+    def _assert_admitted(self) -> None:
+        lane_transfer.assert_admitted(self.store, self.owner, writer_lock=self._writer_lock,
+                                      pool_root=self.root.parent)
+        if self._writer_lock is not None:
+            self._writer_lock.check()
 
     def on_store(self, store: Store) -> "WorkspacePool":
         """This pool read and written through another connection to the same state file. A Store's
@@ -783,6 +795,7 @@ class WorkspacePool:
         would hand it out. Reads files only (plus one read-only git call per base clone). The rule is the one
         unsafe_reason applies: any present ``.git`` (a symlink too, even dangling) is checked; a slot whose
         ``.git`` is absent is left to lease(), which holds it as missing. Returns the newly held paths."""
+        self._assert_admitted()
         held = []
         for name, repo in self.repos.items():
             if not self._rows(name, "free"):
@@ -818,6 +831,7 @@ class WorkspacePool:
         A prune run by a process for which the slot's path does not exist (another mount view, a sandbox, a
         volume not mounted there) otherwise deletes the admin dir of a live slot, and the slot is held from then
         on. Only a slot whose admin link is sound is locked; True when this call locked it."""
+        self._assert_admitted()
         why, admin = self._admin_check(path, repo, timeout=30)
         if why or os.path.lexists(os.path.join(admin, "locked")):
             return False
@@ -827,6 +841,7 @@ class WorkspacePool:
     def _unlock(self, path: Path, repo: RepoSpec) -> bool:
         """Undo ``_lock`` before git removes the worktree (``worktree remove`` and ``move`` refuse a locked
         one). True when this call unlocked it."""
+        self._assert_admitted()
         why, admin = self._admin_check(path, repo, timeout=30)
         if why or not os.path.lexists(os.path.join(admin, "locked")):
             return False
@@ -844,6 +859,7 @@ class WorkspacePool:
         """Periodic pass: lock every slot of this pool (free, leased or held) whose admin link is sound and
         not locked yet, so slots made before locking existed are protected too. Costs a file check per slot
         and one git call per slot it locks. Returns the newly locked paths."""
+        self._assert_admitted()
         locked = []
         for name, repo in self.repos.items():
             if not self._rows(name):
@@ -963,6 +979,7 @@ class WorkspacePool:
         one whose task has no open attempt of this agent. Its content is saved (``_archive_orphan``), the
         directory moved to the orphan archive (``_park_orphan``) and the row dropped; the next lease makes a
         fresh, locked slot. Anything else stays held. Returns the recovered paths."""
+        self._assert_admitted()
         recovered = []
         rows = [dict(r) for r in self.store.db.execute(
             "SELECT * FROM slots WHERE state='held' AND pool LIKE ?", (f"{self.owner}/%",))]
@@ -1080,6 +1097,7 @@ class WorkspacePool:
         return [dict(r) for r in self.store.db.execute(q + " ORDER BY path", args)]
 
     def _set(self, path: Path, repo: str, state: str, attempt: str = "", note: str = "") -> None:
+        self._assert_admitted()
         self.store.db.execute(
             "INSERT INTO slots(path,pool,attempt,state,note,updated_at) VALUES(?,?,?,?,?,?) "
             "ON CONFLICT(path) DO UPDATE SET attempt=excluded.attempt, state=excluded.state, "
@@ -1092,8 +1110,10 @@ class WorkspacePool:
         """A slot for ``attempt_id``. ``inherit_from``: earlier attempts of the same card whose work goes
         on in this one (a turn-cap continuation, ``runner._turn_cap_carry``); when ``preferred_path`` is
         a slot one of them left held for uncommitted changes, that slot is leased as it is."""
+        self._assert_admitted()
         repo = self.repos[repo_name]
         with base_lock(repo.base):
+            self._assert_admitted()
             inherited = self._inherit(attempt_id, repo_name, repo, preferred_path, inherit_from)
             if inherited is not None:
                 return inherited
@@ -1457,6 +1477,7 @@ class WorkspacePool:
     def _maintenance_guard(self, attempt_id: str = "", path: str = "") -> None:
         """An open maintenance window closes every capture, restore, release and free of its attempt
         and slot. Checked before and, under the repository lock, during each operation."""
+        self._assert_admitted()
         from . import maintenance
         if maintenance.held(self.store, attempt=attempt_id, path=path):
             raise MaintenanceHeld("maintenance window held; workspace untouched")
@@ -1522,7 +1543,8 @@ class WorkspacePool:
         return False
 
     def adopt_checkpoints(self, previous_id: str, attempt_id: str, *,
-                          repo_names: dict[str, str] | None = None) -> list[dict]:
+                          repo_names: dict[str, str | None] | None = None,
+                          validate=None) -> list[dict]:
         """Carry immutable snapshots to a new attempt of the same task after ownership returns.
 
         The old attempt must have finished with every lease durably suspended. Copy journal rows,
@@ -1530,6 +1552,9 @@ class WorkspacePool:
         Mark the source transferred so it no longer reserves slots. A refused first launch may
         retry from the same snapshots; an existing target journal is never reset or replayed here.
         """
+        if repo_names and any(name is None for name in repo_names.values()):
+            from .checkpoint_handover import adopt_reduced
+            return adopt_reduced(self, previous_id, attempt_id, repo_names, validate)
         self._maintenance_guard(previous_id)
         self._maintenance_guard(attempt_id)
         previous, current = self.store.get(previous_id), self.store.get(attempt_id)
@@ -1748,6 +1773,7 @@ class WorkspacePool:
     def recheck_held(self, open_attempts: set[str]) -> list[str]:
         """Free held slots that became safe (e.g. their branch was pushed), unless
         their attempt is still open. Returns freed paths."""
+        self._assert_admitted()
         freed = []
         rows = [dict(r) for r in self.store.db.execute(
             "SELECT * FROM slots WHERE state='held' AND pool LIKE ?", (f"{self.owner}/%",))]
@@ -1965,6 +1991,7 @@ class WorkspacePool:
         own leased worktree. A plain path is returned unchanged only after the same lease check. Raises
         WorkspaceError (fail closed, nothing is modified) for a foreign or stale slot, an unsafe target
         or a changed admin link."""
+        self._assert_admitted()
         rows = [r for r in self.rows() if r["path"] == path]
         if len(rows) != 1 or rows[0]["state"] != "leased" or rows[0]["attempt"] != attempt_id:
             raise WorkspaceError(f"issue {path}: slot is not leased to this attempt")
@@ -2451,6 +2478,7 @@ class WorkspacePool:
         Every entry is checksum-verified first; an occupied target or a mismatch refuses the whole run.
         Only a held or free slot is touched, and only while this process owns it through a row
         compare-and-swap (the same row `free-slot` and the Runner use): a leased slot has an agent writing."""
+        self._assert_admitted()
         path = self._known_slot(path)
         row = self.store.db.execute("SELECT * FROM slots WHERE path=?", (str(path),)).fetchone()
         row = dict(row) if row else {}

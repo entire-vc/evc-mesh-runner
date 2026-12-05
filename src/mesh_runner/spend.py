@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 
 from . import turn_cost
+from . import receipt_spend
 
 # report counter -> Claude ``modelUsage`` counter
 COUNTERS = {"input_tokens": "inputTokens", "output_tokens": "outputTokens",
@@ -119,8 +120,23 @@ def attempt_spend(results, base_for) -> list[tuple[float | None, dict]]:
     attempt, the first turn of a session measured against ``base_for(session_id)``, its totals
     before the attempt. Results without session totals stand as they are and read no state."""
     last: dict[str, dict | None] = {}
+    executions = set()
     out = []
     for r in results:
+        if getattr(r, "usage_receipts", None):
+            usage = {}
+            for execution, event in r.usage_receipts.items():
+                if execution in executions:
+                    continue
+                native = receipt_spend.usage(event)
+                executions.add(execution)
+                for key, value in native.items():
+                    usage[key] = usage.get(key, 0) + value
+            if usage:
+                out.append((None, usage))
+            if r.unreceipted_usage:
+                out.append((r.cost_usd, dict(r.unreceipted_usage)))
+            continue
         if getattr(r, "cost_is_turn", False):
             out.append((r.cost_usd, dict(r.usage or {})))
             continue

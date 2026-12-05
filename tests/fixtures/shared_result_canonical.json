@@ -1,0 +1,22 @@
+[
+  {
+    "input": " { \"z\": [true, null, -0], \"a\": {\"b\": 9223372036854775807,\"a\": -9223372036854775808} }",
+    "canonical": "{\"a\":{\"a\":-9223372036854775808,\"b\":9223372036854775807},\"z\":[true,null,0]}",
+    "sha256": "178ae63340495635a342f46096355ec5be81af28305b470d791dd50d9228cb2a"
+  },
+  {
+    "input": "{\"unicode\":\"\\ud83d\\ude80\",\"html\":\"<>&\",\"separator\":\"\\u2028\\u2029\",\"normalization\":[\"é\",\"e\\u0301\"]}",
+    "canonical": "{\"html\":\"<>&\",\"normalization\":[\"é\",\"é\"],\"separator\":\"  \",\"unicode\":\"🚀\"}",
+    "sha256": "1f0debabfc7f9554d1ca2eaec49a2565ff3507aec2b3c811c6d6698fd6c7bf6c"
+  },
+  {
+    "input": "{\"control\":\"\\b\\f\\n\\r\\t\\u0000\\u001f\",\"slash\":\"/\\\\\\\"\"}",
+    "canonical": "{\"control\":\"\\b\\f\\n\\r\\t\\u0000\\u001f\",\"slash\":\"/\\\\\\\"\"}",
+    "sha256": "1fc0e39ff012878dc9e8c5e4a6f1eaa6a6045fd3a9c3a99090e63db44ebeff06"
+  },
+  {
+    "input": "{\"escaped\\\\uD800\":\"literal \\\\uD800\",\"a\":[]}",
+    "canonical": "{\"a\":[],\"escaped\\\\uD800\":\"literal \\\\uD800\"}",
+    "sha256": "d6061529f8772a99ceb8d2b78e30827f5b5729da140390a55ea88fe8a1341c91"
+  }
+]

@@ -17,6 +17,36 @@ from test_runner import Bench
 from fakes import FakeMesh, task
 from mesh_runner.runner import AgentRunner
 from mesh_runner.store import Store
+from mesh_runner.mesh import MeshError
+from test_release_pending import LeaseMesh, TIMEOUT
+
+
+class RecoveryLeaseMesh(LeaseMesh):
+    # External Mesh service boundary: expose the live lease on GET and model
+    # token-checked DELETE, including lost responses and a lying success reply.
+    retain_on_release = False
+    get_error = False
+
+    def task(self, tid):
+        if self.get_error:
+            raise TIMEOUT
+        out = super().task(tid)
+        lease = self.lease.get(tid)
+        out.update(checked_out_by=self.me()['id'] if lease else None,
+                   checkout_generation=1, checkout_session_id=lease['session'] if lease else None)
+        return out
+
+    def release(self, co):
+        if self.retain_on_release:
+            self.release_calls.append(co.token)
+            return
+        super().release(co)
+
+    def heartbeat(self, co, ttl_minutes=120):
+        self.heartbeats += 1
+        lease = self.lease.get(co.task_id)
+        if not lease or (lease['token'], lease['session']) != (co.token, co.session_id):
+            raise MeshError(409, 'lost')
 
 
 class UnsentOwnerPause(Bench):
@@ -65,6 +95,136 @@ class UnsentOwnerPause(Bench):
             lambda r: recovery.handle(self.r, r), recovery.SPOOL, recovery.validate)
         root = workspace_requests.directory(self.cfg.state_dir, 'builder', recovery.SPOOL)
         return workspace_requests._read(root / (submitted['request']['request_id'] + '.receipt.json'))
+
+    def paused_checkout(self):
+        self.r.mesh = RecoveryLeaseMesh([self.t])
+        self.assertTrue(self.r._acquire(self.r.store.get(self.a.id)))
+        self.assertEqual(self.apply(self.request())['status'], 'paused:proven-unsent')
+        self.assertIn(self.t['id'], self.r.mesh.lease)
+        self.assertTrue(recovery.held(self.r, self.r.store.get(self.a.id)))
+
+    def test_paused_owner_releases_mesh_checkout_and_source_unit_can_acquire(self):
+        self.paused_checkout()
+        before = recovery.snapshot(self.cfg.state_dir, 'builder', self.a.id)
+        with self.assertRaises(MeshError):
+            self.r.mesh.checkout(self.t['id'], 'source-review', 'source-request')
+        request = self.request('release-checkout')
+        receipt = self.apply(request)
+        self.assertEqual(receipt['status'], 'released:owner-checkout')
+        self.assertTrue(receipt['checkout_released'])
+        self.assertEqual(receipt['checkout_sha256'], before['checkout_sha256'])
+        self.assertEqual(self.r.store.get(self.a.id).checkout, {})
+        current = self.assert_pending()
+        self.assertTrue(recovery.held(self.r, current))
+        after = recovery.snapshot(self.cfg.state_dir, 'builder', self.a.id)
+        for field in ('wake_sha256', 'pending_sha256', 'token', 'generation', 'evidence_sha256'):
+            self.assertEqual(after[field], before[field])
+        beats = self.r.mesh.heartbeats
+        self.r.heartbeat()
+        self.assertEqual(self.r.mesh.heartbeats, beats)
+        source = self.r.mesh.checkout(self.t['id'], 'source-review', 'source-request')
+        # A replay acknowledges the historical release without touching the new holder.
+        self.assertEqual(self.apply(request), receipt)
+        self.assertEqual(self.apply(self.request('release-checkout'))['status'], 'released:owner-checkout')
+        self.assertEqual(self.r.mesh.lease[self.t['id']]['session'], 'source-review')
+        self.r.mesh.release(source)
+        self.assertEqual(self.apply(self.request('resume'))['status'], 'resumed:normal-admission')
+        self.assertTrue(self.r._acquire(self.r.store.get(self.a.id)))
+
+    def test_checkout_release_timeout_uses_normal_retry_without_heartbeat(self):
+        self.paused_checkout()
+        self.r.mesh.release_errors = [TIMEOUT]
+        receipt = self.apply(self.request('release-checkout'))
+        self.assertEqual(receipt['status'], 'unresolved:checkout-release-pending')
+        self.assertFalse(receipt['checkout_released'])
+        pending = self.r._read_pending(self.t['id'])
+        self.assertEqual(pending['attempt'], self.a.id)
+        self.assert_pending()
+        self.r.heartbeat()
+        self.assertEqual(self.r.mesh.heartbeats, 0)
+        # Use the real ordinary retry path, with its backoff due now.
+        pending['next_at'] = '2000-01-01T00:00:00Z'
+        self.r._write_pending(self.t['id'], pending)
+        self.r.retry_releases()
+        self.assertIsNone(self.r._read_pending(self.t['id']))
+        self.assertEqual(self.apply(self.request('release-checkout'))['status'], 'released:owner-checkout')
+        self.assertTrue(recovery.held(self.r, self.r.store.get(self.a.id)))
+
+    def test_checkout_release_requires_mesh_get_proof(self):
+        self.paused_checkout()
+        self.r.mesh.retain_on_release = True
+        receipt = self.apply(self.request('release-checkout'))
+        self.assertFalse(receipt['checkout_released'])
+        self.assertNotEqual(receipt['status'], 'released:owner-checkout')
+        self.assertIn(self.t['id'], self.r.mesh.lease)
+
+    def test_checkout_release_refuses_changed_local_or_remote_lease(self):
+        self.paused_checkout()
+        request = self.request('release-checkout')['request']
+        a = self.r.store.get(self.a.id)
+        self.r.store.update(a, checkout={**a.checkout, 'generation': 2})
+        self.assertEqual(recovery.handle(self.r, request)['status'], 'rejected:checkout-identity')
+        self.assertEqual(self.r.mesh.release_calls, [])
+        self.r.store.update(a, checkout={**a.checkout, 'generation': 1})
+        self.r.mesh.lease[self.t['id']]['session'] = 'another-owner'
+        self.assertEqual(recovery.handle(self.r, request)['status'], 'rejected:checkout-identity')
+        self.assertEqual(self.r.mesh.release_calls, [])
+
+    def test_checkout_release_refuses_changed_pending_and_native_evidence(self):
+        self.paused_checkout()
+        request = self.request('release-checkout')['request']
+        a = self.r.store.get(self.a.id)
+        self.r.store.update(a, wake_text='CHANGED')
+        self.assertEqual(recovery.handle(self.r, request)['status'], 'rejected:pending-state-changed')
+        self.r.store.update(a, wake_text='MANDATORY')
+        self.journal('send-intent')
+        request = self.request('release-checkout')['request']
+        self.assertEqual(recovery.handle(self.r, request)['status'], 'rejected:not-exact-received')
+        self.assertEqual(self.r.mesh.release_calls, [])
+
+    def test_checkout_release_requires_pause_and_dead_original_group(self):
+        self.r.mesh = RecoveryLeaseMesh([self.t])
+        self.assertTrue(self.r._acquire(self.r.store.get(self.a.id)))
+        receipt = self.apply(self.request('release-checkout'))
+        self.assertEqual(receipt['status'], 'rejected:not-paused-ready')
+        self.assertTrue(group_alive(self.p.pid))
+        self.assertEqual(self.r.mesh.release_calls, [])
+
+    def test_checkout_release_mesh_get_failure_is_not_release_proof(self):
+        self.paused_checkout()
+        self.r.mesh.get_error = True
+        receipt = self.apply(self.request('release-checkout'))
+        self.assertFalse(receipt['checkout_released'])
+        self.assertEqual(receipt['status'], 'unresolved:checkout-readback')
+        self.assertEqual(self.r.mesh.release_calls, [])
+
+    def test_checkout_release_recovers_crash_after_delete_before_receipt(self):
+        self.paused_checkout()
+        request = self.request('release-checkout')
+        receipt = recovery.handle(self.r, request['request'])
+        self.assertEqual(receipt['status'], 'released:owner-checkout')
+        # Crash before the outer immutable receipt is published: SQLite has the
+        # release binding, and Mesh already answered the real release.
+        self.r.store.mark('builder', self.a.task_id,
+                          'unsent_owner_pause_receipt:' + request['request']['request_id'], '')
+        self.assertEqual(self.apply(request)['status'], 'released:owner-checkout')
+        self.assertEqual(len(self.r.mesh.release_calls), 1)
+        self.assert_pending()
+
+    def test_checkout_release_rechecks_original_group_and_pause_evidence(self):
+        self.paused_checkout()
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)
+        self.children.append(child)
+        a = self.r.store.get(self.a.id)
+        raw = self.r.store.mark(a.agent, a.task_id, recovery.key(a))[0]
+        pause = json.loads(raw)
+        pause['request'].update(pid=child.pid, stamp=proc_stamp(child.pid))
+        self.r.store.mark(a.agent, a.task_id, recovery.key(a), json.dumps(pause))
+        self.assertEqual(self.apply(self.request('release-checkout'))['status'], 'rejected:original-group-not-dead')
+        self.r.store.mark(a.agent, a.task_id, recovery.key(a), raw)
+        Path(self.intent['log_path']).write_text('{"type":"unrelated"}\n')
+        self.assertEqual(self.apply(self.request('release-checkout'))['status'], 'rejected:pause-evidence-changed')
+        self.assertEqual(self.r.mesh.release_calls, [])
 
     def test_live_hold_released_without_consuming_prompt_and_explicit_resume(self):
         peer = copy.copy(self.r)
@@ -193,6 +353,8 @@ class UnsentOwnerPause(Bench):
 
     def test_cli_request_is_consumed_by_ordinary_owner_tick(self):
         import os
+        self.r.mesh = RecoveryLeaseMesh([self.t])
+        self.assertTrue(self.r._acquire(self.r.store.get(self.a.id)))
         key = self.root / 'fixture.key'
         key.write_text('fixture-key')
         key.chmod(0o600)
@@ -219,6 +381,26 @@ class UnsentOwnerPause(Bench):
         readback = subprocess.run(command + ['--request-id', request_id], capture_output=True, text=True, env=env, timeout=10)
         self.assertEqual(readback.returncode, 0, readback.stdout + readback.stderr)
         self.assertEqual(json.loads(readback.stdout)['status'], 'paused:proven-unsent')
+        self.assertTrue(recovery.held(self.r, self.r.store.get(self.a.id)))
+        self.assert_pending()
+
+        value = json.loads(subprocess.run(command, capture_output=True, text=True, env=env, timeout=10).stdout)
+        request_id = str(uuid.uuid4())
+        flags = ['--submit', '--request-id', request_id, '--op', 'release-checkout']
+        for field in ('task', 'token', 'turn', 'pid', 'stamp', 'evidence_sha256', 'checkout_sha256'):
+            flags.extend(['--' + field.replace('_', '-'), str(value[field])])
+        stale = subprocess.run(command + [*flags, '--checkout-sha256', '0'*64],
+                               capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(stale.returncode, 2)
+        published = subprocess.run(command + flags, capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+        self.assertIn(self.t['id'], self.r.mesh.lease)  # CLI never releases the lease itself.
+        self.r.tick()
+        readback = subprocess.run(command + ['--request-id', request_id],
+                                  capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(readback.returncode, 0, readback.stdout + readback.stderr)
+        self.assertEqual(json.loads(readback.stdout)['status'], 'released:owner-checkout')
+        self.assertNotIn(self.t['id'], self.r.mesh.lease)
         self.assertTrue(recovery.held(self.r, self.r.store.get(self.a.id)))
         self.assert_pending()
 

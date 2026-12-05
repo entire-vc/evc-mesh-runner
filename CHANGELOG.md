@@ -1,5 +1,178 @@
 # Changelog
 
+## Unreleased
+
+Entries wait in `changelog.d/` until the release commit (`docs/release-process.md`).
+
+## 0.2.177 — 2026-12-04
+
+- **Add an optional programmatic limit-routing hook with a short-lived writer check.**
+  Embedding applications can route after a confirmed reservation release while
+  rechecking the original turn and local writers at commit time. The existing
+  command hook remains the default; see `docs/limit-router.md`.
+- **Resume returned work after an ancillary repository grant is revoked.** Separate only snapshots proven clean at their captured base, retain the original generation, and restore admitted commits and uncommitted changes through ordinary admission. Required repositories, incomplete or dirty snapshots, changed grants and conflicting transitions remain blocked with recovery instructions.
+
+## 0.2.176 — 2026-12-04
+
+- **Pin a dedicated Runner's OS identity before launch and resume.** Optional
+  `runner.runtime_identity` assertions reject UID, GID, group or HOME drift before
+  a new writer starts, and hold unverified native resumes without silently
+  replacing the session. See `docs/runtime-identity.md` for the operational boundary
+  and migration limitations; this does not provision users or establish isolation.
+- **Retain absolute workspace paths during handoff preparation.** Optional
+  `runner.workspace_pool_root` separates pool location from registry location;
+  interactive adapters also preserve the native session inventory check. Neither
+  change transfers pending state or enables a second writer.
+- **Keep resume holds in the lifecycle transaction.** A native resume refusal
+  records its ready state and durable hold through `AttemptStateMachine`, retaining
+  the same compare-and-set conditions and mark. The option inventory includes the
+  retained pool path separately from the structured identity installation pin.
+- **Wait for a service holder to publish its PID before adoption.** A busy service
+  lock with no readable positive PID is rechecked on the next supervisor tick,
+  without starting a duplicate or retaining a placeholder PID.
+- **Persist offline admission fences during transfer preparation.** A non-root
+  state owner can fence a waiting lane while holding the existing supervisor
+  lock. Ordinary admission and workspace lease/restore/issue refuse a fenced lane while
+  retaining sessions and local leases. Native stop proof remains
+  unavailable; the internal primitive does not authorize an installation.
+- **Collect scoped offline registry metadata without resetting guards.** A
+  fenced lane can prepare an in-memory snapshot of its sessions, waits, lease
+  identities, checkpoints and applicable task/profile restrictions. Unknown
+  shared dependencies refuse preparation. This does not export native files,
+  rebind account/profile state, import a destination or enable another writer.
+- **Bind preparatory metadata capsules to explicit runtime contracts.** Offline
+  export retains the source fence and publishes a private capsule once; reading
+  requires an independent digest, exact expected route/path/task/config binding
+  and matching target process identity. Corrupt, linked or unclassified input
+  refuses. This transfers no native files and grants no import/admission authority.
+- **Stage scoped metadata with the destination still fenced.** Atomic import
+  retains session and lease identities and rekeys the declared Codex profile's
+  holds and retry budgets to its target native home. Conflicts and changed-state
+  retries refuse without overwriting guards. The destination remains fenced
+  until the native stage, retirement seal and admission binding are verified.
+- **Retain lane-owned decision outboxes after an attempt disappears.** Scoped
+  metadata includes uncertain creates, active requests, answered recipient
+  histories and request-level close gates, with byte-identical staging/retry.
+  Unknown ownership, mixed histories and unrelated capsule references refuse;
+  foreign payloads are filtered in SQL. Reciprocal return replaces only the
+  authenticated lane-owned typed outboxes with current progress or closure;
+  runtime holds, task fences and immutable receipts still conflict on drift.
+- **Observe selected native source contexts before handoff.** A fenced offline
+  owner can reject warm tmux panes and live inventoried process groups using an
+  explicit private socket and pinned executable. The result remains observation
+  only: escaped writers, other sockets and inventory completeness are unproven.
+- **Stage explicitly approved native rollout files behind admission fences.**
+  Exact session/task/path/content bindings exclude credential/config and index
+  selection. Conflicts refuse without replacing files; partial publication is
+  retryable while the target remains closed. This does not audit history for
+  secrets, prove binary compatibility, activate a writer or provide rollback.
+- **Expose offline transfer preparation without loading runtime credentials.**
+  The `lane-transfer` CLI requires private digest-bound control files and uses
+  the bound owner's state lock for fence, export, observation and staging.
+  Refusals emit reason codes without private input or exception values. No
+  general rollback or unfence command is provided yet.
+- **Exclude cooperating lane supervisors across state directories.** An optional
+  per-agent `writer_lock` uses a pre-provisioned empty, root-owned, read-only
+  inode with protected ancestors and no extended ACLs. Independent opens share
+  one nonblocking kernel lock; tick, launch and pool mutation paths recheck it.
+  This does not provision the anchor, stop native writers, activate staged
+  metadata or authorize installation.
+- **Persist and revalidate native staging completion.** A local digest-bound
+  receipt is recorded only after all selected private files and staged metadata
+  pass a fresh check. `lane-transfer verify-native-stage` rejects missing or
+  changed files, links, permissions, receipt bindings and registry guards while
+  keeping admission closed. A prior receipt is not a native stop or resume proof.
+- **Retire an exact source snapshot without enabling a destination.** Binding
+  version 2 pins the shared protected writer-lock inode. `lane-transfer
+  retire-source` rechecks exported metadata/native digests and atomically records
+  retirement before publishing a private seal. Failed publication stays closed;
+  retries require unchanged state and exact bindings. The seal alone grants no
+  target admission or native stop proof.
+- **Bind target admission to an exact retired transfer.** `lane-transfer
+  activate-target` atomically verifies the private owner-supplied retirement
+  seal, staged registry and selected native files under both locks. Ordinary
+  preflight requires the bound UID/HOME, config receipt, cwd, pool and route;
+  tick, spawn and workspace mutations require the protected writer inode.
+  Removing lock config, detaching a grant or changing a phase cannot restore
+  legacy admission. This supplies no OS-change permission or native stop/resume
+  proof; a reciprocal handoff must use a new reviewed binding.
+- **Return scoped metadata behind a new fence.** `lane-transfer restage-metadata`
+  authenticates the unchanged retired source and reciprocal version 2 binding,
+  preserves sessions, workspace paths, leases and shared restrictions, and
+  atomically replaces only owned registry rows. Exact retries cannot reset
+  changed state. This metadata-only step neither updates native files nor
+  enables an old runtime or supplies an operational rollback.
+- **Fence an admitted target for a reciprocal export.** `lane-transfer
+  fence-active` checks the exact old admission and new binding under both locks,
+  retains progress, sessions, leases and previous receipts, and refuses live or
+  unreconciled attempts. Retries cannot change the next export contract. This
+  neither stops native writers nor completes native return or interactive resume.
+- **Return selected native files behind the reciprocal staged fence.**
+  `lane-transfer restage-native` requires the exact metadata-return proof and
+  unchanged session/path/binary inventory. A durable intent pins partial retries;
+  each replacement accepts only exact retired bytes or its own pending result.
+  Completion rechecks every private file and the staged registry. Completed
+  retries never overwrite later progress. This neither activates a writer nor
+  proves stop, account continuity or ordinary interactive resume.
+- **Exercise the ordinary interactive consumer of staged session metadata.**
+  A protected-anchor CI fixture activates two generated native sessions as an
+  unprivileged user and checks their retained session IDs, exact worktree leases,
+  launch identity and interactive prompt delivery. A local negative control
+  rejects a mutable anchor before native launch. Synthetic account and source
+  retirement assertions do not establish an installed consumer's isolation.
+- **Retain pinned session identity after a native resume refusal.** A verified
+  local rollout cannot authorize a fresh-thread fallback when the native CLI
+  rejects its session or emits a replacement ID. The old SID and local leases
+  stay behind a durable operator hold across restart and turn caps. An offline,
+  generation-bound `rearm-native-resume` command acknowledges reconciliation
+  without clearing any other admission guard. The hold-first CI rule supports
+  source-only pre-execution review while installation remains gated.
+- Add an opt-in receiver for consented owner results with durable claims, strict content validation and separate authorization for native session readback after checkout recovery. All receiver and prompt exposure flags default to off; see `docs/shared-result-waits.md` for prerequisites and recovery behavior.
+- Strictly decode the entire bounded usage response before projecting direct fields; reject nonfinite exponent overflow and count excluded mapping chain bytes toward the response limit without exporting or fingerprinting them.
+
+## 0.2.174 — 2026-12-04
+
+- Add a separate disabled historical usage routing fields projection with independent optional field states and strict offline export validation.
+- Discard excluded mapping chain bytes while streaming, before applying the retained JSON size limit, so chain size and nesting cannot change the projection.
+- Propagate the operation deadline through response parsing and optional projection; keep the single-start CLI fixture private regardless of umask.
+- Named GitLab CI job waits now resolve trigger bridges as well as ordinary jobs, pin the exact trigger attempt, and keep waiting on ambiguous names or incomplete reads. A successful trigger does not certify its downstream deployment.
+- Legacy card waits distinguish publication evidence from closure without the named result. Wake notes preserve the source card and criterion, and unknown release reasons never attest publication.
+
+## 0.2.173 — 2026-12-04
+
+- **Bounded native launch binding receipt.** Add a fixed-scope, read-only provider with explicit historical unknowns, separate hold binding and generation results, and no reconstruction from private launch journals.
+- **Added a separately registered GET-only routing snapshot.** Bounded reads emit safe receipts and include offline validation controls; execution remains disabled until registration and admission.
+
+## 0.2.172 — 2026-12-04
+
+- **Recover unchanged requests suppressed by the recent-conversation filter.** Operators can submit a `mention-replay` for the owning lane's ordinary tick, bound to the original source, recipient and full-text digest. Recovery preserves the complete request and reconciles uncertain writes without starting a second request.
+- **Validate native NeuroHub usage before accounting.** Preserve separate cache read and cache write counters and complete execution evidence; reject conflicting final receipts. The optional receipt transport remains disabled until provider capability is proven.
+- **Recover native accounting without repeating executions.** Pin one durable report per execution, preserve its original body across restarts, accept late final usage after UNKNOWN, and deduplicate resumed totals. Supply a persisted caller-turn selector to the CLI so receipt recovery cannot reopen the same paid turn.
+
+## 0.2.171 — 2026-12-03
+
+- **Persist a single-start restriction for a selected lane and task.** The `single-start` operator command spends an explicit permission before reserve and allows only one bound process launch; refusal, fallback, resume and restart cannot refund it. Delivery evidence and ordinary admission checks are preserved, and other tasks and review lanes retain their existing behavior.
+
+## 0.2.170 — 2026-12-03
+
+- Add an opt-in native manifest scope-review consumer and durable submit, receipt and result-recording commands. Exact immutable requests run once under the selected reviewer without transferring the delivery card; delivery remains separate from scope approval. See `docs/manifest-review.md`.
+
+## 0.2.169 — 2026-12-03
+
+- **Arm the ordinary merge gate on an exact downstream job's start.** The reserved
+  `wait_for on=merge` note `merge-on-job: project/path#pipeline/job@sha` pins the source
+  and target HEAD, uses a dedicated observer, and records a durable one-shot receipt.
+  Existing merge guards remain in force; replay, a missed start or a moved HEAD never
+  retries the event, and actual merge timing determines overlap evidence. See README.
+
+## 0.2.168 — 2026-12-03
+
+- An exact proven-unsent owner pause can now release its Mesh checkout with `unsent-owner-pause --op release-checkout`. The owner tick checks the stopped process group, preserved delivery evidence and lease identity, uses ordinary release retries, and requires a fresh Mesh read-back before reporting success. The pending prompt and wake remain paused for an explicit normal resume.
+
+## 0.2.167 — 2026-12-03
+
+- **Codex idle detection ignores busy phrases in earlier replies.** Only the live composer, adjacent activity status and footer count as screen activity; an open rollout task still blocks sending. An idle timeout before paste now ends the attempt and reports the blocked session instead of automatically relaunching the same unsent prompt. Pending wake deliveries remain unacknowledged.
+
 ## 0.2.166 — 2026-12-03
 
 - Add an owner-tick recovery command for an exact, proven-unsent interactive prompt whose driver is still running. It verifies the attempt, turn, intent, process identity and evidence before stopping the driver, proves the group is gone, rechecks for a send race and uses normal writer release. The pending prompt and wake remain intact behind a durable operator pause until explicit normal-admission resume.

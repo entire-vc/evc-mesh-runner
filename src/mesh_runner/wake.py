@@ -234,6 +234,10 @@ class GitLab:
     def pipeline_status(self, target: str) -> str:
         return self.get_pipeline(target).get("status", "")
 
+    def get_job(self, project: str, job_id: int) -> dict:
+        """One exact GitLab job attempt; never select a newer retry by name."""
+        return self.get(f"projects/{self.project(project)}/jobs/{job_id}")
+
     def pipeline_has_active_jobs(self, target: str) -> bool:
         """True while any job of the pipeline is queued or running (a pipeline can read
         ``canceled`` for a moment with jobs still winding down)."""
@@ -261,8 +265,8 @@ class GitLab:
                 raise ValueError("pipeline jobs unreadable")
             rows += batch
             if len(batch) < 100:
-                break
-        return rows
+                return rows
+        raise ValueError("pipeline jobs incomplete: page limit reached")
 
     def job_trace_tail(self, target: str, job_id: int) -> str:
         """The end of a job's log (Ф1). Asks for the last 64 KiB; a server that ignores the range
@@ -279,8 +283,18 @@ class GitLab:
     def pipeline_bridges(self, target: str) -> list[dict]:
         """Downstream (trigger) jobs of a GitLab pipeline: they are not in ``pipeline_jobs``."""
         project, pid = split_provider(target)[1].rsplit("#", 1)
-        rows = self.get(f"projects/{self.project(project)}/pipelines/{pid}/bridges?per_page=100")
-        return rows if isinstance(rows, list) else []
+        rows: list[dict] = []
+        for page in range(1, JOB_PAGES + 1):
+            batch = self.get(f"projects/{self.project(project)}/pipelines/{pid}/bridges?per_page=100&page={page}")
+            if not isinstance(batch, list) or any(
+                    not isinstance(row, dict) or type(row.get("id")) is not int
+                    or row["id"] <= 0 or not isinstance(row.get("name"), str)
+                    or not row["name"] or row.get("status") not in JOB_STATES for row in batch):
+                raise ValueError("pipeline bridges unreadable")
+            rows += batch
+            if len(batch) < 100:
+                return rows
+        raise ValueError("pipeline bridges incomplete: page limit reached")
 
     def pipeline_of_sha(self, project: str, sha: str) -> dict | None:
         """The newest pipeline GitLab ran on commit ``sha`` of ``project``, or None."""
@@ -803,6 +817,33 @@ def target_jobs_state(gitlab, target: str, pipeline: int, names,
     return status, identity
 
 
+def _named_job_rows(gitlab, target: str, names, *, history: bool = False) -> list[dict]:
+    """Read both GitLab job kinds completely before resolving a requested name.
+
+    Bridge names must identify one trigger, including when a job has the same name.
+    The bridges endpoint has no history selector: if an exact attempt disappears,
+    the caller must keep waiting rather than substitute the latest retry.
+    """
+    reader = getattr(gitlab, "pipeline_job_attempts", gitlab.pipeline_jobs) if history else gitlab.pipeline_jobs
+    jobs = reader(target)
+    bridges_of = getattr(gitlab, "pipeline_bridges", None)
+    bridges = bridges_of(target) if bridges_of is not None else []
+    for rows in (jobs, bridges):
+        if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or type(row.get("id")) is not int
+                or row["id"] <= 0 or not isinstance(row.get("name"), str)
+                or not row["name"] or row.get("status") not in JOB_STATES for row in rows):
+            raise ValueError("pipeline jobs unreadable")
+    requested = set(names)
+    seen = {job["name"] for job in jobs}
+    for row in bridges:
+        name = row["name"]
+        if name in requested and name in seen:
+            raise ValueError(f"ambiguous pipeline job name: {name}")
+        seen.add(name)
+    return jobs + bridges
+
+
 def ci_attempt_baseline(gitlab, kind: str, target: str, contract: dict,
                         since: str, generation: str) -> dict | None:
     """Bind a newly declared CI wait to the jobs already in flight at its baseline.
@@ -820,7 +861,9 @@ def ci_attempt_baseline(gitlab, kind: str, target: str, contract: dict,
     at = parse_time(since)
     latest = {}
     reader = getattr(gitlab, "pipeline_job_attempts", gitlab.pipeline_jobs)
-    for job in reader(f"{project}#{pid}"):
+    rows = (_named_job_rows(gitlab, f"{project}#{pid}", contract["jobs"], history=True)
+            if contract.get("jobs") else reader(f"{project}#{pid}"))
+    for job in rows:
         if (isinstance(job, dict) and type(job.get("id")) is int and job["id"] > 0
                 and isinstance(job.get("name"), str) and job.get("status") in JOB_STATES):
             created = parse_time(job.get("created_at")) or parse_time(job.get("started_at"))
@@ -866,8 +909,7 @@ def named_jobs_state(gitlab, target: str, pipeline: int, names,
     project = re.split(r"[!#]", target)[0]
     latest: dict[str, dict] = {}
     active = False
-    reader = getattr(gitlab, "pipeline_job_attempts", gitlab.pipeline_jobs) if attempts else gitlab.pipeline_jobs
-    for job in reader(f"{project}#{pipeline}"):
+    for job in _named_job_rows(gitlab, f"{project}#{pipeline}", names, history=attempts is not None):
         if not isinstance(job, dict) or type(job.get("id")) is not int or not isinstance(job.get("name"), str):
             continue
         active = active or job.get("status") in JOB_ACTIVE
@@ -1180,10 +1222,17 @@ def ci_change_event(gitlab, kind: str, target: str, contract: dict,
     if pending and pending.get("pending"):
         # A failed declaration read is not permission to fall back to a global
         # receipt. Retry from the same durable baseline, even after restart.
-        contract["attempt"] = ci_attempt_baseline(gitlab, kind, target, contract,
-                                                  pending["since"], pending["generation"])
+        captured = ci_attempt_baseline(gitlab, kind, target, contract,
+                                       pending["since"], pending["generation"])
+        if captured is not None or not contract.get("jobs"):
+            contract["attempt"] = captured
     sha, pid, status, generation = ci_observation_gen(gitlab, kind, target, result=result)
-    attempt = contract.get("attempt") if (sha, pid) == (contract["sha"], contract["pipeline"]) else None
+    same_pipeline = (sha, pid) == (contract["sha"], contract["pipeline"])
+    if same_pipeline and contract.get("jobs") and (contract.get("attempt") or {}).get("pending"):
+        # A later retry cannot replace the attempt whose registration read failed.
+        # Keep the durable baseline until timestamps prove the original attempt.
+        return ""
+    attempt = contract.get("attempt") if same_pipeline else None
     if contract.get("jobs"):
         return _jobs_event(gitlab, kind, target, contract, sha, pid, delivered, observation,
                            allow_action_required, status, foreign_mr, result)

@@ -273,6 +273,9 @@ def _wake_target(kind: str, target: str, w: dict, until: str | None) -> dict | N
     out: dict = {}
     if kind == "result":
         return dict(w.get("result_binding") or {}) or None
+    if kind == "shared_result":
+        return {"disclosure_id": w.get("disclosure_id"),
+                "shared_result_binding": dict(w.get("shared_result_binding") or {})}
     if kind in ("pipeline", "mr", "merge"):
         out["provider"] = "gitlab"
         sep = "#" if kind == "pipeline" else "!"
@@ -297,7 +300,7 @@ def wait_constraints(a: Attempt, until: str | None = None) -> list[dict]:
     does not hold, so they stay absent; a lane position is never a CI position."""
     w = a.wait or {}
     kind, target = w.get("kind"), str(w.get("target") or "")
-    if kind not in ("card", "result", "pipeline", "mr", "merge", "decision", "time"):
+    if kind not in ("card", "result", "shared_result", "pipeline", "mr", "merge", "decision", "time"):
         return []
     since = w.get("since") if parse_time(w.get("since")) else None
     actor = {"kind": "agent", "name": str(w["handle"])[:100]} if kind == "decision" and w.get("handle") else None
@@ -336,6 +339,8 @@ def runtime_state(a: Attempt, lane: str, *, hold_reason: str = "") -> dict | Non
         out = {"kind": "waiting", "ref": f"card:#{w.get('target')}"}
     elif kind == "result":
         out = {"kind": "waiting", "ref": f"result:{w.get('target')}"}
+    elif kind == "shared_result":
+        out = {"kind": "waiting", "ref": f"shared_result:{w.get('disclosure_id')}"}
     elif kind in ("pipeline", "mr"):
         out = {"kind": "waiting", "ref": f"{kind}:{w.get('target')}"}
     elif kind == "merge":
@@ -1936,7 +1941,7 @@ class Effects:
     # own event only, and a person's ask on the answer or the lifted gate. A gmail, receipt, lifecycle or recovery
     # wait does wake on a line-opening ``@<lane>`` (runner ``_wake_registered_on_address``), but Mesh records them
     # all as ``registered``, so a question to any of them takes a request card.
-    ORDER_DEAF_WAITS = frozenset({"registered", "human", "result"})
+    ORDER_DEAF_WAITS = frozenset({"registered", "human", "result", "shared_result"})
 
     def _addressee_wait(self, task_id: str, agent_id: str) -> dict | None:
         """The addressee's declared wait on the card: the wait row, ``{}`` when it holds none (or the read was

@@ -350,7 +350,12 @@ class Supervisor:
 
     def _adopt(self, svc: _Service) -> None:
         got = InstanceLock(self.cfg.state_dir, svc.name).read_pid()
-        svc.adopted_pid = int(got.get("pid") or 0) or -1
+        pid = int(got.get("pid") or 0)
+        if pid <= 0:
+            # The holder can acquire its lock before publishing its pid. Keep checking
+            # the lock on the next tick, without spawning or pinning a missing pid.
+            return
+        svc.adopted_pid = pid
         svc.started_at = float(got.get("started_at") or 0) or None
         log.info("service %s already runs (pid %s): watched, not started", svc.name, got.get("pid", "?"))
 

@@ -70,6 +70,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import asks, catalog_launch, effort_policy
+from . import runtime_identity
 from . import api_mode as _api_mode
 from . import pricing as _pricing
 from .adapters.neurohub import HARNESSES as NEUROHUB_HARNESSES
@@ -219,6 +220,26 @@ def _path(value: str | None) -> Path | None:
     return Path(os.path.expandvars(os.path.expanduser(value))) if value else None
 
 
+def _workspace_pool_root(value) -> Path | None:
+    if value is None:
+        return None
+    if not isinstance(value, (str, Path)):
+        raise ConfigError("workspace_pool_root must be an explicit absolute path")
+    raw = str(value)
+    if (not raw or "\0" in raw or not Path(raw).is_absolute()
+            or raw.startswith("//") or os.path.normpath(raw) != raw):
+        raise ConfigError("workspace_pool_root must be an explicit normalized absolute path")
+    # Do not expand a different HOME, resolve aliases, create or inspect the pool.
+    return Path(raw)
+
+
+def _writer_lock(value) -> Path | None:
+    try:
+        return _workspace_pool_root(value)
+    except ConfigError:
+        raise ConfigError("writer_lock must be an explicit normalized absolute path") from None
+
+
 def _gate_implementation_files(value) -> list[Path]:
     if not isinstance(value, list) or len(value) > 64 or any(
             not isinstance(v, str) or not v or "\0" in v or not _path(v).is_absolute() for v in value):
@@ -295,6 +316,7 @@ class AgentConfig:
     queue_order_command: list[str] = field(default_factory=list)   # ordinary-work start order helper; empty = off
     source_review_command: list[str] = field(default_factory=list)  # pinned external review units; empty = off
     source_review_timeout_seconds: float = 60.0
+    manifest_review_enabled: bool = False  # native immutable manifest units; delivery never grants approval
     next_action_prep: bool = False             # opt-in: start the prep stage past typed blockers (next_action.py)
     queue_order_timeout_seconds: float = 3.0
     queue_order_cache_seconds: float = 60.0
@@ -332,6 +354,7 @@ class AgentConfig:
     # ``env`` as declared at load, before any session env is applied to it; repo admission compares
     # this one, so a normal turn (``_apply_env`` rewrites ``env``) is not config drift.
     declared_env: dict[str, str] | None = field(default=None, repr=False)
+    writer_lock: Path | None = None  # optional shared, pre-provisioned supervisor exclusion anchor
 
     def __post_init__(self) -> None:
         if self.declared_env is None:
@@ -576,6 +599,10 @@ class RunnerConfig:
     service_processes: tuple = ()
     metrics_file: Path | None = None   # Prometheus textfile (node_exporter textfile collector)
     named_result_wait_prompts: bool = False  # enable after API and MCP support result waits
+    shared_result_waits: bool = False        # separate opt-in receiver protocol; never v12 fallback
+    shared_result_wait_prompts: bool = False # additionally requires negotiated API capability
+    shared_result_native_readback: bool = False  # separate consent and live-checkout capability
+    shared_result_native_readback_prompts: bool = False  # expose only after separate negotiation
     mesh_effects: bool = True          # runtime state, schedules, edges, decision requests
     decision_request_metadata_only_recipients: list[str] = field(default_factory=list)  # resolved agent UUIDs; new requests only
     # lanes whose questions from other lanes of this runner are answered without a request card
@@ -727,10 +754,12 @@ class RunnerConfig:
     merge_max_runs: int = 30
     merge_queue_hours: float = 24.0
     source: Path | None = field(default=None, compare=False, repr=False)   # file this was loaded from
+    runtime_identity: runtime_identity.RuntimeIdentity | None = None
+    workspace_pool_root: Path | None = None
 
     @property
     def pool_root(self) -> Path:
-        return self.state_dir / "worktrees"
+        return _workspace_pool_root(self.workspace_pool_root) or self.state_dir / "worktrees"
 
 
 LAUNCH_MODES = ("interactive", "headless")
@@ -1078,6 +1107,11 @@ def load(path: str | Path) -> RunnerConfig:
                 or any(not Path(native_pin[k]).is_absolute() for k in ("policy", "revocations"))):
             raise ConfigError("invalid [native_result_adoption] policy pin")
     r = raw.get("runner") or {}
+    try:
+        identity_pin = runtime_identity.parse(r.get("runtime_identity"))
+        runtime_identity.check(identity_pin, os.environ)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
     _warn_retired(r)
     import math
     floor = float(r.get("min_free_gb", 0.0))
@@ -1136,6 +1170,7 @@ def load(path: str | Path) -> RunnerConfig:
                               "(or trust_first_install = true on a private link)")
     agents = []
     for a in raw.get("agents") or []:
+        writer_lock = _writer_lock(a.get("writer_lock"))
         harness = a.get("harness", "claude")
         if harness not in HARNESSES:
             raise ConfigError(f"agent {a.get('name')}: harness must be one of {', '.join(HARNESSES)}")
@@ -1167,6 +1202,7 @@ def load(path: str | Path) -> RunnerConfig:
             args=list(a.get("args") or []),
             codex_profile=a.get("codex_profile", ""),
             binary=a.get("binary", ""),
+            writer_lock=writer_lock,
             max_parallel=int(a.get("max_parallel", 0)),
             workspace_wait_release_minutes=(float(a["workspace_wait_release_minutes"])
                 if a.get("workspace_wait_release_minutes") is not None else None),
@@ -1185,6 +1221,7 @@ def load(path: str | Path) -> RunnerConfig:
             queue_order_command=_qo_argv(a.get("queue_order_command"), a["name"]),
             source_review_command=_qo_argv(a.get("source_review_command"), a["name"], "source_review_command"),
             source_review_timeout_seconds=_qo_seconds(a.get("source_review_timeout_seconds", 60), "source_review_timeout_seconds", a["name"]),
+            manifest_review_enabled=_flag(a.get("manifest_review_enabled", False), "manifest_review_enabled", a["name"]),
             next_action_prep=_flag(a.get("next_action_prep", False), "next_action_prep", a["name"]),
             queue_order_timeout_seconds=_qo_seconds(a.get("queue_order_timeout_seconds", 3), "queue_order_timeout_seconds", a["name"]),
             queue_order_cache_seconds=_qo_seconds(a.get("queue_order_cache_seconds", 60), "queue_order_cache_seconds", a["name"], zero=True),
@@ -1227,7 +1264,9 @@ def load(path: str | Path) -> RunnerConfig:
     spend_turn_fields, spend_account_refs = _spend_report(raw.get("spend_report"))
     cfg = RunnerConfig(
         mesh_url=r["mesh_url"],
+        runtime_identity=identity_pin,
         state_dir=_path(r.get("state_dir") or _default_state_dir()),
+        workspace_pool_root=_workspace_pool_root(r.get("workspace_pool_root")),
         agents=agents,
         host_repositories=_host_repositories(raw.get("repositories")),
         poll_seconds=int(r.get("poll_seconds", 20)),
@@ -1245,6 +1284,10 @@ def load(path: str | Path) -> RunnerConfig:
         workspace_wait_release_minutes=float(r.get("workspace_wait_release_minutes", 0.0)),
         gmail_watch_v1=r.get("gmail_watch_v1") is True,
         named_result_wait_prompts=_bool(r.get("named_result_wait_prompts", False), "named_result_wait_prompts"),
+        shared_result_waits=_bool(r.get("shared_result_waits", False), "shared_result_waits"),
+        shared_result_wait_prompts=_bool(r.get("shared_result_wait_prompts", False), "shared_result_wait_prompts"),
+        shared_result_native_readback=_bool(r.get("shared_result_native_readback", False), "shared_result_native_readback"),
+        shared_result_native_readback_prompts=_bool(r.get("shared_result_native_readback_prompts", False), "shared_result_native_readback_prompts"),
         checkout_fence=_bool(r.get("checkout_fence", True), "checkout_fence"),
         gmail_watch_reader=_argv(r.get("gmail_watch_reader"), "gmail_watch_reader"),
         time_wait_ignore_names=[str(n) for n in (r.get("time_wait_ignore_names") or [])],

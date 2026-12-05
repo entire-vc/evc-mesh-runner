@@ -172,7 +172,7 @@ already final (a pipeline in any terminal status, a merge request merged or clos
 cannot be read, leaves the plain wait; only a non-final target keeps a typed baseline.
 
 A wait can name the jobs it is about: add `required_jobs=[<job>,<job>]` (GitLab job
-names) to `until=changed|green`, with or without the baseline:
+or trigger bridge names) to `until=changed|green`, with or without the baseline:
 
 ```
 wait_for on=pipeline project_path=group/project pipeline_id=22634 until=green after_sha=<full-head-sha> after_pipeline_id=22634 after_status=manual required_jobs=[browser-tests]
@@ -185,7 +185,11 @@ final result and `until=green` when all of them succeeded; a failed, canceled,
 skipped or manual named job under `until=green` wakes once with an action-required
 notice. Jobs outside the list are ignored, so a pipeline left `manual` by unstarted
 sibling jobs no longer holds back a target job that has finished. A retried job is a new
-observation. An `on=mr` wait reads the jobs of the MR's current head pipeline. A name the
+observation. A named bridge is resolved from the pipeline's trigger jobs and its exact
+attempt ID is retained across checks and restarts. Its success means the trigger succeeded;
+it does not certify the downstream pipeline or deployment. Ambiguous bridge names, missing
+pinned attempts and incomplete job/bridge reads cannot satisfy the wait.
+An `on=mr` wait reads the jobs of the MR's current head pipeline. A name the
 pipeline has no job for, `required_jobs=[]`, a GitHub run, or a result already delivered to the
 agent is sent back at declaration. On a pipeline, `required_jobs` with `until=finished` (the
 default) is read as `until=changed` with the state of the moment as its baseline. Sibling jobs are never started and no timer replaces the event.
@@ -310,6 +314,46 @@ the merge request, never by the command's text:
 | `merge_rerun_minutes` | `5` | fallback re-run interval while queued |
 
 One run of the command is killed (with its process group) after 15 minutes.
+
+**Merge on an exact job's start.** To arm the same gate before a downstream deploy starts,
+declare the ordinary merge wait with this reserved, exact `note` value:
+
+```
+wait_for on=merge project_path=group/app mr_iid=56 after_sha=<full-target-head-sha> note="merge-on-job: group/deploy#71/91@<full-source-sha>"
+```
+
+Here `71` is the source pipeline ID and `91` its exact job ID, both in `group/deploy`.
+The source SHA is that pipeline's own commit SHA, including for a downstream pipeline;
+it must match the job's embedded pipeline and commit. Names, latest pipelines and retried
+job IDs are never substituted. The target must already have an independent review on
+`after_sha`, required CI and all other ordinary gate prerequisites. Keep it held while
+preparing the pair, register the wait while the source job is still pending/manual,
+then remove the target's blocking labels before allowing the source job to start.
+A SHIP can itself arm an ordinary immediate merge wait, so finish that preparation
+before releasing the hold. A source that already started before registration is refused.
+
+In service mode a dedicated observer checks these registrations every five seconds,
+independently of lane ticks, without starting an owner session. On a fresh `running`
+job with a valid `started_at`, it claims the event durably in SQLite and invokes the
+unchanged configured merge command under the target lane's fresh identity. The normal
+SHIP, required CI, hold, Draft, no-merge, pause and merge-order checks still apply.
+The target SHA is pinned: this wait never follows a rebase to another HEAD.
+
+Each source/target/HEAD pair is dispatched at most once per card, including after a
+restart, registration replay or a change of the card's owner lane. Refusal, queued CI,
+merge-rights handoff and an ambiguous crash consume the event; there is no delayed retry
+or alternate merge path. Check the
+result and prepare a new exact source if another attempt is needed. A source that ended
+before it was observed is refused. API outages retain the registration; they cannot
+establish overlap. Ordinary comment/ownership/pause behavior remains in effect.
+
+The wake text and stored wait contain a `merge-on-job receipt` with `runner_version`,
+source, target SHA, registration/start/observation times, gate exit and fresh target/source
+results. `overlap=true` requires an actual exact-HEAD merge with `merged_at` inside the
+observed source job's interval and a successful gate exit. Gate dispatch or exit zero alone
+does not establish overlap. A crash before completion persistence leaves `overlap=false`
+and never repeats the command. The five-second observer is not a timing guarantee: a
+short job, slow gate or unavailable API can yield no merge or no overlap proof.
 
 **Merge order.** A card that may merge only after other code names it in its description, one line
 per predecessor (the line may sit in a list item or in backticks; prose is not read):
@@ -536,12 +580,13 @@ mesh-runner status --config runner.toml   # local view of attempts
 
 ### `[runner]` options
 
-The `[runner]` table has 50 options; every other key in it is either one of the two native-result
-adoption paths or a retired option. All are optional except `mesh_url`.
+The `[runner]` table has 51 options, plus the structured `runtime_identity` installation pin,
+the two native-result adoption paths and retired options. All are optional except `mesh_url`.
+The identity pin and retained pool path are described in [Runtime identity](docs/runtime-identity.md).
 
 | group | keys |
 |---|---|
-| Mesh and state | `mesh_url`, `state_dir`, `basic_auth_file`, `poll_seconds`, `announce_controllers`, `idempotency_keys` ([repeat-safe writes](docs/idempotent-writes.md)), `checkout_fence` ([checkout fence](docs/checkout-fence.md)), `completion_comment` (below) |
+| Mesh and state | `mesh_url`, `state_dir`, `workspace_pool_root`, `basic_auth_file`, `poll_seconds`, `announce_controllers`, `idempotency_keys` ([repeat-safe writes](docs/idempotent-writes.md)), `checkout_fence` ([checkout fence](docs/checkout-fence.md)), `completion_comment` (below) |
 | Daily budgets and caps | `daily_start_cap`, `daily_next_budget`, `daily_wait_budget`, `daily_step_budget`, `max_compactions`, `context_rotate_tokens`, `agy_context_rotate_tokens` (below) |
 | Interactive sessions | `tmux_binary`, `interactive_idle_minutes`, `interactive_max_sessions`, `turn_first_output_minutes`, `turn_idle_minutes` ([turn watchdog](docs/turn-watchdog.md)) |
 | Waits and wakes | `comment_wake`, `comment_wake_always_from`, `hold_labels` (below), `time_wait_ignore_names`, `deploy_inventory` (below), `workspace_wait_release_minutes`, `gmail_watch_v1`, `gmail_watch_reader` ([Gmail watch](docs/gmail-watch.md)), `named_result_wait_prompts` ([named results](docs/named-result-wait.md)) |
@@ -1141,6 +1186,24 @@ send/exec remain pending with their diagnostic reason; this command cannot resol
 Archive completed request/receipt pairs only when the bounded spool is full; a retry uses a new
 request ID and fresh snapshot, never a renewed deadline for the old request.
 
+An operator can restrict one task on one lane to a single fresh start with
+`mesh-runner single-start --config /absolute/runner.toml --agent NAME --task TASK_UUID`.
+Without extra options this reads the durable fence. Add `--request-id REQUEST_UUID
+--authorization HTTPS_DECISION_LINK --reason "one new useful intent"` to preview a restriction;
+add `--apply` to arm it in the existing runner database. This is a restriction, never a grant:
+normal assignment, reserve/admit, writer, role and provider checks still apply. Arming refuses
+any open attempt on the task, including UNKNOWN; resolve that attempt without replay first.
+
+The permission is spent before the first reserve, even if admission fails or the runner crashes,
+and the bound attempt gets at most one process launch. Subsequent ticks, restarts, fallback and
+resume cannot launch it again. Refused prompts, delivery journals, usage, wakes and working
+changes remain available for recovery. Other tasks and other lanes, including independent
+review, keep their ordinary route. Repeating the same request is idempotent and never rearms it.
+A separately authorized new intent needs a new request ID, `--previous OLD_REQUEST_UUID`, and
+no open attempt; the previous record remains in the audit history. Do not clear the fence or
+rewrite attempt state to retry. Keep an existing operator pause until this command and its
+enforcement are installed and preflight has confirmed the exact restriction.
+
 ## Service processes
 
 Agent Chat, the tgpeek editor-job routes and the Gmail observer can run as processes of their own,
@@ -1518,3 +1581,7 @@ stage another unit. `source_review_launch_intent`, `source_review_started`, and
 `source_review_verified` events link the job, attempt, subject/head and verified note.
 Normal owner completion comments, workflow changes and task turn outcomes are suppressed
 for these bounded units. Ordinary task and review queues retain their existing behavior.
+
+Native manifest scope reviews use a separate typed queue and strict opt-in
+`manifest_review_enabled`. See [the request schema and operator commands](docs/manifest-review.md)
+for immutable submission, authenticated consumer admission and durable delivery receipts.

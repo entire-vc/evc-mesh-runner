@@ -629,6 +629,9 @@ def prune_checkpoints(pool: WorkspacePool, *, grace_hours: float, apply: bool = 
                     "WHERE w.owner=?", (pool.owner,))]
                 named = {r["checkpoint"] for r in rows}
                 kept_attempts = _ownership_kept(db, pool.owner)
+                # A reduced ownership handover keeps its entire source generation as an archive.
+                # Spending the ownership note must not make the separated snapshot ordinary garbage.
+                kept_attempts.update(r['attempt'] for r in rows if r['phase'] == 'detached')
                 # an adopter's copied row names the same directory as its source: keep it by path too,
                 # and so for any directory a live attempt's row names (an adopter that has not launched
                 # yet, or one whose source note no longer protects it)

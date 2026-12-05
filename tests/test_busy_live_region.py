@@ -30,6 +30,24 @@ RUNNING = ("⏺ Bash(pytest -q)\n  ⎿  Running…\n\n"
            + BOX + "  ⏵⏵ bypass permissions on · 1 shell · esc to interrupt · ↓ to manage\n\n")
 
 class LiveRegion(unittest.TestCase):
+    def test_codex_history_is_not_a_running_status(self):
+        history = "• runtime=working (get_task 19:09Z)\n\n• Worked for 13s\n\n"
+        for composer in ("› Ask Codex to do anything", "› Summarize recent commits", "›"):
+            with self.subTest(composer=composer):
+                self.assertFalse(is_busy(history + composer + "\n  ? for shortcuts\n"))
+
+    def test_codex_live_status_and_interrupt_hint_remain_busy(self):
+        for status in ("• Working (3s • esc to interrupt)", "• Working (3s)", "• Thinking (3s • esc to interrupt)",
+                       "Working (3s • esc to interrupt)", "esc to interrupt"):
+            with self.subTest(status=status):
+                self.assertTrue(is_busy(status + "\n\n› Ask Codex to do anything\n"))
+        self.assertTrue(is_busy("› Ask Codex to do anything\n  esc to interrupt\n"))
+
+    def test_quoted_composer_of_another_harness_does_not_override_the_latest_live_ui(self):
+        self.assertFalse(is_busy("› working (old quote)\n" + INCIDENT))
+        self.assertTrue(is_busy("› old prompt\n" + RUNNING))
+        self.assertFalse(is_busy(RUNNING + "\n› Ask Codex to do anything\n"))
+
     def test_wrapped_quote_above_an_idle_box_is_not_busy(self):
         self.assertFalse(is_busy(INCIDENT))
 

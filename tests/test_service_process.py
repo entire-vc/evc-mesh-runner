@@ -157,6 +157,9 @@ SLEEPER = textwrap.dedent("""\
     except BlockingIOError:
         sys.exit(3)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))  # before the pid file: the tests read it as "handler set"
+    if len(sys.argv) > 4:
+        while not os.path.exists(sys.argv[4]):
+            time.sleep(0.01)
     open(os.path.join(d, name + ".pid"), "w").write(json.dumps({"pid": os.getpid(), "started_at": time.time()}))
     if code >= 0:
         sys.exit(code)
@@ -257,6 +260,30 @@ class SupervisorTest(unittest.TestCase):
         finally:
             if other.poll() is None:
                 other.kill()
+
+    def test_a_held_lock_without_a_published_pid_is_rechecked_before_adoption(self):
+        gate = self.state / "publish-pid"
+        other = subprocess.Popen([sys.executable, str(self.script), str(self.state), "chat", "-1", str(gate)],
+                                 start_new_session=True)
+        sup = self.supervisor()
+        try:
+            self.assertTrue(self.wait_for(lambda: sp.InstanceLock(self.state, "chat").held_elsewhere()))
+            # The real holder has its lock, but cannot publish its pid until we open the gate.
+            sup._check(sup.services["chat"])
+            self.assertEqual((sup.snapshot()["chat"]["state"], sup.snapshot()["chat"]["pid"]),
+                             ("waiting", None))
+            gate.touch()
+            self.assertTrue(self.wait_for(lambda: (self.state / "services" / "chat.pid").exists()))
+            sup.start()
+            self.assertTrue(self.wait_for(lambda: sup.snapshot()["chat"]["state"] == "watched"))
+            self.assertEqual(sup.snapshot()["chat"]["pid"], other.pid)
+            sup.stop()
+            self.assertIsNone(other.poll())
+        finally:
+            sup.stop()
+            if other.poll() is None:
+                other.terminate()
+            other.wait(timeout=10)
 
     def test_a_watched_service_that_dies_is_replaced(self):
         other = subprocess.Popen([sys.executable, str(self.script), str(self.state), "chat", "-1"],
