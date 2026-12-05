@@ -4,6 +4,25 @@
 
 Entries wait in `changelog.d/` until the release commit (`docs/release-process.md`).
 
+## 0.2.181 — 2026-12-05
+
+- Preserve active terminal busy indicators across remaining-quota advisories and recognize both spinner bullet styles, while keeping completed transcript text idle.
+
+## 0.2.180 — 2026-12-05
+
+- Keep the supervisor source below the catalog loader's file limit by moving metadata join prompt construction into the existing rendezvous request module. The private endpoint checks and fixed prompt remain unchanged.
+- Update the configuration contract and settle attestation fixtures for the source authority opt-in and rendezvous attempt identity.
+- Add preparatory metadata rendezvous for an existing waiting native session, with a one-shot supervisor handshake and finite lease. Production continuation refuses before launch until a supported native confinement adapter is available; independent observation and admission remain required.
+- Add a pinned public-source preparation library with locked output files, repeated checkout observations, and verified restoration after caught write failures. It does not provide an installed observer or a crash-safe two-file transaction.
+- Add an internal checkout observer that reserves the live registry lease, verifies worktree ownership and HEAD, and rejects expired or stale source transformations. Installation admission remains separate.
+- Bind the internal source operation to supervisor-owned registry authority, checking the complete manifest before registry access and returning only fixed receipts.
+- Add a separate internal public-source inventory with fixed paths, repeated input observations, value-only pins and explicit missing postimages. It provides no installed command or write authority.
+- Derive public postimage pins through a separate read-only operation with fully pinned inputs and repeated calculations. Generated patches use Git's LF line boundaries and preserve embedded Unicode separators. Planning and applying still require a complete manifest; derived hashes provide no provenance or write admission.
+- Disable Git timeout lock recovery during source checkout observation so a failed metadata query leaves lock files in place and releases its registry reservation.
+- Require a supervisor-pinned metadata executable for internal source operations, with fixed Git queries, an isolated environment, bounded output and execution time, and repeated executable identity checks. Missing authority refuses before registry access; this adds no installed operation or execution admission.
+- Consume exact, finite public-source requests during the ordinary supervisor tick, disabled by default. Supervisor permits pin the request, task, attempt, runtime and checkout; applying requires a separate write admission. A durable claim prevents automatic replay after interrupted execution, and authorization is checked again inside the registry reservation.
+- Bind source permits to the live supervisor PID and precise kernel start identity. Replace static permit configuration with a private operator activation/withdrawal channel, re-read before dispatch and under the registry reservation. Startup opt-in remains off by default; neither provisioning nor a matching file hash supplies an independent admission or installed provenance.
+
 ## 0.2.179 — 2026-12-05
 
 - **CI can emit a structured failure summary without runtime payloads.** The optional

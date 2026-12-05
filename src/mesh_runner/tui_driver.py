@@ -252,6 +252,12 @@ def _claude_live_start(lines: list[str]) -> int:
     return box
 
 
+CODEX_QUOTA_ADVISORY_RE = re.compile(
+    r"^\s*⚠\ufe0f?\s*(?:weekly|daily|hourly|\d+h) limit:\s*(?:[1-9]\d?|100)\s?% left\b.*\bresets at\b",
+    re.I,
+)
+
+
 def _codex_live_start(lines: list[str]) -> int:
     """The last Codex composer, plus its immediately preceding running status.
 
@@ -263,11 +269,14 @@ def _codex_live_start(lines: list[str]) -> int:
     for n in range(len(filled) - 1, -1, -1):
         i = filled[n]
         if re.match(r"\s*›(?:\s|$)", lines[i]):
-            if n:
-                above = filled[n - 1]
-                if re.match(r"\s*(?:•\s*)?Working \(", lines[above], re.I) or re.fullmatch(
+            previous = n - 1
+            while previous >= 0 and CODEX_QUOTA_ADVISORY_RE.match(lines[filled[previous]]):
+                previous -= 1
+            if previous >= 0:
+                above = filled[previous]
+                if re.match(r"\s*(?:[•◦]\s*)?Working \(", lines[above], re.I) or re.fullmatch(
                         r"\s*(?:esc to interrupt|esc to cancel)\s*", lines[above], re.I) or re.fullmatch(
-                        r"\s*• [^()]{1,100}\(\d+[smh][^)]*esc to interrupt\)\s*", lines[above], re.I):
+                        r"\s*[•◦] [^()]{1,100}\(\d+[smh][^)]*esc to interrupt\)\s*", lines[above], re.I):
                     return above
             return i
     return 0

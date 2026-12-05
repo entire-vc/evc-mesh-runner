@@ -264,10 +264,10 @@ class ZCodeModelAttestationTests(unittest.TestCase):
         ar._run_hook = fake_run_hook
         attempt = SimpleNamespace(
             id="att-1", task_id=TASK, task8=TASK[:8], harness="zcode", mode="review",
-            turns=1, log_path=str(log), session_id="sess_z_1", checkout={},
+            agent=ar.agent.name, wait={}, turns=1, log_path=str(log), session_id="sess_z_1", checkout={},
         )
         # Early release must wait for settle when PRE-CHANGE gate is armed
-        self.assertFalse(ar._settles_on_its_ack(SimpleNamespace(id="att-1", task_id=TASK, wait={})))
+        self.assertFalse(ar._settles_on_its_ack(attempt))
         ar._settle(attempt)
         self.assertEqual(len(captured_hook_envs), 1)
         hook_env = captured_hook_envs[0]

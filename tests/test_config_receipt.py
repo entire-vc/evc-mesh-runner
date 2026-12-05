@@ -59,6 +59,8 @@ class ReceiptTest(unittest.TestCase):
         d = make_cfg(self.root)
         d.agents[0].paused = True
         self.assertNotEqual(cr.digest(a), cr.digest(d))
+        e = dataclasses.replace(a, source_preparation_enabled=True)
+        self.assertNotEqual(cr.digest(a), cr.digest(e))
 
     def test_disk_edit_after_start_keeps_actual_cfg_receipt(self):
         f = self.root / "runner.toml"

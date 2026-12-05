@@ -461,6 +461,9 @@ class RunnerConfig:
     # Host clone inventory (top-level [[repositories]], not a [runner] option): base clones on this host
     # with their explicit canonical project. Lanes lease from it only what Mesh repository_access allows.
     host_repositories: list = field(default_factory=list)
+    # Startup opt-in only. Live permits use the private operator channel; editing
+    # this config file after startup does not activate the running supervisor.
+    source_preparation_enabled: bool = False
     poll_seconds: int = 20
     wake_poll_seconds: int = 120
     # one shared deadline for every read and backoff of a single WAIT observation (docs/wait-observation-budget.md)
@@ -901,6 +904,12 @@ def _bool(value, name: str) -> bool:
     return value
 
 
+def _source_preparation_enabled(r) -> bool:
+    if "source_preparation" in r:
+        raise ConfigError("source_preparation records moved to the private operator channel")
+    return _bool(r.get("source_preparation_enabled", False), "source_preparation_enabled")
+
+
 def _loop_streak_limit(value) -> int:
     """Consecutive turns without progress before a task is handed up as a loop: an integer >= 0
     (0 = off)."""
@@ -1269,6 +1278,7 @@ def load(path: str | Path) -> RunnerConfig:
         workspace_pool_root=_workspace_pool_root(r.get("workspace_pool_root")),
         agents=agents,
         host_repositories=_host_repositories(raw.get("repositories")),
+        source_preparation_enabled=_source_preparation_enabled(r),
         poll_seconds=int(r.get("poll_seconds", 20)),
         daily_start_cap=int(r.get("daily_start_cap", 0)),
         comment_wake=comment_wake,

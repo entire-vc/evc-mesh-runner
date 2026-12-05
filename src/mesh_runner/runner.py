@@ -103,6 +103,7 @@ from . import next_action
 from . import merge_order
 from . import reviewer_merge
 from . import source_review
+from . import source_requests
 from . import review_cap
 from . import inputs
 from . import prompt as prompts
@@ -116,6 +117,7 @@ from . import unsent_owner_pause
 from . import single_start
 from . import headless_acceptance
 from . import workspace_requests
+from . import rendezvous, rendezvous_requests
 from . import workspace_readiness
 from . import auth
 from . import launch_readiness
@@ -3069,9 +3071,13 @@ class AgentRunner:
 
     def _spawn(self, a: Attempt, prompt_text: str, resume: bool, expect: tuple[str, ...],
                first_prompt=None, before_spawn=None, env=None, prompt_is_complete=False,
-               handoff_guard=None, shared_permit=None) -> bool:
+               handoff_guard=None, shared_permit=None, rendezvous_record=None) -> bool:
         self._check_lane_admission()
-        if a.wait.get("kind") == "shared_result" and not shared_result_resume.allowed(
+        metadata = rendezvous_record is not None
+        if metadata:
+            if not resume or not self._rendezvous_fresh(a, rendezvous_record):
+                return False
+        if not metadata and a.wait.get("kind") == "shared_result" and not shared_result_resume.allowed(
                 self, a, shared_permit, resume=resume, complete=prompt_is_complete):
             shared_result_resume.hold(self, a, "shared-result native launch requires a fresh in-process permit")
             return False
@@ -3176,6 +3182,15 @@ class AgentRunner:
             if routed != a.harness or not present or self._context_overheated(a):
                 self._hold_task_env(a, "runtime-identity: native resume requires owner reconciliation", expect)
                 return False
+        if metadata:
+            try:
+                present = self.adapter_for(a.harness).session_verified(
+                    a.session_id, self.agent.profile_dir, env)
+            except OSError:
+                present = False
+            if (not present or routed != a.harness or self._context_overheated(a)
+                    or not self._rendezvous_fresh(a, rendezvous_record)):
+                return False
         # Recheck under the Runner's existing single state-directory owner, after
         # workspace/auth checks and before changing session or durable outbox.
         if handoff_guard is not None and not handoff_guard():
@@ -3210,6 +3225,8 @@ class AgentRunner:
                                           "now continued in this fresh session:\n" + prompt_text)
         guard_file = self._path_guard_launch(a) if resume and a.session_id else ""
         if guard_file is None:
+            if metadata:
+                return False
             if self.cfg.runtime_identity is not None:
                 self._hold_task_env(a, "runtime-identity: moved native session requires owner reconciliation", expect)
                 return False
@@ -3247,7 +3264,7 @@ class AgentRunner:
         if disk_reason := self.pool.disk_hold():
             self._disk_hold_attempt(a, reason=disk_reason)
             return False
-        if resume and sid and self.cfg.runtime_identity is None:
+        if resume and sid and self.cfg.runtime_identity is None and not metadata:
             try:
                 note = adapter.prepare_resume(sid, self.agent.profile_dir, env)
             except OSError as e:
@@ -3342,6 +3359,8 @@ class AgentRunner:
                                   "start held: checkout fence file not written")
             return False
         interactive_driver = isinstance(adapter, interactive.InteractiveAdapter)
+        if metadata and interactive_driver:
+            return False
         if profile:
             # Record the actual launch environment, not the lane's later route. A turn
             # can finish after another task has changed the lane's active profile.
@@ -3376,8 +3395,13 @@ class AgentRunner:
             except (native_result_wait.Refused, OSError) as exc:
                 self._hold_native(a, str(exc))
                 return False
+        rendezvous_spec = None
+        if metadata:
+            if not self._rendezvous_fresh(a, rendezvous_record):
+                return False
+            rendezvous_spec, prompt_text = self._rendezvous_prompt(rendezvous_record)
         shared_launch_permit = None
-        if a.wait.get("kind") == "shared_result":
+        if not metadata and a.wait.get("kind") == "shared_result":
             try:
                 prompt_text, shared_permit = shared_result_resume.prompt(self, a, shared_permit,
                     resume=resume, complete=prompt_is_complete, session=sid, workspaces=issued)
@@ -3456,6 +3480,13 @@ class AgentRunner:
         # Codex hands its MCP children an allowlisted env: name the carrier for the Mesh MCP.
         # Before the probe, so the observed argv is the one Popen receives.
         argv = adapter.with_runner_env(argv, launch_env)
+        if metadata:
+            try:
+                argv = adapter.metadata_rendezvous_argv(argv, launch_env, rendezvous_spec)
+            except (NotImplementedError, OSError, ValueError):
+                self.store.mark(self.agent.name, a.task_id,
+                                'runtime_rendezvous_confinement_unavailable', a.id)
+                return False
         if intent:
             launch_env["_MESH_RUNNER_PROMPT_INTENT"] = intent["token"]
             launch_env["_MESH_RUNNER_PROMPT_SHA256"] = intent["sha256"]
@@ -3547,7 +3578,10 @@ class AgentRunner:
             if before_spawn:
                 before_spawn()     # reservation may consume input only after the durable outbox exists
                 reserved = True
-            if a.wait.get("kind") == "shared_result" and not shared_result_resume.consume(
+            if metadata and not self._rendezvous_fresh(a, rendezvous_record):
+                self._api_unspent(a, api_attempt)
+                return self._deny_launch(a, intent, pending_wait, "rendezvous identity changed")
+            if not metadata and a.wait.get("kind") == "shared_result" and not shared_result_resume.consume(
                     self, a, shared_launch_permit, intent, prompt_text):
                 self._api_unspent(a, api_attempt)
                 return self._deny_launch(a, intent, pending_wait,
@@ -3555,7 +3589,8 @@ class AgentRunner:
             proc = adapter.spawn(Launch(argv, self.agent.profile_dir,
                                        launch_env, prompt_text,
                                        registered, None if interactive_driver else interactive.delivery_path(
-                                           interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id)), log_path)
+                                           interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id),
+                                       rendezvous=rendezvous_spec), log_path)
         except LaunchProbeDenied as exc:
             self.procs.pop(a.id, None)
             self._api_unspent(a, api_attempt)
@@ -7767,6 +7802,8 @@ class AgentRunner:
 
     def _settle_attempt(self, a: Attempt) -> None:
         """Settle one active attempt if its turn is over (the body of ``settle_finished``)."""
+        if self._settle_rendezvous(a):
+            return
         if (a.wait or {}).get("interactive_prompt_intent"):
             if a.state == "unknown" and op_resolve.read(self.cfg.state_dir, a.id) is not None:
                 self._guard(a, "operator-resolution", self._operator_resolution)
@@ -7802,6 +7839,8 @@ class AgentRunner:
         evidence that ``_reconcile_interactive_prompt`` turns into that acknowledgement. Anything
         else may keep the card's authority, and its writer slot, in UNKNOWN: the release waits for
         the settle step to decide."""
+        if getattr(self, "store", None) is not None and rendezvous_requests.active(self.store, a):
+            return False
         gate = (self._gate_of(a) if (getattr(self, "store", None) is not None
                                      or "_gate_of" in getattr(self, "__dict__", {}))
                 else {}) or {}
@@ -8774,6 +8813,67 @@ class AgentRunner:
         finally:
             lock.release()
         return done('ready', 'held')
+
+    def _runtime_rendezvous_request(self, request: dict) -> str:
+        try:
+            rendezvous_requests.validate(request, self.agent.name)
+        except (ValueError, KeyError, TypeError):
+            return "rejected_schema"
+        a = self.store.get(request['attempt'])
+        if a is None or a.agent != self.agent.name or a.task_id != request['task']:
+            return "rejected_identity"
+        if self._maintenance_held(a):
+            return "rejected_maintenance_hold"
+        task = self._task(a.task_id)
+        if not self._still_ours(task, a.mode):
+            return "rejected_ownership"
+        if self.agent.policy.human_gate and task.get('human_gate'):
+            return "rejected_human_gate"
+        return rendezvous_requests.activate(self.store, self.agent.name, request, self.life)
+
+    def _rendezvous_context(self, a: Attempt) -> str:
+        # Correlation only. The independent host observer proves the executable,
+        # profile, effective guard and credential scope against its own pins.
+        return rendezvous.digest(dict(harness=a.harness, profile=str(self.agent.profile_dir),
+            codex_profile=self.agent.codex_profile, workspaces=a.workspaces,
+            start=self._start_fingerprint(a.harness, a.task_id)))
+
+    def _rendezvous_fresh(self, a: Attempt, record: dict) -> bool:
+        current = self.store.get(a.id)
+        return bool(current and rendezvous_requests.fresh(
+            self.store, current, record, self._rendezvous_context(current)))
+
+    def _rendezvous_prompt(self, record: dict) -> tuple[dict, str]:
+        return rendezvous_requests.prompt(self.cfg.state_dir, record)
+
+    def _settle_rendezvous(self, a: Attempt, *, cancelled=False) -> bool:
+        record = rendezvous_requests.active(self.store, a)
+        if not record or not record.get("metadata_only"):
+            return False
+        proc = self.procs.get(a.id)
+        fresh = record['phase'] == 'claimed' and self._rendezvous_fresh(a, record)
+        if proc is not None and proc.poll() is None:
+            if cancelled or not fresh:
+                cancel = getattr(proc, 'rendezvous_cancel', None)
+                if cancel is not None:
+                    cancel()  # close the keepalive; supervisor terminates only its bound child
+            return True
+        if group_alive(a.pid, a.stamp):
+            return True  # restart recovery never kills an unobserved process
+        self._close_window(a)
+        self._release_gate(a, "metadata-end")
+        self.procs.pop(a.id, None)
+        rendezvous_requests.complete(self.store, a, "closed" if fresh else "invalidated", self.life)
+        return True
+
+    def _maintain_rendezvous(self) -> None:
+        for a in self.store.by_state(self.agent.name, ACTIVE + ("ready",)):
+            record = rendezvous_requests.active(self.store, a)
+            if record and record.get("metadata_only"):
+                if record['phase'] == 'claimed':
+                    self._settle_rendezvous(a)
+                elif rendezvous_requests.eligible(a, record['request'], self.agent.name):
+                    self._settle_rendezvous(a, cancelled=True)
 
     def _workspace_request(self, request: dict) -> str:
         a = self.store.get(request['attempt'])
@@ -10990,6 +11090,22 @@ class AgentRunner:
         return True
 
     def _resume_one(self, a: Attempt) -> None:
+        record = rendezvous_requests.active(self.store, a)
+        metadata = bool(record and record.get("metadata_only"))
+        if metadata and (record['phase'] != 'armed'
+                         or rendezvous_requests.eligible(a, record['request'], self.agent.name)):
+            self._settle_rendezvous(a, cancelled=True)
+            return
+        try:
+            self._resume_one_ordinary(a, metadata=metadata)
+        finally:
+            if metadata:
+                current = self.store.get(a.id)
+                if current is not None and not current.pid and a.id not in self.procs:
+                    self._release_gate(current, "metadata-not-started")
+                    rendezvous_requests.complete(self.store, current, "not_started", self.life)
+
+    def _resume_one_ordinary(self, a: Attempt, *, metadata=False) -> None:
         if unsent_owner_pause.held(self, a):
             self._log_hold("resume", a.task8, "exact unsent owner prompt is operator-paused")
             return
@@ -11157,7 +11273,7 @@ class AgentRunner:
             self._log_hold("resume", a.task8, writer, episode="writer")
             return
         shared_permit = None
-        if a.wait.get("kind") == "shared_result":
+        if not metadata and a.wait.get("kind") == "shared_result":
             shared_permit = shared_result_resume.prepare(self, a)
             if shared_permit is None:
                 return
@@ -11280,6 +11396,13 @@ class AgentRunner:
                     or len(normal_leased_rows) != len(normal_configured_repos)
                 ))
             )
+            if metadata and (needs_normal_admission
+                    or journal and any(r["phase"] != "active" for r in journal)
+                    or journal and ({r["repo"] for r in journal} != normal_configured_repos
+                                    or len(journal) != len(normal_configured_repos))
+                    or normal_leased_repos != normal_configured_repos and not journal):
+                self._release_gate(a, "metadata-workspaces-changed")
+                return
             if journal and any(r["phase"] != "active" for r in journal):
                 # Finish an interrupted release even below the disk floor: verified
                 # checkpoints make returning source slots safe and may free space.
@@ -11383,7 +11506,7 @@ class AgentRunner:
                                       wake_text=a.wake_text + "\n[runner] Normal repository admission "
                                       "completed. Use only these leased workspaces for code: "
                                       + json.dumps(paths))
-            if not (retry.get("retryable") or scope_recovery):
+            if not (metadata or retry.get("retryable") or scope_recovery):
                 # A repository added to the lane while this attempt waited reaches it now, not only new
                 # attempts. Retry/scope recovery pin the exact workspaces of an unsent prompt: left alone.
                 self._admit_lane_repos(a)
@@ -11423,6 +11546,11 @@ class AgentRunner:
             return text + self._admission_notice(a)
    # noqa: E731
         try:
+            if metadata:
+                record = rendezvous_requests.claim(self.store, a, self._rendezvous_context(a))
+                if record is not None:
+                    self._spawn(a, "", True, ("ready",), env=env, rendezvous_record=record)
+                return
             retry = (a.wait or {}).get("interactive_prompt_intent") or {}
             if retry.get("retryable"):
                 routed = self._routed_harness
@@ -16017,11 +16145,15 @@ class AgentRunner:
             lambda request: unsent_owner_pause.handle(self, request),
             unsent_owner_pause.SPOOL, unsent_owner_pause.validate)
         self._step("settle")
+        self._maintain_rendezvous()
         self.settle_finished()
         self.reap_interactive()
         self._step("wakes")
         self.check_wakes()
         self._step("requests")
+        source_requests.consume(self)
+        workspace_requests.consume(self.cfg.state_dir, self.agent.name, self._runtime_rendezvous_request,
+            spool=rendezvous_requests.SPOOL, check=rendezvous_requests.validate)
         if self.cfg.workspace_readiness_v1:
             workspace_readiness.consume(self)
         workspace_requests.consume(self.cfg.state_dir, self.agent.name, self._native_rebind_request,

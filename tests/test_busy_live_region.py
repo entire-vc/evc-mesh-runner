@@ -43,6 +43,30 @@ class LiveRegion(unittest.TestCase):
                 self.assertTrue(is_busy(status + "\n\n› Ask Codex to do anything\n"))
         self.assertTrue(is_busy("› Ask Codex to do anything\n  esc to interrupt\n"))
 
+    def test_active_codex_status_before_weekly_quota_advisory(self):
+        composer = "› Ask Codex to do anything\n  ? for shortcuts\n"
+        for status in ("• Working (3s • esc to interrupt)", "◦ Working (3s • esc to interrupt)",
+                       "• Thinking (3s • esc to interrupt)", "◦ Thinking (3s • esc to interrupt)",
+                       "Working (3s)", "esc to interrupt"):
+            for quota in ("", "⚠ weekly limit: 9% left · resets at 14:10 · /status\n",
+                          "⚠️ daily limit: 100% left · resets at 14:10\n",
+                          "⚠ hourly limit: 1% left · resets at 14:10\n"
+                          "⚠ 5h limit: 10% left · resets at 18:10\n"):
+                with self.subTest(status=status, quota=quota):
+                    self.assertTrue(is_busy(status + "\n" + quota + composer))
+
+    def test_codex_advisory_does_not_resurrect_history_or_hide_an_exhausted_limit(self):
+        composer = "› Ask Codex to do anything\n"
+        warning = "⚠ weekly limit: 9% left · resets at 14:10\n"
+        history = "• Working (3s • esc to interrupt)\n• Worked for 13s\n"
+        for screen in (warning + composer, history + warning + composer,
+                       "• runtime=working (get_task 19:09Z)\n" + warning + composer):
+            self.assertFalse(is_busy(screen))
+            self.assertEqual(limit_notice(screen), "")
+        exhausted = "⚠ weekly limit: 0% left · resets at 14:10\n"
+        self.assertFalse(is_busy("• Working (3s • esc to interrupt)\n" + exhausted + composer))
+        self.assertIn("weekly limit", Driver.banner(exhausted + composer))
+
     def test_quoted_composer_of_another_harness_does_not_override_the_latest_live_ui(self):
         self.assertFalse(is_busy("› working (old quote)\n" + INCIDENT))
         self.assertTrue(is_busy("› old prompt\n" + RUNNING))

@@ -475,7 +475,8 @@ def _reclaim_killed_git_locks(cwd: Path, args: tuple[str, ...], gitdir: Path | N
 
 
 def git(cwd: Path, *args: str, check: bool = True, env: dict[str, str] | None = None,
-        timeout: int = 600) -> str:
+        timeout: float = 600, recover_locks: bool = True) -> str:
+    """Run Git; read-only observers must disable timeout lock recovery explicitly."""
     env = dict(env if env is not None else os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"            # never block the loop on a credential prompt
     deadline = time.monotonic() + timeout
@@ -485,16 +486,19 @@ def git(cwd: Path, *args: str, check: bool = True, env: dict[str, str] | None = 
             if remaining <= 0:
                 raise subprocess.TimeoutExpired("git", timeout)
             started_ns = time.time_ns()
-            try:                                    # bookkeeping for a timeout; never fails the git itself
-                gitdir = _killed_git_dir(cwd, args, env)
-                before = _git_locks_before(gitdir)
-            except Exception:
-                gitdir, before = None, {}
+            gitdir, before = None, {}
+            if recover_locks:
+                try:                                # bookkeeping for a timeout; never fails the git itself
+                    gitdir = _killed_git_dir(cwd, args, env)
+                    before = _git_locks_before(gitdir)
+                except Exception:
+                    gitdir, before = None, {}
             try:
                 res = _run_git(["git", "-C", str(cwd), *args], env=env, timeout=remaining)
             except subprocess.TimeoutExpired:
                 # the process is killed and reaped: a lock it took can never be released by it
-                _reclaim_killed_git_locks(cwd, args, gitdir, before, started_ns)
+                if recover_locks:
+                    _reclaim_killed_git_locks(cwd, args, gitdir, before, started_ns)
                 raise
         except subprocess.TimeoutExpired:
             raise WorkspaceError(f"git {' '.join(args[:2])} in {cwd}: timed out") from None
@@ -720,15 +724,19 @@ class WorkspacePool:
                 return f"tracked path has {tag} index flag"
         return ""
 
-    def _common_dir(self, repo: RepoSpec, *, timeout: float = 600) -> str:
+    def _common_dir(self, repo: RepoSpec, *, timeout: float = 600,
+                    recover_locks: bool = True, metadata_query=None) -> str:
         """Canonical git common dir of the repository's base clone. Read-only; runs in the base, never a slot.
         Resolved on every call rather than taken from base_lock's key cache: an integrity check must not
         trust a value remembered for another purpose."""
         base = os.path.realpath(repo.base)
-        common = git(Path(base), "rev-parse", "--git-common-dir", timeout=timeout, env=self.env)
+        common = (metadata_query(Path(base), "common-dir") if metadata_query is not None else
+                  git(Path(base), "rev-parse", "--git-common-dir", timeout=timeout, env=self.env,
+                      recover_locks=recover_locks))
         return os.path.realpath(os.path.join(base, common))
 
-    def _admin_check(self, path: Path, repo: RepoSpec, *, timeout: float = 600) -> tuple[str, str]:
+    def _admin_check(self, path: Path, repo: RepoSpec, *, timeout: float = 600,
+                     recover_locks: bool = True, metadata_query=None) -> tuple[str, str]:
         """(reason, admin dir): reason is '' when the slot's .git file names an admin dir directly under
         ``<common dir of repo.base>/worktrees`` whose ``commondir`` is that common dir and whose ``gitdir``
         back-pointer is this slot. Admin ids are derived from directory names and so may be reused by any
@@ -751,7 +759,8 @@ class WorkspacePool:
             return "slot .git is not a single gitdir line", ""
         # Relative gitdir paths (worktree.useRelativePaths) are relative to the file's directory, as git reads them.
         admin = os.path.realpath(os.path.join(path, lines[0][8:].strip()))
-        common = self._common_dir(repo, timeout=timeout)
+        common = self._common_dir(repo, timeout=timeout, recover_locks=recover_locks,
+                                  metadata_query=metadata_query)
         listing = os.path.realpath(os.path.join(common, "worktrees"))
         if os.path.dirname(admin) != listing:
             return f"admin dir {admin} is not under {listing}", admin
@@ -1982,7 +1991,8 @@ class WorkspacePool:
         return (not self._rows(repo_name, "free")
                 and len(self._rows(repo_name)) >= self.repos[repo_name].max_slots)
 
-    def issue(self, attempt_id: str, path: str) -> str:
+    def issue(self, attempt_id: str, path: str, *, timeout: float = 600,
+              recover_locks: bool = True, metadata_query=None) -> str:
         """The path a session is told to write in for the slot recorded as ``path``.
 
         Inventory and leases keep the recorded identity. When it is a symlink alias of the real directory
@@ -2009,7 +2019,8 @@ class WorkspacePool:
         tail = lambda p: Path(p).parts[-3:]
         if (not os.path.isdir(real) or tail(real) != tail(path) or real == os.path.realpath(repo.base)):
             raise WorkspaceError(f"issue {path}: unsafe physical target {real}")
-        why, admin = self._admin_check(Path(real), repo)
+        why, admin = self._admin_check(Path(real), repo, timeout=timeout,
+                                       recover_locks=recover_locks, metadata_query=metadata_query)
         if why:
             raise WorkspaceError(f"issue {path}: {why}")
         # ... and an admin dir created for it. Legacy worktree add appended a decimal collision
@@ -2020,29 +2031,38 @@ class WorkspacePool:
         legacy = rf"{slot}[1-9][0-9]*"
         if not re.fullmatch(rf"(?:{modern}|{legacy})", os.path.basename(admin)):
             raise WorkspaceError(f"issue {path}: admin dir {admin} was not created for this slot")
-        top = os.path.realpath(git(Path(real), "rev-parse", "--show-toplevel", env=self.env))
+        top = os.path.realpath(metadata_query(Path(real), "toplevel") if metadata_query is not None else
+                               git(Path(real), "rev-parse", "--show-toplevel", env=self.env,
+                                   timeout=timeout, recover_locks=recover_locks))
         if top != real:
             raise WorkspaceError(f"issue {path}: git toplevel {top} is not {real}")
         return real
 
-    def native_scope(self, attempt_id: str, path: str) -> dict[str, str]:
+    def native_scope(self, attempt_id: str, path: str, *, timeout: float = 600,
+                     recover_locks: bool = True, metadata_query=None) -> dict[str, str]:
         """Fresh lease authority for a native client's external OS boundary.
 
         A checkout's .git file alone is never authority to expose a host directory.
         Resolve the configured repository through the exact live lease, then prove
         reciprocal admin ownership even when ``issue`` did not need to relocate it.
-        No metadata or lease is changed.
+        No lease is changed. Disable ``recover_locks`` to forbid timeout recovery writes.
+        A trusted supervisor may supply its own fixed metadata executor; it then
+        owns query timeout/environment policy, and no ambient Git helper is used.
         """
-        issued = Path(self.issue(attempt_id, path))
+        issued = Path(self.issue(attempt_id, path, timeout=timeout, recover_locks=recover_locks,
+                                 metadata_query=metadata_query))
         rows = [r for r in self.rows() if r["path"] == path]
         repo = self.repos.get(rows[0]["pool"].split("/", 1)[1])
         if repo is None:
             raise WorkspaceError(f"native scope {path}: repository is not configured")
-        why, admin = self._admin_check(issued, repo)
+        why, admin = self._admin_check(issued, repo, timeout=timeout, recover_locks=recover_locks,
+                                       metadata_query=metadata_query)
         if why:
             raise WorkspaceError(f"native scope {path}: {why}")
         return {"workspace": os.path.realpath(issued), "git_dir": admin,
-                "git_common_dir": self._common_dir(repo)}
+                "git_common_dir": self._common_dir(repo, timeout=timeout,
+                                                    recover_locks=recover_locks,
+                                                    metadata_query=metadata_query)}
 
     def leased_to(self, attempt_id: str) -> list[str]:
         return [r[0] for r in self.store.db.execute(
