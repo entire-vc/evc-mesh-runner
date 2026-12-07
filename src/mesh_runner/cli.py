@@ -29,6 +29,7 @@ import threading
 from . import config as config_mod
 from . import maintenance
 from . import repo_admission
+from . import local_canon
 from . import workspace_requests
 from . import git_index_admission
 from .native_result_ledger import identity as native_wait_identity
@@ -454,6 +455,9 @@ def _lifecycle_wait(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args_in = sys.argv[1:] if argv is None else argv
+    if args_in and args_in[0] == "ops-prechange":
+        from .ops_prechange import command
+        return command(args_in[1:])
     if args_in and args_in[0] == "runtime-rendezvous":
         from .rendezvous_requests import command
         return command(args_in[1:])
@@ -524,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "workspace-readiness":
         return _workspace_readiness(args_in[1:])
     p = argparse.ArgumentParser(prog="mesh-runner")
-    p.add_argument("command", choices=["run", "once", "status", "plan", "slots", "free-slot", "quarantine-list", "quarantine-restore", "pool", "suspend-wait-workspace", "admit-workspace-repo", "admit-git-index", "workspace-maintenance", "clear-auth-hold", "rearm-cap", "rearm-review", "rearm-native-resume", "api-budget"])
+    p.add_argument("command", choices=["run", "once", "status", "plan", "slots", "free-slot", "quarantine-list", "quarantine-restore", "pool", "suspend-wait-workspace", "admit-workspace-repo", "revoke-workspace-repo", "admit-git-index", "workspace-maintenance", "clear-auth-hold", "rearm-cap", "rearm-review", "rearm-native-resume", "api-budget"])
     p.add_argument("--config", required=True)
     p.add_argument("--path", help="slot path for free-slot / quarantine-list / quarantine-restore")
     p.add_argument("--run", help="quarantine-restore: quarantine run name (see quarantine-list)")
@@ -542,6 +546,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--wait-generation")
     p.add_argument("--repo", help="admit-workspace-repo: name of the newly configured repository")
+    p.add_argument("--local-canon", action="store_true", help="use an operator-registered local canonical source")
+    p.add_argument("--binding-id", help="local canon: exact binding to recover or revoke")
     p.add_argument("--request-id")
     p.add_argument("--action", choices=["inspect", "acquire", "finish"],
                    help="workspace-maintenance: inspect (read-only identity + windows + receipt), acquire, finish")
@@ -758,20 +764,30 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, sort_keys=True))
         return 0
 
-    if args.command == "admit-workspace-repo":
+    if args.command in ("admit-workspace-repo", "revoke-workspace-repo"):
         cfg = config_mod.load(args.config)       # the fresh config is the source of the pinned spec
         agent = next((x for x in cfg.agents if x.name == args.agent), None)
         if agent is None:
             p.error("--agent must name a configured agent")
         if not all((args.task, args.attempt, args.wait_generation, args.request_id, args.repo)):
             p.error("exact --task, --attempt, --wait-generation, --request-id and --repo required")
+        if args.command == "revoke-workspace-repo" and not (args.local_canon and args.binding_id):
+            p.error("revoke requires --local-canon and exact --binding-id")
         try:
+            if args.local_canon:
+                source = local_canon.configured_source(cfg, args.repo)
+                result = local_canon.submit(cfg.state_dir, args.agent, args.task, args.attempt,
+                    args.wait_generation, args.request_id, source, args.ttl_seconds,
+                    operation='revoke' if args.command == 'revoke-workspace-repo' else 'admit',
+                    binding_id=args.binding_id)
+                print(json.dumps(result, sort_keys=True))
+                return 0
             spec = repo_admission.configured_spec(cfg, agent, args.repo)
             if spec is None:
                 p.error("--repo must be in the lane's effective repository inventory")
             result = repo_admission.submit(cfg.state_dir, args.agent, args.task, args.attempt,
                                            args.wait_generation, args.request_id, spec, args.ttl_seconds)
-        except (ValueError, OSError):
+        except (ValueError, OSError, WorkspaceError):
             print("request rejected (identity, deadline or private spool)", file=sys.stderr)
             return 2
         print(json.dumps(result, sort_keys=True))

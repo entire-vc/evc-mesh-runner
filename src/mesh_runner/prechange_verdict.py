@@ -15,7 +15,7 @@ import os
 import re
 from pathlib import Path
 
-from . import turn_usage
+from . import prechange_authorization, turn_usage
 
 DEFAULT_RUNTIME_HOME = Path("~/.fiddler/runtime-catalog")
 PRECHANGE_FILE = "prechange-routes.json"
@@ -55,7 +55,9 @@ def _canonical_json(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def compute_prechange_digest(contract: dict, profile_id: str | None, binding_fp: str | None) -> str:
+def compute_prechange_digest(contract: dict, profile_id: str | None, binding_fp: str | None,
+                             *, authorization: dict | None = None,
+                             review_policy: dict | None = None) -> str:
     """Compute the canonical task-scoped commitment across contract, profile, and binding."""
     payload = {
         "source_task_id": contract.get("source_task_id"),
@@ -70,7 +72,39 @@ def compute_prechange_digest(contract: dict, profile_id: str | None, binding_fp:
         "profile_id": profile_id,
         "binding_fingerprint": binding_fp,
     }
+    if authorization is not None:
+        payload["same_family_authorization"] = authorization
+    if review_policy is not None:
+        payload["review_policy"] = review_policy
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _independent_review_policy(policy, author_id, reviewer_id, author_families) -> bool:
+    """Check the actor exclusions committed by the producer's admission policy.
+
+    Availability, permissions and preference are checked live by the start gate;
+    this consumer verifies the exact policy and native execution it admitted.
+    Absence of the policy keeps the historical family/authorization contract.
+    """
+    fields = {"version", "family_preference", "author_id", "reviewer_id",
+              "excluded_actor_ids", "author_families"}
+    if (not isinstance(policy, dict) or set(policy) != fields
+            or type(policy.get("version")) is not int or policy["version"] != 1
+            or policy.get("family_preference") != "other-family-first"
+            or policy.get("author_id") != author_id or policy.get("reviewer_id") != reviewer_id
+            or not _UUID_RE.fullmatch(author_id) or not _UUID_RE.fullmatch(reviewer_id)
+            or author_id == reviewer_id):
+        return False
+    excluded = policy.get("excluded_actor_ids")
+    families = policy.get("author_families")
+    if (not isinstance(excluded, list) or not excluded
+            or any(not isinstance(actor, str) or not _UUID_RE.fullmatch(actor) for actor in excluded)
+            or excluded != sorted(set(excluded)) or author_id not in excluded or reviewer_id in excluded
+            or not isinstance(families, list) or not families
+            or any(not isinstance(family, str) or family not in ATTESTABLE_FAMILIES for family in families)
+            or families != sorted(set(families)) or set(families) != author_families):
+        return False
+    return True
 
 
 def _unique_pairs(pairs):
@@ -434,7 +468,11 @@ def validate_verdict(contract: dict | None, route_record: dict | None, comment: 
             or route_record.get("provenance_revision") != contract.get("provenance_revision")):
         return False, "verdict object mismatch"
     binding_fp = str(route_record.get("binding_fingerprint") or "").strip()
-    if not binding_fp or compute_prechange_digest(contract, route_record.get("profile_id"), binding_fp) != route_digest:
+    authorization = route_record.get("same_family_authorization")
+    policy = route_record.get("review_policy")
+    if not binding_fp or compute_prechange_digest(
+            contract, route_record.get("profile_id"), binding_fp,
+            authorization=authorization, review_policy=policy) != route_digest:
         return False, "verdict prechange_digest mismatch"
     if isinstance(task, dict):
         if task.get("id") and task.get("id") != tid:
@@ -477,7 +515,15 @@ def validate_verdict(contract: dict | None, route_record: dict | None, comment: 
             or not derived_family or derived_family != actual_family):
         return False, "actual model identity mismatch"
     author_fams = {str(f).lower() for f in (route_record.get("author_families") or ())}
-    if not author_fams or actual_family in author_fams:
+    independent = _independent_review_policy(policy, author_id, reviewer_id, author_fams)
+    if "review_policy" in route_record and (not independent or authorization is not None):
+        return False, "invalid independent review policy"
+    authorized = prechange_authorization.valid(authorization, contract, author_id, reviewer_id, actual_family)
+    if authorization is not None and (not authorized or ver_at <= max(
+            prechange_authorization.proof_time(authorization["technical_review"]),
+            prechange_authorization.proof_time(authorization["author_result"]))):
+        return False, "invalid scoped same-family authorization"
+    if not author_fams or (actual_family in author_fams and not (authorized or independent)):
         return False, "actual model overlaps author family"
 
     body = str(comment.get("body") or "")

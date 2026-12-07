@@ -885,7 +885,7 @@ def ci_attempt_baseline(gitlab, kind: str, target: str, contract: dict,
         if any(n not in latest for n in names) or not any(crossed(latest[n]) for n in names):
             return None
     else:
-        names = sorted(n for n, j in latest.items() if crossed(j))
+        names = sorted(n for n, j in latest.items() if j.get("allow_failure") is not True and crossed(j))
     if not names:
         return None
     return {"generation": generation, "jobs": {n: latest[n]["id"] for n in names}}
@@ -894,7 +894,8 @@ def ci_attempt_baseline(gitlab, kind: str, target: str, contract: dict,
 def named_jobs_state(gitlab, target: str, pipeline: int, names,
                      pipeline_status: str | None = None,
                      attempts: dict | None = None,
-                     result: dict | None = None) -> tuple[str, str, dict[str, str]]:
+                     result: dict | None = None, *,
+                     required_only: bool = False) -> tuple[str, str, dict[str, str]]:
     """(status, identity, {name: job status}) of the named jobs of ``pipeline``. Status:
     ``running`` while any of them is not final, else ``success`` when all succeeded, else the
     worst final status among them (failed, canceled, skipped, manual). Jobs outside ``names``
@@ -905,7 +906,13 @@ def named_jobs_state(gitlab, target: str, pipeline: int, names,
     One exception to ``running``: the pipeline is ``manual`` (``pipeline_status``, read by the
     caller), no job of it is moving (``JOB_ACTIVE``) and every unfinished named job is ``created``.
     Those jobs wait behind a manual job and start only after a person plays it, so the status is
-    ``manual``: a wait on them would otherwise never wake."""
+    ``manual``: a wait on them would otherwise never wake.
+
+    ``required_only`` evaluates an ordinary wait saved before optional attempts
+    were excluded from capture. Read optionality from the exact pinned rows and
+    retain the whole identity for the existing generation's delivery receipt.
+    Explicitly named jobs always use the default, regardless of optionality.
+    """
     project = re.split(r"[!#]", target)[0]
     latest: dict[str, dict] = {}
     active = False
@@ -931,7 +938,8 @@ def named_jobs_state(gitlab, target: str, pipeline: int, names,
         fields = ('id', 'name', 'stage', 'status', 'failure_reason', 'allow_failure')
         result['jobs'] = [{key: copy.deepcopy(latest[n][key]) for key in fields if key in latest[n]}
                           for n in names]
-    statuses = list(named.values())
+    statuses = [st for n, st in named.items()
+                if not required_only or latest[n].get("allow_failure") is not True]
     unfinished = [st for st in statuses if st not in JOB_FINAL]
     if unfinished:
         if (pipeline_status == "manual" and all(st == "created" for st in unfinished)
@@ -1240,7 +1248,8 @@ def ci_change_event(gitlab, kind: str, target: str, contract: dict,
     if attempt:
         try:
             job_status, identity, _ = named_jobs_state(gitlab, target, pid, attempt["jobs"],
-                                                       status, attempt["jobs"], result)
+                                                       status, attempt["jobs"], result,
+                                                       required_only=True)
         except UnknownJobs:
             return ""
         if job_status == "running" or status not in PIPELINE_DONE:

@@ -9,12 +9,14 @@ import json
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from mesh_runner.hostmem import LoadGate, LoadThresholds, decide_load
 from mesh_runner.tui_driver import DriverError, Driver, CODEX_STARTUP_RE
 
 PROMPT = "Continue the card and report back."
+THREAD = "11111111-2222-3333-4444-555555555555"
 IDLE = "› Ask Codex to do anything\n\n  gpt · ~/work\n  ? for shortcuts\n"
 RESUMING = ("Resuming session…\n› [Pasted Content 34 chars]\n\n  gpt · ~/work\n"
             "  Waiting for startup · esc cancel\n")
@@ -69,6 +71,15 @@ class StartupWait(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def native_root(self):
+        stamp = datetime.fromtimestamp(self.clock.now, timezone.utc)
+        path = self.root / "codex" / "sessions" / stamp.strftime("%Y/%m/%d") / f"rollout-example-{THREAD}.jsonl"
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"type": "session_meta", "timestamp": stamp.isoformat(),
+                                       "payload": {"id": THREAD, "cwd": str(self.root), "source": "cli"}}) + "\n")
+        return path
+
     def driver(self, screen, **timeouts):
         tmux = ScriptedTmux(self.clock, screen)
         out = io.StringIO()
@@ -80,6 +91,25 @@ class StartupWait(unittest.TestCase):
         d.private_dir()
         d.ensure_session = lambda: None
         d.marks = {}
+        published = False
+
+        def native_screen(elapsed):
+            nonlocal published
+            captured = screen(elapsed)
+            # External harness simulation: starting a task also writes the native input/start,
+            # while the startup marker alone writes neither. Notifications remain separate.
+            if not published and elapsed is not None and (captured == WORKING or d.events.exists()):
+                stamp = datetime.fromtimestamp(self.clock.now, timezone.utc).isoformat()
+                with self.native_root().open("a") as stream:
+                    for payload in ({"type": "task_started", "turn_id": "x"},
+                                    {"type": "message", "role": "user",
+                                     "content": [{"type": "input_text", "text": PROMPT}]}):
+                        kind = "event_msg" if payload["type"] == "task_started" else "response_item"
+                        stream.write(json.dumps({"type": kind, "timestamp": stamp, "payload": payload}) + "\n")
+                published = True
+            return captured
+
+        tmux.screen = native_screen
         return d, tmux, out
 
     def test_defaults(self):
@@ -92,13 +122,14 @@ class StartupWait(unittest.TestCase):
 
         def screen(elapsed):
             if elapsed is not None and elapsed >= 1 and not d.events.exists():
-                d.events.write_text(json.dumps({"type": "agent-turn-complete", "thread-id": "t", "turn-id": "x",
+                d.events.write_text(json.dumps({"type": "agent-turn-complete", "thread-id": THREAD, "turn-id": "x",
                                                 "input-messages": [PROMPT], "last-assistant-message": "ok"}) + "\n")
             return idle if elapsed is None or elapsed >= 1 else WORKING
 
         d, tmux, _ = self.driver(screen, settle=0.1, busy_wait=1800)
-        rollout = self.root / "rollout.jsonl"
-        rollout.write_text(json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}) + "\n")
+        rollout = self.native_root()
+        with rollout.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}) + "\n")
         d.rollout = str(rollout)
         start = self.clock.now
         self.assertTrue(d.wait_idle(1800))
@@ -111,6 +142,35 @@ class StartupWait(unittest.TestCase):
         self.assertEqual(len(tmux.keys("Enter")), 1)
 
 
+    def test_ack_after_first_deadline_uses_grace_without_second_enter(self):
+        d = None
+
+        def screen(elapsed):
+            if elapsed is None:
+                return IDLE
+            if elapsed >= 2.0 and not d.events.exists():
+                d.events.write_text(json.dumps({
+                    "type": "agent-turn-complete", "thread-id": THREAD, "turn-id": "x",
+                    "input-messages": [PROMPT], "last-assistant-message": "ok",
+                }) + "\n")
+            return "› [Pasted Content 34 chars]\n"
+
+        d, tmux, _ = self.driver(screen, accept=1.5, poll=0.1, settle=0.1)
+        done = d.turn(PROMPT)
+        self.assertEqual(done["event"]["last-assistant-message"], "ok")
+        self.assertGreater(self.clock.now - tmux.pasted_at, 2)
+        self.assertEqual(len(tmux.keys("Enter")), 1)
+
+    def test_no_ack_does_not_resubmit_pending_codex_prompt(self):
+        d, tmux, _ = self.driver(lambda elapsed: IDLE if elapsed is None else "› [Pasted Content 34 chars]\n",
+                                 accept=1.5, poll=0.1)
+        with self.assertRaisesRegex(DriverError, "did not take the prompt") as raised:
+            d.turn(PROMPT)
+        self.assertTrue(raised.exception.close)
+        self.assertFalse(d.prompt_taken)
+        self.assertGreaterEqual(self.clock.now - tmux.pasted_at, 3)
+        self.assertEqual(len(tmux.keys("Enter")), 1)
+
     def test_marker_shown_for_two_minutes_then_cleared_takes_the_prompt(self):
         d = None
 
@@ -120,7 +180,7 @@ class StartupWait(unittest.TestCase):
             if elapsed < 120:
                 return RESUMING
             if d.events.exists() is False and elapsed >= 124:
-                d.events.write_text(json.dumps({"type": "agent-turn-complete", "thread-id": "t", "turn-id": "x",
+                d.events.write_text(json.dumps({"type": "agent-turn-complete", "thread-id": THREAD, "turn-id": "x",
                                                 "input-messages": [PROMPT], "last-assistant-message": "ok"}) + "\n")
             return WORKING if elapsed < 125 else IDLE
         d, tmux, _ = self.driver(screen)

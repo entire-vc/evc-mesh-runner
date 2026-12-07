@@ -22,6 +22,7 @@ A blocked pool whose reset time is known keeps its state from ``pools.json`` whi
 comes (source ``reset_pending``) and is ``available`` once that time has passed (source
 ``reset_elapsed``) until a fresh reading says otherwise: a reading that goes stale neither frees a
 pool before its window renews nor keeps it blocked after.
+Normalized NeuroHub wallets instead require a fresh complete receipt even after a reset.
 
 The reporter key is read from a file or an environment variable and is never logged.
 """
@@ -29,6 +30,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -64,6 +66,9 @@ LIMITS_SCHEMA = "harness-limits/v1"
 QUOTA_FIELDS = ("provider", "account_ref", "pool_id", "catalog_pool", "unit", "window", "status",
                 "used_fraction", "remaining", "reset_at", "observed_at", "source", "confidence",
                 "max_age", "error_kind")
+NEUROHUB_SOURCE = "neurohub_admin_receipt"
+NEUROHUB_WALLETS = {"qwen/neurohub/budget": ("alibaba", "qwen/neurohub"),
+                    "deepseek/neurohub/budget": ("deepseek", "deepseek/neurohub")}
 
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
 _CRED = re.compile(r"cred:[a-zA-Z0-9][a-zA-Z0-9._/-]{0,194}")
@@ -371,7 +376,9 @@ def map_state(reading, t, now, prior=None, max_age=EVIDENCE_MAX_AGE):
     if reading.get("exhausted") is True or (frac is not None and frac >= 1.0):
         raw = "exhausted"
     elif frac is None:
-        return "unknown", None
+        if reading.get("available") is not True:
+            return "unknown", None
+        raw = "available"
     elif frac >= t["transfer"]:
         raw = "transfer"
     elif frac >= t["new_launch_block"]:
@@ -429,7 +436,25 @@ def _reading(record: dict, now: float):
     rec = effective(record, now)
     if rec["status"] not in ("available", "exhausted"):
         return None
-    return {"fraction": rec["used_fraction"], "exhausted": rec["status"] == "exhausted",
+    wallet = rec["source"] == NEUROHUB_SOURCE
+    if wallet:
+        # Only the normalized, attested wallet source may prove headroom without a cap.
+        # Identity, completeness and freshness come from the collector; reject malformed
+        # normalized records here too, including ones that happen to carry a ratio.
+        identity = NEUROHUB_WALLETS.get(rec["catalog_pool"])
+        remaining, fraction, age = rec["remaining"], rec["used_fraction"], rec["max_age"]
+        if (identity is None or (rec["provider"], rec["account_ref"]) != identity
+                or rec["pool_id"] != rec["catalog_pool"] or rec["window"] != "budget"
+                or rec["unit"] != "usd" or rec["confidence"] != "high"
+                or rec["error_kind"] is not None
+                or not _num(remaining) or not math.isfinite(remaining) or remaining < 0
+                or not _num(age) or not math.isfinite(age) or age <= 0
+                or (fraction is not None and (not _num(fraction) or not math.isfinite(fraction)
+                                             or not 0 <= fraction <= 1))):
+            return None
+    exhausted = rec["status"] == "exhausted" or (wallet and rec["remaining"] == 0)
+    return {"fraction": rec["used_fraction"], "exhausted": exhausted,
+            "available": wallet and not exhausted and rec["remaining"] > 0,
             "observed": parse_iso(rec["observed_at"]),
             "reset_at": parse_iso(rec["reset_at"]) if rec["reset_at"] else None,
             "source": rec["source"], "window": rec.get("window")}
@@ -443,7 +468,8 @@ def pool_reading(records, ref: str, now: float):
     known, partial = [], False
     for rec in mine:
         rd = _reading(rec, now)
-        if rd is None or (rd["fraction"] is None and not rd["exhausted"]) or not _num(rd["observed"]):
+        if (rd is None or (rd["fraction"] is None and not rd["exhausted"] and not rd["available"])
+                or not _num(rd["observed"])):
             partial = True
             continue
         known.append(rd)
@@ -502,12 +528,15 @@ class PoolObserver:
         out = {}
         for ref in sorted(pool_refs):
             old = prior.get(ref) if isinstance(prior.get(ref), dict) else None
+            # Aggregate wallets have no single renewable window. A clock transition,
+            # including a persisted legacy reset_elapsed, cannot replace a fresh receipt.
+            reset_old = None if ref in NEUROHUB_WALLETS else old
             try:
                 reading = pool_reading(records, ref, now)
                 t = thresholds_for(self.cfg, ref)
                 state, since = map_state(reading, t, now, old, self.max_age)
                 if state == "unknown" and not reading:
-                    held = reset_hold(old, now)
+                    held = reset_hold(reset_old, now)
                     if held:
                         state, since, reading = held
                 elif state != "unknown":
@@ -516,13 +545,13 @@ class PoolObserver:
                     if partial and not blocks:
                         # a fresh low window does not speak for a window without data: the pool keeps
                         # its block until that window's reset, and is unknown only without one
-                        held = reset_hold(old, now)
+                        held = reset_hold(reset_old, now)
                         if held:
                             state, since, reading = held
-                        elif state == "available":
+                        elif state == "available" or ref in NEUROHUB_WALLETS:
                             state, since = "unknown", None
                     if state in BLOCKED and reading.get("source") != "reset_pending":
-                        held = reset_hold(old, now)
+                        held = reset_hold(reset_old, now)
                         pending = held[2] if held and held[2]["source"] == "reset_pending" else None
                         if not blocks:
                             # hysteresis holds the block (min_pause_sec or readmit_below): its reset is

@@ -75,6 +75,10 @@ host or provider is a different repository.
   admission intent adopts a lease created before an interrupted commit.
 - `status.json` per lane: `repository_access` = `{source: legacy|mesh, revision, repositories, lane_repos}`.
 
+Operator-registered local bare canonical sources use a separate, attempt-scoped
+registry and `--local-canon` admission/revocation. They never enter the forge
+inventory or widen Mesh permissions; see [local canonical admission](local-canon-admission.md).
+
 ## Who is told about a refusal
 
 `undeclared_repo`, `no_membership` and `missing_approved_clone` need whoever grants repository

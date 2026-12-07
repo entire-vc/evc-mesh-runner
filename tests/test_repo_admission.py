@@ -365,6 +365,520 @@ class RealConfigFixture(AdmissionFixture):
         return sub, json.loads(path.read_text())['status'] if path.exists() else None
 
 
+class LocalCanonAdmission(RealConfigFixture):
+    """Real config, Git repositories, Store, spool, lease and resumed child process."""
+
+    def setUp(self):
+        super().setUp()
+        from mesh_runner.workspace import git
+        self.canonical = self.extra.base.parent / 'origin.git'
+        self.local_identity = str(uuid.uuid4())
+        git(self.canonical, 'config', 'mesh-runner.localCanonIdentity', self.local_identity)
+        self.write_local_config()
+        self.reload()
+
+    def write_local_config(self, **changes):
+        self.write_toml()
+        text = self.toml.read_text().replace(
+            f'FAKE_CALLS = "{self.calls}"\n',
+            f'FAKE_CALLS = "{self.calls}"\nFAKE_OUTCOMES = "{self.root / "outcomes.jsonl"}"\n')
+        self.toml.write_text(text)
+        values = dict(name='extra', base=str(self.extra.base), canonical=str(self.canonical),
+                      identity=self.local_identity, max_slots=4)
+        values.update(changes)
+        text = '\n[[local_canon_repositories]]\n' + ''.join(
+            f'{k} = {json.dumps(v)}\n' for k, v in values.items())
+        # Positive forge control: the existing ordinary path remains Mesh-authorized.
+        text += (f'\n[[repositories]]\nname = "app"\nbase = "{self.agent.repos[0].base}"\n'
+                 f'max_slots = {self.agent.repos[0].max_slots}\n'
+                 'provider = "gitlab"\nhost = "git.example"\nproject_path = "g/app"\n')
+        with self.toml.open('a') as out:
+            out.write(text)
+
+    def local_parked(self, count=1):
+        self.agent.repos[0] = replace(self.agent.repos[0], max_slots=count)
+        self.write_local_config()
+        self.reload()
+        r, attempts = self.parked(count)
+        self.write_local_config()
+        r.access.observe({'repository_access': {'revision': 2, 'repositories': [
+            {'provider': 'gitlab', 'host': 'git.example', 'project_path': 'g/app'}]}})
+        r._apply_access()
+        r.tick()
+        return r, [r.store.get(a.id) for a in attempts]
+
+    def local_cli(self, a, *, operation='admit', request_id=None, binding_id=None, **changes):
+        import logging
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        from mesh_runner import cli
+        root_log = logging.getLogger()
+        self.addCleanup(root_log.setLevel, root_log.level)
+        self.addCleanup(setattr, root_log, 'handlers', root_log.handlers[:])
+        fields = dict(agent=a.agent, task=a.task_id, attempt=a.id,
+                      wait_generation=requests.generation(a), request_id=request_id or str(uuid.uuid4()),
+                      repo='extra')
+        fields.update(changes)
+        args = [('admit-workspace-repo' if operation == 'admit' else 'revoke-workspace-repo'),
+                '--config', str(self.toml), '--local-canon']
+        for key, value in fields.items():
+            args.extend(['--' + key.replace('_', '-'), value])
+        if binding_id:
+            args.extend(['--binding-id', binding_id])
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = cli.main(args)
+            except SystemExit as exc:
+                code = exc.code
+        return code, json.loads(out.getvalue()) if out.getvalue().strip() else {}, err.getvalue()
+
+    def local_request(self, r, a, **kw):
+        from mesh_runner import local_canon
+        code, result, err = self.local_cli(a, **kw)
+        self.assertEqual(code, 0, err)
+        r.tick()
+        receipt = requests._read(requests.directory(self.cfg.state_dir, a.agent, local_canon.SPOOL)
+                                 / (result['request']['request_id'] + '.receipt.json'))
+        return result['request'], receipt
+
+    def test_scoped_mesh_admission_receipt_and_ordinary_resume(self):
+        r, (a, foreign) = self.local_parked(2)
+        before = list(a.workspaces)
+        request, receipt = self.local_request(r, a)
+        self.assertEqual(receipt['status'], 'admitted')
+        self.assertEqual(receipt['binding_id'], request['request_id'])
+        for key in ('agent', 'task', 'attempt', 'generation', 'repo', 'source'):
+            self.assertEqual(receipt[key], request[key])
+        got = r.store.get(a.id)
+        self.assertEqual(got.workspaces[:-1], before)
+        self.assertEqual(r.pool.issue(a.id, got.workspaces[-1]), got.workspaces[-1])
+        self.assertEqual(r.access.current.revision, 2)
+        self.assertEqual([s.name for s in r.lane_repos], ['app'])
+        self.assertEqual([s.name for s in r._attempt_repos(foreign)], ['app'])
+        self.assertEqual(r.store.get(foreign.id).workspaces, foreign.workspaces)
+        # The real resumed child gets the additional path through the ordinary prompt.
+        write_replies(self.replies, {got.task8: wait_time()})
+        r.store.update(got, state='ready', wake_text=f'task #{got.task8}: scoped source installed')
+        self.settle_all(r)
+        self.assertIn(got.workspaces[-1], calls(self.calls)[-1]['prompt'])
+        self.assertEqual(r.store.get(a.id).state, 'waiting')
+
+    def test_ordinary_gitlab_control_is_still_admitted(self):
+        r, (a,) = self.local_parked()
+        inventory = config_mod.load(self.toml).host_repositories[0]
+        from mesh_runner.repo_access import AccessKeeper
+        from mesh_runner.store import Store
+        cache = Store(self.cfg.state_dir / 'runner.sqlite')
+        self.addCleanup(cache.close)
+        AccessKeeper(cache, a.agent).observe({'repository_access': {
+            'revision': 2, 'repositories': [inventory.project._asdict()]}})
+        self.assertEqual(admission.configured_spec(config_mod.load(self.toml), self.agent, 'app'),
+                         inventory)
+        sub = admission.submit(self.cfg.state_dir, a.agent, a.task_id, a.id,
+                               requests.generation(a), str(uuid.uuid4()), inventory, 300)
+        r.tick()
+        path = requests.directory(self.cfg.state_dir, a.agent, admission.SPOOL) / (
+            sub['request']['request_id'] + '.receipt.json')
+        self.assertEqual(requests._read(path)['status'], 'already_admitted')
+
+    def test_released_wait_admits_and_revokes_without_losing_wip_or_foreign_lease(self):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import git
+        r, (a, foreign) = self.local_parked(2)
+        original = Path(a.workspaces[0])
+        (original / 'README').write_text('staged before WAIT\n')
+        git(original, 'add', 'README')
+        (original / 'README').write_text('unstaged before WAIT\n')
+        (original / 'untracked').write_text('untracked before WAIT\n')
+        index = git(original, 'diff', '--cached')
+        r._suspend_waiting(r.store.get(a.id), requested=True)
+        self.assertEqual(r.pool.leased_to(a.id), [])
+        self.assertEqual([x['phase'] for x in r.pool._checkpoint_rows(a.id)], ['released'])
+        foreign_rows = [x for x in r.pool.rows() if x['attempt'] == foreign.id]
+        request, receipt = self.local_request(r, a)
+        self.assertEqual(receipt['status'], 'admitted')
+        got = r.store.get(a.id)
+        self.assertEqual(got.session_id, a.session_id)
+        self.assertEqual(got.workspaces[:-1], a.workspaces)
+        self.assertEqual((original / 'README').read_text(), 'unstaged before WAIT\n')
+        self.assertEqual((original / 'untracked').read_text(), 'untracked before WAIT\n')
+        self.assertEqual(git(original, 'diff', '--cached'), index)
+        extra = Path(receipt['path'])
+        (extra / 'local-wip').write_text('keep on revoke\n')
+        # Revocation must also work after the ordinary WAIT returns every lease.
+        r._suspend_waiting(got, requested=True)
+        self.assertEqual(r.pool.leased_to(a.id), [])
+        _, revoked = self.local_request(r, got, operation='revoke', binding_id=request['binding_id'])
+        self.assertEqual(revoked['status'], 'revoked')
+        self.assertEqual((extra / 'local-wip').read_text(), 'keep on revoke\n')
+        got = r.store.get(a.id)
+        self.assertNotIn(str(extra), got.workspaces)
+        self.assertEqual([x for x in r.pool.rows() if x['attempt'] == foreign.id], foreign_rows)
+        self.assertEqual(r.access.current.revision, 2)
+        self.assertEqual([s.name for s in r._attempt_repos(got)], ['app'])
+        write_replies(self.replies, {got.task8: wait_time()})
+        r.store.update(got, state='ready', wake_text=f'task #{got.task8}: resume released WAIT')
+        self.settle_all(r)
+        self.assertTrue(calls(self.calls)[-1]['resume'])
+        self.assertEqual(r.store.get(a.id).state, 'waiting')
+
+    def test_released_wait_admission_reaches_the_ordinary_resumed_child(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        r._suspend_waiting(a, requested=True)
+        request, receipt = self.local_request(r, a)
+        self.assertEqual(receipt['status'], 'admitted')
+        got = r.store.get(a.id)
+        r._suspend_waiting(got, requested=True)
+        # An immutable successful receipt is idempotent even after leases were returned again.
+        before = r.pool.rows()
+        self.assertEqual(self.local_cli(got, request_id=request['request_id'])[1]['receipt'], receipt)
+        self.assertEqual(r.pool.rows(), before)
+        write_replies(self.replies, {got.task8: wait_time()})
+        r.store.update(got, state='ready', wake_text=f'task #{got.task8}: resume scoped checkout')
+        self.settle_all(r)
+        got = r.store.get(a.id)
+        local_canon.validate_paths(r, got)
+        self.assertTrue(calls(self.calls)[-1]['resume'])
+        self.assertIn(got.workspaces[-1], calls(self.calls)[-1]['prompt'])
+        self.assertEqual([s.name for s in r.lane_repos], ['app'])
+
+    def test_released_wait_denials_do_not_restore_or_lease(self):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import git
+        r, (a,) = self.local_parked()
+        r._suspend_waiting(a, requested=True)
+        rows, journal = r.pool.rows(), r.pool._checkpoint_rows(a.id)
+        for changes, expected in (({'wait_generation': '0' * 64}, 'rejected_wait_generation'),
+                                  ({'task': str(uuid.uuid4())}, 'rejected_identity_or_state'),
+                                  ({'binding_id': str(uuid.uuid4())}, 'rejected_binding')):
+            _, denied = self.local_request(r, a, **changes)
+            self.assertEqual(denied['status'], expected)
+            self.assertEqual(r.pool.rows(), rows)
+            self.assertEqual(r.pool._checkpoint_rows(a.id), journal)
+        code, submitted, err = self.local_cli(a)
+        self.assertEqual(code, 0, err)
+        git(self.canonical, 'config', 'mesh-runner.localCanonIdentity', str(uuid.uuid4()))
+        r.tick()
+        receipt = requests._read(requests.directory(self.cfg.state_dir, a.agent, local_canon.SPOOL)
+                                 / (submitted['request']['request_id'] + '.receipt.json'))
+        self.assertEqual(receipt['status'], 'rejected_source')
+        self.assertEqual(r.pool.rows(), rows)
+        self.assertEqual(r.pool._checkpoint_rows(a.id), journal)
+
+    def test_released_restore_crash_restarts_without_replaying_completed_wip(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        r._suspend_waiting(a, requested=True)
+        code, submitted, err = self.local_cli(a)
+        self.assertEqual(code, 0, err)
+
+        class Crash(BaseException):
+            pass
+
+        def crash():
+            raise Crash()
+
+        r.pool.between = crash
+        with self.assertRaises(Crash):
+            local_canon.handle(r, submitted['request'])
+        target = Path(r.pool._checkpoint_rows(a.id)[0]['target'])
+        (target / 'after-restore').write_text('must not replay\n')
+        r.store.close()
+        self.reload()
+        restarted = self.runner(r.mesh)
+        restarted.tick()          # the same durable spool request, no receipt before the crash
+        receipt = requests._read(requests.directory(self.cfg.state_dir, a.agent, local_canon.SPOOL)
+                                 / (submitted['request']['request_id'] + '.receipt.json'))
+        self.assertEqual(receipt['status'], 'admitted')
+        self.assertEqual((target / 'after-restore').read_text(), 'must not replay\n')
+        self.assertEqual(restarted.store.get(a.id).workspaces.count(str(target)), 1)
+
+    def test_released_restore_generation_race_cannot_publish_paths_or_binding(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        r._suspend_waiting(a, requested=True)
+
+        def change_wait():
+            r.store.update(r.store.get(a.id), wait={**a.wait, 'why': 'new generation'})
+
+        r.pool.between = change_wait
+        _, receipt = self.local_request(r, a)
+        self.assertEqual(receipt['status'], 'failed_preserved')
+        self.assertEqual(r.store.get(a.id).workspaces, a.workspaces)
+        self.assertEqual(local_canon.bindings(r, r.store.get(a.id)), [])
+        self.assertEqual([x['phase'] for x in r.pool._checkpoint_rows(a.id)], ['restored'])
+        self.assertFalse(any(x['pool'].endswith('/extra') for x in r.pool.rows()))
+
+    def test_partial_restore_without_scoped_intent_stays_refused(self):
+        r, (a,) = self.local_parked()
+        r._suspend_waiting(a, requested=True)
+        for phase in ('restoring', 'restored'):
+            r.store.db.execute('UPDATE workspace_checkpoints SET phase=?, target=source WHERE attempt=?',
+                               (phase, a.id))
+            before = r.pool.rows()
+            _, denied = self.local_request(r, a)
+            self.assertEqual(denied['status'], 'rejected_inventory')
+            self.assertEqual(r.pool.rows(), before)
+
+    def test_failed_restore_receipt_recovers_only_the_original_binding_scope(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        r._suspend_waiting(a, requested=True)
+        code, submitted, err = self.local_cli(a)
+        self.assertEqual(code, 0, err)
+
+        class Crash(BaseException):
+            pass
+
+        def crash():
+            raise Crash()
+
+        r.pool.between = crash
+        with self.assertRaises(Crash):
+            local_canon.handle(r, submitted['request'])
+        r.pool.between = None
+        root = requests.directory(self.cfg.state_dir, a.agent, local_canon.SPOOL)
+        failed = root / (submitted['request']['request_id'] + '.receipt.json')
+        requests._publish(failed, {'status': 'failed_preserved'})
+        rows = r.pool.rows()
+        _, foreign = self.local_request(r, a)
+        self.assertEqual(foreign['status'], 'rejected_inventory')
+        self.assertEqual(r.pool.rows(), rows)
+        _, recovered = self.local_request(r, a, binding_id=submitted['request']['binding_id'])
+        self.assertEqual(recovered['status'], 'admitted')
+        self.assertEqual(requests._read(failed)['status'], 'failed_preserved')
+
+    def test_idempotent_retry_does_not_duplicate_binding(self):
+        r, (a,) = self.local_parked()
+        req, receipt = self.local_request(r, a)
+        rows = r.pool.rows()
+        code, result, err = self.local_cli(a, request_id=req['request_id'])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(result['receipt'], receipt)
+        r.tick()
+        self.assertEqual(r.pool.rows(), rows)
+
+    def test_request_id_cannot_be_reused_for_another_scope(self):
+        r, (a, other) = self.local_parked(2)
+        req, receipt = self.local_request(r, a)
+        self.assertEqual(receipt['status'], 'admitted')
+        self.assertEqual(self.local_cli(other, request_id=req['request_id'])[0], 2)
+
+    def test_stale_generation_foreign_task_and_lane_refuse_before_lease(self):
+        r, (a,) = self.local_parked()
+        rows = r.pool.rows()
+        for changed, expected in (({'wait_generation': '0' * 64}, 'rejected_wait_generation'),
+                                  ({'task': str(uuid.uuid4())}, 'rejected_identity_or_state')):
+            req, receipt = self.local_request(r, a, **changed)
+            self.assertEqual(receipt['status'], expected)
+            self.assertEqual(r.pool.rows(), rows)
+        self.assertEqual(self.local_cli(a, agent='another-lane')[0], 2)
+
+    def test_wrong_origin_and_identity_refuse_before_lease(self):
+        from mesh_runner.workspace import git
+        r, (a,) = self.local_parked()
+        rows = r.pool.rows()
+        for cwd, args in ((self.extra.base, ('remote', 'set-url', 'origin', str(self.root / 'foreign.git'))),
+                          (self.canonical, ('config', 'mesh-runner.localCanonIdentity', str(uuid.uuid4())))):
+            git(cwd, *args)
+            self.assertEqual(self.local_cli(a)[0], 2)
+            self.assertEqual(r.pool.rows(), rows)
+            git(self.extra.base, 'remote', 'set-url', 'origin', str(self.canonical))
+
+    def test_origin_drift_after_submit_refuses_before_lease(self):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import git
+        r, (a,) = self.local_parked()
+        code, result, err = self.local_cli(a)
+        self.assertEqual(code, 0, err)
+        rows = r.pool.rows()
+        git(self.extra.base, 'remote', 'set-url', 'origin', str(self.root / 'foreign.git'))
+        r.tick()
+        path = requests.directory(self.cfg.state_dir, a.agent, local_canon.SPOOL) / (
+            result['request']['request_id'] + '.receipt.json')
+        self.assertEqual(requests._read(path)['status'], 'rejected_source')
+        self.assertEqual(r.pool.rows(), rows)
+
+    def test_unregistered_source_and_unreviewed_config_refused(self):
+        r, (a,) = self.local_parked()
+        self.assertEqual(self.local_cli(a, repo=str(self.canonical))[0], 2)
+        code, result, err = self.local_cli(a)
+        self.assertEqual(code, 0, err)
+        self.write_local_config(max_slots=8)
+        r.tick()
+        from mesh_runner import local_canon
+        path = requests.directory(self.cfg.state_dir, a.agent, local_canon.SPOOL) / (
+            result['request']['request_id'] + '.receipt.json')
+        self.assertEqual(requests._read(path)['status'], 'rejected_config')
+        self.assertEqual(len(r.store.get(a.id).workspaces), 1)
+
+    def test_actual_pool_spec_drift_refused(self):
+        r, (a,) = self.local_parked()
+        r.pool.repos['extra'] = replace(self.extra, base=self.root / 'foreign')
+        _, receipt = self.local_request(r, a)
+        self.assertEqual(receipt['status'], 'rejected_pool')
+        self.assertEqual(len(r.store.get(a.id).workspaces), 1)
+
+    def test_revoke_preserves_wip_and_foreign_lease(self):
+        r, (a, other) = self.local_parked(2)
+        req, receipt = self.local_request(r, a)
+        self.assertEqual(receipt['status'], 'admitted')
+        got = r.store.get(a.id)
+        path = Path(got.workspaces[-1])
+        (path / 'README').write_text('staged local work\n')
+        from mesh_runner.workspace import git
+        git(path, 'add', 'README')
+        (path / 'untracked').write_text('keep me\n')
+        _, foreign = self.local_request(r, other)
+        self.assertEqual(foreign['status'], 'admitted')
+        other_rows = [row for row in r.pool.rows() if row['attempt'] == other.id]
+        _, revoked = self.local_request(r, got, operation='revoke', binding_id=req['request_id'])
+        self.assertEqual(revoked['status'], 'revoked')
+        self.assertEqual(r.store.get(got.id).workspaces, a.workspaces)
+        self.assertEqual([row for row in r.pool.rows() if row['attempt'] == other.id], other_rows)
+        self.assertEqual((path / 'untracked').read_text(), 'keep me\n')
+        self.assertEqual(git(path, 'diff', '--cached', '--name-only'), 'README')
+        self.assertEqual(next(row for row in r.pool.rows() if row['path'] == str(path))['state'], 'held')
+        self.assertEqual([s.name for s in r._attempt_repos(r.store.get(got.id))], ['app'])
+        self.assertEqual(r.access.current.revision, 2)
+
+    def test_foreign_revoke_cannot_detach_another_binding(self):
+        r, (a, other) = self.local_parked(2)
+        req, receipt = self.local_request(r, a)
+        before = r.pool.rows()
+        _, denied = self.local_request(r, other, operation='revoke', binding_id=req['request_id'])
+        self.assertEqual(denied['status'], 'rejected_binding')
+        self.assertEqual(r.pool.rows(), before)
+
+    def test_foreign_lane_is_rejected_by_consumer(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        _, result, _ = self.local_cli(a)
+        rows = r.pool.rows()
+        request = {**result['request'], 'agent': 'foreign-lane'}
+        self.assertEqual(local_canon.handle(r, request)['status'], 'rejected_identity_or_state')
+        self.assertEqual(r.pool.rows(), rows)
+
+    def test_source_cannot_alias_forge_inventory_clone(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        cfg = config_mod.load(self.toml)
+        cfg.host_repositories[0] = replace(cfg.host_repositories[0], base=self.extra.base)
+        with self.assertRaises(ValueError):
+            local_canon.configured_source(cfg, 'extra')
+
+    def test_invalid_registry_and_damaged_binding_fail_closed(self):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import WorkspaceError
+        r, (a,) = self.local_parked()
+        values = dict(name='extra', base=str(self.extra.base), canonical=str(self.canonical),
+                      identity=self.local_identity)
+        for change in ({'identity': 'unregistered'}, {'canonical': 'relative'},
+                       {'provider': 'gitlab'}, {'max_slots': 0}):
+            with self.assertRaises(ValueError):
+                local_canon.registry([{**values, **change}])
+        with self.assertRaises(ValueError):
+            local_canon.registry([values, values])
+        r.store.mark(a.agent, a.task_id, local_canon.key(a, 'extra'), '{}')
+        with self.assertRaises(WorkspaceError):
+            r._attempt_repos(a)
+
+    def test_push_origin_drift_refused_and_launch_revalidates_source(self):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import git, WorkspaceError
+        r, (a,) = self.local_parked()
+        self.local_request(r, a)
+        got = r.store.get(a.id)
+        git(self.extra.base, 'remote', 'set-url', '--push', 'origin', str(self.root / 'foreign.git'))
+        with self.assertRaises(WorkspaceError):
+            local_canon.validate_paths(r, got)
+        self.assertEqual(self.local_cli(got)[0], 2)
+
+    def test_final_generation_cas_never_publishes_to_changed_wait(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        _, result, _ = self.local_cli(a)
+        # A concurrent durable session change leaves the same wait object but changes generation.
+        current = r.store.get(a.id)
+        r.store.update(current, session_id=str(uuid.uuid4()))
+        self.assertFalse(local_canon._commit(r, a, result['request'], {'proof': 'bad'}, ['bad']))
+        self.assertEqual(r.store.get(a.id).workspaces, a.workspaces)
+        self.assertIsNone(r.store.mark(a.agent, a.task_id, 'proof'))
+
+    def test_final_transaction_rolls_back_binding_and_lease_on_error(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        _, result, _ = self.local_cli(a)
+        rows = r.pool.rows()
+
+        def interrupted():
+            r.store.db.execute("UPDATE slots SET state='held' WHERE attempt=?", (a.id,))
+            raise RuntimeError('interrupted final publication')
+
+        with self.assertRaises(RuntimeError):
+            local_canon._commit(r, a, result['request'], {'proof': 'bad'}, ['bad'], interrupted)
+        self.assertEqual(r.store.get(a.id).workspaces, a.workspaces)
+        self.assertEqual(r.pool.rows(), rows)
+        self.assertIsNone(r.store.mark(a.agent, a.task_id, 'proof'))
+
+    def test_crashed_intent_recovery_adopts_only_its_original_binding(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        _, result, _ = self.local_cli(a)
+        request = result['request']
+        # Durable crash boundary: intent and lease exist, but no attempt publication or receipt.
+        binding = {**request, 'phase': 'intent'}
+        r.store.mark(a.agent, a.task_id, local_canon.key(a, 'extra'), json.dumps(binding))
+        r.pool.repos['extra'] = self.cfg.local_canon_repositories[0].spec
+        path = str(r.pool.lease(a.id, 'extra'))
+        root = requests.directory(self.cfg.state_dir, a.agent, local_canon.SPOOL)
+        requests._publish(root / (request['request_id'] + '.receipt.json'),
+                          {'status': 'failed_preserved'})
+        _, denied = self.local_request(r, a)
+        self.assertEqual(denied['status'], 'rejected_binding')
+        _, recovered = self.local_request(r, a, binding_id=request['binding_id'])
+        self.assertEqual(recovered['status'], 'admitted')
+        self.assertEqual(r.store.get(a.id).workspaces.count(path), 1)
+
+    def test_restart_rehydrates_binding_without_widening_lane_permissions(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        request, receipt = self.local_request(r, a)
+        rows = r.pool.rows()
+        r.store.close()
+        self.reload()
+        restarted = self.runner(r.mesh)
+        self.assertEqual([s.name for s in restarted.lane_repos], ['app'])
+        local_canon.validate_paths(restarted, restarted.store.get(a.id))
+        self.assertEqual(restarted.pool.rows(), rows)
+        code, result, err = self.local_cli(a, request_id=request['request_id'])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(result['receipt'], receipt)
+
+    def test_checkpoint_restore_then_revoke_preserves_restored_wip(self):
+        from mesh_runner import local_canon
+        r, (a,) = self.local_parked()
+        request, _ = self.local_request(r, a)
+        got = r.store.get(a.id)
+        old = Path(got.workspaces[-1])
+        (old / 'untracked').write_text('checkpoint work\n')
+        r._suspend_workspaces(got, 'test')
+        write_replies(self.replies, {got.task8: wait_time()})
+        r.store.update(got, state='ready', wake_text=f'task #{got.task8}: resume checkpoint')
+        self.settle_all(r)
+        got = r.store.get(a.id)
+        local_canon.validate_paths(r, got)
+        binding = local_canon.bindings(r, got)[0]
+        path = Path(binding['path'])
+        self.assertEqual((path / 'untracked').read_text(), 'checkpoint work\n')
+        _, receipt = self.local_request(r, got, operation='revoke', binding_id=request['binding_id'])
+        self.assertEqual(receipt['status'], 'revoked')
+        self.assertTrue(path.exists())
+        self.assertNotIn(str(path), r.store.get(a.id).workspaces)
+
+
 class AdmissionCLI(RealConfigFixture):
     def test_cli_pins_inventory_spec_and_tick_admits_it(self):
         from contextlib import redirect_stdout

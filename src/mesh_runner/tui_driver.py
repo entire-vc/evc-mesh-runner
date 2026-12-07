@@ -22,7 +22,7 @@ import shlex
 import signal
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 if __package__ in (None, ""):                         # run as a file by the runner
@@ -61,6 +61,11 @@ AUTH_RE = re.compile(r"(not logged in|run /login|please log in|oauth token (has 
 # ("⚠ weekly limit: 25% left · resets at 14:10 on 15 Nov · /status"). It names a limit and a reset, so LIMIT_RE
 # matches it, but the turn goes on: it is a warning, not a limit. "0% left" is the limit itself and still counts.
 LIMIT_LEFT_RE = re.compile(r"\b(?:[1-9]\d?|100)\s?% left\b", re.I)
+# Codex's informational /usage tip may wrap across terminal lines. Remove only this
+# sentence before scanning, so an exhausted-limit or auth notice beside it still counts.
+CODEX_USAGE_TIP_RE = re.compile(
+    r"\bTip:\s*When\s+signed\s+in\s+with\s+ChatGPT,\s+use\s+/usage\s+to\s+check\s+"
+    r"your\s+account\s+usage\s+and\s+access\s+available\s+usage\s+limit\s+resets\.", re.I)
 # a running turn: the interrupt hint, a running tool, or an active spinner ("✽ Forging… (1m 2s · …)";
 # a finished one reads "✻ Sautéed for 24s")
 BUSY_RE = re.compile(r"(esc to interrupt|esc to cancel|working \(|ctrl\+b to run in background|…\s*\(\d+[ms])", re.I)
@@ -253,7 +258,7 @@ def _claude_live_start(lines: list[str]) -> int:
 
 
 CODEX_QUOTA_ADVISORY_RE = re.compile(
-    r"^\s*⚠\ufe0f?\s*(?:weekly|daily|hourly|\d+h) limit:\s*(?:[1-9]\d?|100)\s?% left\b.*\bresets at\b",
+    r"^\s*⚠\ufe0f?\s*(?:weekly|daily|hourly|\d+h) limit:\s*(?:only\s+)?(?:[1-9]\d?|100)\s?% left\b.*\bresets at\b",
     re.I,
 )
 
@@ -1176,6 +1181,9 @@ class Driver:
         only when it names our turn's id, its thread alone is not enough. Until that id is known such
         a notify waits (done() looks at it again on every poll), and the rollout's task_complete
         still ends the turn."""
+        thread = self.meta.get("session_id") or self.sid or (self.rollout_thread() if self.turn_id else "")
+        if thread and ev.get("thread-id") and ev["thread-id"] != thread:
+            return False
         turn = str(ev.get("turn-id") or "")
         if self.turn_id and turn and turn != self.turn_id:
             return False
@@ -1185,8 +1193,12 @@ class Driver:
         return bool(self.turn_id) and turn == self.turn_id
 
     def accepted(self, base: int, busy_before: bool) -> bool:
-        """The harness took our prompt: Claude's UserPromptSubmit naming it (its prompt_id
-        then identifies our Stop); Codex: its notify, or a turn that started running."""
+        """Non-Codex uptake: Claude's UserPromptSubmit identifies its Stop.
+
+        Codex acceptance requires rollout_acceptance(); notify and busy alone cannot bind a root/turn.
+        """
+        if self.harness == "codex":
+            return False
         evs = self.read_events()[base:]
         if self.harness == "claude":
             for e in evs:
@@ -1196,6 +1208,129 @@ class Driver:
             return False
         return any(e.get("type") == "agent-turn-complete" and self.ours(e) for e in evs) or \
             (not busy_before and self.busy())
+
+    @staticmethod
+    def rollout_time(record: dict) -> float:
+        try:
+            stamp = datetime.fromisoformat(record["timestamp"])
+            return stamp.timestamp() if stamp.tzinfo else 0
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return 0
+
+    def rollout_acceptance(self, thread: str, bound_path: str, cursor: int | None,
+                           prefix: str, sent_at: float) -> tuple[str, int, str] | None:
+        """Return the sole current root, its task start byte and native turn id."""
+        home = self.env.get("CODEX_HOME") or os.path.join(self.env.get("HOME") or os.path.expanduser("~"), ".codex")
+        sessions = Path(home).resolve() / "sessions"
+        if thread:
+            paths = [str(path) for path in sessions.glob(f"*/*/*/rollout-*-{thread}.jsonl")]
+        else:
+            started = self.progress["started"]
+            days = {stamp.strftime("%Y/%m/%d") for clock_zone in (None, timezone.utc)
+                    for stamp in (datetime.fromtimestamp(started, clock_zone),
+                                  datetime.fromtimestamp(self.clock(), clock_zone) - timedelta(days=1),
+                                  datetime.fromtimestamp(self.clock(), clock_zone))}
+            paths = [str(path) for day in days for path in (sessions / day).glob("rollout-*.jsonl")]
+        if thread and (len(paths) != 1 or paths[0] != os.path.realpath(bound_path) or cursor is None or not prefix):
+            return None
+        found = None
+        for path in paths:
+            try:
+                if os.path.realpath(path) != path:
+                    continue
+                if not thread and os.path.getmtime(path) < self.progress["started"]:
+                    continue
+                with open(path, "rb") as fh:
+                    meta = json.loads(fh.readline(SCAN_CHUNK))
+                    root = meta["payload"]
+                    root_id = str(root.get("id") or "")
+                    if meta["type"] != "session_meta" or not re.fullmatch(
+                            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", root_id):
+                        continue
+                    if not path.endswith(f"-{root_id}.jsonl") or (thread and root_id != thread):
+                        continue
+                    if os.path.realpath(str(root.get("cwd") or "")) != os.path.realpath(str(self.cwd)):
+                        continue
+                    if root.get("forked_from_id") or root.get("parent_thread_id") or \
+                            root.get("source") not in ("cli", "tui"):
+                        continue
+                    if thread:
+                        if cursor < fh.tell():
+                            continue
+                        fh.seek(cursor - 1)
+                        if fh.read(1) != b"\n":
+                            continue
+                    elif self.rollout_time(meta) < self.progress["started"]:
+                        continue
+                    start_at = fh.tell()
+                    chunk = fh.read(ROLLOUT_HEAD + 1)
+                    if len(chunk) > ROLLOUT_HEAD:
+                        continue
+                    candidate = self.rollout_prompt_start(chunk, start_at, sent_at if not thread else None)
+                    if candidate and thread:
+                        fh.seek(0)
+                        if hashlib.sha256(fh.read(cursor)).hexdigest() != prefix:
+                            continue
+            except (OSError, KeyError, ValueError, TypeError, AttributeError):
+                continue
+            if candidate:
+                if found:
+                    return None
+                found = (path, *candidate)
+        return found
+
+    def rollout_prompt_start(self, chunk: bytes, offset: int,
+                             since: float | None) -> tuple[int, str] | None:
+        """Bind exact user input to the native start that precedes it in this root."""
+        # A partial final record may hide another request. Retry after the writer completes it.
+        if not chunk.endswith(b"\n"):
+            return None
+        found = None
+        active = None
+        started = False
+        user_seen = False
+        expected = _exact(self.prompt)
+        if not expected:
+            return None
+        for line in chunk.splitlines(keepends=True):
+            current, offset = offset, offset + len(line)
+            try:
+                record = json.loads(line)
+                item = record["payload"]
+                kind = item.get("type")
+            except (KeyError, ValueError, TypeError, AttributeError):
+                return None
+            if record.get("type") == "event_msg" and kind == "task_started":
+                if since is not None and self.rollout_time(record) < since:
+                    continue
+                if started:
+                    return None
+                started = True
+                turn = item.get("turn_id")
+                active = (current, turn) if isinstance(turn, str) and turn else None
+                continue
+            if self.codex_task_end(line):
+                active = None
+                continue
+            if record.get("type") != "response_item" or kind != "message" or item.get("role") != "user":
+                continue
+            content = item.get("content")
+            if not isinstance(content, list) or not all(
+                    isinstance(part, dict) and part.get("type") in ("input_text", "text") and
+                    isinstance(part.get("text"), str) for part in content):
+                return None
+            said = _exact("".join(part["text"] for part in content))
+            if not found and said.startswith(("<environment_context>", "# AGENTS.md")) and said != expected:
+                continue
+            if since is not None and self.rollout_time(record) < since:
+                continue
+            if user_seen:
+                return None
+            user_seen = True
+            if active and said == expected and item.get("turn_id") in (None, active[1]):
+                found = active
+            active = None
+        return found
 
     def done(self, base: int) -> dict | None:
         """The last end-of-turn event of OUR prompt. Claude: Stop/StopFailure carrying our
@@ -1399,11 +1534,13 @@ class Driver:
         busy_before = self.busy()
         # Codex: read the rollout from where it stands before the prompt goes in, never from where it stands
         # once the prompt is accepted: a task that fails fast may already have written its end by then.
-        # Records before our prompt belong to turns that ended (the session is idle). Unknown only for a
-        # known thread whose rollout file is not found yet; then the cursor is taken after acceptance.
+        # Records before our prompt belong to turns that ended (the session is idle). A known thread
+        # without its pre-send rollout snapshot cannot supply a bound acceptance cursor.
         before = self.progress_size() if self.harness == "codex" else 0
         cursor = before if self.harness == "codex" and (
             self.rollout or not (self.meta.get("session_id") or self.sid)) else None
+        thread = (self.meta.get("session_id") or self.sid) if self.harness == "codex" else ""
+        bound_path = self.rollout if thread else ""
         native = self.read_events()
         rollout_prefix = ""
         if self.harness == "codex" and self.rollout and cursor is not None:
@@ -1415,11 +1552,20 @@ class Driver:
                             native_prefix=hashlib.sha256(json.dumps(native, sort_keys=True).encode()).hexdigest(),
                             offset=offset, meta=dict(self.meta), rollout=self.rollout, rollout_cursor=cursor,
                             rollout_prefix=rollout_prefix, totals=totals)
+        sent_at = self.clock()
         self.paste(prompt)
         deadline = self.clock() + self.t["accept"]
-        retried = False
+        extra_wait = False
         starting_since = None                            # Codex: since when its start-up marker is on screen
-        while not self.accepted(base, busy_before):
+        receipt = None
+        while True:
+            if self.harness == "codex":
+                receipt = self.rollout_acceptance(thread, bound_path, cursor, rollout_prefix, sent_at)
+                if receipt:
+                    self.rollout, cursor, self.turn_id = receipt
+                    break
+            if self.accepted(base, busy_before):
+                break
             self.beat()
             if self.cancelled:
                 self.interrupt(base)
@@ -1430,7 +1576,7 @@ class Driver:
             if self.starting():
                 # Codex queues the prompt until start-up ends: the full accept time counts from then, but
                 # only for startup_wait. Stalled past it, the prompt is not taken (prompt_taken stays False,
-                # accepted() alone decides that) and the window is kept: a start-up that is merely slow
+                # native acceptance evidence decides that) and the window is kept: a start-up that is merely slow
                 # (load) is not a broken session, and closing it would start the next attempt from zero.
                 now = self.clock()
                 starting_since = now if starting_since is None else starting_since
@@ -1441,16 +1587,25 @@ class Driver:
             else:
                 starting_since = None
             if self.clock() > deadline:
-                if retried:
+                if extra_wait:
                     raise DriverError("the session did not take the prompt: " + self.tail(), close=True)
-                self.tmux.run("send-keys", "-t", self.target, "Enter")
-                retried, deadline = True, self.clock() + self.t["accept"]
+                # A Codex rollout can lag behind the first Enter. Keep the existing
+                # grace period, but wait for evidence instead of submitting twice.
+                if self.harness != "codex":
+                    self.tmux.run("send-keys", "-t", self.target, "Enter")
+                extra_wait, deadline = True, self.clock() + self.t["accept"]
             self.sleep(self.t["poll"])
         self.prompt_taken = True                         # from here a retry could deliver it twice
         self.sent_size = self.progress_size()
         self.scan_from = self.sent_size if cursor is None else cursor
-        self.delivery_phase("accepted", prompt_id=self.prompt_id, turn_id=self.turn_id,
-                            **self.native_binding())
+        if receipt and not thread and self.prompt_intent:
+            with open(self.rollout, "rb") as fh:
+                facts = dict(session_id=self.rollout_thread(), rollout=self.rollout, rollout_cursor=self.scan_from,
+                             rollout_prefix=hashlib.sha256(fh.read(self.scan_from)).hexdigest())
+            self.native_bound = True
+        else:
+            facts = self.native_binding()
+        self.delivery_phase("accepted", prompt_id=self.prompt_id, turn_id=self.turn_id, **facts)
         self.marks["taken"] = self.clock()
         self.skipping = False
         self.beat("sent", force=True)
@@ -1542,7 +1697,10 @@ class Driver:
 
     @staticmethod
     def banner(text: str) -> str:
-        for line in reversed([x.strip() for x in text.splitlines() if x.strip()][-6:]):
+        # Mask the sentence without changing the existing six non-empty screen lines.
+        masked = CODEX_USAGE_TIP_RE.sub(lambda m: re.sub(r"\S", " ", m[0]), text)
+        lines = [clean.strip() for raw, clean in zip(text.splitlines(), masked.splitlines()) if raw.strip()]
+        for line in reversed(lines[-6:]):
             if AUTH_RE.search(line) or (LIMIT_RE.search(line) and not LIMIT_LEFT_RE.search(line)):
                 return line[:300]
         return ""

@@ -24,6 +24,7 @@ environment that turn actually ran with, never read later from the lane's curren
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 import re
 
@@ -174,6 +175,27 @@ def cache_fields(usage: dict | None) -> tuple[dict, list[str]]:
         if five is not None and hour is not None and five + hour == written:
             out["cache_write_1h"] = hour
     return out, unknown
+
+
+def wall_start(events, turn: int) -> str:
+    """Use this turn's launch fence, even if a late ACK repeats `running`."""
+    running_at = launch_at = ""
+    for at, kind, detail in reversed(events):
+        if kind == "state" and detail == "running" and not running_at:
+            running_at = at
+        if kind not in ("fence_published", "launch"):
+            continue
+        try:
+            event = json.loads(detail)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(event, dict) or event.get("turn") != turn:
+            continue
+        if kind == "fence_published":
+            return at
+        if not launch_at:
+            launch_at = at
+    return launch_at or running_at
 
 
 def _time(value) -> dt.datetime | None:

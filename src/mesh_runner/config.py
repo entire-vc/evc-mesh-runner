@@ -307,6 +307,7 @@ class AgentConfig:
     on_limit_command: list[str] = field(default_factory=list)  # run on a provider limit; exit 0 = switched
     on_auth_command: list[str] = field(default_factory=list)  # exact auth hold; exit 0 = routed, never clears hold
     start_gate_command: list[str] = field(default_factory=list)  # before a start/resume: 0 go, 75 hold
+    gate_owner_admission: dict | None = None  # SHA256-bound exact existing owner turn
     start_gate_implementation_files: list[Path] = field(default_factory=list)
     turn_end_command: list[str] = field(default_factory=list)    # after every turn, with the gate's output
     launch_probe_command: list[str] = field(default_factory=list)  # Codex launch-context probe helper (stdin protocol)
@@ -461,6 +462,8 @@ class RunnerConfig:
     # Host clone inventory (top-level [[repositories]], not a [runner] option): base clones on this host
     # with their explicit canonical project. Lanes lease from it only what Mesh repository_access allows.
     host_repositories: list = field(default_factory=list)
+    # Operator-registered local sources. These grant no lane-wide repository access.
+    local_canon_repositories: list = field(default_factory=list)
     # Startup opt-in only. Live permits use the private operator channel; editing
     # this config file after startup does not activate the running supervisor.
     source_preparation_enabled: bool = False
@@ -1098,6 +1101,14 @@ def _host_repositories(raw) -> list:
     return out
 
 
+def _local_canon_repositories(raw) -> list:
+    from .local_canon import registry
+    try:
+        return registry(raw)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ConfigError(f"[[local_canon_repositories]]: {exc}") from None
+
+
 def _bool_option(value, key: str) -> bool:
     if not isinstance(value, bool):
         raise ConfigError(f"[runner] {key} must be true or false, got {value!r}")
@@ -1106,6 +1117,7 @@ def _bool_option(value, key: str) -> bool:
 
 def load(path: str | Path) -> RunnerConfig:
     from .native_result_config import sha, unrelated
+    from .gate_owner import admission_pin
     source_raw = Path(path).read_bytes()
     raw = tomllib.loads(source_raw.decode())
     native_pin = raw.get("native_result_adoption")
@@ -1201,6 +1213,12 @@ def load(path: str | Path) -> RunnerConfig:
             # removed lane option: Mesh membership decides which projects a lane serves
             log.warning("agent %s: project_ids is no longer read and is ignored; Mesh project membership "
                         "decides which cards this lane serves", a.get("name"))
+        try:
+            owner_pin = admission_pin(a.get("gate_owner_admission"))
+        except ValueError as exc:
+            raise ConfigError(f"agent {a['name']}: {exc}") from exc
+        if owner_pin and a.get("human_gate_flag_holds", True) is not False:
+            raise ConfigError(f"agent {a['name']}: gate_owner_admission requires human_gate_flag_holds=false")
         agents.append(AgentConfig(
             name=a["name"],
             key=("" if ext_token is not None and not (a.get("key_file") or a.get("key_env"))
@@ -1221,6 +1239,7 @@ def load(path: str | Path) -> RunnerConfig:
             on_limit_command=list(a.get("on_limit_command") or []),
             on_auth_command=list(a.get("on_auth_command") or []),
             start_gate_command=list(a.get("start_gate_command") or []),
+            gate_owner_admission=owner_pin,
             start_gate_implementation_files=_gate_implementation_files(a.get("start_gate_implementation_files", [])),
             turn_end_command=list(a.get("turn_end_command") or []),
             launch_probe_command=list(a.get("launch_probe_command") or []),
@@ -1278,6 +1297,7 @@ def load(path: str | Path) -> RunnerConfig:
         workspace_pool_root=_workspace_pool_root(r.get("workspace_pool_root")),
         agents=agents,
         host_repositories=_host_repositories(raw.get("repositories")),
+        local_canon_repositories=_local_canon_repositories(raw.get("local_canon_repositories")),
         source_preparation_enabled=_source_preparation_enabled(r),
         poll_seconds=int(r.get("poll_seconds", 20)),
         daily_start_cap=int(r.get("daily_start_cap", 0)),

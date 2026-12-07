@@ -94,6 +94,7 @@ from . import operator_alert
 from . import harness_hold
 from . import start_hold
 from . import op_resolve
+from . import delivery_resolution
 from . import asks
 from . import card_wait_reconcile
 from . import limit_hold
@@ -108,6 +109,7 @@ from . import review_cap
 from . import inputs
 from . import prompt as prompts
 from . import repo_admission
+from . import local_canon
 from . import repo_requirements
 from . import repo_access
 from . import git_index_admission
@@ -1472,39 +1474,7 @@ class AgentRunner:
         return assignee == self.agent_id and self.cats.category(task) in (REVIEWING if mode == "review" else WORKING)
 
     def _gate_decision_for(self, task: dict | None, consume: bool = False, attempt_id: str = "") -> str:
-        """Decision comment id that admits THIS agent to one bounded turn on a gated card
-        (see gate_owner.py), else "". Looked up on the full task (the feed carries no
-        human_gate_info) and cached briefly; ``consume`` re-reads and claims the id for
-        ``attempt_id``. A claim is SPENT only once that attempt really ran a turn: a start that
-        aborted before launch (workspace full, gate hold, crash) leaves the answer claimable,
-        so one decision admits exactly one real turn and is never lost to a failed start."""
-        if not task or not task.get("human_gate") or not self.agent.policy.human_gate:
-            return ""
-        tid = task.get("id") or ""
-        cache = self.__dict__.setdefault("_gate_decision_cache", {})
-        hit = cache.get(tid)
-        if not consume and hit and time.monotonic() - hit[0] < 60:
-            did = hit[1]
-        else:
-            try:
-                did = gate_owner.pending_decision(self._task(tid), self.agent_id)
-            except MeshError:
-                did = ""
-            cache[tid] = (time.monotonic(), did)
-        if not did:
-            return ""
-        done = self.store.mark(self.agent.name, tid, gate_owner.MARK)
-        if done:
-            claimed, _, rest = done[0].partition("|")
-            att, _, base = rest.partition("|")
-            if claimed == did and self._launched_since(att, base):
-                return ""                  # this decision already had its turn
-            if consume and claimed == did and att == attempt_id:
-                return did                 # our own earlier claim, deferred before launch: still ours
-        if consume and not self.store.claim(self.agent.name, tid, gate_owner.MARK,
-                                            f"{did}|{attempt_id}|{self._turns_of(attempt_id)}"):
-            return ""                      # lost the claim race
-        return did
+        return gate_owner.claim_decision(self, task, consume, attempt_id)
 
     def _turns_of(self, attempt_id: str) -> int:
         try:
@@ -3072,6 +3042,12 @@ class AgentRunner:
     def _spawn(self, a: Attempt, prompt_text: str, resume: bool, expect: tuple[str, ...],
                first_prompt=None, before_spawn=None, env=None, prompt_is_complete=False,
                handoff_guard=None, shared_permit=None, rendezvous_record=None) -> bool:
+        return gate_owner.spawn(self, (a, prompt_text, resume, expect, first_prompt, before_spawn, env,
+                                      prompt_is_complete, handoff_guard, shared_permit, rendezvous_record))
+
+    def _spawn_admitted(self, a: Attempt, prompt_text: str, resume: bool, expect: tuple[str, ...],
+               first_prompt=None, before_spawn=None, env=None, prompt_is_complete=False,
+               handoff_guard=None, shared_permit=None, rendezvous_record=None) -> bool:
         self._check_lane_admission()
         metadata = rendezvous_record is not None
         if metadata:
@@ -3104,6 +3080,7 @@ class AgentRunner:
         if not self._launch_ready(a, env, expect):
             return False
         try:
+            local_canon.validate_paths(self, a)
             issued = [self.pool.issue(a.id, p) for p in a.workspaces]
         except WorkspaceError as exc:
             log.warning("%s: #%s workspace issue refused: %s", self.agent.name, a.task8, exc)
@@ -3277,6 +3254,12 @@ class AgentRunner:
             except OSError:
                 known = True
             if not known and first_prompt is not None:
+                if gate_owner.pinned_task(self.agent, a.task_id):
+                    self._release_gate(a, "exact-owner-session-missing")
+                    self._release_checkout(a)
+                    self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS,
+                                          "exact owner session unavailable")
+                    return False
                 # The account the lane runs on now holds no copy of the session and none could be
                 # carried after an account switch. Resuming would fail with "No conversation found";
                 # the task continues in a new session instead,
@@ -3413,6 +3396,11 @@ class AgentRunner:
                 self._release_gate(a, "shared-result-readback-held")
                 self._release_checkout(a)
                 return False
+        if not gate_owner.admitted(self, a, resume, sid):
+            self._release_gate(a, "exact-owner-held")
+            self._release_checkout(a)
+            self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, "exact owner admission differs")
+            return False
         pending_wait = dict(a.wait or {})
         if native_grant is not None:
             pending_wait["native_grant"] = native_grant
@@ -3586,6 +3574,14 @@ class AgentRunner:
                 self._api_unspent(a, api_attempt)
                 return self._deny_launch(a, intent, pending_wait,
                     "shared-result native permit changed before launch", before_spawn if reserved else None)
+            if not gate_owner.admitted(self, a, resume, sid, at_launch=True):
+                self._api_unspent(a, api_attempt)
+                return self._deny_launch(a, intent, pending_wait, "exact owner admission differs",
+                                         before_spawn if reserved else None)
+            if self._codex_delivery_pending(a.task_id, own_launch=a.id):
+                self._api_unspent(a, api_attempt)
+                return self._deny_launch(a, intent, pending_wait, "Codex delivery pending",
+                                         before_spawn if reserved else None)
             proc = adapter.spawn(Launch(argv, self.agent.profile_dir,
                                        launch_env, prompt_text,
                                        registered, None if interactive_driver else interactive.delivery_path(
@@ -4219,10 +4215,7 @@ class AgentRunner:
         interactive.forget(interactive.agent_dir(self.cfg.state_dir, self.agent.name), key)
 
     def _turn_wall_start(self, a: Attempt) -> str:
-        for at, kind, detail in reversed(self.store.events(a.id)):
-            if kind == "state" and detail == "running":
-                return at
-        return ""
+        return turn_usage.wall_start(self.store.events(a.id), a.turns)
 
     def _kill(self, a: Attempt) -> None:
         proc = self.procs.get(a.id)
@@ -7431,7 +7424,8 @@ class AgentRunner:
                 diagnostic = ("; " + public_harness_error(stderr)) if stderr.strip() else ""
                 taken = (resolution == delivery_recovery.TAKEN_THEN_FAILED or delivery_recovery.journal_accepted(
                     interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id, intent))
-                self._comment(a.task_id, unknown_comment(resolution, diagnostic, self._turn_gone(a), taken),
+                self._comment(a.task_id, unknown_comment(resolution, diagnostic, self._turn_gone(a), taken,
+                              manual_resolution=delivery_resolution.needs_codex_resolution(a, intent)),
                               key=f"unknown|{a.id}|{a.turns}")
                 self.emit("prompt_delivery_unknown", a, pending=True, reason=resolution,
                           action="native-evidence-reconciliation")
@@ -7453,7 +7447,9 @@ class AgentRunner:
         lost = self._lock_loss_stop(a)
         if lost is None:
             return False
-        wait = {k: v for k, v in a.wait.items() if k != "interactive_prompt_intent"}
+        wait = dict(a.wait)
+        if not delivery_resolution.needs_codex_resolution(a, intent):
+            wait.pop("interactive_prompt_intent")
         record = json.dumps({"intent": intent, "reason": "checkout lost: " + lost, "observed": resolution,
                              "at": iso()})
         if not self.store.update_with_marks(a, {"lock_lost_intent:" + a.id: record}, expect=a.state,
@@ -7499,7 +7495,10 @@ class AgentRunner:
         if cut is None or not delivery_recovery.journal_accepted(
                 interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id, intent):
             return False
-        wait = {k: v for k, v in a.wait.items() if k != "interactive_prompt_intent"}
+        wait = dict(a.wait)
+        codex_held = delivery_resolution.needs_codex_resolution(a, intent)
+        if not codex_held:
+            wait.pop("interactive_prompt_intent")
         record = json.dumps({"intent": intent, "reason": cut, "observed": resolution, "at": iso()})
         if not self.store.update_with_marks(a, {"own_cut_intent:" + a.id: record}, expect=a.state,
                                             expect_wait=a.wait, wait=wait):
@@ -7508,7 +7507,9 @@ class AgentRunner:
         self._close_window(a)
         self.store.event(a.id, "prompt_ended_by_own_cut", resolution)
         self.emit("prompt_ended_by_own_cut", a, reason=cut, observed=resolution)
-        self._comment(a.task_id, own_cut_comment(cut), key=f"own-cut|{a.id}|{a.turns}")
+        message = ("[runner] The Codex turn ended without a confirmed result. A new launch waits for "
+                   "native evidence or operator resolution." if codex_held else own_cut_comment(cut))
+        self._comment(a.task_id, message, key=f"own-cut|{a.id}|{a.turns}")
         log.info("%s: #%s turn %s cut by the Runner (%s) after the session took its prompt: archived, not replayed",
                  self.agent.name, a.task8, intent.get("turn"), cut)
         self._finish(a, "completed", f"{cut}; the session had taken the prompt; not sent again")
@@ -7675,39 +7676,13 @@ class AgentRunner:
         return False
 
     def _retire_terminal_intent(self, a: Attempt) -> bool:
-        return self._retire_proven_unsent_intent(a) or self._retire_proven_delivered_intent(a)
+        return delivery_resolution.retire_terminal_intent(self, a)
 
     def _operator_resolution(self, a: Attempt) -> None:
-        """End an ``unknown`` attempt on the operator's token (see op_resolve). The delivery stays
-        unproven: the intent is archived in a mark, never consumed or replayed, and the card starts in a
-        new attempt. A live process group is left alone: its own end settles the delivery."""
-        reason = op_resolve.read(self.cfg.state_dir, a.id)
-        if reason is None or a.state != "unknown":
-            return
-        if a.pid and not self._turn_over(a):
-            return
-        if not self._end_unknown(a, reason, "operator_resolution", "operator resolution: " + reason):
-            return                           # the attempt moved under us: the token is read again next pass
-        self._comment(a.task_id, "OPERATOR RESOLUTION: the attempt whose prompt delivery could not be proven is "
-                      f"ended ({reason}). Its pending prompt was not replayed; the card starts in a new attempt.", key=f"operator-resolution|{a.id}")
-        op_resolve.consume(self.cfg.state_dir, a.id)
-        log.info("%s: #%s operator resolution: unknown attempt ended (%s)", self.agent.name, a.task8, reason[:120])
+        delivery_resolution.operator_resolution(self, a)
 
     def _end_unknown(self, a: Attempt, reason: str, event: str, note: str) -> bool:
-        """The one way an ``unknown`` attempt ends without proof (operator token or the quiet rule): the
-        intent is archived in a mark, never consumed or replayed; the window closes; the attempt completes
-        and the card starts in a new attempt. False when the attempt moved under us."""
-        intent = a.wait.get("interactive_prompt_intent")
-        wait = {k: v for k, v in a.wait.items() if k != "interactive_prompt_intent"}
-        archive = "operator_resolved_intent:" + a.id
-        record = json.dumps({"intent": intent, "reason": reason, "at": iso()})
-        if not self.store.update_with_marks(a, {archive: record}, expect="unknown", expect_wait=a.wait, wait=wait):
-            return False
-        a = self.store.get(a.id)
-        self._close_window(a)
-        self.store.event(a.id, event, reason)
-        self._finish(a, "completed", note)
-        return True
+        return delivery_resolution.end_unknown(self, a, reason, event, note)
 
     def _turn_gone(self, a: Attempt) -> bool:
         return not a.pid or not group_alive(a.pid, a.stamp)
@@ -7726,6 +7701,9 @@ class AgentRunner:
         if resolution == NEUROHUB_DELIVERY_UNKNOWN:
             text = (f"{self.agent.name} #{a.task8}: the request may have reached NeuroHub ({resolution}). "
                     f"The card needs delivery evidence or operator resolution at resolve.d/{a.id}.")
+        elif delivery_resolution.needs_codex_resolution(a, intent):
+            text = (f"{self.agent.name} #{a.task8}: {what} ({resolution}); "
+                    f"the card waits for native evidence or an operator decision at resolve.d/{a.id}.")
         else:
             text = (f"{self.agent.name} #{a.task8}: {what} ({resolution}); "
                     f"the card is held. It ends by itself {UNKNOWN_QUIET_MINUTES} min after its process is gone with no "
@@ -7733,11 +7711,14 @@ class AgentRunner:
         log.warning("operator alert [%s]: %s", key, text)
         self.emit("operator_alert", a, alert=key, since=iso(), text=text[:500], reason=resolution)
 
+    def _codex_delivery_pending(self, task_id: str, *, own_launch: str = "") -> bool:
+        return delivery_resolution.codex_pending(self.store, task_id, own_launch=own_launch)
+
     def _quiet_resolution(self, a: Attempt) -> None:
         """End an ``unknown`` attempt nobody can settle any more: its turn process group is gone and the native
         evidence (journal, hook events, turn log, transcript) did not change for ``UNKNOWN_QUIET_MINUTES``. The
-        same path as an operator token: no replay, the card starts in a new attempt. A live process or a changing
-        evidence set is left to the ordinary paths.
+        same path as an operator token when no manual delivery resolution is required. A live process or a
+        changing evidence set is left to the ordinary paths.
 
         A retryable (proven-unsent) intent reaches ``unknown`` only when its scope changed under it (workspaces or
         harness, ``prompt_retry_scope_changed``); no ordinary path ends it but the narrow restored-scope recovery,
@@ -7746,6 +7727,9 @@ class AgentRunner:
         a = self.store.get(a.id) or a
         intent = (a.wait or {}).get("interactive_prompt_intent")
         if a.state != "unknown" or not isinstance(intent, dict):
+            return
+        if delivery_resolution.needs_codex_resolution(a, intent):
+            # Driver exit and silence do not prove that the separate Codex session never took the prompt.
             return
         if intent.get("harness") in neurohub.HARNESSES and intent.get("resolution") == NEUROHUB_DELIVERY_UNKNOWN:
             # Time cannot establish whether the paid request reached the gateway.
@@ -7803,6 +7787,9 @@ class AgentRunner:
     def _settle_attempt(self, a: Attempt) -> None:
         """Settle one active attempt if its turn is over (the body of ``settle_finished``)."""
         if self._settle_rendezvous(a):
+            return
+        if a.state == "unknown" and a.wait.get("codex_resolution_attempt") == a.id:
+            self._guard(a, "operator-resolution", self._operator_resolution)
             return
         if (a.wait or {}).get("interactive_prompt_intent"):
             if a.state == "unknown" and op_resolve.read(self.cfg.state_dir, a.id) is not None:
@@ -8340,7 +8327,7 @@ class AgentRunner:
 
     ADMISSION_NOTICE = "repo_admission_notice"
 
-    def _admission_drift(self, repo_name: str) -> "tuple[str, RepoSpec | None]":
+    def _admission_drift(self, repo_name: str, *, local=False):
         """Fresh canonical config vs. the one this process runs. Only the requested repo may differ;
         credentials are not compared (rotation is not drift)."""
         if self.cfg.source is None:
@@ -8376,6 +8363,11 @@ class AgentRunner:
         want = [r for r in theirs[self.agent.name].repos if r.name != repo_name]
         if have != want:
             return "repository config drift", None
+        if local:
+            try:
+                return "", local_canon.configured_source(fresh, repo_name)
+            except ValueError:
+                return "local canonical source not registered", None
         specs = self.access.lane_repos(theirs[self.agent.name].repos, fresh.host_repositories)
         spec = next((r for r in specs if r.name == repo_name), None)
         return ("" if spec else "repository not configured"), spec
@@ -11124,7 +11116,7 @@ class AgentRunner:
         gate_admitted: list[str] = []
 
         def gate_held(t: dict | None) -> bool:
-            if not (self.agent.policy.human_gate and t and t.get("human_gate")):
+            if not (t and t.get("human_gate") and (self.agent.policy.human_gate or self.agent.gate_owner_admission)):
                 return False
             if not gate_admitted:
                 gate_admitted.append(self._gate_decision_for(t, consume=True, attempt_id=a.id))
@@ -11152,7 +11144,8 @@ class AgentRunner:
             # someone's future start_after: a ready attempt (NEXT, reprompt, wake) must not bypass it. The
             # gate owner's answer still has its one turn (the shared ``gate_held`` claim), as at the start;
             # the quota-rejected resume keeps its own policy check below.
-            owner = bool(self.agent.policy.human_gate and task.get("human_gate")) and gate_held(task) is False
+            owner = bool(task.get("human_gate") and (self.agent.policy.human_gate
+                         or self.agent.gate_owner_admission)) and gate_held(task) is False
             if held := self._schedule_hold_reason(a, task, owner_turn=owner):
                 self._retire_proven_unsent_intent(a)
                 self._schedule_hold(self.store.get(a.id) or a, task, held, "resume")
@@ -11164,7 +11157,7 @@ class AgentRunner:
             if (task.get("checked_out_by") == self.agent_id
                     and task.get("checkout_session_id") == a.id and a.checkout.get("token")):
                 plain["checked_out_by"] = None
-            if gate_held(plain) is False and plain.get("human_gate") and self.agent.policy.human_gate:
+            if gate_held(plain) is False and plain.get("human_gate") and gate_admitted:
                 plain["_gate_decision"] = gate_admitted[0]   # the answer's one turn, shared below
             reason = static_skip_reason(plain, self.agent.policy, now())
             if reason:
@@ -11386,7 +11379,7 @@ class AgentRunner:
             normal_held_paths = {r["path"] for r in normal_rows
                                  if r["attempt"] == a.id and r["state"] == "held"}
             normal_leased_repos = {r["pool"].split("/", 1)[1] for r in normal_leased_rows}
-            normal_configured_repos = {r.name for r in self.lane_repos}
+            normal_configured_repos = {r.name for r in self._attempt_repos(a)}
             needs_normal_admission = (
                 not a.workspaces
                 or bool(normal_held_paths.intersection(a.workspaces))
@@ -11421,7 +11414,7 @@ class AgentRunner:
                 # _admit_lane_repos. Anything ambiguous (extra/unknown repo, snapshot disagreeing
                 # with the journal, a lease outside the journal) stays fail-closed.
                 expected_repos = {r["repo"] for r in journal}
-                configured = {r.name for r in self.lane_repos}
+                configured = {r.name for r in self._attempt_repos(a)}
                 if (len(expected_repos) != len(journal) or not expected_repos
                         or expected_repos - configured
                         or sorted(a.workspaces) != sorted(r["source"] for r in journal)):
@@ -11460,6 +11453,7 @@ class AgentRunner:
                 if reason == "workspace_restore_moved":
                     moved_marks, count = self._moved_marks(a, paths)
                     self.store.event(a.id, "workspace_moved", json.dumps({"count": count}))
+                moved_marks.update(local_canon.restored_marks(self, a, paths))
                 # the guard's map and the kept session land together: never a kept session without it
                 self.store.update_with_marks(a, moved_marks, workspaces=paths,
                                              session_id=a.session_id if keep else "", pid=0, stamp="")
@@ -11475,7 +11469,7 @@ class AgentRunner:
                     held_paths = {r["path"] for r in owned if r["state"] == "held"}
                     leased = [r for r in owned if r["state"] == "leased"]
                     by_repo = {r["pool"].split("/", 1)[1]: r for r in leased}
-                    configured = {r.name for r in self.lane_repos}
+                    configured = {r.name for r in self._attempt_repos(a)}
                     listed = set(a.workspaces)
                     active_paths = {r["path"] for r in leased}
                     if (len(by_repo) != len(leased) or set(by_repo) - configured
@@ -11486,7 +11480,7 @@ class AgentRunner:
                     if listed & held_paths:
                         self.store.update(a, workspaces=sorted(listed - held_paths))
                         a = self.store.get(a.id)
-                    if (self.pool.disk_hold() or any(self.pool.full(r.name) for r in self.lane_repos
+                    if (self.pool.disk_hold() or any(self.pool.full(r.name) for r in self._attempt_repos(a)
                                                     if r.name not in by_repo)):
                         self._release_gate(a, "workspace-admission-held")
                         self._release_checkout(a)
@@ -11494,7 +11488,7 @@ class AgentRunner:
                         self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, "workspace admission held")
                         return
                     paths = []
-                    for repo in self.lane_repos:
+                    for repo in self._attempt_repos(a):
                         if repo.name in by_repo:
                             paths.append(by_repo[repo.name]["path"])
                         else:
@@ -11520,7 +11514,7 @@ class AgentRunner:
             if isinstance(exc, InventoryError):
                 # A permanent refusal only changes with the config or the journal: back off
                 # exponentially per (attempt, config) and say why, instead of a 2 min loop.
-                key = (a.id, tuple(sorted(r.name for r in self.lane_repos)))
+                key = (a.id, tuple(sorted(r.name for r in self._attempt_repos(a))))
                 n = self._inventory_failures[key] = self._inventory_failures.get(key, 0) + 1
                 delay = min(GATE_HOLD_SECONDS * 2 ** (n - 1), TASK_HOLD_SECONDS)
                 log.warning("%s: attempt %s refused resume (%s) workspaces=%d config=%s; retry in %ds",
@@ -13888,6 +13882,9 @@ class AgentRunner:
                    MESH_RUNNER_TASK=task_id, MESH_RUNNER_MODE=mode, MESH_RUNNER_PHASE=phase,
                    MESH_RUNNER_HARNESS=attempt.harness if attempt else self.agent.harness,
                    MESH_RUNNER_ATTEMPT=attempt.id if attempt else "")
+        if getattr(self.agent, 'gate_owner_admission', None) and self.cfg.config_path:
+            env["MESH_RUNNER_GATE_OWNER_CHECK"] = json.dumps([
+                sys.executable, str(Path(gate_owner.__file__).resolve())])
         if phase in ("reserve", "admit") and self._neurohub_rule_eligible(task_id, mode):
             env[neurohub.TEXT_ELIGIBLE_VAR] = "1"
         if phase == 'reserve' and self._neurohub_work_rule_eligible(task_id, mode):
@@ -14038,6 +14035,10 @@ class AgentRunner:
             self._gate_task_only = False
             self._gate_pool_held = ""
         from . import access_recovery
+        if phase in ("reserve", "admit") and self._codex_delivery_pending(
+                task_id, own_launch=attempt.id if attempt is not None else ""):
+            self._gate_task_only = True
+            return "Codex delivery pending", gate
         if phase in ("reserve", "admit") and access_recovery.held(self.store, self.agent.name, task_id):
             self._gate_task_only = True
             return access_recovery.REASON, gate
@@ -14709,6 +14710,8 @@ class AgentRunner:
         return reason
 
     def _hold_reason(self, task: dict, mode: str, reconcile: bool = False) -> str:
+        if self._codex_delivery_pending(task["id"]):
+            return "Codex delivery pending"
         if reason := single_start.hold(self.store, self.agent.name, task["id"], resume=mode != "work"):
             return reason
         if mode == source_review.MODE:
@@ -15423,7 +15426,7 @@ class AgentRunner:
             if not self._still_ours(task, mode):
                 self._finish(a, "completed", "task left the agent before starting")
                 return False
-            owner_turn = bool(self.agent.policy.human_gate and task.get("human_gate"))
+            owner_turn = bool(task.get("human_gate") and (self.agent.policy.human_gate or self.agent.gate_owner_admission))
             if owner_turn and not self._gate_decision_for(task, consume=True, attempt_id=a.id):
                 self._finish(a, "aborted", "waiting for a human decision")
                 return False
@@ -16032,6 +16035,14 @@ class AgentRunner:
         agents.repos, live. Mesh: host-inventory entries whose canonical project Mesh allows."""
         return self.access.lane_repos(self.agent.repos, self.cfg.host_repositories)
 
+    def _attempt_repos(self, a: Attempt) -> list:
+        """Ordinary lane grants plus local bindings owned by this exact attempt."""
+        local = local_canon.attempt_specs(self, a)
+        names = {s.name for s in self.lane_repos}
+        if names & {s.name for s in local}:
+            raise WorkspaceError("local canonical binding conflicts with lane inventory")
+        return [*self.lane_repos, *local]
+
     def _apply_access(self) -> None:
         """Hot-apply the permission: register newly allowed inventory clones in the pool. A revoked
         repository stays registered while this lane holds rows of it, so running leases, release
@@ -16050,6 +16061,7 @@ class AgentRunner:
                     if held is getattr(self, "_resume_hold", None):
                         getattr(self, "_resume_hold_reason", {}).pop(key, None)
             mine.clear()
+        local_canon.register_held(self)
         if not self.access.mesh:
             return
         lane = self.lane_repos
@@ -16160,6 +16172,7 @@ class AgentRunner:
             spool=native_result_rebind.SPOOL, check=native_result_rebind.validate)
         workspace_requests.consume(self.cfg.state_dir, self.agent.name, self._workspace_request)
         repo_admission.consume(self.cfg.state_dir, self.agent.name, self._repo_admission_request)
+        local_canon.consume(self)
         git_index_admission.consume(self.cfg.state_dir, self.agent.name, self._git_index_request)
         maintenance.consume(self.cfg.state_dir, self.agent.name, self._maintenance_request)
         self._step("mentions")

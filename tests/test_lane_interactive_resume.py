@@ -46,10 +46,7 @@ def fixture(anchor=None):
         def configure_target(self):
             f = self.f
             native = FAKE_HARNESS.replace(' + f" [{prompt}]"', '')
-            # Resume the staged rollout itself, as the real CLI does; creating a
-            # second file for the SID would invalidate the next pinned resume.
-            native = native.replace('"2026", "10", "23"', '"2026", "01", "02"')
-            native = native.replace('2026-10-23T09-00-00-', '2026-01-02T03-04-05-')
+            # FAKE_HARNESS resumes the unique staged root, including its original date and filename.
             native = native.replace('said = []', '''said = []
 with open(os.path.join(root, "launches"), "a") as fh:
     fh.write(json.dumps({"sid": sid, "uid": os.getuid(), "gid": os.getgid(),
