@@ -4,6 +4,11 @@
 
 Entries wait in `changelog.d/` until the release commit (`docs/release-process.md`).
 
+## 0.2.193 — 2026-12-07
+
+- **An unrelated full worktree pool no longer delays a task with explicit repository links.**
+  The Runner leases the task's required repositories and restores its own saved work when it resumes.
+
 ## 0.2.192 — 2026-12-07
 
 - **Resume author merges after work outside the runner.** An independent SHIP starts the normal merge gate under the author's identity when GitLab and Mesh confirm the exact push and review handoff. A full pool for an unrelated repository no longer delays this merge wait.
