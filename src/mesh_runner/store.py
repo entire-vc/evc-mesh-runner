@@ -575,6 +575,12 @@ class Store:
         return [r[0] for r in self.db.execute("SELECT DISTINCT agent FROM attempts WHERE task_id=? AND turns>0 "
                                               "AND mode='work' ORDER BY agent", (task_id,))]
 
+    def latest_review(self, task_id: str) -> Attempt | None:
+        """The latest review attempt, including one still starting or unsuccessful."""
+        row = self.db.execute("SELECT * FROM attempts WHERE task_id=? AND mode='review' "
+                              "ORDER BY created_at DESC, rowid DESC LIMIT 1", (task_id,)).fetchone()
+        return self._row(row) if row else None
+
     def active_count(self, agent: str) -> int:
         return len(self.by_state(agent, ACTIVE))
 

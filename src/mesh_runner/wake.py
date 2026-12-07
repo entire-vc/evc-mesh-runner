@@ -202,6 +202,20 @@ class GitLab:
     def project(path: str) -> str:
         return urllib.parse.quote(path, safe="")
 
+    def latest_branch_push(self, project: str, branch: str) -> dict | None:
+        """The latest visible push event for this branch, within a bounded project history."""
+        for page in range(1, 4):
+            rows = self.get(f"projects/{self.project(project)}/events?action=pushed&sort=desc&per_page=100&page={page}")
+            if not isinstance(rows, list):
+                return None
+            for row in rows:
+                push = row.get("push_data") or {}
+                if push.get("ref_type") == "branch" and push.get("ref") == branch:
+                    return row
+            if len(rows) < 100:
+                break
+        return None
+
     def github_owns(self, target: str) -> bool:
         """Explicit ``github:`` always selects GitHub (and fails closed when none is configured);
         explicit ``gitlab:`` never does; a bare target follows the configured allowlist."""

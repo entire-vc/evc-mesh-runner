@@ -133,6 +133,8 @@ class TwoQuestions(Desk):
         self.assertEqual((ran, desk.state("lead", OTHER)), ([REQUEST, OTHER], "answered"))
 
     def test_a_question_that_comes_between_gate_calls_counts_from_its_arrival(self):
+        # Keep the exact fallback boundary representable in the stored timestamp.
+        self.clock.now = int(self.clock()) + 0.125
         t1, t2 = task(1), task(2)
         mesh = FakeMesh([t1, t2])
         lead = lead_lane(mesh)
