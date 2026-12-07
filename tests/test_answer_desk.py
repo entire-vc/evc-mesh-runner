@@ -1,6 +1,7 @@
 """The answer desk: a question to another lane of this runner is answered without a request card, and the card
 is filed after all whenever the desk cannot answer (never a lost question)."""
 import datetime as dt
+import io
 import json
 import tempfile
 import threading
@@ -8,12 +9,14 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 from mesh_runner import answer_desk
 from mesh_runner.answer_desk import AnswerDesk, desk_plan, thread_of
 from mesh_runner.chat_delivery import window_key
 from mesh_runner.interactive import write_meta
-from mesh_runner.mesh import MeshError
+from mesh_runner.mesh import MeshClient, MeshError
 from mesh_runner.store import Store
 
 from fakes import AGENT_ID, AgentView, FakeMesh, calls, task
@@ -172,6 +175,49 @@ class Off(Desk):
 
 
 class Answered(Desk):
+    def test_full_legacy_page_and_failed_continuation_keep_a_deep_request_queued(self):
+        asking, unrelated = task(1), task(2)
+        mesh = FakeMesh([asking, unrelated], max_concurrent=1)
+        for i in range(204):
+            mesh.open_decision(f"older-{i}", unrelated["id"], "Unrelated")
+        lead = lead_lane(mesh)
+        server = "legacy"
+
+        def open_inbox(req, timeout=None):
+            query = parse_qs(urlsplit(req.full_url).query)
+            offset = int(query.get("cursor", ["0"])[0])
+            if offset and server == "unavailable":
+                raise HTTPError(req.full_url, 503, "unavailable", {}, io.BytesIO(b"{}"))
+            items = mesh.decision_requests(limit=300, to=lead.me["id"]).items
+            response = {"items": items[offset:offset + 100]}
+            if server != "legacy":
+                response["next_cursor"] = str(offset + 100) if len(items) > offset + 100 else None
+            return io.BytesIO(json.dumps(response).encode())
+
+        lead.mesh.decision_requests = MeshClient("https://mesh.example", "k", opener=open_inbox).decision_requests
+        _, _, desk, _ = self.parked(mesh, asking, lead=lead)
+        desk.step()
+        self.assertIsNone(desk._still_open(lead, REQUEST))
+        self.assertEqual((desk.state("lead", REQUEST), self.turns), ("queued", []))
+
+        server = "unavailable"
+        self.clock.advance(1)
+        with self.assertLogs("mesh_runner", "WARNING"):
+            desk.step()
+            self.assertIsNone(desk._still_open(lead, REQUEST))
+        desk.step()
+        self.assertEqual((desk.state("lead", REQUEST), self.turns), ("queued", []))
+
+        server = "paged"
+        self.clock.advance(1)
+        self.assertIs(desk._still_open(lead, REQUEST), True)
+        desk.step()
+        self.assertEqual([(rid, tid) for _, rid, tid, _ in self.turns], [(REQUEST, asking["id"])])
+        self.assertEqual(desk.state("lead", REQUEST), "answered")
+        self.assertIs(desk._still_open(lead, REQUEST), False)
+        self.assertEqual(len(mesh.decision_requests(limit=300, to=lead.me["id"]).items), 204)
+        self.assertFalse(mesh.comment_log.get(unrelated["id"]))
+
     def test_plain_recipient_comment_answers_server_request_without_a_fallback_card(self):
         t = task(1)
         mesh = FakeMesh([t], max_concurrent=1)
@@ -183,7 +229,7 @@ class Answered(Desk):
         desk.run_turn = comment
         desk.step()
         self.assertEqual(desk.state("lead", REQUEST), "answered")
-        self.assertEqual(mesh.decision_requests(to="agent-lead"), [])
+        self.assertEqual(mesh.decision_requests(to="agent-lead").items, [])
         self.assertEqual(len(self.turns), 1)
         r.tick()
         self.assertEqual(mesh.created, [])
@@ -203,7 +249,7 @@ class Answered(Desk):
         with self.assertLogs("mesh_runner", "WARNING"):
             desk.step()
         self.assertEqual(desk.state("lead", REQUEST), "failed")
-        self.assertEqual(len(mesh.decision_requests(to="agent-lead")), 1)
+        self.assertEqual(len(mesh.decision_requests(to="agent-lead").items), 1)
 
     def test_needs_work_comment_keeps_the_request_open_for_the_work_card(self):
         t = task(1)

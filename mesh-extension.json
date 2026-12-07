@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "agent-runner",
   "name": "Agent Runner",
-  "version": "0.2.194",
+  "version": "0.2.195",
   "kind": "plugin",
   "runtime": "external",
   "mesh_api": ">=1 <2",

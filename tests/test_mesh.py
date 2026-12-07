@@ -3,8 +3,10 @@ import io
 import json
 import unittest
 import unittest.mock
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
-from mesh_runner.mesh import MeshClient
+from mesh_runner.mesh import MeshClient, MeshError
 
 
 class Opener:
@@ -30,6 +32,55 @@ class BasicAuth(unittest.TestCase):
         c.request("GET", "/x")
         self.assertNotIn("authorization", {k.lower() for k, _ in op.req.header_items()})
         self.assertNotIn("agent-key", repr(c))
+
+
+class DecisionInboxPages(unittest.TestCase):
+    def client(self, pages):
+        requests = []
+
+        def open_page(req, timeout=None):
+            requests.append(parse_qs(urlsplit(req.full_url).query))
+            page = next(pages)
+            if isinstance(page, int):
+                raise HTTPError(req.full_url, page, "inbox unavailable", {}, io.BytesIO(b"{}"))
+            return io.BytesIO(json.dumps(page).encode())
+
+        return MeshClient("https://mesh.example", "k", opener=open_page), requests
+
+    def test_reads_past_two_full_pages_and_accepts_a_full_terminal_page(self):
+        items = [{"id": str(i)} for i in range(300)]
+        client, requests = self.client(iter([
+            {"items": items[:100], "next_cursor": "next/one="},
+            {"items": items[100:200], "next_cursor": "next+two"},
+            {"items": items[200:], "next_cursor": None},
+        ]))
+        inbox = client.decision_requests()
+        self.assertEqual(inbox.items, items)
+        self.assertTrue(inbox.complete)
+        self.assertEqual(requests, [
+            {"state": ["open"], "limit": ["100"]},
+            {"state": ["open"], "limit": ["100"], "cursor": ["next/one="]},
+            {"state": ["open"], "limit": ["100"], "cursor": ["next+two"]},
+        ])
+
+    def test_legacy_page_is_complete_only_below_its_limit(self):
+        for count, complete in [(99, True), (100, False), (200, False)]:
+            with self.subTest(count=count):
+                items = [{"id": str(i)} for i in range(count)]
+                client, requests = self.client(iter([{"items": items}]))
+                inbox = client.decision_requests(limit=300 if count == 200 else 100)
+                self.assertEqual(inbox.items, items)
+                self.assertIs(inbox.complete, complete)
+                self.assertEqual(len(requests), 1)
+
+    def test_lost_continuation_does_not_return_a_complete_inbox(self):
+        for second in (503, {"items": []}, {"items": [{"id": "r2"}], "next_cursor": "next"}):
+            with self.subTest(second=second):
+                first = {"items": [{"id": "r1"}], "next_cursor": "next"}
+                client, requests = self.client(iter([first, second]))
+                with self.assertRaises(MeshError):
+                    client.decision_requests(limit=1)
+                self.assertEqual(len(requests), 2)
 
 
 class MoveSource(unittest.TestCase):

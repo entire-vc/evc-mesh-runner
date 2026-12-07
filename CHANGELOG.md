@@ -1,3 +1,7 @@
+## 0.2.195 — 2026-12-07
+
+- **Open decision requests are processed across all inbox pages.** A full page from an older server or a failed page read leaves missing requests pending.
+
 ## 0.2.194 — 2026-12-07
 
 - **Keep pre-start refusals across restarts.** A task held by an ownership snapshot's repository
