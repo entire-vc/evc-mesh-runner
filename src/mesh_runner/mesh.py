@@ -28,6 +28,7 @@ from . import observation_budget as budget
 log = logging.getLogger("mesh_runner")
 
 DEFAULT_TIMEOUT = 30
+DECISION_INBOX_MAX_PAGE = 200
 # a GET is safe to repeat: a lone transport failure (timeout, TLS handshake, DNS) is retried
 # before the tick is failed; an unkeyed write is never repeated here
 GET_RETRY_DELAYS = (1.0, 3.0)
@@ -132,6 +133,12 @@ class Checkout:
     expires_at: str
     session_id: str
     request_id: str
+
+
+@dataclass(frozen=True)
+class DecisionInbox:
+    items: list[dict]
+    complete: bool
 
 
 class MeshClient:
@@ -332,10 +339,34 @@ class MeshClient:
                 return out
             page += 1
 
-    def decision_requests(self, state: str = "open", limit: int = 100) -> list[dict]:
-        """Decision requests (``ask_agent``) addressed to this agent in the workspace its key opened,
-        oldest first. A Mesh without the route answers 404 (raised as MeshError)."""
-        return _items(self.request("GET", "/agents/me/decision-requests", query={"state": state, "limit": limit}))
+    def decision_requests(self, state: str = "open", limit: int = 100) -> DecisionInbox:
+        """Walk the recipient's workspace inbox in Mesh's oldest-first order.
+
+        A full page without cursor support can confirm which requests it contains, but cannot prove absence.
+        """
+        path = "/agents/me/decision-requests"
+        query = {"state": state, "limit": limit}
+        seen_cursors: set[str] = set()
+        items = []
+        while True:
+            response = self.request("GET", path, query=query)
+            page = response.get("items") if isinstance(response, dict) else response
+            if not isinstance(page, list) or any(
+                not isinstance(item, dict) or not item.get("id") for item in page
+            ):
+                raise MeshError(0, "invalid decision inbox items", endpoint=path, kind="parse")
+            items.extend(item for item in page if item.get("state", state) == state)
+            if not isinstance(response, dict) or "next_cursor" not in response:
+                if seen_cursors:
+                    raise MeshError(0, "decision inbox continuation disappeared", endpoint=path, kind="parse")
+                return DecisionInbox(items, complete=len(page) < min(limit, DECISION_INBOX_MAX_PAGE))
+            cursor = response["next_cursor"]
+            if cursor is None:
+                return DecisionInbox(items, complete=True)
+            if not page or not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                raise MeshError(0, "invalid decision inbox continuation", endpoint=path, kind="parse")
+            seen_cursors.add(cursor)
+            query["cursor"] = cursor
 
     def answer_decision(self, request_id: str, answer: str, comment_id: str = "") -> dict:
         """Record the addressee's desk reply through Mesh's normal answer/wake transaction."""

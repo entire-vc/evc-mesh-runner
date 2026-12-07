@@ -16,7 +16,7 @@ import tempfile
 from mesh_runner import checkout_fence, lifecycle
 from mesh_runner.adapters.claude import ClaudeAdapter
 from mesh_runner.adapters.codex import CodexAdapter
-from mesh_runner.mesh import Checkout, MeshError
+from mesh_runner.mesh import Checkout, DecisionInbox, MeshError
 
 # Every test that drives a runner through these doubles also checks the lifecycle table: a state change
 # the table does not name raises instead of being recorded (see mesh_runner.lifecycle).
@@ -499,8 +499,9 @@ class FakeMesh:
         if getattr(self, "decision_error", None) is not None:
             raise self.decision_error
         to = to or self.me()["id"]
-        return [{k: v for k, v in r.items() if k != "to_agent_id"} for r in getattr(self, "decision_rows", [])
-                if r["to_agent_id"] == to and r["state"] == state][:limit]
+        items = [{k: v for k, v in r.items() if k != "to_agent_id"} for r in getattr(self, "decision_rows", [])
+                 if r["to_agent_id"] == to and r["state"] == state][:limit]
+        return DecisionInbox(items, complete=len(items) < limit)
 
     def answer_decision(self, rid, answer, author="agent-lead", comment_id=""):
         """POST /decision-requests/:id/answer: the answer is a comment on the asking card."""

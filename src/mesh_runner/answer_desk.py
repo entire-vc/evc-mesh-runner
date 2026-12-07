@@ -72,7 +72,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .mesh import MeshError, automation_comment
+from .mesh import DecisionInbox, MeshError, automation_comment
 
 log = logging.getLogger("mesh_runner")
 
@@ -222,8 +222,7 @@ class AnswerDesk:
         self.live: dict[str, bool] = {}          # lane -> the endpoint answered (a desk not probed yet is not live)
         self.disabled_until: dict[str, float] = {}
         self.next_poll: dict[str, float] = {}
-        self.polled_at: dict[str, float] = {}
-        self.open: dict[str, list[dict]] = {}    # lane -> the last list read
+        self.inboxes: dict[str, tuple[float, DecisionInbox]] = {}
         self.busy: dict[str, str] = {}           # lane -> request id of its running turn
         self.error_logged: dict[str, float] = {}
         self.gate_next: dict[str, float] = {}    # lane -> when its transport gate may be asked again after a hold
@@ -469,11 +468,18 @@ class AnswerDesk:
                 return gate
         return ""
 
-    def _poll(self, ar, now: float) -> list[dict] | None:
+    def _read_inbox(self, ar, started_at: float) -> DecisionInbox:
+        name = ar.agent.name
+        self.inboxes.pop(name, None)
+        inbox = ar.mesh.decision_requests("open")
+        self.inboxes[name] = (started_at, inbox)
+        return inbox
+
+    def _poll(self, ar, now: float) -> DecisionInbox | None:
         name = ar.agent.name
         self.next_poll[name] = now + POLL_SECONDS
         try:
-            items = ar.mesh.decision_requests("open")
+            inbox = self._read_inbox(ar, now)
         except MeshError as e:
             if e.status == 404:
                 self.disabled_until[name] = now + DISABLED_SECONDS
@@ -486,9 +492,7 @@ class AnswerDesk:
             return None
         self.live[name] = True
         self.disabled_until.pop(name, None)
-        self.polled_at[name] = now
-        self.open[name] = [i for i in items if isinstance(i, dict) and i.get("state", "open") == "open"]
-        return self.open[name]
+        return inbox
 
     def _lane_step(self, ar, now: float) -> None:
         name = ar.agent.name
@@ -519,13 +523,14 @@ class AnswerDesk:
             return
         if now >= self.next_poll.get(name, 0.0) and self._poll(ar, now) is None:
             return
-        listed = {str(i.get("id")): i for i in self.open.get(name, [])}
+        polled_at, inbox = self.inboxes.get(name, (0.0, None))
+        listed = {str(item["id"]): item for item in inbox.items} if inbox is not None else {}
         listed.update({rid: mark["item"] for rid, mark in todo.items() if mark.get("via") == "mention"})
         for rid, mark in sorted(todo.items(), key=lambda kv: kv[1].get("since") or ""):
             if rid in listed:
                 continue
-            # gone from a list read after it was queued (a second of slack for the stamps' precision)
-            if self.polled_at.get(name, 0.0) > _since(mark.get("at") or "") + 1.0:
+            # Only a complete walk begun after queuing can prove absence (a second of slack for the stamps).
+            if inbox is not None and inbox.complete and polled_at > _since(mark.get("at") or "") + 1.0:
                 mark.update(state="answered", at=self._iso(), why="no longer open")
                 self._swap(name, rid, mark)               # answered meanwhile, withdrawn or deleted
         item = next((listed[rid] for rid, _ in sorted(todo.items(), key=lambda kv: kv[1].get("since") or "")
@@ -745,13 +750,13 @@ class AnswerDesk:
     def _still_open(self, ar, rid: str) -> bool | None:
         name, now = ar.agent.name, self.clock()
         try:
-            items = ar.mesh.decision_requests("open")
+            inbox = self._read_inbox(ar, now)
         except MeshError as e:
             log.warning("%s: answer desk: decision requests after a turn: %s", name, str(e)[:200])
             return None
-        self.polled_at[name] = now
-        self.open[name] = [i for i in items if isinstance(i, dict) and i.get("state", "open") == "open"]
-        return any(str(i.get("id")) == rid for i in self.open[name])
+        if any(str(item["id"]) == rid for item in inbox.items):
+            return True
+        return False if inbox.complete else None
 
     # ------------------------------------------------------------------ questions a desk session asks
     def _scan_get(self, lane: str, rid: str) -> dict:
@@ -1150,7 +1155,8 @@ class AnswerDesk:
 
         def counted(state: str) -> int:
             return sum(1 for m in marks.values() if m.get("state") == state and str(m.get("at") or "")[:10] == today)
-        out = {"open": len(self.open.get(name, [])), "running": self.busy.get(name, ""),
+        _, inbox = self.inboxes.get(name, (0.0, None))
+        out = {"open": len(inbox.items) if inbox is not None else 0, "running": self.busy.get(name, ""),
                "answered_today": counted("answered"), "failed_today": counted("failed")}
         hold = self.hold(name)
         if hold:
