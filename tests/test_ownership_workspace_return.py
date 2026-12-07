@@ -5,8 +5,8 @@ from pathlib import Path
 
 from fakes import AGENT_ID, FakeMesh, calls, task, wait_time, write_replies
 from mesh_runner.adapters.base import group_alive
-from mesh_runner.workspace import git
-from test_runner import Bench
+from mesh_runner.workspace import RepoSpec, WorkspaceError, git
+from test_runner import Bench, make_repo
 
 
 class OwnershipWorkspaceReturn(Bench):
@@ -75,6 +75,50 @@ class OwnershipWorkspaceReturn(Bench):
             r.tick()
         self.assertEqual(len(calls(self.calls)), before)
         self.assert_binding(r, r.store.get(later.id), branch, head)
+
+    def test_return_preserves_dirty_snapshot_when_an_optional_lease_fails(self):
+        r, original, _, holder, branch, head = self.departed(dirty=True)
+        extra = RepoSpec("extra", make_repo(self.root / "extra-src"), max_slots=1)
+        self.agent.repos.append(extra)
+        r.pool.repos[extra.name] = extra
+        lease = r.pool.lease
+        refused = []
+
+        def lose_slot_once(attempt_id, repo_name, **kwargs):
+            if repo_name == extra.name and not refused:
+                refused.extend(r.pool.leased_to(attempt_id))
+                raise WorkspaceError("no free worktree for extra")
+            return lease(attempt_id, repo_name, **kwargs)
+
+        r.pool.lease = lose_slot_once
+        later = self.give_back(r, original)
+
+        self.assertEqual(later.state, "waiting")
+        self.assertEqual(refused, later.workspaces)
+        self.assert_binding(r, later, branch, head)
+        self.assertEqual(r.pool.leased_to(holder.id), holder.workspaces)
+
+    def test_return_releases_only_fresh_slots_on_a_launch_readiness_hold(self):
+        r, original, _, holder, branch, head = self.departed(dirty=True)
+        extra = RepoSpec("extra", make_repo(self.root / "extra-src"), max_slots=1)
+        self.agent.repos.append(extra)
+        r.pool.repos[extra.name] = extra
+
+        def refused(attempt, *args, **kwargs):
+            self.assertEqual(len(attempt.workspaces), 2)
+            r.store.update(attempt, state="ready", note="launch readiness exec-denied: test")
+            return False
+
+        r._spawn = refused
+        r.mesh.tasks[original['id']]['assignee_id'] = AGENT_ID
+        r.mesh.tasks[original['id']]['updated_at'] = '2026-11-01T00:00:00Z'
+        r.tick()
+        later = next(a for a in r.store.on_task(original['id']) if a.state != 'completed')
+
+        self.assertEqual(later.state, "ready")
+        self.assert_binding(r, later, branch, head)
+        self.assertEqual(r.pool.leased_to(holder.id), holder.workspaces)
+        self.assertFalse(r.pool.full(extra.name))
 
     def test_live_foreign_branch_blocks_without_writer_or_lease_then_retries(self):
         r, original, first, holder, branch, head = self.departed()

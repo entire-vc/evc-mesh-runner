@@ -9,10 +9,11 @@ from unittest.mock import PropertyMock, patch
 
 from mesh_runner import config as config_mod
 from mesh_runner import repo_admission as admission
+from mesh_runner import repo_access
 from mesh_runner import workspace_requests as requests
 from mesh_runner.store import iso
-from mesh_runner.workspace import RepoSpec
-from fakes import calls, task, wait_time, write_replies
+from mesh_runner.workspace import RepoSpec, WorkspaceError
+from fakes import AGENT_ID, FakeGitLab, FakeMesh, calls, task, wait_time, write_replies
 from test_runner import Bench, make_repo
 from test_workspace_requests import WorkspaceRequests as _Fixture
 
@@ -1046,6 +1047,288 @@ class ActiveJournalAdmission(RealConfigFixture):
         self.assertEqual(self.ask(r, a, token='0' * 64)[1], 'rejected_wait_generation')
 
 
+class TaskRepositoryScope(AdmissionFixture):
+    def setUp(self):
+        super().setUp()
+        from test_runner import Hardening
+
+        _, self.gate_log = Hardening._gate_scripts(self, {})
+        self.app = replace(self.agent.repos[0], max_slots=1,
+                           project=repo_access.identity("gitlab", "git.example", "g/app"))
+        self.extra = replace(self.extra, max_slots=1,
+                             project=repo_access.identity("gitlab", "git.example", "g/extra"))
+        self.cfg.host_repositories = [self.app, self.extra]
+        self.grants = [self.app, self.extra]
+        self.revision = 1
+
+    def link(self, name):
+        return {"link_type": "pr", "status": "open", "url": f"https://git.example/g/{name}/-/merge_requests/7"}
+
+    def setup_runner(self, *cards):
+        mesh = FakeMesh(list(cards), max_concurrent=2)
+        me = mesh.me
+        mesh.me = lambda: {**me(), "repository_access": {
+            "revision": self.revision, "repositories": [spec.project._asdict() for spec in self.grants]}}
+        mesh.links = {}
+        r = self.runner(mesh, FakeGitLab())
+        r.refresh_me()
+        return r, mesh
+
+    def occupy_app(self, r):
+        other = r.store.create(r.agent.name, task(90)["id"], r.agent.harness)
+        path = r.pool.lease(other.id, self.app.name)
+        (path / "README").write_text("another task's edit\n")
+        return other.id, path
+
+    def test_full_app_only_holds_tasks_that_need_app(self):
+        app, extra, both, unknown, mixed = [task(i) for i in range(1, 6)]
+        r, mesh = self.setup_runner(app, extra, both, unknown, mixed)
+        mesh.links = {app["id"]: [self.link("app")], extra["id"]: [self.link("extra")],
+                      both["id"]: [self.link("app"), self.link("extra")],
+                      mixed["id"]: [self.link("extra"), {**self.link("extra"), "url": "https://git.example/"}]}
+        other, app_path = self.occupy_app(r)
+        self.assertTrue(r.pool.full("app"))
+        self.assertFalse(r.pool.full("extra"))
+        write_replies(self.replies, {extra["id"][:8]: "SLEEP:30:done"})
+
+        r.start_new(2)
+
+        for held in (app, both, unknown, mixed):
+            self.assertEqual(r.store.on_task(held["id"]), [])
+            self.assertNotIn(held["id"], mesh.checkouts)
+        attempts = r.store.on_task(extra["id"])
+        self.assertEqual(len(attempts), 1, "the B-only card should reach the ordinary start")
+        started, = attempts
+        self.assertEqual(started.state, "running")
+        self.assertEqual([Path(p).parent.name for p in started.workspaces], ["extra"])
+        self.assertEqual(r.pool.leased_to(started.id), started.workspaces)
+        self.assertEqual((Path(started.workspaces[0]) / "README").read_text(), "x\n")
+        self.assertEqual([line.split()[0] for line in self.gate_log.read_text().splitlines()], ["reserve", "admit"])
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+        self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
+
+    def test_multi_repo_start_returns_its_first_lease_when_second_fails(self):
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        mesh.links[card["id"]] = [self.link("app"), self.link("extra")]
+        lease = r.pool.lease
+        allocated = []
+
+        def lose_second_slot(attempt_id, repo_name, **kwargs):
+            if repo_name == "extra":
+                self.assertEqual(r.pool.leased_to(attempt_id), allocated)
+                raise WorkspaceError("no free worktree for extra")
+            path = lease(attempt_id, repo_name, **kwargs)
+            allocated.append(str(path))
+            return path
+
+        r.pool.lease = lose_second_slot
+        r.start_new(1)
+
+        attempt, = r.store.on_task(card["id"])
+        self.assertEqual(len(allocated), 1)
+        self.assertEqual(r.pool.leased_to(attempt.id), [])
+        self.assertFalse(r.pool.full("app"))
+        self.assertNotIn(card["id"], mesh.checkouts)
+
+    def test_checkout_refresh_holds_when_scope_expands(self):
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        mesh.links[card["id"]] = [self.link("extra")]
+        self.occupy_app(r)
+        checkout = mesh.checkout
+
+        def expanded_checkout(*args, **kwargs):
+            co = checkout(*args, **kwargs)
+            mesh.links[card["id"]].append(self.link("app"))
+            return co
+
+        mesh.checkout = expanded_checkout
+        r.start_new(1)
+        attempts = r.store.on_task(card["id"])
+        self.assertEqual(len(attempts), 1, "the B-only card should be checked out before the scope changes")
+        attempt, = attempts
+        self.assertEqual(attempt.state, "aborted")
+        self.assertEqual(r.pool.leased_to(attempt.id), [])
+        self.assertNotIn(card["id"], mesh.checkouts)
+        self.assertNotIn("admit", self.gate_log.read_text())
+
+    def test_disk_hold_blocks_a_scoped_start(self):
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        mesh.links[card["id"]] = [self.link("extra")]
+        r.pool.min_free_gb = 10**9
+
+        r.start_new(1)
+
+        self.assertEqual(r.store.on_task(card["id"]), [])
+        self.assertEqual(r.pool.rows(), [])
+        self.assertFalse(self.gate_log.exists())
+
+    def suspend_extra(self):
+        card = task(1)
+        self.grants = [self.extra]
+        r, mesh = self.setup_runner(card)
+        mesh.links[card["id"]] = [self.link("extra")]
+        write_replies(self.replies, {card["id"][:8]: wait_time(why="external work")})
+        r.start_new(1)
+        self.settle_all(r)
+        attempt, = r.store.on_task(card["id"])
+        source, = attempt.workspaces
+        (Path(source) / "README").write_text("edit before wait\n")
+        r._suspend_waiting(attempt, requested=True)
+        self.assertEqual(r.pool.leased_to(attempt.id), [])
+        self.assertEqual({row["repo"]: row["phase"] for row in r.pool._checkpoint_rows(attempt.id)},
+                         {"extra": "released"})
+
+        self.grants, self.revision = [self.app, self.extra], 2
+        r.refresh_me()
+        r.store.update(r.store.get(attempt.id), state="ready", wake_text="continue")
+        return r, mesh, card, attempt, source
+
+    def test_resume_restores_its_partial_snapshot_without_adding_unrelated_repo(self):
+        r, _, _, attempt, source = self.suspend_extra()
+        self.assertFalse(r.pool.full("app"))
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running")
+        self.assertEqual(resumed.workspaces, [source])
+        self.assertEqual(resumed.session_id, attempt.session_id)
+        self.assertEqual((Path(source) / "README").read_text(), "edit before wait\n")
+        self.assertEqual({row["repo"] for row in r.pool._checkpoint_rows(attempt.id)}, {"extra"})
+        self.assertFalse(any(row["pool"].endswith("/app") for row in r.pool.rows()))
+
+    def test_resume_holds_expanded_scope_then_keeps_its_snapshot(self):
+        r, mesh, card, attempt, source = self.suspend_extra()
+        mesh.links[card["id"]].append(self.link("app"))
+        other, app_path = self.occupy_app(r)
+
+        r.resume_ready(1)
+
+        self.assertEqual(r.store.get(attempt.id).state, "ready")
+        self.assertEqual(r.pool.leased_to(attempt.id), [])
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+        self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
+        self.assertNotIn(card["id"], mesh.checkouts)
+        (app_path / "README").write_text("x\n")
+        self.assertEqual(r.pool.release(other), [])
+        r._resume_hold.clear()
+
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running")
+        self.assertEqual(set(resumed.workspaces), {source, str(app_path)})
+        self.assertEqual((Path(source) / "README").read_text(), "edit before wait\n")
+
+    def test_resume_adds_repositories_on_successive_scope_expansions(self):
+        third = replace(self.extra, name="third", base=make_repo(self.root / "third-src"),
+                        project=repo_access.identity("gitlab", "git.example", "g/third"))
+        self.cfg.host_repositories.append(third)
+        r, mesh, card, attempt, source = self.suspend_extra()
+        mesh.links[card["id"]].append(self.link("app"))
+        r.resume_ready(1)
+        self.settle_all(r)
+        expanded = r.store.get(attempt.id)
+        self.assertEqual(expanded.state, "waiting")
+        self.assertEqual(len(expanded.workspaces), 2)
+        app_path, = set(expanded.workspaces) - {source}
+        (Path(app_path) / "README").write_text("edit after first expansion\n")
+
+        self.grants, self.revision = [self.app, self.extra, third], 3
+        r.refresh_me()
+        mesh.links[card["id"]].append(self.link("third"))
+        r.store.update(expanded, state="ready", wake_text="continue after scope expansion")
+        key = f"repo_admission:{attempt.id}:app"
+        receipt = r.store.mark(attempt.agent, attempt.task_id, key)[0]
+        self.assertTrue(receipt)
+        r.store.mark(attempt.agent, attempt.task_id, key, "")
+        r.resume_ready(1)
+        self.assertEqual(r.store.get(attempt.id).state, "ready")
+        self.assertCountEqual(r.pool.leased_to(attempt.id), expanded.workspaces)
+        r.store.mark(attempt.agent, attempt.task_id, key, receipt)
+        r._resume_hold.clear()
+
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running")
+        self.assertEqual(resumed.session_id, attempt.session_id)
+        self.assertEqual(resumed.workspaces[:2], expanded.workspaces)
+        self.assertEqual({Path(p).parent.name for p in resumed.workspaces}, {"app", "extra", "third"})
+        self.assertCountEqual(r.pool.leased_to(attempt.id), resumed.workspaces)
+        self.assertEqual((Path(source) / "README").read_text(), "edit before wait\n")
+        self.assertEqual((Path(app_path) / "README").read_text(), "edit after first expansion\n")
+
+    def test_scoped_return_retries_a_required_lease_without_losing_its_snapshot(self):
+        from functools import partial
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+
+        from mesh_runner.workspace import git
+        from test_ownership_pool_alias import QuietFiles
+
+        card = task(1)
+        published = self.root / "served" / "g"
+        published.mkdir(parents=True)
+        origin = self.extra.base.parent / "origin.git"
+        (published / "extra.git").symlink_to(origin, target_is_directory=True)
+        git(origin, "update-server-info")
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(published.parent)))
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(httpd.shutdown)
+        git(self.extra.base, "remote", "set-url", "origin", f"http://127.0.0.1:{httpd.server_port}/g/extra.git")
+        self.extra = replace(self.extra, project=repo_access.identity("gitlab", "127.0.0.1", "g/extra"))
+        self.cfg.host_repositories = [self.app, self.extra]
+        self.grants = [self.extra]
+        r, mesh = self.setup_runner(card)
+        link = self.link("extra")
+        link["url"] = link["url"].replace("git.example", "127.0.0.1")
+        mesh.links[card["id"]] = [link]
+        write_replies(self.replies, {card["id"][:8]: wait_time(why="external work")})
+        r.start_new(1)
+        self.settle_all(r)
+        original, = r.store.on_task(card["id"])
+        source, = original.workspaces
+        (Path(source) / "README").write_text("edit before ownership change\n")
+        mesh.tasks[card["id"]]["assignee_id"] = "agent-lead"
+        r.tick()
+        self.assertEqual(r.store.get(original.id).state, "completed")
+
+        self.grants, self.revision = [self.app, self.extra], 2
+        r.refresh_me()
+        mesh.tasks[card["id"]]["assignee_id"] = AGENT_ID
+        mesh.links[card["id"]].append(self.link("app"))
+        lease = r.pool.lease
+
+        def lose_app_slot(attempt_id, repo_name, **kwargs):
+            if repo_name == "app":
+                raise WorkspaceError("no free worktree for app")
+            return lease(attempt_id, repo_name, **kwargs)
+
+        with patch.object(r.pool, "lease", side_effect=lose_app_slot):
+            r.start_new(1)
+
+        pending, = r.store.by_state("builder", ("ready",))
+        self.assertEqual(pending.workspaces, [source])
+        self.assertEqual(r.pool.leased_to(pending.id), [source])
+        self.assertNotIn(card["id"], mesh.checkouts)
+        self.assertEqual((Path(source) / "README").read_text(), "edit before ownership change\n")
+        r._resume_hold.clear()
+        r.resume_ready(1)
+
+        resumed = r.store.get(pending.id)
+        self.assertEqual(resumed.state, "running")
+        self.assertEqual(resumed.session_id, original.session_id)
+        self.assertEqual(resumed.workspaces[:1], [source])
+        self.assertEqual({Path(p).parent.name for p in resumed.workspaces}, {"app", "extra"})
+        self.assertEqual((Path(source) / "README").read_text(), "edit before ownership change\n")
+
+
 class ResumeAdmitsLaneRepos(AdmissionFixture):
     """A repository added to the lane while an attempt waited reaches that attempt on its
     resume (live leases or a checkpoint restore), by admit-workspace-repo's own journal, without an
@@ -1098,7 +1381,7 @@ class ResumeAdmitsLaneRepos(AdmissionFixture):
         self.assertEqual(r.pool.leased_to(a.id), [])
         self.assertEqual({x['repo']: x['phase'] for x in r.pool._checkpoint_rows(a.id)}, {'app': 'released'})
         # the operator's request is refused for exactly this state: the reason the lane asked again and again
-        self.assertTrue(r._admission_journal_unsafe(r.store.get(a.id), 'extra'))
+        self.assertTrue(admission.journal_unsafe(r.pool, r.store, r.store.get(a.id), 'extra'))
         got = self.wake(r, a)
         ev = [json.loads(d) for _, k, d in r.store.events(a.id) if k == 'restore_session']
         self.assertEqual([(e['intent'], e['reason'], e['workspaces']) for e in ev],
@@ -1130,7 +1413,7 @@ class ResumeAdmitsLaneRepos(AdmissionFixture):
         r, (a,) = self.parked()
         stray = self.root / 'stray'
         r.pool._set(stray, 'extra', 'leased', a.id)                # not ours to adopt: no admission intent
-        self.assertEqual(r._admit_lane_repos(r.store.get(a.id)), [])
+        self.assertEqual(admission.resume_repositories(r, r.store.get(a.id)), [])
         self.assertEqual(r.store.get(a.id).workspaces, a.workspaces)
         self.assertEqual(sorted(r.pool.leased_to(a.id)), sorted(a.workspaces + [str(stray)]))
 
@@ -1138,10 +1421,10 @@ class ResumeAdmitsLaneRepos(AdmissionFixture):
         r, (a,) = self.parked()
         with patch.object(r.store, 'update_with_marks', side_effect=RuntimeError('crash')):
             with self.assertRaises(RuntimeError):
-                r._admit_lane_repos(r.store.get(a.id))
+                admission.resume_repositories(r, r.store.get(a.id))
         self.assertEqual(len(r.pool.leased_to(a.id)), 2)            # leased, not yet in the inventory
         self.assertEqual(r.store.get(a.id).workspaces, a.workspaces)
-        added = r._admit_lane_repos(r.store.get(a.id))
+        added = admission.resume_repositories(r, r.store.get(a.id))
         self.assertEqual(len(added), 1)
         self.assertEqual(r.store.get(a.id).workspaces, a.workspaces + added)
         self.assertEqual(len(r.pool.leased_to(a.id)), 2)            # adopted, no second lease
@@ -1156,7 +1439,7 @@ class ResumeAdmitsLaneRepos(AdmissionFixture):
 
     def test_operator_request_after_auto_admission_is_idempotent(self):
         r, (a,) = self.parked()
-        added = r._admit_lane_repos(r.store.get(a.id))
+        added = admission.resume_repositories(r, r.store.get(a.id))
         self.assertEqual(len(added), 1)
         r.store.mark(a.agent, a.task_id, r.ADMISSION_NOTICE, '')
         _, status = self.ask(r, r.store.get(a.id))

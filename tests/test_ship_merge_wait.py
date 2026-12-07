@@ -378,7 +378,7 @@ class ExternalHandBack(ShipBench):
         r, t, mesh, _ = self.flow()
         r.pool.lease("unrelated-task", "other")
         self.assertTrue(r.pool.full("other"))
-        self.assertFalse(r._carry_fits(t["id"]))
+        self.assertFalse(r._workspace_candidate_fits(t, "work"))
         mesh.add_comment(t["id"], f"Verify: SHIP @{SHA}", author="agent-reviewer", at=soon())
         mesh.set_category(t["id"], "todo")
         r._hold_cache.clear()

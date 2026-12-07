@@ -112,6 +112,7 @@ from . import repo_admission
 from . import local_canon
 from . import repo_requirements
 from . import repo_access
+from . import checkpoint_admission
 from . import git_index_admission
 from . import maintenance
 from . import delivery_requests, mention_replay
@@ -1594,20 +1595,26 @@ class AgentRunner:
         return {Path(p).parent.name: p for p in note.get("workspaces") or []
                 if isinstance(p, str) and Path(p).parent.name in repos}
 
-    def _ownership_checkpoints(self, a: Attempt, task: dict) -> list[dict]:
-        """Adopt a completed owner's snapshots before any fresh lease. Legacy loss notes without
-        snapshots retain their path preference; a reused old path is never treated as a snapshot."""
-        raw = self.store.mark(self.agent.name, a.task_id, self.OWNERSHIP_LOSS)
+    def _ownership_checkpoint_note(self, task_id: str, task: dict, attempt_id: str = "") -> tuple:
+        raw = self.store.mark(self.agent.name, task_id, self.OWNERSHIP_LOSS)
         try:
             note = json.loads(raw[0]) if raw and raw[0] else {}
         except ValueError:
-            return []
+            return None, {}
         if (not isinstance(note, dict) or not note.get("checkpointed")
-                or not note.get("attempt") or note["attempt"] == a.id):
-            return []
+                or not note.get("attempt") or note["attempt"] == attempt_id):
+            return None, {}
         reopened = (note.get("observed_status") == "done"
                     and DECISION_REQUEST_LABEL in (task.get("labels") or []))
         if note.get("observed_status") in ("done", "cancelled") and not reopened:
+            return None, {}
+        return raw, note
+
+    def _ownership_checkpoints(self, a: Attempt, task: dict) -> list[dict]:
+        """Adopt a completed owner's snapshots before any fresh lease. Legacy loss notes without
+        snapshots retain their path preference; a reused old path is never treated as a snapshot."""
+        raw, note = self._ownership_checkpoint_note(a.task_id, task, a.id)
+        if not note:
             return []
         source_rows, source = self.pool._checkpoint_rows(note["attempt"]), self.store.get(note["attempt"])
         if not self.pool._checkpoint_rows(a.id) and (
@@ -1716,15 +1723,23 @@ class AgentRunner:
                  if isinstance(p, str) and Path(p).parent.name in repos}
         return frozenset([capped.id, *(b.id for b in later)]), paths
 
-    def _carry_fits(self, task_id: str) -> bool:
-        """The worktree pool is full, but a start of this card needs no free slot where it inherits its
-        own held one (``_turn_cap_carry``): a pool full of held work would otherwise hold the very
-        starts that continue that work until the dead-slot pass archives it."""
-        carried_from, carried = self._turn_cap_carry(task_id)
-        if not carried_from or self.pool.disk_hold():
+    def _workspace_candidate_fits(self, task: dict, mode: str) -> bool:
+        """Advisory selection under pool pressure. Recompute the plan after Mesh checkout."""
+        if self.pool.disk_hold():
             return False
-        return all(not self.pool.full(r.name) or self.pool.inheritable(carried.get(r.name), carried_from)
-                   for r in self.lane_repos)
+        if self._workspace_free_candidate(task, mode):
+            return True
+        carried_from, carried = self._turn_cap_carry(task["id"])
+        lane = self.lane_repos
+        targets = self._workspace_targets(self._workspace_links(task["id"]), lane)
+        if targets is None and not carried_from:
+            return False
+        _, note = self._ownership_checkpoint_note(task["id"], task)
+        snapshots = {r["repo"] for r in self.pool._checkpoint_rows(note["attempt"])} if note else set()
+        plan = repo_admission.workspace_plan(lane, targets, snapshots | set(carried))
+        return all(not self.pool.full(r.name) or (r.name not in snapshots
+                   and self.pool.inheritable(carried.get(r.name), carried_from))
+                   for r in plan)
 
     def _ownership_return_verdict(self, a: Attempt, task: dict) -> tuple[str, str, dict]:
         """(session to keep or "", reason, loss note) for the first turn of an attempt admitted after
@@ -8373,30 +8388,6 @@ class AgentRunner:
         spec = next((r for r in specs if r.name == repo_name), None)
         return ("" if spec else "repository not configured"), spec
 
-    def _admission_journal_unsafe(self, a: Attempt, repo: "str | set[str]") -> bool:
-        """True unless the attempt has no checkpoint journal, or only the restored ``active`` one.
-
-        An ordinary suspend -> restore -> resume leaves one ``active`` row per repository whose
-        target is the live lease. That journal is verified and read-only until the next suspend,
-        which replaces it and journals any added repo afresh, so adding a repo beside it is safe.
-        Any other phase, a row without its live lease, a duplicate, a row for a requested repo
-        or a lease outside the journal (other than a requested repo's own) stays refused.
-        ``repo`` is one name or the set of names being added together."""
-        adding = {repo} if isinstance(repo, str) else set(repo)
-        rows = self.pool._checkpoint_rows(a.id)
-        if not rows:
-            return False
-        names = [r['repo'] for r in rows]
-        if len(set(names)) != len(names) or adding & set(names):
-            return True
-        leased = {r['path']: r['pool'].split('/', 1)[1] for r in self.pool.rows()
-                  if r['attempt'] == a.id and r['state'] == 'leased'}
-        for r in rows:
-            if (r['phase'] != 'active' or r['target'] not in a.workspaces
-                    or leased.get(r['target']) != r['repo']):
-                return True
-        return {n for p, n in leased.items() if n not in adding} != set(names)
-
     def _repo_admission_request(self, request: dict) -> str | dict:
         """Attach one newly configured repo to a waiting attempt. Existing leases, session and
         checkpoint are untouched; intent mark + lease + commit make a crash at any point retryable."""
@@ -8419,7 +8410,7 @@ class AgentRunner:
                 return 'expired'
             if a.pid and group_alive(a.pid, a.stamp):
                 return 'rejected_active_writer'
-            if self._admission_journal_unsafe(a, repo):
+            if repo_admission.journal_unsafe(self.pool, self.store, a, repo):
                 return 'rejected_checkpointed'
             if not a.workspaces:
                 return 'rejected_no_workspaces'
@@ -8510,91 +8501,6 @@ class AgentRunner:
         return "".join("\n[runner] Repository " + str(x.get('repo')) + " was added to this task; its leased "
                        "workspace is " + str(x.get('path')) + ". Existing workspaces are unchanged."
                        for x in added if isinstance(x, dict))
-
-    def _admit_lane_repos(self, a: Attempt) -> list[str]:
-        """Lease the lane's repositories this resuming attempt does not hold yet; return the new paths.
-
-        An attempt's inventory was fixed at admission: a repository added to the lane later reached
-        new attempts only, and every waiting one had to ask an operator for ``admit-workspace-repo``.
-        A resume (after a checkpoint restore too: its journal is ``active`` by then) attaches each
-        missing ``lane_repos`` entry by that command's path: intent mark, lease, then workspaces,
-        done mark and the prompt notice in one commit; a crash between lease and commit leaves the
-        intent, and the next resume adopts that lease. Existing leases, the session and the journal
-        are untouched. Anything ambiguous (a lease that is not ``leased``, a duplicate, a workspace
-        without its lease, a lease outside the inventory without our intent, a journal the admission
-        refuses) adds nothing: the attempt resumes with the inventory it has. A full pool or a failed
-        lease skips that repository for this turn."""
-        if not a.workspaces or len(set(a.workspaces)) != len(a.workspaces):
-            return []
-        if a.pid and group_alive(a.pid, a.stamp):
-            return []                                  # never under a live writer, as the request refuses
-        leased: dict[str, str] = {}
-        for r in self.pool.rows():
-            if r["attempt"] != a.id:
-                continue
-            name = r["pool"].split("/", 1)[1]
-            if r["state"] != "leased" or name in leased:
-                return []
-            leased[name] = r["path"]
-        if not set(a.workspaces) <= set(leased.values()):
-            return []
-        have = {n for n, p in leased.items() if p in a.workspaces}
-        want = [s for s in self.lane_repos if s.name not in have and s.name in self.pool.repos]
-        stray = {n for n, p in leased.items() if p not in a.workspaces}
-        if not want or stray - {s.name for s in want}:
-            return []
-        if self._admission_journal_unsafe(a, {s.name for s in want}):
-            return []
-        added: list[str] = []
-        for spec in want:
-            repo = spec.name
-            key = f"repo_admission:{a.id}:{repo}"     # the key admit-workspace-repo journals under
-            saved = self.store.mark(a.agent, a.task_id, key)
-            try:
-                journal = json.loads(saved[0]) if saved and saved[0] else None
-            except ValueError:
-                journal = None
-            intent = isinstance(journal, dict) and journal.get("phase") == "intent" and journal.get("attempt") == a.id
-            if repo in stray:
-                if not intent:
-                    log.warning("%s: #%s lease of %s outside the attempt's workspaces has no admission intent; "
-                                "not adopted", self.agent.name, a.task8, repo)
-                    continue
-                path = leased[repo]
-            else:
-                if self.pool.full(repo):
-                    log.info("%s: #%s %s is configured for the lane but has no free worktree; added on a later "
-                             "resume", self.agent.name, a.task8, repo)
-                    continue
-                self.store.mark(a.agent, a.task_id, key, json.dumps({"phase": "intent", "attempt": a.id, "repo": repo}))
-                try:
-                    path = str(self.pool.lease(a.id, repo))
-                except (WorkspaceError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    if not any(r["attempt"] == a.id and r["pool"] == self.pool._pool(repo) for r in self.pool.rows()):
-                        self.store.mark(a.agent, a.task_id, key, "")
-                    log.warning("%s: #%s could not lease newly configured %s on resume: %s",
-                                self.agent.name, a.task8, repo, exc)
-                    continue
-            saved = self.store.mark(a.agent, a.task_id, self.ADMISSION_NOTICE)
-            try:
-                prior = json.loads(saved[0]) if saved and saved[0] else {}
-            except ValueError:
-                prior = {}
-            items = (prior.get("added") or [{"repo": prior.get("repo"), "path": prior.get("path")}]
-                     if isinstance(prior, dict) and prior.get("attempt") == a.id else [])
-            items = [x for x in items if isinstance(x, dict) and x.get("repo") != repo] + [{"repo": repo, "path": path}]
-            notice = json.dumps({"attempt": a.id, "repo": repo, "path": path, "added": items})
-            if not self.store.update_with_marks(
-                    a, {key: json.dumps({"phase": "done", "attempt": a.id, "repo": repo, "path": path}),
-                        self.ADMISSION_NOTICE: notice},
-                    expect=a.state, workspaces=list(a.workspaces) + [path]):
-                log.warning("%s: #%s attempt changed while %s was attached; intent kept", self.agent.name, a.task8, repo)
-                break
-            added.append(path)
-            self.store.event(a.id, "repo_admitted_on_resume", json.dumps({"repo": repo, "path": path}))
-            self.emit("workspace", a, event=f"repository {repo} admitted on resume")
-            log.info("%s: #%s repository %s added to the waking attempt: %s", self.agent.name, a.task8, repo, path)
-        return added
 
     def _git_index_request(self, request: dict) -> dict:
         """Issue (or refuse) the one scoped Git-index receipt. The owning tick is the only issuer;
@@ -11347,7 +11253,8 @@ class AgentRunner:
             self._hold_task_env(a, f"prechange route drifted: {mismatch}", ("ready",))
             return
         try:
-            text_only = self._neurohub_text_scope(a, self._task(a.task_id), env)
+            fresh_task = self._task(a.task_id)
+            text_only = self._neurohub_text_scope(a, fresh_task, env)
         except (TaskEnvHeld, MeshError) as exc:
             self._hold_task_env(a, str(exc), ("ready",))
             return
@@ -11356,6 +11263,7 @@ class AgentRunner:
                             json.dumps({"attempt": a.id, "scope": "neurohub-text"}))
         restored = []
         fresh_paths: list[str] = []
+        admission_recorded = False
         prior_workspaces = list(a.workspaces)
         try:
             blocked = self._auth_blocked(a, env)
@@ -11363,7 +11271,7 @@ class AgentRunner:
                 self._authentication_failed(a, blocked, current_route=True)
                 return
             if prior_scope:
-                task = self._task(a.task_id)  # the checkout may have changed the request scope
+                fresh_task = task = self._task(a.task_id)  # the checkout may have changed the request scope
                 if not self._still_ours(task, a.mode):
                     self._note_ownership_loss(a, task)
                     self._finish(a, "completed", "task left the agent before resuming")
@@ -11382,7 +11290,34 @@ class AgentRunner:
                 else:
                     self._give_up(a, task, f"stopped after {a.turns} turns on this task")
                 return
+            ordinary = not (metadata or retry.get("retryable") or scope_recovery or text_only
+                            or metadata_only(fresh_task, a.mode))
+            targets = None
+            if ordinary:
+                links = self._workspace_links(a.task_id)
+                if self._repo_preflight_refused(a, fresh_task, time.monotonic() + GATE_HOLD_SECONDS,
+                                                resume=True, links=links):
+                    self._release_gate(a, "repository-preflight-held")
+                    self._release_checkout(a)
+                    return
+                targets = self._workspace_targets(links, self.lane_repos)
             journal = self.pool._checkpoint_rows(a.id)
+            carried_from, carried = (self._turn_cap_carry(a.task_id, a.id) if ordinary and journal and not a.turns
+                                     else (frozenset(), {}))
+            if targets is not None:
+                targets |= set(carried)
+            attempt_repos = self._attempt_repos(a)
+            if targets is not None:
+                # Slots already verified for this attempt stay in its plan even when links change.
+                owned = {r["pool"].split("/", 1)[1] for r in self.pool.rows()
+                         if r["attempt"] == a.id and r["state"] == "leased"}
+                snapshots = {r["repo"] for r in journal}
+                if any(self.pool.full(name) and (name in snapshots
+                       or not self.pool.inheritable(carried.get(name), carried_from)) for name in targets - owned):
+                    self._release_gate(a, "workspace-admission-held")
+                    self._release_checkout(a)
+                    self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, "no free worktree")
+                    return
             normal_rows = self.pool.rows() if not journal else []
             normal_leased_rows = [r for r in normal_rows
                                   if r["attempt"] == a.id and r["state"] == "leased"]
@@ -11390,14 +11325,18 @@ class AgentRunner:
             normal_held_paths = {r["path"] for r in normal_rows
                                  if r["attempt"] == a.id and r["state"] == "held"}
             normal_leased_repos = {r["pool"].split("/", 1)[1] for r in normal_leased_rows}
-            normal_configured_repos = {r.name for r in self._attempt_repos(a)}
+            normal_held_repos = {r["pool"].split("/", 1)[1] for r in normal_rows if r["path"] in normal_held_paths}
+            normal_configured_repos = {r.name for r in attempt_repos}
+            local = normal_configured_repos - {r.name for r in self.lane_repos}
+            plan = repo_admission.workspace_plan(attempt_repos, targets, normal_leased_repos | normal_held_repos | local)
+            planned_repos = {r.name for r in plan}
             needs_normal_admission = (
                 not a.workspaces
                 or bool(normal_held_paths.intersection(a.workspaces))
                 or (bool(normal_held_paths) and (
                     set(a.workspaces) != normal_leased_paths
-                    or normal_leased_repos != normal_configured_repos
-                    or len(normal_leased_rows) != len(normal_configured_repos)
+                    or normal_leased_repos != planned_repos
+                    or len(normal_leased_rows) != len(planned_repos)
                 ))
             )
             if metadata and (needs_normal_admission
@@ -11422,12 +11361,11 @@ class AgentRunner:
                 journal = self.pool._checkpoint_rows(a.id)
                 # The restore inventory is the journal's, fixed when the attempt was admitted; a
                 # repository the lane gained since is attached after the restore by
-                # _admit_lane_repos. Anything ambiguous (extra/unknown repo, snapshot disagreeing
+                # resume_repositories. Anything ambiguous (extra/unknown repo, snapshot disagreeing
                 # with the journal, a lease outside the journal) stays fail-closed.
                 expected_repos = {r["repo"] for r in journal}
-                configured = {r.name for r in self._attempt_repos(a)}
                 if (len(expected_repos) != len(journal) or not expected_repos
-                        or expected_repos - configured
+                        or expected_repos - normal_configured_repos
                         or sorted(a.workspaces) != sorted(r["source"] for r in journal)):
                     raise InventoryError("checkpoint: incomplete repository inventory; leases retained")
                 held_now = {r["pool"].split("/", 1)[1] for r in self.pool.rows()
@@ -11480,10 +11418,9 @@ class AgentRunner:
                     held_paths = {r["path"] for r in owned if r["state"] == "held"}
                     leased = [r for r in owned if r["state"] == "leased"]
                     by_repo = {r["pool"].split("/", 1)[1]: r for r in leased}
-                    configured = {r.name for r in self._attempt_repos(a)}
                     listed = set(a.workspaces)
                     active_paths = {r["path"] for r in leased}
-                    if (len(by_repo) != len(leased) or set(by_repo) - configured
+                    if (len(by_repo) != len(leased) or set(by_repo) - normal_configured_repos
                             or any(r["state"] not in ("leased", "held") for r in owned)
                             or listed - active_paths - held_paths):
                         raise WorkspaceError("workspace transition: existing leases require operator review")
@@ -11491,7 +11428,7 @@ class AgentRunner:
                     if listed & held_paths:
                         self.store.update(a, workspaces=sorted(listed - held_paths))
                         a = self.store.get(a.id)
-                    if (self.pool.disk_hold() or any(self.pool.full(r.name) for r in self._attempt_repos(a)
+                    if (self.pool.disk_hold() or any(self.pool.full(r.name) for r in plan
                                                     if r.name not in by_repo)):
                         self._release_gate(a, "workspace-admission-held")
                         self._release_checkout(a)
@@ -11499,7 +11436,7 @@ class AgentRunner:
                         self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, "workspace admission held")
                         return
                     paths = []
-                    for repo in self._attempt_repos(a):
+                    for repo in plan:
                         if repo.name in by_repo:
                             paths.append(by_repo[repo.name]["path"])
                         else:
@@ -11507,15 +11444,27 @@ class AgentRunner:
                             paths.append(path)
                             fresh_paths.append(path)
                             self.pool.between_repos()
-                    self.store.update(a, workspaces=paths, pid=0, stamp="",
-                                      wake_text=a.wake_text + "\n[runner] Normal repository admission "
-                                      "completed. Use only these leased workspaces for code: "
-                                      + json.dumps(paths))
+                    admission_recorded = self.store.update(
+                        a, workspaces=paths, pid=0, stamp="",
+                        wake_text=a.wake_text + "\n[runner] Normal repository admission "
+                        "completed. Use only these leased workspaces for code: " + json.dumps(paths))
             if not (metadata or retry.get("retryable") or scope_recovery):
                 # A repository added to the lane while this attempt waited reaches it now, not only new
                 # attempts. Retry/scope recovery pin the exact workspaces of an unsent prompt: left alone.
-                self._admit_lane_repos(a)
+                repo_admission.resume_repositories(self, a, targets, previous=carried, inherit_from=carried_from)
+                if targets is not None:
+                    usable = {r["pool"].split("/", 1)[1] for r in self.pool.rows()
+                              if r["attempt"] == a.id and r["state"] == "leased" and r["path"] in a.workspaces}
+                    if targets - usable:
+                        self._release_gate(a, "workspace-admission-held")
+                        self._release_checkout(a)
+                        self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, "workspace admission held")
+                        return
         except (WorkspaceError, MeshError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            # Only an unfinished explicit plan rolls back here. The legacy path reconciles
+            # partial leases on retry. Both still track fresh leases for the launch check.
+            if fresh_paths and targets is not None and not admission_recorded:
+                self.pool.release(a.id, paths=fresh_paths)
             self._release_gate(a, "workspace-restore-held")
             self._release_checkout(a)
             if isinstance(exc, BranchInUse):
@@ -11675,13 +11624,12 @@ class AgentRunner:
                                                    "since": str(a.wait.get("since") or "")}
                 first_text, before_spawn, observed = self._prepare_first_start(a, task)
                 keep = ""
-                if declared and a.mode == "work":
-                    # the card came back to the author after SHIP: the author's own earlier session goes on
-                    # when it can (as an ordinary work start would), told the gate's answer
+                if (declared and a.mode == "work") or (ordinary and journal):
                     keep = self._ownership_return_verdict(a, task)[0]
-                    if keep:
-                        self.store.update(a, session_id=keep, harness=self._routed_harness)
-                        a = self.store.get(a.id) or a
+                if keep:
+                    self.store.update(a, session_id=keep, harness=self._routed_harness)
+                    a = self.store.get(a.id) or a
+                if declared and a.mode == "work":
                     first_text += ("\n\n[runner] The reviewer's SHIP reached you with the card handed back; the "
                                    "runner declared your merge wait on that head and the merge gate ran without "
                                    "you. Its answer:\n" + a.wake_text)
@@ -15033,7 +14981,7 @@ class AgentRunner:
                 t = feed.get(task_id)
                 mode = (t or {}).get("_mode", "work")
                 if (t is None or (t.get("human_gate") and mode != source_review.MODE)
-                        or (pool_full and mode != source_review.MODE and not self._workspace_free_candidate(t, mode))
+                        or (pool_full and mode != source_review.MODE and not self._workspace_candidate_fits(t, mode))
                         or self.hold_reason(t, mode, log_change=False)):
                     continue
                 claims[task_id] = mine[task_id]
@@ -15117,8 +15065,7 @@ class AgentRunner:
                     self._break_review_streaks()
                 continue                       # the ramp keeps the next slot for a heavier wait root
             if (task.get("_mode") != source_review.MODE and self._pool_full()
-                    and not self._workspace_free_candidate(task, task.get("_mode", "work"))
-                    and not self._carry_fits(tid)):
+                    and not self._workspace_candidate_fits(task, task.get("_mode", "work"))):
                 if self.merge_enabled and task.get("_mode", "work") == "work":
                     self._ship_due_one(tid, task)  # a sessionless merge wait only needs a Mesh checkout
                 self._break_review_streaks()
@@ -15159,19 +15106,18 @@ class AgentRunner:
             self.store.clear_marks(self.agent.name, "review_gate_hold")
 
     def _pool_full(self) -> bool:
-        """Every worktree of a repo is leased: open tasks of this agent hold them, and waiting
-        ones do not count against the cap. A start now would check a task out only to abort it
-        and ask an operator to clean slots that are in use; hold quietly until one frees."""
+        """Record disk pressure or full repositories. Callers apply the task's workspace plan."""
         full = [r.name for r in self.lane_repos if self.pool.full(r.name)]
-        hold = self.pool.disk_hold()
-        if full and not hold:
+        disk = self.pool.disk_hold()
+        hold = disk
+        if full and not disk:
             held = len(self.store.by_state(self.agent.name, ACTIVE + ("waiting", "ready")))
             hold = f"worktree pool full: {', '.join(full)} ({held} open tasks hold them)"
             if stuck := self.pool.held_slots(full):
                 hold += "; held: " + "; ".join(stuck)
         if bool(hold) != self._pool_hold_logged:        # log the edges, not every tick
             self._pool_hold_logged = bool(hold)
-            log.info("%s: starts %s", self.agent.name, f"held: {hold}" if hold else "resume: a worktree is free")
+            log.info("%s: %s", self.agent.name, hold or "workspace capacity available")
         self._pool_hold = hold
         return bool(hold)
 
@@ -15368,6 +15314,15 @@ class AgentRunner:
             self.emit("aborted", self.store.get(superseded.id) or superseded, note=note[:300])
         return started
 
+    def _hold_adopted_start(self, a: Attempt) -> bool:
+        # The attempt now owns the transferred journal. Keep it open for resume,
+        # including any restored edits, while releasing the card and turn reservation.
+        self._release_gate(a, "workspace-admission-held")
+        self._release_checkout(a)
+        self.life.to_ready(a, note="workspace admission held after scope refresh")
+        self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, "workspace admission held")
+        return False
+
     def _start_attempt(self, task: dict, mode: str, a: Attempt, backoff: float) -> bool:
         # Cold readiness holds must retain the requested scope across restart.
         # This is not admission: checkout, ownership and fresh scope are still
@@ -15430,37 +15385,54 @@ class AgentRunner:
                 return False
             text_only = self._neurohub_text_scope(a, task, env)
             no_workspace = text_only or metadata_only(task, mode)
+            links = [] if no_workspace else self._workspace_links(a.task_id)
+            if not no_workspace and self._repo_preflight_refused(a, task, backoff, links=links, checked_out=True):
+                return False
+            lane = [] if no_workspace else self.lane_repos
+            targets = self._workspace_targets(links, lane)
             journal = [] if no_workspace else self._ownership_checkpoints(a, task)
             # a turn-cap continuation goes on in the card's own working copies (``_turn_cap_carry``)
             carried_from, carried = (frozenset(), {}) if no_workspace else self._turn_cap_carry(a.task_id, a.id)
-            if not no_workspace and any(self.pool.full(r.name)
-                                        and not self.pool.inheritable(carried.get(r.name), carried_from)
-                                        for r in self.lane_repos):
-                self._finish(a, "aborted", "workspace admission held after scope refresh")
-                self._task_backoff[a.task_id] = time.monotonic() + GATE_HOLD_SECONDS
-                return False
+            snapshots = {r["repo"] for r in journal}
+            plan = repo_admission.workspace_plan(lane, targets, snapshots | set(carried))
+            inheritable = {name: p for name, p in carried.items()
+                           if name not in snapshots and self.pool.inheritable(p, carried_from)}
             self.store.mark(self.agent.name, a.task_id, RECEIPT_KEY,
                             json.dumps({"attempt": a.id, "scope":
                                         "neurohub-text" if text_only else
                                         "metadata-only" if no_workspace else "workspace"}))
+            if self.pool.disk_hold() or any(self.pool.full(r.name) and r.name not in inheritable for r in plan):
+                if journal:
+                    return self._hold_adopted_start(a)
+                self._finish(a, "aborted", "workspace admission held after scope refresh")
+                self._task_backoff[a.task_id] = time.monotonic() + GATE_HOLD_SECONDS
+                return False
             had_workspaces = bool(self.pool.leased_to(a.id))
             self._start_mark("task")           # auth, the card read again, its checkpoints and carried slots
             previous = {} if no_workspace else {**self._previous_workspaces(a), **carried}
-            inheritable = {name: p for name, p in carried.items() if self.pool.inheritable(p, carried_from)}
+            paths = []
+            restored_paths: list[str] = []
             if journal:
                 # Adoption durably recorded the source inventory before the first restore.
                 try:
-                    paths, _ = self.pool.restore(a.id, expected_repos={r["repo"] for r in journal})
+                    restored_paths, _ = self.pool.restore(a.id, expected_repos=snapshots)
                 except RestoreRefused as e:
                     self._restore_refused(a, e)
                     raise
-                self.store.update(a, workspaces=paths)
+                except WorkspaceError as e:
+                    if str(e).startswith("no free worktree") or self.pool.disk_hold():
+                        return self._hold_adopted_start(a)
+                    raise
+                self.store.update(a, workspaces=restored_paths)
                 self.store.db.execute("UPDATE workspace_checkpoints SET phase='active' "
                                       "WHERE owner=? AND attempt=?", (self.pool.owner, a.id))
-                paths += self._admit_lane_repos(self.store.get(a.id) or a)
+                additions = None if targets is None else targets | set(carried)
+                repo_admission.resume_repositories(self, a, additions, previous=previous, inherit_from=carried_from)
+                paths = a.workspaces
+                if self.pool.disk_hold() or (additions is not None and len(paths) != len(plan)):
+                    return self._hold_adopted_start(a)
             else:
-                paths = []
-                for r in ([] if no_workspace else self.lane_repos):
+                for r in plan:
                     paths.append(str(self.pool.lease(a.id, r.name, preferred_path=previous.get(r.name),
                                                      inherit_from=carried_from)))
                     self.pool.between_repos()
@@ -15597,12 +15569,12 @@ class AgentRunner:
                                        or a.note.endswith(PAUSE_DENIAL)):
                 # Only this cold start's fresh leases may be returned. Resume
                 # holds retain progress; unsafe fresh slots are held by release().
-                # An inherited working copy is the card's work, not a fresh lease: the attempt keeps it,
-                # and only the fresh leases of the other repositories go back.
-                fresh = [p for p in paths if p not in inherited]
-                if not had_workspaces and (fresh or not inherited):
+                # The attempt keeps its restored and inherited working copies.
+                protected = set(restored_paths) | set(inherited)
+                fresh = [p for p in paths if p not in protected]
+                if not had_workspaces and (fresh or not protected):
                     try:
-                        self.pool.release(a.id, paths=fresh if inherited else None)
+                        self.pool.release(a.id, paths=fresh if protected else None)
                     except WorkspaceError:
                         self.store.event(a.id, "launch_readiness_cleanup_held", "workspace release refused")
                     self.store.update(a, workspaces=self.pool.leased_paths(a.id))
@@ -15621,18 +15593,46 @@ class AgentRunner:
 
     REPO_PREFLIGHT = "repo_preflight"
 
-    def _repo_preflight_refused(self, a: Attempt, task: dict, backoff: float, resume: bool = False) -> bool:
+    def _workspace_links(self, task_id: str) -> list[dict]:
+        try:
+            return self.mesh.vcs_links(task_id)
+        except (MeshError, OSError) as exc:
+            log.warning("%s: VCS scope unreadable for #%s: %s", self.agent.name, task_id[:8], exc)
+            return []
+
+    def _workspace_targets(self, links: list[dict], repos: list[RepoSpec]) -> set[str] | None:
+        """Resolve the whole live typed scope to an unambiguous set of admitted pools.
+
+        An empty, unreadable or partially matched scope keeps the lane inventory.
+        The links do not grant any repository or prove ownership of a worktree.
+        """
+        try:
+            required = checkpoint_admission.required_repositories(links)
+        except (InventoryError, TypeError, ValueError, AttributeError):
+            return None
+        if not required:
+            return None
+        resolved: dict = {}
+        for repo in repos:
+            ident = repo.project if self.access.mesh else checkpoint_admission.clone_identity(repo, self.pool.env)
+            if ident not in required:
+                continue
+            if ident in resolved or self.pool.repos.get(repo.name) != repo:
+                return None
+            resolved[ident] = repo.name
+        return set(resolved.values()) if resolved.keys() == required else None
+
+    def _repo_preflight_refused(self, a: Attempt, task: dict, backoff: float, resume: bool = False, *,
+                                links: list[dict] | None = None, checked_out: bool = False) -> bool:
         """Refuse a code/review start whose required repository this lane cannot reach, before any
         lease or model turn. One durable handoff comment per distinct fact set; transient slot
         waits are left to the existing pool hold. Never changes config, clones or other leases."""
         if not self.gitlab:
             return False
-        try:
-            links = self.mesh.vcs_links(a.task_id)
-        except (MeshError, OSError) as e:
-            log.warning("%s: repository preflight skipped for #%s, VCS links unreadable: %s",
-                        self.agent.name, a.task_id[:8], e)
-            return False                       # unreadable is not a refusal: the normal path decides
+        if links is None:
+            links = self._workspace_links(a.task_id)
+        if not links:
+            return False                       # unreadable or absent: the normal path decides
         approved = [s for ag in self.cfg.agents for s in ag.repos]
         leased = {r["pool"].split("/", 1)[1] for r in self.pool.rows()
                   if r["attempt"] == a.id and r["state"] == "leased"}
@@ -15654,7 +15654,11 @@ class AgentRunner:
             if verdict.needs_access:
                 self._access_resume_hold[a.id] = backoff
             return True
-        self.life.to_aborted(a, note=f"repository preflight: {verdict.reason}")
+        note = f"repository preflight: {verdict.reason}"
+        if checked_out:
+            self._finish(a, "aborted", note)
+        else:
+            self.life.to_aborted(a, note=note)
         self._task_backoff[a.task_id] = backoff
         if verdict.needs_access:
             self._access_backoff[a.task_id] = backoff

@@ -374,13 +374,13 @@ def _handle(r, request: dict, receipt: dict) -> str:
         if not isinstance(intent, dict) or intent.get('scope') != _restore_scope(request):
             return 'rejected_binding'
     adding = set() if request['operation'] == 'revoke' or existing and existing['phase'] == 'active' else repo
-    if r._admission_journal_unsafe(a, adding):
+    if repo_admission.journal_unsafe(r.pool, r.store, a, adding):
         restored = _restore_waiting(r, a, request)
         if isinstance(restored, str):
             return restored
         a = restored
         existing = next((b for b in bindings(r, a) if b['repo'] == repo), None)
-        if r._admission_journal_unsafe(a, adding):
+        if repo_admission.journal_unsafe(r.pool, r.store, a, adding):
             return 'rejected_inventory'
     rows = [row for row in r.pool.rows() if row['attempt'] == a.id]
     target = [row for row in rows if row['pool'] == r.pool._pool(repo)]
