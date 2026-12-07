@@ -40,7 +40,8 @@ POLICY_REFUSAL_HINT = re.compile(r"flagged for possible cybersecurity risk", re.
 NO_SESSION_HINT = re.compile(r"no conversation found|no saved session found|session .*not found|thread .*not found", re.I)
 
 
-def unknown_comment(resolution: str, diagnostic: str, process_gone: bool, taken: bool = False) -> str:
+def unknown_comment(resolution: str, diagnostic: str, process_gone: bool, taken: bool = False, *,
+                    manual_resolution: bool = False) -> str:
     """The card's comment when a turn's prompt delivery cannot be proven: what happened, what it means for the
     card, what happens next. Readable without the code; the technical reason stays on the last line. ``taken``:
     the driver's journal shows the session took this prompt, so "did not confirm" would be false."""
@@ -51,6 +52,8 @@ def unknown_comment(resolution: str, diagnostic: str, process_gone: bool, taken:
              "the card starts again in a fresh session." if process_gone else
              f"Its process still runs; once it ends with nothing new, the attempt ends by itself after "
              f"{UNKNOWN_QUIET_MINUTES} min and the card starts again in a fresh session.")
+    if manual_resolution:
+        after = "The card waits for native delivery evidence or operator resolution."
     if resolution == delivery_recovery.TAKEN_THEN_FAILED:
         what = ("[runner] The session took the last prompt and worked on it, then failed before its result was "
                 "recorded, so this turn's result is unknown. The prompt is not sent again (the session had it), ")

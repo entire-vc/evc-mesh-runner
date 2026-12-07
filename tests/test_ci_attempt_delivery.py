@@ -1,9 +1,10 @@
 """A repeated pipeline result belongs to the declared wait and exact job attempt."""
+import copy
 import datetime as dt
 import sqlite3
 
 from fakes import FakeGitLab, FakeMesh, calls, task, wait_mr, wait_pipeline, write_replies
-from mesh_runner.wake import GitLab, ci_attempt_baseline, ci_delivery_key, typed_event
+from mesh_runner.wake import GitLab, ci_attempt_baseline, ci_change_event, ci_delivery_key, typed_event
 from test_runner import Bench
 
 
@@ -11,7 +12,7 @@ class CIAttemptDelivery(Bench):
     TARGET = 'g/app#41496'
     SHA = 'a' * 40
 
-    def setup_wait(self, jobs=(), before_settle=None, mr=False):
+    def setup_wait(self, jobs=(), before_settle=None, mr=False, until='green'):
         t = task(1)
         gl = FakeGitLab()
         gl.pipeline_rows[self.TARGET] = dict(id=41496, sha=self.SHA, status='running')
@@ -24,9 +25,9 @@ class CIAttemptDelivery(Bench):
         r.refresh_me()
         r.store.mark(self.agent.name, t['id'], ci_delivery_key(self.TARGET, 41496),
                      f'{self.SHA}:41496:success')
-        turn = (wait_mr('g/app', 7, until='green', jobs=jobs,
+        turn = (wait_mr('g/app', 7, until=until, jobs=jobs,
                         after_sha=self.SHA, after_pipeline_id=41496, after_status='running') if mr else
-                wait_pipeline('g/app', 41496, until='green', jobs=jobs,
+                wait_pipeline('g/app', 41496, until=until, jobs=jobs,
                               after_sha=self.SHA, after_pipeline_id=41496, after_status='running'))
         write_replies(self.replies, {t['id'][:8]: turn})
         self.assertEqual(r.start_new(1), 0)
@@ -43,6 +44,85 @@ class CIAttemptDelivery(Bench):
     def succeed(self, gl):
         gl.pipeline_rows[self.TARGET]['status'] = 'success'
         gl.jobs[self.TARGET][1]['status'] = 'success'
+
+    def add_optional_jobs(self, gl):
+        gl.jobs[self.TARGET].extend(dict(id=940070 + n, name=f'optional-{n}',
+                                        status='created', allow_failure=True)
+                                    for n in range(4))
+
+    def test_new_ordinary_wait_binds_only_required_attempts(self):
+        r, a, t, gl = self.setup_wait(before_settle=self.add_optional_jobs, until='changed')
+        self.assertEqual(a.wait['ci_change']['attempt']['jobs'], {'rollback': 940069})
+        self.succeed(gl)
+        for job, status in zip(gl.jobs[self.TARGET][2:], ('manual', 'created', 'skipped', 'failed')):
+            job['status'] = status
+        r._wake_one(a)
+        self.assertEqual(r.store.get(a.id).state, 'ready')
+        self.assertIn('940069', a.wake_text)
+        self.assertIn('success (change)', a.wake_text)
+
+    def test_saved_ordinary_wait_ignores_optional_states_after_restart_and_deduplicates(self):
+        r, a, t, gl = self.setup_wait(before_settle=self.add_optional_jobs, until='changed')
+        # Real persisted pre-upgrade contract: it pinned optional created jobs too.
+        legacy = copy.deepcopy(a.wait)
+        legacy['ci_change']['attempt']['jobs'].update(
+            {job['name']: job['id'] for job in gl.jobs[self.TARGET][2:]})
+        r.store.update(a, wait=legacy)
+        self.succeed(gl)
+        for job, status in zip(gl.jobs[self.TARGET][2:], ('manual', 'created', 'skipped', 'failed')):
+            job['status'] = status
+        restarted = self.runner(r.mesh, gl)
+        restarted.refresh_me()
+        saved = restarted.store.get(a.id)
+        restarted._wake_one(saved)
+        self.assertEqual(saved.state, 'ready')
+        self.assertIn('rollback=940069', saved.wake_text)
+        self.assertEqual(saved.wait['ci_change'], legacy['ci_change'])
+        reader = lambda key: restarted._ci_delivered(t['id'], key)
+        self.assertEqual(typed_event(gl, 'pipeline', self.TARGET, saved.wait, reader), '')
+        newer = copy.deepcopy(saved.wait)
+        newer['ci_change']['attempt']['generation'] = 'another-wait'
+        self.assertIn('success', typed_event(gl, 'pipeline', self.TARGET, newer, reader))
+        write_replies(self.replies, {t['id'][:8] + ':resume': {'mesh_turn': 'next'}})
+        self.assertEqual(restarted.resume_ready(1), 0)
+        self.assertEqual(self.finish_turn(restarted).id, a.id)
+        self.assertEqual(len(calls(self.calls)), 2)
+
+    def test_explicit_optional_job_keeps_its_own_result_predicate(self):
+        r, a, t, gl = self.setup_wait(jobs=('optional-0',), before_settle=self.add_optional_jobs)
+        self.assertEqual(a.wait['ci_change']['attempt']['jobs'], {'optional-0': 940070})
+        self.succeed(gl)
+        for status in ('created', 'manual', 'failed', 'success'):
+            with self.subTest(status=status):
+                gl.jobs[self.TARGET][2]['status'] = status
+                event = ci_change_event(gl, 'pipeline', self.TARGET, a.wait['ci_change'])
+                self.assertEqual(bool(event), status == 'success')
+                changed = dict(a.wait['ci_change'], predicate='change')
+                event = ci_change_event(gl, 'pipeline', self.TARGET, changed)
+                self.assertEqual(bool(event), status != 'created')
+                if event:
+                    self.assertIn(f'finished: {status}', event)
+
+    def test_optional_retry_cannot_replace_required_pinned_result(self):
+        r, a, t, gl = self.setup_wait(before_settle=self.add_optional_jobs, until='changed')
+        legacy = copy.deepcopy(a.wait)
+        legacy['ci_change']['attempt']['jobs']['optional-0'] = 940070
+        r.store.update(a, wait=legacy)
+        self.succeed(gl)
+        pinned = gl.jobs[self.TARGET][1]
+        gl.jobs[self.TARGET][1] = dict(id=940075, name='rollback', status='success', allow_failure=True)
+        gl.retried_jobs[self.TARGET] = [pinned]
+        gl.jobs[self.TARGET][2]['status'] = 'manual'
+        for status in ('manual', 'failed'):
+            with self.subTest(status=status):
+                pinned.update(status=status, allow_failure=False)
+                r._wake_one(a)
+                self.assertEqual(r.store.get(a.id).state, 'waiting')
+        pinned['status'] = 'success'
+        r._wake_one(a)
+        self.assertEqual(r.store.get(a.id).state, 'ready')
+        self.assertIn('rollback=940069', a.wake_text)
+        self.assertNotIn('940075', a.wake_text)
 
     def test_saved_detail_uses_pinned_success_instead_of_latest_failed_retry(self):
         r, a, t, gl = self.setup_wait(jobs=('rollback',))

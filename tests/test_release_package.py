@@ -14,6 +14,7 @@ REQUIRED = [
     "src/mesh_runner/cli.py",
     "src/mesh_runner/config.py",
     "src/mesh_runner/runner.py",
+    "src/mesh_runner/delivery_resolution.py",
     "src/mesh_runner/extension_service.py",
     "scripts/select-reviewer.py",
     "scripts/reviewer-canary.py",

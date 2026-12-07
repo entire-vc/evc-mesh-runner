@@ -1,0 +1,716 @@
+"""Real Git and SQLite tests for the owner-preserving request boundary."""
+import copy
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from mesh_runner import ops_prechange as review
+from mesh_runner import ops_prechange_gate as admission
+
+
+OWNER = "11111111-1111-4111-8111-111111111111"
+REVIEWER = "22222222-2222-4222-8222-222222222222"
+PROJECT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+WORKSPACE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+TASK = "00000001-1111-4111-8111-111111111111"
+STATUS = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+SESSION = "00000002-1111-4111-8111-111111111111"
+COMMENT = "00000003-1111-4111-8111-111111111111"
+
+
+def card():
+    return dict(id=TASK, project_id=PROJECT, workspace_id=WORKSPACE,
+                assignee_id=OWNER, assignee_type="agent", status_id=STATUS,
+                title="Install a pinned source", description="Review before executing.",
+                labels=["kind:ops"], created_by=OWNER, created_by_type="agent")
+
+
+def statuses(category="in_progress"):
+    return [dict(id=STATUS, category=category)]
+
+
+def assignment():
+    return dict(lane="reviewer", agent_id=REVIEWER, family="claude",
+                profile_id="claude/subscription", author_family="codex", reason="cross-family")
+
+
+class Repository(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.repo = self.root / "repository"
+        self.repo.mkdir()
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        (self.repo / "install.py").write_text("raise SystemExit('disabled')\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "test: disabled installer")
+        self.commit = self.git("rev-parse", "HEAD").strip()
+        self.files = {"install.py": hashlib.sha256((self.repo / "install.py").read_bytes()).hexdigest()}
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args],
+                                       stderr=subprocess.DEVNULL, text=True)
+
+    def unit(self):
+        pins, _, _ = review.subject(self.repo, self.commit, self.files)
+        return dict(version=1, type=review.MODE, source=review.source(card(), statuses()),
+                    subject=pins, criteria="Disabled by default; no execution during review.")
+
+
+class SourceTests(unittest.TestCase):
+    def test_only_active_agent_owned_operations(self):
+        original = card()
+        baseline = review.source(original, statuses())
+        self.assertEqual(baseline["assignee_id"], OWNER)
+        for category in ("review", "done", "cancelled", "backlog"):
+            with self.subTest(category=category), self.assertRaises(review.Refused):
+                review.source(original, statuses(category))
+        for change in (dict(assignee_type="user"), dict(labels=[]), dict(completion_signal=True),
+                       dict(completed_at="2026-01-01"), dict(status_id=str(uuid4()))):
+            with self.subTest(change=change), self.assertRaises(review.Refused):
+                review.source(dict(original, **change), statuses())
+
+    def test_source_pins_allow_comments_but_reject_owner_stage_author_or_scope_change(self):
+        original = card()
+        baseline = review.source(original, statuses())
+        review.same_source(baseline, dict(original, version=123, checkout_generation=42), statuses())
+        for key, value in (("assignee_id", REVIEWER), ("description", "changed"),
+                           ("created_by", REVIEWER), ("input_revision", 2),
+                           ("labels", ["kind:ops", "scope:extra"])):
+            with self.subTest(key=key), self.assertRaisesRegex(review.Refused, "source-changed"):
+                review.same_source(baseline, dict(original, **{key: value}), statuses())
+        with self.assertRaises(review.Refused):
+            review.same_source(baseline, original, statuses("review"))
+
+    def test_label_order_and_api_representation_do_not_stale_the_source(self):
+        original = dict(card(), labels=["kind:ops", "fleet"])
+        baseline = review.source(original, statuses())
+        review.same_source(baseline, dict(original, labels=[{"name": "fleet"},
+                           {"name": "kind:ops"}]), statuses())
+
+    def test_selector_independence_family_and_profile_are_not_operator_overrides(self):
+        plan = dict(lane="reviewer", reason="cross-family", author_family="codex",
+                    reviewer_runtime=dict(family="claude", profile_id="claude/subscription"))
+        who = dict(id=REVIEWER, name="reviewer")
+        self.assertEqual(review.selection(plan, OWNER, who, "reviewer"), assignment())
+        for bad in (dict(who, id=OWNER), dict(who, name="other")):
+            with self.assertRaises(review.Refused):
+                review.selection(plan, OWNER, bad, "reviewer")
+        for change in (dict(reason="manual"), dict(lane="other"), dict(author_family=""),
+                       dict(reviewer_runtime=dict(family="codex", profile_id="codex/subscription")),
+                       dict(reviewer_runtime=dict(family="claude", profile_id=""))):
+            with self.subTest(change=change), self.assertRaises(review.Refused):
+                review.selection(dict(plan, **change), OWNER, who, "reviewer")
+        same = dict(plan, reason="same-family: other-unavailable",
+                    reviewer_runtime=dict(family="codex", profile_id="codex/subscription"))
+        self.assertEqual(review.selection(same, OWNER, who, "reviewer")["reason"], same["reason"])
+
+
+class SubjectTests(Repository):
+    def test_unrelated_commits_can_advance_but_all_relevant_bytes_must_match(self):
+        before = self.unit()["subject"]
+        (self.repo / "other.txt").write_text("unrelated\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "test: unrelated advancement")
+        self.assertNotEqual(self.commit, self.git("rev-parse", "HEAD").strip())
+        self.assertEqual(self.unit()["subject"], before)
+        (self.repo / "install.py").write_text("print('changed')\n")
+        with self.assertRaisesRegex(review.Refused, "subject-stale"):
+            self.unit()
+        self.git("add", "install.py")
+        (self.repo / "install.py").write_text("raise SystemExit('disabled')\n")
+        with self.assertRaisesRegex(review.Refused, "subject-stale"):
+            self.unit()
+        self.git("restore", "--staged", "install.py")
+        self.assertEqual(self.unit()["subject"], before)
+        (self.repo / "install.py").write_text("print('changed')\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "test: changed current head")
+        self.git("show", f"{self.commit}:install.py")  # The old commit still exists.
+        with self.assertRaisesRegex(review.Refused, "subject-stale"):
+            self.unit()
+
+    def test_bad_pins_symlinks_paths_non_commit_and_non_ancestor_refuse(self):
+        for commit, files in (("HEAD", self.files), (None, self.files),
+                              (self.git("rev-parse", "HEAD:install.py").strip(), self.files),
+                              (self.commit, {"../install.py": "a" * 64}),
+                              (self.commit, {"install.py": "a" * 64})):
+            with self.subTest(commit=commit, files=files), self.assertRaises(review.Refused):
+                review.subject(self.repo, commit, files)
+        (self.repo / "install.py").unlink()
+        (self.repo / "install.py").symlink_to(self.repo / "other.txt")
+        (self.repo / "other.txt").write_text("raise SystemExit('disabled')\n")
+        with self.assertRaisesRegex(review.Refused, "unsafe-subject"):
+            self.unit()
+
+    def test_literal_pathspec_not_a_pattern(self):
+        name = "[source]*.py"
+        (self.repo / name).write_text("# literal file\n")
+        (self.repo / "source-other.py").write_text("# must not be included\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "test: literal paths")
+        head = self.git("rev-parse", "HEAD").strip()
+        sha = hashlib.sha256((self.repo / name).read_bytes()).hexdigest()
+        pins, contents, diff = review.subject(self.repo, head, {name: sha})
+        self.assertEqual(list(contents), [name])
+        self.assertNotIn("must not be included", diff)
+        self.assertEqual(pins["files"], {name: sha})
+
+
+class LedgerTests(Repository):
+    def ledger(self):
+        ledger = review.Ledger(self.root / "requests.sqlite3")
+        self.addCleanup(ledger.close)
+        return ledger
+
+    def native_receipt(self, ledger, rid):
+        native = ledger.gate_intent(rid, "reserve", "f" * 64)
+        ledger.gate_receipt(rid, "reserve", dict(RES_ID="reservation", RES_PROFILE=assignment()["profile_id"],
+                           RES_BACKEND="local", ACCOUNT_CAPACITY_READY="1"), True)
+        ledger.gate_intent(rid, "admit", "f" * 64)
+        ledger.gate_receipt(rid, "admit", dict(RES_CONSUMED="1", RES_GENERATION=native["lease_id"]), True)
+        ledger.bind_runtime(rid, dict(family=assignment()["family"], profile_id=assignment()["profile_id"]))
+        ledger.spawned(rid, 10)
+        ledger.gate_intent(rid, "end", "f" * 64)
+        ledger.gate_receipt(rid, "end", {"RELEASE_CONFIRMED": "1"}, True)
+
+    def test_replay_survives_reopen_and_never_reselects_or_relaunches(self):
+        unit = self.unit()
+        first = self.ledger().assign(unit, assignment())
+        second = self.ledger()
+        self.assertEqual(second.assign(unit, dict(assignment(), lane="other")), first)
+        second.claim(first["id"])
+        with self.assertRaisesRegex(review.Refused, "already-consumed"):
+            self.ledger().claim(first["id"])
+        self.assertEqual(second.existing(unit)["state"], "launch-intent")
+
+    def test_changed_source_cannot_create_second_concurrent_request(self):
+        ledger = self.ledger()
+        unit = self.unit()
+        ledger.assign(unit, assignment())
+        for changed in (dict(unit, criteria="Different review."),
+                        dict(unit, source=dict(unit["source"], context_sha256="f" * 64))):
+            with self.assertRaisesRegex(review.Refused, "already-active"):
+                self.ledger().assign(changed, assignment())
+
+    def test_native_result_needs_claim_and_selected_identity_and_one_exact_comment(self):
+        ledger = self.ledger()
+        row = ledger.assign(self.unit(), assignment())
+        rid = row["id"]
+        with self.assertRaisesRegex(review.Refused, "without-launch"):
+            ledger.save_result(rid, REVIEWER, SESSION, "SHIP\nChecked the disabled path.")
+        ledger.claim(rid)
+        with self.assertRaisesRegex(review.Refused, "reviewer-mismatch"):
+            ledger.save_result(rid, OWNER, SESSION, "SHIP")
+        with self.assertRaisesRegex(review.Refused, "without-native-receipt"):
+            ledger.save_result(rid, REVIEWER, SESSION, "SHIP")
+        self.native_receipt(ledger, rid)
+        row = ledger.save_result(rid, REVIEWER, SESSION, "SHIP\nChecked the disabled path.")
+        self.assertEqual(self.ledger().save_result(rid, REVIEWER, SESSION, row["verdict"]), row)
+        with self.assertRaisesRegex(review.Refused, "already-recorded"):
+            ledger.save_result(rid, REVIEWER, SESSION, "DO-NOT-SHIP\nChanged verdict.")
+        comment = dict(id=COMMENT, body=review.result_body(row), author_id=REVIEWER)
+        for changed in (dict(comment, author_id=OWNER), dict(comment, body="Verify: SHIP")):
+            with self.assertRaisesRegex(review.Refused, "comment-mismatch"):
+                ledger.delivered(rid, changed)
+        completed = ledger.delivered(rid, comment)
+        self.assertEqual(completed["state"], "completed")
+        self.assertEqual(ledger.delivered(rid, comment), completed)
+        with self.assertRaisesRegex(review.Refused, "comment-mismatch"):
+            ledger.delivered(rid, dict(comment, id=str(uuid4())))
+
+    def test_no_operator_verdict_or_corrupt_request(self):
+        ledger = self.ledger()
+        row = ledger.assign(self.unit(), assignment())
+        ledger.claim(row["id"])
+        for session, verdict in (("fake", "SHIP"), (SESSION, "looks good"), (SESSION, "\nSHIP")):
+            with self.assertRaises(review.Refused):
+                ledger.save_result(row["id"], REVIEWER, session, verdict)
+        changed = copy.deepcopy(row["unit"])
+        changed["subject"]["commit"] = "f" * 40
+        ledger.db.execute("UPDATE requests SET unit=? WHERE id=?", (review.canonical(changed), row["id"]))
+        with self.assertRaisesRegex(review.Refused, "request-corrupt"):
+            ledger.get(row["id"])
+
+    def test_ledger_requires_private_regular_file(self):
+        path = self.root / "public.sqlite3"
+        path.touch(mode=0o644)
+        path.chmod(0o644)
+        with self.assertRaisesRegex(review.Refused, "unsafe-ledger"):
+            review.Ledger(path)
+
+    def test_native_lease_survives_reopen_without_a_mesh_checkout(self):
+        ledger = self.ledger()
+        row = ledger.assign(self.unit(), assignment())
+        ledger.claim(row["id"])
+        native = ledger.native(row["id"])
+        self.assertNotEqual(native["lease_id"], SESSION)
+        self.assertEqual(self.ledger().native(row["id"]), native)
+        self.assertNotIn("checkout", review.canonical(native))
+        with self.assertRaisesRegex(review.Refused, "without-admission"):
+            ledger.spawned(row["id"], 10)
+
+    def test_account_phases_are_durable_and_uncertain_admit_is_not_retried(self):
+        ledger = self.ledger()
+        rid = ledger.assign(self.unit(), assignment())["id"]
+        ledger.claim(rid)
+        ledger.gate_intent(rid, "reserve", "f" * 64)
+        with self.assertRaisesRegex(review.Refused, "already-consumed"):
+            self.ledger().gate_intent(rid, "reserve", "f" * 64)
+        pointer = dict(RES_ID="reservation", RES_PROFILE=assignment()["profile_id"],
+                       RES_BACKEND="local", ACCOUNT_CAPACITY_READY="1")
+        ledger.gate_receipt(rid, "reserve", pointer, True)
+        with self.assertRaisesRegex(review.Refused, "gate-changed"):
+            ledger.gate_intent(rid, "admit", "e" * 64)
+        ledger.gate_intent(rid, "admit", "f" * 64)
+        ledger.gate_receipt(rid, "admit", {}, False)
+        with self.assertRaisesRegex(review.Refused, "already-consumed"):
+            ledger.gate_intent(rid, "admit", "f" * 64)
+        # A failed/uncertain admission must still be able to release its pointer.
+        ledger.fail(rid, "native-account-gate-refused")
+        ledger.gate_intent(rid, "end", "f" * 64)
+        ledger.gate_receipt(rid, "end", {}, False)
+        self.assertFalse(ledger.native(rid)["released"])
+        ledger.gate_intent(rid, "end", "f" * 64)
+        ledger.gate_receipt(rid, "end", {"RELEASE_CONFIRMED": "1"}, True)
+        self.assertTrue(ledger.native(rid)["released"])
+        with self.assertRaisesRegex(review.Refused, "lease-released"):
+            ledger.gate_intent(rid, "reserve", "f" * 64)
+
+    def test_only_exact_local_profile_and_native_lease_can_launch(self):
+        ledger = self.ledger()
+        for backend, profile in (("server", assignment()["profile_id"]),
+                                 ("local", "other/subscription"), ("local", assignment()["profile_id"])):
+            unit = dict(self.unit(), criteria=backend + profile)
+            rid = ledger.assign(unit, assignment())["id"]
+            ledger.claim(rid)
+            native = ledger.gate_intent(rid, "reserve", "f" * 64)
+            ledger.gate_receipt(rid, "reserve", dict(RES_ID="reservation", RES_PROFILE=profile,
+                                 RES_BACKEND=backend, ACCOUNT_CAPACITY_READY="1"), True)
+            if backend == "server" or profile != assignment()["profile_id"]:
+                with self.assertRaisesRegex(review.Refused, "binding-mismatch"):
+                    ledger.gate_intent(rid, "admit", "f" * 64)
+                ledger.fail(rid, "refused")
+                # A refusal does not discard an unresolved capacity pointer.
+                with self.assertRaisesRegex(review.Refused, "already-active"):
+                    ledger.assign(dict(unit, criteria="changed"), assignment())
+                ledger.gate_intent(rid, "end", "f" * 64)
+                ledger.gate_receipt(rid, "end", {"RELEASE_CONFIRMED": "1"}, True)
+                continue
+            ledger.gate_intent(rid, "admit", "f" * 64)
+            ledger.gate_receipt(rid, "admit", dict(RES_CONSUMED="1", RES_GENERATION=SESSION), True)
+            with self.assertRaisesRegex(review.Refused, "without-admission"):
+                ledger.spawned(rid, 10)
+            ledger.db.execute("UPDATE native_leases SET gate=json_set(gate,'$.RES_GENERATION',?) "
+                              "WHERE request_id=?", (native["lease_id"], rid))
+            ledger.spawned(rid, 10)
+            with self.assertRaisesRegex(review.Refused, "without-admission"):
+                ledger.spawned(rid, 11)
+
+    def test_concurrent_claim_has_exactly_one_native_lease(self):
+        ledger = self.ledger()
+        rid = ledger.assign(self.unit(), assignment())["id"]
+        barrier = threading.Barrier(3)
+        results = []
+
+        def claim():
+            other = review.Ledger(ledger.path)
+            try:
+                barrier.wait(timeout=10)
+                other.claim(rid)
+                results.append("claimed")
+            except review.Refused:
+                results.append("refused")
+            finally:
+                other.close()
+
+        threads = [threading.Thread(target=claim) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        barrier.wait(timeout=10)
+        for thread in threads:
+            thread.join(timeout=15)
+            self.assertFalse(thread.is_alive())
+        self.assertCountEqual(results, ["claimed", "refused"])
+        self.assertEqual(ledger.db.execute("SELECT count(*) FROM native_leases").fetchone()[0], 1)
+
+    def test_unknown_reserve_blocks_new_intent_even_without_pointer(self):
+        ledger, unit = self.ledger(), self.unit()
+        rid = ledger.assign(unit, assignment())["id"]
+        ledger.claim(rid)
+        ledger.gate_intent(rid, "reserve", "f" * 64)
+        ledger.fail(rid, "worker-interrupted")
+        with self.assertRaisesRegex(review.Refused, "already-active"):
+            ledger.assign(dict(unit, criteria="New criteria cannot bypass uncertainty."), assignment())
+
+    def test_request_lock_prevents_recovery_racing_a_worker(self):
+        ledger = self.ledger()
+        rid = ledger.assign(self.unit(), assignment())["id"]
+        other = self.ledger()
+        with ledger.worker_lock(rid):
+            with self.assertRaisesRegex(review.Refused, "worker-active"):
+                with other.worker_lock(rid):
+                    self.fail("second worker entered")
+        with other.worker_lock(rid):
+            self.assertEqual(other.get(rid)["state"], "assigned")
+
+    def test_completed_subject_cannot_get_second_verdict_by_changing_criteria(self):
+        ledger, unit = self.ledger(), self.unit()
+        rid = ledger.assign(unit, assignment())["id"]
+        ledger.claim(rid)
+        self.native_receipt(ledger, rid)
+        row = ledger.save_result(rid, REVIEWER, SESSION, "SHIP")
+        ledger.delivered(rid, dict(id=COMMENT, body=review.result_body(row), author_id=REVIEWER))
+        with self.assertRaisesRegex(review.Refused, "already-reviewed"):
+            ledger.assign(dict(unit, criteria="Different criteria."), assignment())
+
+
+class GateProtocolTests(unittest.TestCase):
+    def test_gate_output_never_exports_arbitrary_values(self):
+        self.assertEqual(admission.outputs("private log\nUNRELATED=value\nRES_ID=1\nRES_ID=1\n"),
+                         {"RES_ID": "1"})
+        with self.assertRaisesRegex(review.Refused, "invalid-native-gate-output"):
+            admission.outputs("RES_PROFILE=one\nRES_PROFILE=two\n")
+
+    def test_only_configured_regular_python_gate_pair_is_supported(self):
+        with tempfile.TemporaryDirectory() as temp:
+            script = Path(temp).resolve() / "gate.py"
+            script.write_text("# configured executable boundary\n")
+            command = [sys.executable, str(script)]
+            lane = SimpleNamespace(start_gate_command=command, turn_end_command=command)
+            path, code, sha = admission.configured_gate(lane)
+            self.assertEqual(path, script)
+            self.assertEqual(hashlib.sha256(code).hexdigest(), sha)
+            lane.turn_end_command = [*command, "extra"]
+            with self.assertRaisesRegex(review.Refused, "protocol-unsupported"):
+                admission.configured_gate(lane)
+            lane.turn_end_command = command
+            script.chmod(0o666)
+            with self.assertRaisesRegex(review.Refused, "unsafe-native-gate"):
+                admission.configured_gate(lane)
+
+
+class HTTPRepository(Repository):
+    """Only the HTTP service and selector executable are external fixtures."""
+
+    def setUp(self):
+        super().setUp()
+        self.source = card()
+        self.source.pop("workspace_id")  # The real task endpoint omits this field.
+        self.calls = []
+        self.workspace = WORKSPACE
+        self.reviewer_id = REVIEWER
+        self.comments = []
+        self.comment_keys = set()
+        fixture = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                fixture.calls.append(("GET", self.path))
+                path = urlsplit(self.path).path
+                if self.path == "/api/v1/agents/me":
+                    owner = self.headers.get("X-Agent-Key") == "fixture-owner-key"
+                    data = dict(id=OWNER if owner else fixture.reviewer_id,
+                                name="owner" if owner else "reviewer", workspace_id=WORKSPACE)
+                elif self.path == f"/api/v1/tasks/{TASK}":
+                    data = fixture.source
+                elif self.path == f"/api/v1/projects/{PROJECT}":
+                    data = dict(id=PROJECT, workspace_id=fixture.workspace)
+                elif self.path == f"/api/v1/projects/{PROJECT}/statuses":
+                    data = dict(items=statuses())
+                elif path == f"/api/v1/tasks/{TASK}/comments":
+                    data = dict(items=fixture.comments, total_pages=1)
+                else:
+                    self.send_error(404)
+                    return
+                payload = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                fixture.calls.append(("POST", self.path))
+                if self.path != f"/api/v1/tasks/{TASK}/comments":
+                    self.send_error(405)
+                    return
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                key = self.headers.get("Idempotency-Key")
+                if key not in fixture.comment_keys:
+                    fixture.comment_keys.add(key)
+                    fixture.comments.append(dict(id=COMMENT, body=data["body"],
+                        author_id=OWNER if self.headers.get("X-Agent-Key") == "fixture-owner-key" else fixture.reviewer_id))
+                payload = json.dumps(fixture.comments[-1] if fixture.comments else {"idempotent_reused": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_PATCH = do_POST
+            do_DELETE = do_POST
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        selector = self.root / "selector.py"
+        selector.write_text("import json,sys\n"
+                            f"assert sys.argv[1:] == [{PROJECT!r}, 'owner', '--task-id', {TASK!r}]\n"
+                            f"print(json.dumps({dict(lane='reviewer', reason='cross-family', author_family='codex', reviewer_runtime=dict(family='claude', profile_id='claude/subscription'))!r}))\n")
+        self.selector = selector
+        self.owner = SimpleNamespace(name="owner", paused=False, key="fixture-owner-key")
+        self.reviewer = SimpleNamespace(name="reviewer", paused=False, key="fixture-reviewer-key")
+        self.cfg = SimpleNamespace(mesh_url=f"http://127.0.0.1:{server.server_port}",
+                                   mesh_basic_auth="", extension_token="", state_dir=self.root,
+                                   agents=[self.owner, self.reviewer],
+                                   reviewer_select_command=[sys.executable, str(selector), "{project_id}", "{author}"])
+        self.mesh = review.client(self.cfg, self.owner)
+        self.ledger = review.Ledger(self.root / "requests.sqlite3")
+        self.addCleanup(self.ledger.close)
+
+    def dispatch(self):
+        return review.dispatch(self.cfg, self.owner, self.mesh, self.ledger, TASK,
+                               self.repo, self.commit, self.files, "Check disabled behavior.")
+
+
+class ConfigRefusalRecoveryTests(HTTPRepository):
+    ERROR = b'Error loading config.toml: invalid transport\nin `mcp_servers."cua_repl"`\n\n'
+
+    def failed_native(self):
+        unit = self.unit()
+        selected = dict(assignment(), family="codex", profile_id="codex/subscription",
+                        reason="same-family: other-unavailable")
+        row = self.ledger.assign(unit, selected)
+        self.ledger.claim(row["id"])
+        native = self.ledger.gate_intent(row["id"], "reserve", "f" * 64)
+        self.ledger.gate_receipt(row["id"], "reserve", dict(RES_ID="fixture", RES_BACKEND="local",
+            RES_PROFILE=selected["profile_id"], ACCOUNT_CAPACITY_READY="1"), True)
+        self.ledger.gate_intent(row["id"], "admit", "f" * 64)
+        self.ledger.gate_receipt(row["id"], "admit", dict(RES_CONSUMED="1",
+            RES_GENERATION=native["lease_id"]), True)
+        self.ledger.bind_runtime(row["id"], dict(family="codex", profile_id=selected["profile_id"],
+            argv_sha256="a" * 64, environment_sha256="e" * 64))
+        self.log = self.root / "logs" / ("ops-prechange-" + row["id"] + ".jsonl")
+        self.log.parent.mkdir()
+        self.error_log = self.log.with_suffix(".stderr")
+        # mock: external native CLI boundary only. The actual config loader is
+        # covered separately; HTTP, Git, process identity and SQLite stay real.
+        for path in (self.log, self.error_log):
+            path.touch(mode=0o600)
+        with self.log.open("wb") as out, self.error_log.open("wb") as err:
+            proc = subprocess.Popen([sys.executable, "-c",
+                "import sys; sys.stderr.buffer.write(" + repr(self.ERROR) + "); sys.exit(1)"],
+                stdout=out, stderr=err, start_new_session=True)
+            self.ledger.spawned(row["id"], proc.pid)
+            self.assertEqual(proc.wait(timeout=10), 1)
+        self.ledger.gate_intent(row["id"], "end", "f" * 64)
+        self.ledger.gate_receipt(row["id"], "end", {"RELEASE_CONFIRMED": "1"}, True)
+        self.ledger.fail(row["id"], "native-execution-refused")
+        return self.ledger.get(row["id"])
+
+    def retry(self, row, **changes):
+        args = dict(criteria=row["unit"]["criteria"], retry_request=row["id"], retry_config_refusal=True)
+        args.update(changes)
+        return review.dispatch(self.cfg, self.owner, self.mesh, self.ledger, TASK,
+                               self.repo, self.commit, self.files, **args)
+
+    def test_explicit_config_recovery_retains_old_receipt_and_reselects_idempotently(self):
+        previous = self.failed_native()
+        native_before = self.ledger.native(previous["id"])
+        source_before = copy.deepcopy(self.source)
+        with self.assertRaisesRegex(review.Refused, "released-unlaunched"):
+            self.retry(previous, retry_config_refusal=False)
+        new = self.retry(previous)
+        self.assertNotEqual(new["id"], previous["id"])
+        self.assertEqual(new["unit"]["retry_of"], previous["id"])
+        proof = new["unit"]["config_refusal"]
+        self.assertEqual(proof["stderr_sha256"], hashlib.sha256(self.ERROR).hexdigest())
+        self.assertEqual(proof["stdout_sha256"], hashlib.sha256(b"").hexdigest())
+        self.assertEqual(proof["pid"], native_before["pid"])
+        self.assertEqual(new["assignment"], assignment())  # normal selector, not prior reviewer override
+        self.selector.unlink()
+        self.assertEqual(self.retry(previous), new)
+        self.assertEqual(self.ledger.get(previous["id"]), previous)
+        self.assertEqual(self.ledger.native(previous["id"]), native_before)
+        self.assertEqual(self.source, source_before)
+        self.assertEqual(self.error_log.read_bytes(), self.ERROR)
+        self.ledger.claim(new["id"])
+        self.assertNotEqual(self.ledger.native(new["id"])["lease_id"], native_before["lease_id"])
+
+    def test_uncertain_output_unsafe_logs_and_changed_unit_cannot_authorize_recovery(self):
+        previous = self.failed_native()
+        for output, error in ((b'{"type":"thread.started"}\n', self.ERROR),
+                              (b"", b"network failure\n" + self.ERROR),
+                              (b"", self.ERROR + b"provider started\n"),
+                              (b"", b"private diagnostic"), (b"", b"x" * 2049)):
+            self.log.write_bytes(output)
+            self.error_log.write_bytes(error)
+            with self.subTest(output=bool(output), error_length=len(error)), self.assertRaises(review.Refused):
+                self.retry(previous)
+        self.log.write_bytes(b"")
+        self.error_log.write_bytes(self.ERROR)
+        self.error_log.chmod(0o644)
+        with self.assertRaisesRegex(review.Refused, "evidence-unsafe"):
+            self.retry(previous)
+        self.error_log.chmod(0o600)
+        target = self.error_log.with_suffix(".target")
+        self.error_log.rename(target)
+        self.error_log.symlink_to(target)
+        with self.assertRaisesRegex(review.Refused, "evidence-unsafe"):
+            self.retry(previous)
+        self.error_log.unlink()
+        os.link(target, self.error_log)
+        with self.assertRaisesRegex(review.Refused, "evidence-unsafe"):
+            self.retry(previous)
+        target.unlink()
+        with self.assertRaisesRegex(review.Refused, "retry-requires"):
+            self.retry(previous, criteria="Changed review scope")
+        self.source["description"] = "Changed after refusal"
+        with self.assertRaisesRegex(review.Refused, "retry-requires"):
+            self.retry(previous)
+        self.assertEqual(self.ledger.db.execute("SELECT count(*) FROM requests").fetchone()[0], 1)
+
+    def test_live_process_and_existing_session_block_config_recovery(self):
+        previous = self.failed_native()
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        try:
+            # Corrupt persisted PID to represent a still-live native group;
+            # this is a real process and database, not an internal mock.
+            self.ledger.db.execute("UPDATE native_leases SET pid=? WHERE request_id=?", (proc.pid, previous["id"]))
+            with self.assertRaisesRegex(review.Refused, "settled-codex"):
+                self.retry(previous)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+        self.ledger.db.execute("UPDATE requests SET session_id=? WHERE id=?", (SESSION, previous["id"]))
+        with self.assertRaisesRegex(review.Refused, "settled-codex"):
+            self.retry(self.ledger.get(previous["id"]))
+
+
+class DispatchTests(HTTPRepository):
+    def test_explicit_retry_preserves_refusal_and_reselects_once_without_changing_review_unit(self):
+        first = self.dispatch()
+        self.ledger.claim(first["id"])
+        self.ledger.gate_intent(first["id"], "reserve", "f" * 64)
+        self.ledger.gate_receipt(first["id"], "reserve", dict(RES_ID="fixture", RES_BACKEND="local",
+            RES_PROFILE=assignment()["profile_id"], ACCOUNT_CAPACITY_READY="1"), True)
+        self.ledger.gate_intent(first["id"], "end", "f" * 64)
+        self.ledger.gate_receipt(first["id"], "end", {"RELEASE_CONFIRMED": "1"}, True)
+        self.ledger.fail(first["id"], "native-execution-refused")
+        before, native_before = self.ledger.get(first["id"]), self.ledger.native(first["id"])
+
+        def retry(criteria="Check disabled behavior."):
+            return review.dispatch(self.cfg, self.owner, self.mesh, self.ledger, TASK,
+                self.repo, self.commit, self.files, criteria, retry_request=first["id"])
+
+        with self.assertRaisesRegex(review.Refused, "retry-requires"):
+            retry("A different review.")
+        second = retry()
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(second["unit"], dict(first["unit"], retry_of=first["id"]))
+        self.assertEqual(second["assignment"], assignment())
+        self.selector.unlink()  # A repeated explicit retry observes its durable new assignment.
+        self.assertEqual(retry(), second)
+        self.assertEqual(self.dispatch(), before)  # Ordinary replay still never relaunches a refusal.
+        self.assertEqual(self.ledger.get(first["id"]), before)
+        self.assertEqual(self.ledger.native(first["id"]), native_before)
+        self.ledger.claim(second["id"])
+        self.assertNotEqual(self.ledger.native(second["id"])["lease_id"], native_before["lease_id"])
+        with self.assertRaisesRegex(review.Refused, "already-consumed"):
+            self.ledger.claim(second["id"])
+
+    def test_explicit_retry_refuses_uncertain_or_prepared_process_and_changed_source(self):
+        first = self.dispatch()
+        unit = dict(first["unit"], retry_of=first["id"])
+        self.ledger.claim(first["id"])
+        with self.assertRaisesRegex(review.Refused, "retry-requires"):
+            self.ledger.assign(unit, assignment())
+        self.ledger.gate_intent(first["id"], "reserve", "f" * 64)
+        self.ledger.gate_receipt(first["id"], "reserve", dict(RES_ID="fixture", RES_BACKEND="local",
+            RES_PROFILE=assignment()["profile_id"], ACCOUNT_CAPACITY_READY="1"), True)
+        self.ledger.gate_intent(first["id"], "end", "f" * 64)
+        self.ledger.gate_receipt(first["id"], "end", {"RELEASE_CONFIRMED": "1"}, True)
+        self.ledger.fail(first["id"], "native-execution-refused")
+        for field, value in (("runtime", "{}"), ("pid", 12345), ("released", 0)):
+            original = self.ledger.db.execute("SELECT " + field + " FROM native_leases").fetchone()[0]
+            self.ledger.db.execute("UPDATE native_leases SET " + field + "=?", (value,))
+            with self.subTest(field=field), self.assertRaisesRegex(review.Refused, "retry-requires"):
+                self.ledger.assign(unit, assignment())
+            self.ledger.db.execute("UPDATE native_leases SET " + field + "=?", (original,))
+        self.source["description"] = "Changed after the refusal."
+        with self.assertRaisesRegex(review.Refused, "retry-requires"):
+            review.dispatch(self.cfg, self.owner, self.mesh, self.ledger, TASK,
+                self.repo, self.commit, self.files, "Check disabled behavior.", retry_request=first["id"])
+        self.assertEqual(self.ledger.db.execute("SELECT count(*) FROM requests").fetchone()[0], 1)
+
+    def test_existing_hold_refuses_before_assignment_and_unheld_control_succeeds(self):
+        unheld = copy.deepcopy(self.source)
+        for labels in (["kind:ops", "hold"], [{"name": "hold"}, {"name": "kind:ops"}]):
+            self.source["labels"] = labels
+            before = copy.deepcopy(self.source)
+            with self.subTest(labels=labels), self.assertRaisesRegex(review.Refused, "source-held"):
+                self.dispatch()
+            self.assertEqual(self.source, before)
+            self.assertEqual(self.ledger.db.execute("SELECT count(*) FROM requests").fetchone()[0], 0)
+            self.assertEqual(self.ledger.db.execute("SELECT count(*) FROM native_leases").fetchone()[0], 0)
+            self.assertTrue(all(method == "GET" for method, _ in self.calls))
+            self.assertEqual(self.comments, [])
+        self.source = unheld
+        row = self.dispatch()
+        self.assertEqual(row["state"], "assigned")
+        self.assertEqual(self.source, unheld)
+
+    def test_assignment_uses_authenticated_selector_and_never_mutates_source(self):
+        before = copy.deepcopy(self.source)
+        row = self.dispatch()
+        self.assertEqual(row["assignment"], assignment())
+        self.assertEqual(row["source"]["workspace_id"], WORKSPACE)
+        self.selector.unlink()  # Replays must use the durable assignment.
+        self.assertEqual(self.dispatch(), row)
+        self.assertEqual(self.source, before)
+        self.assertTrue(self.calls)
+        self.assertTrue(all(method == "GET" for method, _ in self.calls))
+
+    def test_wrong_owner_workspace_paused_or_self_selection_never_assigns(self):
+        for field, value in (("assignee_id", REVIEWER), ("completion_signal", True)):
+            before = self.source.copy()
+            self.source[field] = value
+            with self.subTest(field=field), self.assertRaises(review.Refused):
+                self.dispatch()
+            self.source = before
+        self.workspace = str(uuid4())
+        with self.assertRaisesRegex(review.Refused, "workspace-mismatch"):
+            self.dispatch()
+        self.workspace = WORKSPACE
+        self.reviewer.paused = True
+        with self.assertRaisesRegex(review.Refused, "paused"):
+            self.dispatch()
+        self.reviewer.paused = False
+        self.reviewer_id = OWNER
+        with self.assertRaisesRegex(review.Refused, "independent-reviewer"):
+            self.dispatch()
+        self.assertEqual(self.ledger.db.execute("SELECT count(*) FROM requests").fetchone()[0], 0)
+        self.assertTrue(all(method == "GET" for method, _ in self.calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

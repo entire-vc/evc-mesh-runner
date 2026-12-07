@@ -190,6 +190,23 @@ def _session_process_absent(session_id: str, key: str) -> bool:
         return False
 
 
+def codex_writer_stopped(directory: Path, key: str, intent: dict, agent: str, tmux: Tmux) -> bool:
+    """An operator token on a terminal row must also exclude its identifiable native writer."""
+    try:
+        journal = read_delivery(directory, key)
+        session = journal.get('session_id')
+        if (journal.get('harness') != 'codex' or journal.get('token') != intent['token']
+                or journal.get('sha256') != intent['sha256'] or not isinstance(session, str)
+                or re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', session) is None
+                or intent.get('session_id') not in (None, '', session)):
+            return False
+        windows = tmux.windows_strict()
+        return (windows is not None and (session_name(agent), key) not in windows
+                and _session_process_absent(session, key))
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+
+
 def legacy_writer_stopped(directory: Path, key: str, intent: dict, agent: str, tmux: Tmux) -> bool:
     """Positive stopped-writer check for the old exact unsent journal. No signals."""
     return (proven_legacy_unsent(directory, key, intent)

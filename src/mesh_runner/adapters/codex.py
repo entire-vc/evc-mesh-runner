@@ -24,7 +24,7 @@ from ..auth import is_codex_auth_error
 from ..harness_hold import is_upgrade_required
 from .base import Adapter, TurnResult, read_events
 
-ROLLOUT_SCAN = 1 << 20          # how much of the rollout's end is searched for the latest turn_context
+ROLLOUT_SCAN = 1 << 20          # fast path for the latest turn_context
 _MODEL_LINE = re.compile(r'^\s*model\s*=\s*"([^"]+)"', re.M)
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 # What the runner exports for a card turn (runner._writer_launch_env); a Claude MCP child inherits
@@ -247,12 +247,20 @@ class CodexAdapter(Adapter):
                 fh.seek(0, os.SEEK_END)
                 size = fh.tell()
                 fh.seek(max(0, size - ROLLOUT_SCAN))
-                tail = fh.read().decode("utf-8", "replace")
+                last = self._last_turn_context(fh.read().splitlines())
+                if not last and size > ROLLOUT_SCAN:
+                    # A long turn can append tool output well past its context record.
+                    fh.seek(0)
+                    last = self._last_turn_context(fh)
+                return last
         except OSError:
             return {}
+
+    @staticmethod
+    def _last_turn_context(lines) -> dict:
         last = {}
-        for line in tail.splitlines():
-            if '"turn_context"' not in line:
+        for line in lines:
+            if b'"turn_context"' not in line:
                 continue
             try:
                 ev = json.loads(line)

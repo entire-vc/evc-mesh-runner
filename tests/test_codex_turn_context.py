@@ -2,8 +2,10 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from mesh_runner.adapters.codex import CodexAdapter
+from mesh_runner.adapters.codex import CodexAdapter, ROLLOUT_SCAN
+from mesh_runner.runner import AgentRunner, TurnResult
 
 THREAD = "00000000-0000-4000-8000-000000000001"
 
@@ -34,6 +36,30 @@ class CodexTurnContextTest(unittest.TestCase):
         got = self.adapter.observed_context(THREAD, self.env)
         self.assertEqual(got, {"model": "gpt-6.1-sol", "effort": "high", "at": "2026-10-30T16:02:00Z"})
         self.assertNotIn("/secret", json.dumps(got))
+
+    def test_live_turn_context_survives_large_tool_output(self):
+        self.rollout(line("turn_context", model="gpt-6.1-sol", effort="high"),
+                     line("response_item", output="x" * (ROLLOUT_SCAN + 64)))
+        self.assertEqual(self.adapter.observed_context(THREAD, self.env)["model"], "gpt-6.1-sol")
+
+    def test_late_running_ack_does_not_replace_current_turn_fence(self):
+        fence = "2026-10-30T16:01:00Z"
+        late_ack = "2026-10-30T16:05:00Z"
+        r = AgentRunner.__new__(AgentRunner)
+        r.store = SimpleNamespace(events=lambda _: [
+            ("2026-10-30T15:00:00Z", "fence_published", json.dumps({"turn": 1})),
+            (fence, "fence_published", json.dumps({"turn": 2})),
+            ("2026-10-30T16:01:01Z", "state", "running"),
+            (late_ack, "state", "running"),
+        ])
+        r._obs_home = {"attempt-2": self.env}
+        r.adapter_for = lambda _: self.adapter
+        a = SimpleNamespace(id="attempt-2", turns=2, harness="codex", session_id=THREAD)
+        self.rollout(line("turn_context", model="gpt-6.1-sol", ts="2026-10-30T16:01:03Z"))
+        ctx, source = r._observed_turn(a, TurnResult())
+        self.assertEqual((ctx.get("model"), source), ("gpt-6.1-sol", "adapter_turn_context"))
+        self.rollout(line("turn_context", model="gpt-6.1-sol", ts="2026-10-30T16:00:59Z"))
+        self.assertEqual(r._observed_turn(a, TurnResult()), ({}, "adapter_turn_context"))
 
     def test_no_record_or_unknown_thread_is_empty_never_the_profile_default(self):
         self.rollout(line("session_meta", id=THREAD))

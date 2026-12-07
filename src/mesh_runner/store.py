@@ -399,6 +399,14 @@ class Store:
             args += [*OPEN, iso(since)]
         return [self._row(r) for r in self.db.execute(q + " ORDER BY created_at", args)]
 
+    def codex_delivery_candidates(self, task_id: str) -> list[Attempt]:
+        rows = self.db.execute("SELECT * FROM attempts WHERE task_id=? AND harness='codex' "
+                               "AND state NOT IN ('ready','waiting') AND "
+                               "(json_type(wait,'$.interactive_prompt_intent')='object' OR "
+                               "(state='unknown' AND json_extract(wait,'$.codex_resolution_attempt')=id))",
+                               (task_id,))
+        return [self._row(row) for row in rows]
+
     def open_for_task(self, agent: str, task_id: str) -> Attempt | None:
         rows = self.by_state(agent, OPEN)
         return next((a for a in rows if a.task_id == task_id), None)

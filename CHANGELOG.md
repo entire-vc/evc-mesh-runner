@@ -4,6 +4,77 @@
 
 Entries wait in `changelog.d/` until the release commit (`docs/release-process.md`).
 
+## 0.2.191 — 2026-12-07
+
+- **Accept attested NeuroHub wallets with a positive balance and no known cap.** Catalog observations preserve absent usage ratios and require fresh complete evidence after resets.
+
+## 0.2.190 — 2026-12-07
+
+- **Preserve Codex model evidence for long turns.** Read the native turn context
+  when it falls before the rollout tail, and use the current turn's launch fence
+  when a late delivery acknowledgment repeats the running state. PRE-CHANGE
+  review can attest the actual model while rejecting context from an older turn.
+
+## 0.2.189 — 2026-12-07
+
+- **Keep active Codex turns busy above quota advisories that say “only N% left”.** Idle prompts, exhausted limits and authentication notices retain their existing handling.
+
+## 0.2.188 — 2026-12-07
+
+- **Independent pre-change review.** Accept a versioned actor independence
+  policy on task-scoped pre-change verdicts, including an independent reviewer
+  from the author's runtime family. Commit the policy and preparation exclusions
+  to the package and native execution digest. Keep historical scoped
+  authorizations and verdicts on their original contract.
+
+## 0.2.187 — 2026-12-06
+
+- Ordinary CI waits now bind only required job attempts. Previously saved waits also ignore optional jobs when evaluating the pinned attempts, so optional manual, created or skipped jobs cannot hold back a successful pipeline. Explicit job waits and delivery deduplication retain their existing conditions.
+
+## 0.2.186 — 2026-12-06
+
+- **Local canonical admission and revocation now support suspended waiting attempts.** The owning tick restores the verified checkpoint inventory through the ordinary workspace protocol before changing the scoped binding, preserving work, foreign leases, Mesh permissions and wait-generation checks. See [local canonical admission](docs/local-canon-admission.md).
+
+## 0.2.185 — 2026-12-06
+
+- **Keep Codex turns running when the informational /usage tip is visible.** Wrapped advice no longer counts as an exhausted quota; actual limit and login failures remain fatal.
+
+## 0.2.184 — 2026-12-06
+
+- **Review pinned source before changing an active operations card.** The new
+  `ops-prechange` command selects an independent native reviewer, preserves the
+  card owner and stage, journals immutable assignment and admission receipts, and
+  delivers one authenticated verdict on that card. Exact replays never relaunch;
+  stopped executions have explicit collect/release recovery. See
+  `docs/ops-prechange.md` for admission, isolated installation and rollback.
+- Fixed Codex pre-change review tool disabling for named MCP servers and plugins, preserving their transport configuration. Operators can explicitly continue a released, proven configuration-load refusal with `--retry-config-refusal`; uncertain native runs remain blocked and the original receipt is retained.
+- **Active-card pre-change review accepts ordinary native environments.** Parse
+  lowercase proxy names and exported assignments. An explicit, idempotent
+  `--retry-request` retries a released refusal only before a native process was
+  prepared or launched, preserving the original receipt and all source and
+  identity guards. See `docs/ops-prechange.md`.
+- Recognize an exact submitted prompt and native turn start in its uniquely bound root rollout before terminal completion, even while the interactive pane looks idle. Notifications and busy screens alone cannot prove acceptance.
+- Preserve the acceptance grace period without sending a second Enter to Codex. Reject ambiguous, stale, rewritten, incomplete, or oversized rollout evidence and keep typed terminal errors separate from acceptance.
+- Keep unresolved interactive Codex deliveries held until native evidence or an explicit operator decision, including after checkout loss or interrupted cleanup.
+- Share delivery resolution across ordinary and minimal terminal hosts while keeping packaged source files within the existing catalog loader limit.
+- **Admit and revoke an operator-registered local canonical repository for one waiting attempt.**
+  `admit-workspace-repo --local-canon` verifies source identity, origin, inventory and wait
+  generation without widening Mesh forge permissions. `revoke-workspace-repo --local-canon`
+  detaches only its binding and preserves workspace files and other leases. See
+  `docs/local-canon-admission.md` for registration, receipts and interrupted-request recovery.
+
+## 0.2.183 — 2026-12-05
+
+- **PRE-CHANGE can finalize an explicitly authorized same-family review of one exact package.** The trusted route binds the decision, prior technical review, author and separate reviewer to the execution digest; native execution attestation and all existing object checks remain mandatory.
+- An explicitly approved provenance refresh retains the existing review of unchanged bytes while requiring a fresh author Result and native execution digest.
+
+## 0.2.182 — 2026-12-05
+
+- **What changed.** Allow an explicitly pinned pending marker-owner decision to resume one existing
+attempt and session while lane-wide human-gate claims remain disabled. Fresh subject,
+task and SQLite checks precede admission and native launch; prelaunch refusals remain
+retryable, while concurrent starts and spent decisions are refused.
+
 ## 0.2.181 — 2026-12-05
 
 - Preserve active terminal busy indicators across remaining-quota advisories and recognize both spinner bullet styles, while keeping completed transcript text idle.

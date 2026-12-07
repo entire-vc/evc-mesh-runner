@@ -1585,3 +1585,8 @@ for these bounded units. Ordinary task and review queues retain their existing b
 Native manifest scope reviews use a separate typed queue and strict opt-in
 `manifest_review_enabled`. See [the request schema and operator commands](docs/manifest-review.md)
 for immutable submission, authenticated consumer admission and durable delivery receipts.
+
+For an active operations card, `mesh-runner ops-prechange` selects and delivers an
+independent review of pinned Git files while retaining the source owner and stage.
+See [active-card pre-change review](docs/ops-prechange.md) for dispatch, receipts,
+interrupted-run recovery and an isolated installation without a service restart.

@@ -67,6 +67,40 @@ class LiveRegion(unittest.TestCase):
         self.assertFalse(is_busy("• Working (3s • esc to interrupt)\n" + exhausted + composer))
         self.assertIn("weekly limit", Driver.banner(exhausted + composer))
 
+    def test_codex_only_advisory_tui_sequence(self):
+        composer = "› Ask Codex to do anything\n? for shortcuts"
+        working = "• Working (1m 00s • esc to interrupt)\n"
+        for remaining in (1, 2, 3):
+            for qualifier in ("", "only "):
+                advisory = (f"⚠ weekly limit: {qualifier}{remaining}% left · "
+                            "resets at 10:37 on 10 Dec · /status\n")
+                screens = (
+                    (composer, False),
+                    (working + composer, True),
+                    (working + advisory + composer, True),
+                    (advisory + composer, False),
+                    (working + "• Worked for 1m 00s\n" + advisory + composer, False),
+                    ("• runtime=working (get_task 19:09Z)\n" + advisory + composer, False),
+                )
+                for screen, busy in screens:
+                    with self.subTest(remaining=remaining, qualifier=qualifier, screen=screen):
+                        self.assertEqual(is_busy(screen), busy)
+                        self.assertEqual(Driver.banner(screen), "")
+                        self.assertEqual(limit_notice(screen), "")
+
+    def test_codex_only_advisory_does_not_hide_blocking_notices(self):
+        advisory = "⚠ weekly limit: only 3% left · resets at 10:37 on 10 Dec · /status\n"
+        composer = "› Ask Codex to do anything\n? for shortcuts"
+        for notice in ("⚠ weekly limit: 0% left · resets at 14:10 · /status",
+                       "You've hit your usage limit. Resets at 12:00.",
+                       "Usage limit reached · resets at 12pm",
+                       "Not logged in · Please run /login",
+                       "Please run codex login"):
+            screen = "• Working (1m 00s • esc to interrupt)\n" + notice + "\n" + advisory + composer
+            with self.subTest(notice=notice):
+                self.assertFalse(is_busy(screen))
+                self.assertIn(notice, Driver.banner(screen))
+
     def test_quoted_composer_of_another_harness_does_not_override_the_latest_live_ui(self):
         self.assertFalse(is_busy("› working (old quote)\n" + INCIDENT))
         self.assertTrue(is_busy("› old prompt\n" + RUNNING))
@@ -149,12 +183,12 @@ class Clock:
 
 
 class DriverWaitsOnlyForALiveTurn(unittest.TestCase):
-    def wait(self, screen):
+    def wait(self, screen, harness="claude"):
         clock = Clock()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            d = Driver(harness="claude", agent="builder", state=root / "state", tmux=ScriptedTmux(screen),
-                       max_sessions=10, cwd=root, session_id="", mode="resume", key="att-1", argv=["claude"],
+            d = Driver(harness=harness, agent="builder", state=root / "state", tmux=ScriptedTmux(screen),
+                       max_sessions=10, cwd=root, session_id="", mode="resume", key="att-1", argv=[harness],
                        out=io.StringIO(), env={"HOME": str(root)}, clock=clock.time, sleep=clock.sleep,
                        timeouts={"beat": 3600})
             d.private_dir()
@@ -165,6 +199,12 @@ class DriverWaitsOnlyForALiveTurn(unittest.TestCase):
 
     def test_a_running_turn_still_holds_the_prompt(self):
         self.assertFalse(self.wait(INCIDENT + RUNNING))
+
+    def test_codex_only_advisory_keeps_wait_idle_bounded_and_busy(self):
+        advisory = "⚠ weekly limit: only 3% left · resets at 10:37 on 10 Dec · /status\n"
+        idle = advisory + "› Ask Codex to do anything\n? for shortcuts"
+        self.assertFalse(self.wait("• Working (1m 00s • esc to interrupt)\n" + idle, harness="codex"))
+        self.assertTrue(self.wait(idle, harness="codex"))
 
     def test_the_turn_pastes_the_prompt_into_the_incident_window(self):
         clock = Clock()

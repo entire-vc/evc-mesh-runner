@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 from pathlib import Path
 
@@ -28,7 +29,8 @@ from tmux_support import TMUX, needs_tmux
 
 
 FAKE_HARNESS = r'''
-import json, os, subprocess, sys, termios, tty, time, uuid
+import glob, json, os, subprocess, sys, termios, tty, time, uuid
+from datetime import datetime, timezone
 args = sys.argv[1:]
 kind = os.environ["FAKE_KIND"]
 root = os.environ["FAKE_ROOT"]
@@ -60,17 +62,22 @@ def hook(name, **payload):
                 {"hook_event_name": name, "session_id": sid, "transcript_path": transcript, **payload}), text=True)
 
 rollout = None
-if kind == "codex" and os.environ.get("FAKE_ROLLOUT"):     # write the session's rollout the way Codex does
-    day = os.path.join(os.environ["CODEX_HOME"], "sessions", "2026", "10", "23")
+rollout_mode = os.environ.get("FAKE_ROLLOUT", "full")
+if kind == "codex":                      # every native Codex turn has a root rollout
+    day = os.path.join(os.environ["CODEX_HOME"], "sessions", datetime.now(timezone.utc).strftime("%Y/%m/%d"))
     os.makedirs(day, exist_ok=True)
-    rollout = os.path.join(day, "rollout-2026-10-23T09-00-00-%s.jsonl" % sid)
+    rollout = os.path.join(day, "rollout-%s-%s.jsonl" % (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S"), sid))
+    existing = glob.glob(os.path.join(os.environ["CODEX_HOME"], "sessions", "*", "*", "*", "rollout-*-%s.jsonl" % sid))
+    if not fresh and len(existing) == 1:   # resume the staged root, never create a second file for its SID
+        rollout = existing[0]
 
 def note(rec):
+    rec.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
     with open(rollout, "a") as fh:
         fh.write(json.dumps(rec) + "\n")
 
-if rollout:
-    note({"type": "session_meta", "payload": {"id": sid, "cwd": os.getcwd()}})
+if rollout and not os.path.exists(rollout):
+    note({"type": "session_meta", "payload": {"id": sid, "cwd": os.getcwd(), "source": "cli"}})
 if rollout and not fresh:                                    # an earlier turn of this thread, already ended
     note({"type": "response_item", "payload": {"type": "message", "role": "assistant"}})
     note({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "old"}})
@@ -162,7 +169,7 @@ def say(prompt):
             sys.stdout.write("\x1b[2J\x1b[H✻ Sautéed for 3s\r\n> \r\n"); sys.stdout.flush()
     else:
         print("Working (1s • esc to interrupt)"); sys.stdout.flush()
-        if rollout and os.environ["FAKE_ROLLOUT"] == "silent":   # busy, writes nothing (the test writes the end)
+        if rollout and rollout_mode == "silent":   # busy, writes nothing (the test writes the native turn)
             time.sleep(1.5)
             sys.stdout.write("\x1b[2J\x1b[H› Ask Codex to do anything\r\n"); sys.stdout.flush()
             return
@@ -187,29 +194,35 @@ def say(prompt):
             note({"type": "response_item", "payload": {"type": "message", "role": "user",
                   "content": [{"type": "input_text", "text": prompt}]}})     # Codex records the prompt text
             note({"type": "event_msg", "payload": {"type": "token_count"}})
+            if os.environ.get("FAKE_CODEX_TIP"):
+                # External harness UI stays idle across several banner scans before its native end.
+                sys.stdout.write("\x1b[2J\x1b[H" + os.environ["FAKE_CODEX_TIP"] +
+                                 "\r\n› Ask Codex to do anything\r\n  ? for shortcuts\r\n")
+                sys.stdout.flush()
+                time.sleep(2.0)
             quoted_title()
-            if os.environ["FAKE_ROLLOUT"] in ("empty", "refused"):  # no model record or notify
+            if rollout_mode in ("empty", "refused"):  # no model record or notify
                 error = {
                     "refused": {"message": "This content was flagged for possible cybersecurity risk.",
                                 "codex_error_info": "cyber_policy"},
-                }.get(os.environ["FAKE_ROLLOUT"])
+                }.get(rollout_mode)
                 note({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": None,
                       **({"error": error} if error else {})}})
                 sys.stdout.write("\x1b[2J\x1b[H› Ask Codex to do anything\r\n"); sys.stdout.flush()
                 return
-            if os.environ["FAKE_ROLLOUT"] == "aborted":     # interrupted (Escape) before any model record
+            if rollout_mode == "aborted":     # interrupted (Escape) before any model record
                 note({"type": "event_msg", "payload": {"type": "turn_aborted"}})
                 sys.stdout.write("\x1b[2J\x1b[H› Ask Codex to do anything\r\n"); sys.stdout.flush()
                 return
             note({"type": "response_item", "payload": {"type": "reasoning"}})
             note({"type": "response_item", "payload": {"type": "message", "role": "assistant"}})
-            if os.environ["FAKE_ROLLOUT"] == "errored":     # model work, then the API fails: no final message, no notify
+            if rollout_mode == "errored":     # model work, then the API fails: no final message, no notify
                 note({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": None,
                       "error": {"message": "at capacity", "codex_error_info": "server_overloaded"}}})
                 sys.stdout.write("\x1b[2J\x1b[H› Ask Codex to do anything\r\n"); sys.stdout.flush()
                 return
             note({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": reply}})
-            if os.environ["FAKE_ROLLOUT"] == "nonotify":    # the end is in the rollout only
+            if rollout_mode == "nonotify":    # the end is in the rollout only
                 sys.stdout.write("\x1b[2J\x1b[H› Ask Codex to do anything\r\n"); sys.stdout.flush()
                 return
             time.sleep(1.0)
@@ -319,6 +332,9 @@ while True:
         continue
     if data in (b"\r", b"\n"):
         if buf and os.environ.get("FAKE_DIE_ON_PROMPT"):   # took the prompt, started, then died
+            note({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-1"}})
+            note({"type": "response_item", "payload": {"type": "message", "role": "user",
+                  "content": [{"type": "input_text", "text": buf}]}})
             print("Working (1s • esc to interrupt)"); sys.stdout.flush(); time.sleep(1.5)
             print(buf.strip().splitlines()[-1]); sys.stdout.flush(); sys.exit(1)
         if buf:
@@ -372,7 +388,7 @@ class DriverTurns(unittest.TestCase):
         d = Driver(harness=kind, agent="builder", state=self.state, tmux=self.tmux, max_sessions=10, cwd=self.cwd,
                    session_id=sid, mode=mode, key=key, argv=argv, out=out,
                    env={"PATH": os.environ.get("PATH", ""), "FAKE_KIND": kind, "FAKE_ROOT": str(self.root),
-                        "HOME": os.environ.get("HOME", ""), **env},
+                        "HOME": os.environ.get("HOME", ""), "CODEX_HOME": str(self.root / "codexhome"), **env},
                    timeouts={"ready": 15, "accept": 8, "poll": 0.1, "scan": 2, "interrupt": 2,
                              "bootstrap_backoff": 0.0}, **kw)
         return d, out
@@ -439,6 +455,23 @@ class DriverTurns(unittest.TestCase):
         d2, _ = self.driver("codex", sid=r.session_id, mode="resume")
         self.assertEqual(d2.run("again"), 0)
         self.assertEqual(len(self.starts()), 1)
+
+    def test_codex_usage_tip_does_not_fail_an_accepted_turn(self):
+        tip = ("└ Tip: When signed in with ChatGPT, use /usage to check your account usage\r\n"
+               "  and access available usage limit resets.")
+        d, out = self.driver("codex", FAKE_CODEX_TIP=tip)
+        d.t["scan"] = 0.2
+        self.assertEqual(d.run("Continue once"), 0, out.getvalue())
+        events = self.events(out)
+        self.assertFalse(any(e.get("type") == "turn.failed" for e in events), events)
+        log = self.root / "turn.jsonl"
+        log.write_text(out.getvalue())
+        result = CodexAdapter().parse(log)
+        self.assertTrue(result.finished)
+        self.assertFalse(result.is_error)
+        self.assertIn("Continue once", result.final_text)
+        self.assertEqual(len(self.starts()), 1)
+        self.assertEqual(self.tmux.windows(interactive.session_name("builder")), {"att-1": True})
 
     def test_codex_start_up_exit_is_started_again_and_the_turn_lands(self):
         d, out = self.driver("codex", FAKE_BOOTSTRAP_FAIL="1")
@@ -682,20 +715,24 @@ class DriverTurns(unittest.TestCase):
         """A fast failure: the task's end is in the rollout by the time the driver has seen the prompt
         accepted, so a cursor taken at that moment would stand behind it."""
         d, out = self.codex_rollout_turn("silent")
-        real, written = d.accepted, []
+        real, written = self.tmux.run, []
 
-        def accepted(base, busy_before):
-            ok = real(base, busy_before)
-            if ok and not written:
+        # mock: external terminal capture; the native writer finishes before this busy frame arrives.
+        def capture(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if args[:1] == ("capture-pane",) and "Working (" in result.stdout and not written:
                 written.append(1)
                 with open(d.codex_rollout(self.THREAD), "a") as fh:
-                    for rec in ({"type": "response_item", "payload": {"type": "message", "role": "user"}},
+                    for rec in ({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-1"}},
+                                {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                 "content": [{"type": "input_text", "text": "Fix the lint"}]}},
                                 {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": None,
                                  "error": {"message": "at capacity", "codex_error_info": "server_overloaded"}}}):
+                        rec["timestamp"] = datetime.now(timezone.utc).isoformat()
                         fh.write(json.dumps(rec) + "\n")
-            return ok
-        d.accepted = accepted
-        self.assert_failed_codex_turn(d, out, "server_overloaded")
+            return result
+        with mock.patch.object(self.tmux, "run", side_effect=capture):
+            self.assert_failed_codex_turn(d, out, "server_overloaded")
         self.assertEqual(written, [1])
 
     def test_codex_task_that_ends_after_model_records_is_the_normal_end(self):

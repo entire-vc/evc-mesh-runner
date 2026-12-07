@@ -1,0 +1,461 @@
+"""Operator-registered local canonical sources, admitted to one existing attempt.
+
+This registry is separate from forge permissions. Only the owning tick writes leases
+and bindings; the CLI publishes immutable, bounded requests in a private spool.
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import time
+import uuid
+from pathlib import Path
+
+from . import repo_admission, workspace_requests as spool
+from .adapters.base import group_alive
+from .store import iso
+from .workspace import RepoSpec, WorkspaceError, git
+
+SPOOL = 'local-canon-admission'
+PREFIX = 'local_canon:'
+FIELDS = spool.FIELDS | {'operation', 'repo', 'source', 'binding_id'}
+
+
+@dataclasses.dataclass(frozen=True)
+class Source:
+    spec: RepoSpec
+    canonical: Path
+    identity: str
+
+
+def registry(raw) -> list[Source]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError('expected an array of tables')
+    out, names, identities, paths = [], set(), set(), set()
+    for row in raw:
+        if (not isinstance(row, dict) or set(row) - {
+                'name', 'base', 'canonical', 'identity', 'remote', 'branch', 'max_slots'}):
+            raise ValueError('unknown source fields')
+        name, ident = row.get('name'), row.get('identity')
+        if (not isinstance(name, str) or not name or len(name) > 128
+                or '/' in name or name in ('.', '..') or '\\' in name):
+            raise ValueError('invalid repository name')
+        if not isinstance(ident, str) or str(uuid.UUID(ident)) != ident:
+            raise ValueError('identity must be a canonical UUID')
+        base, canonical = Path(row['base']).expanduser(), Path(row['canonical']).expanduser()
+        if not base.is_absolute() or not canonical.is_absolute():
+            raise ValueError('base and canonical must be absolute local paths')
+        slots = row.get('max_slots', 4)
+        remote, branch = row.get('remote', 'origin'), row.get('branch', 'main')
+        if (type(slots) is not int or slots < 1 or not isinstance(remote, str) or not remote
+                or remote.startswith('-') or not isinstance(branch, str) or not branch
+                or branch.startswith('-')):
+            raise ValueError('invalid repository spec')
+        if name in names or ident in identities or canonical.resolve() in paths:
+            raise ValueError('duplicate repository name, identity or canonical source')
+        names.add(name)
+        identities.add(ident)
+        paths.add(canonical.resolve())
+        out.append(Source(RepoSpec(name, base, remote, branch, slots), canonical, ident))
+    return out
+
+
+def configured_source(cfg, name: str) -> Source:
+    sources = [s for s in cfg.local_canon_repositories if s.spec.name == name]
+    if len(sources) != 1 or any(s.name == name or s.base.resolve() == sources[0].spec.base.resolve()
+                                for s in cfg.host_repositories):
+        raise ValueError('repository is not an unambiguous registered local source')
+    return sources[0]
+
+
+def fingerprint(source: Source, env=None) -> str:
+    """Verify identity and both effective/raw origin before any fetch or workspace write."""
+    spec, canonical = source.spec, source.canonical
+    if canonical.is_symlink() or spec.base.is_symlink():
+        raise ValueError('local source must not be a symlink')
+    canonical = canonical.resolve(strict=True)
+    if git(canonical, 'rev-parse', '--is-bare-repository', env=env) != 'true':
+        raise ValueError('canonical source must be bare')
+    if git(canonical, 'config', '--local', '--get', 'mesh-runner.localCanonIdentity', env=env) != source.identity:
+        raise ValueError('canonical identity mismatch')
+    for args in (('config', '--get-all', f'remote.{spec.remote}.url'),
+                 ('remote', 'get-url', '--all', spec.remote),
+                 ('remote', 'get-url', '--push', '--all', spec.remote)):
+        url = git(spec.base, *args, env=env)
+        if not Path(url).is_absolute() or Path(url).resolve(strict=True) != canonical:
+            raise ValueError('origin is not the registered canonical source')
+    common = Path(git(spec.base, 'rev-parse', '--path-format=absolute', '--git-common-dir', env=env))
+    # Canonical identity and filesystem identity survive commits, but not source replacement.
+    stats = [(str(p.resolve(strict=True)), p.stat().st_dev, p.stat().st_ino) for p in (canonical, common)]
+    raw = json.dumps([repo_admission.spec_digest(spec), source.identity, stats], sort_keys=True).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def validate(request: dict, agent: str) -> None:
+    if set(request) != FIELDS:
+        raise ValueError('request schema mismatch')
+    spool.validate({k: request[k] for k in spool.FIELDS}, agent)
+    if request['operation'] not in ('admit', 'revoke'):
+        raise ValueError('invalid operation')
+    if (not isinstance(request['repo'], str) or not request['repo'] or len(request['repo']) > 128
+            or '/' in request['repo'] or '\\' in request['repo']):
+        raise ValueError('invalid repository')
+    if str(uuid.UUID(request['binding_id'])) != request['binding_id']:
+        raise ValueError('invalid binding identity')
+    if not isinstance(request['source'], str) or len(request['source']) != 64:
+        raise ValueError('invalid source digest')
+    int(request['source'], 16)
+
+
+def submit(state: Path, agent: str, task: str, attempt: str, token: str, request_id: str,
+           source: Source, ttl: int, *, operation='admit', binding_id=None) -> dict:
+    moment = int(time.time())
+    request = dict(version=1, request_id=request_id, agent=agent, task=task, attempt=attempt,
+                   generation=token, created=moment, expires=moment + ttl, operation=operation,
+                   repo=source.spec.name, source=fingerprint(source), binding_id=binding_id or request_id)
+    validate(request, agent)
+    root = spool.directory(state, agent, SPOOL)
+    path = root / (request_id + '.request.json')
+    if path.exists():
+        old = spool._read(path)
+        validate(old, agent)
+        if any(old[k] != request[k] for k in FIELDS - {'created', 'expires'}):
+            raise ValueError('request id already bound to another scope')
+        request = old
+    else:
+        if root.exists() and sum(1 for _ in root.iterdir()) >= spool.MAX_REQUESTS * 2:
+            raise ValueError('request directory full; archive receipts before retry')
+        if not spool._publish(path, request):
+            return submit(state, agent, task, attempt, token, request_id, source, ttl,
+                          operation=operation, binding_id=binding_id)
+    receipt = root / (request_id + '.receipt.json')
+    return {'request': request, 'receipt': spool._read(receipt) if receipt.exists() else None}
+
+
+def key(a, repo: str) -> str:
+    return f'{PREFIX}{a.id}:{repo}'
+
+
+def bindings(r, a) -> list[dict]:
+    values = r.store.task_marks(a.agent, a.task_id, f'{PREFIX}{a.id}:')
+    try:
+        result = [json.loads(v) for v in values.values()]
+        for b in result:
+            if (not isinstance(b, dict) or b['agent'] != a.agent or b['task'] != a.task_id
+                    or b['attempt'] != a.id or b['phase'] not in ('intent', 'active', 'revoked')
+                    or not all(isinstance(b[k], str) and b[k] for k in (
+                        'repo', 'binding_id', 'source', 'generation'))
+                    or b['phase'] == 'active' and not Path(b['path']).is_absolute()):
+                raise ValueError('invalid binding')
+        return result
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WorkspaceError('local canonical binding is unreadable') from exc
+
+
+def attempt_specs(r, a) -> list[RepoSpec]:
+    """No new lane-wide permission: only this attempt's active, revalidated bindings."""
+    specs = []
+    for binding in bindings(r, a):
+        if binding['phase'] == 'revoked':
+            continue
+        if binding['phase'] != 'active':
+            raise WorkspaceError('local canonical admission is incomplete; retry the request')
+        try:
+            reason, source = r._admission_drift(binding['repo'], local=True)
+            if reason:
+                raise ValueError('registered source config changed')
+            if fingerprint(source, r.env) != binding['source'] or r.pool.repos.get(source.spec.name) != source.spec:
+                raise ValueError('source or pool changed')
+        except (ValueError, OSError, WorkspaceError) as exc:
+            raise WorkspaceError('local canonical source drift; operator revalidation required') from exc
+        specs.append(source.spec)
+    return specs
+
+
+def register_held(r) -> None:
+    """Rehydrate pool metadata for existing slots after restart, never lane permissions."""
+    names = {row['pool'].split('/', 1)[1] for row in r.pool.rows()}
+    for source in r.cfg.local_canon_repositories:
+        if source.spec.name in names and source.spec.name not in r.pool.repos:
+            r.pool.repos[source.spec.name] = source.spec
+
+
+def restored_marks(r, a, paths: list[str]) -> dict[str, str]:
+    """Follow this binding through the pool's verified checkpoint restore only."""
+    marks = {}
+    for binding in bindings(r, a):
+        if binding['phase'] != 'active':
+            continue
+        rows = [row for row in r.pool.rows() if row['attempt'] == a.id
+                and row['pool'] == r.pool._pool(binding['repo']) and row['state'] == 'leased']
+        if len(rows) != 1 or rows[0]['path'] not in paths:
+            raise WorkspaceError('local canonical restored lease is ambiguous')
+        marks[key(a, binding['repo'])] = json.dumps({**binding, 'path': rows[0]['path']})
+    return marks
+
+
+def validate_paths(r, a) -> None:
+    attempt_specs(r, a)
+    for binding in bindings(r, a):
+        if binding['phase'] != 'active':
+            continue
+        rows = [row for row in r.pool.rows() if row['attempt'] == a.id
+                and row['pool'] == r.pool._pool(binding['repo'])]
+        if (len(rows) != 1 or rows[0]['state'] != 'leased'
+                or rows[0]['path'] != binding['path'] or binding['path'] not in a.workspaces
+                or r.pool._admin_reason(Path(binding['path']), r.pool.repos[binding['repo']])):
+            raise WorkspaceError('local canonical binding does not match the issued inventory')
+
+
+def handle(r, request: dict) -> dict:
+    receipt = {k: request[k] for k in FIELDS - {'version', 'created', 'expires'}}
+    receipt['at'] = int(time.time())
+    try:
+        receipt['status'] = _handle(r, request, receipt)
+    except (ValueError, OSError, WorkspaceError):
+        # Git output may contain credential URLs: never copy exceptions into receipts.
+        receipt['status'] = 'failed_preserved'
+    return receipt
+
+
+def _commit(r, a, request: dict, marks: dict, paths: list[str], validate=None, **changes) -> bool:
+    """Generation and workspace CAS under the same short write transaction as the binding.
+
+    Fetch/lease happens outside this transaction; a race preserves its intent and slot,
+    but can never publish them to a changed waiting attempt.
+    """
+    owned = not r.store.db.in_transaction
+    if owned:
+        r.store.db.execute('BEGIN IMMEDIATE')
+    try:
+        current = r.store.get(a.id)
+        if (current is None or current.state != 'waiting' or current.agent != a.agent
+                or current.task_id != a.task_id or spool.generation(current) != request['generation']
+                or current.workspaces != a.workspaces or (current.pid, current.stamp) != (a.pid, a.stamp)):
+            return False
+        return r.store.update_with_marks(current, marks, expect='waiting', expect_wait=a.wait,
+                                         validate=validate, workspaces=paths, **changes)
+    except BaseException:
+        if owned and r.store.db.in_transaction:
+            r.store.db.execute('ROLLBACK')
+        raise
+    finally:
+        if owned and r.store.db.in_transaction:
+            r.store.db.execute('COMMIT')
+
+
+def _restore_key(a) -> str:
+    return 'local_canon_restore:' + a.id
+
+
+def _restore_scope(request: dict) -> dict:
+    return {k: request[k] for k in ('agent', 'task', 'attempt', 'generation', 'repo', 'source', 'binding_id')}
+
+
+def _journal_inventory(rows: list[dict]) -> list[dict]:
+    return [{k: row[k] for k in ('repo', 'source', 'checkpoint')} for row in rows]
+
+
+def _restore_waiting(r, a, request: dict):
+    """Restore a suspended WAIT through the ordinary checkpoint protocol, without waking it.
+
+    The durable intent permits only this scope to finish an interrupted restore. Journal
+    inventory, source paths and original permissions must still agree; arbitrary partial
+    journals or foreign leases never become admission authority.
+    """
+    journal = r.pool._checkpoint_rows(a.id)
+    names = {row['repo'] for row in journal}
+    if (not journal or len(names) != len(journal)
+            or any(row['phase'] not in ('released', 'restoring', 'restored') for row in journal)
+            or sorted(row['source'] for row in journal) != sorted(a.workspaces)
+            or names - {s.name for s in r._attempt_repos(a)}):
+        return 'rejected_inventory'
+    intent = {'scope': _restore_scope(request), 'journal': _journal_inventory(journal)}
+    raw = r.store.mark(a.agent, a.task_id, _restore_key(a))
+    if raw and raw[0]:
+        if json.loads(raw[0]) != intent:
+            return 'rejected_inventory'
+    else:
+        if any(row['phase'] != 'released' or row['target'] for row in journal) or any(
+                row['attempt'] == a.id for row in r.pool.rows()):
+            return 'rejected_inventory'
+        r.store.mark(a.agent, a.task_id, _restore_key(a), json.dumps(intent))
+    paths, restored = r.pool.restore(a.id, expected_repos=names)
+    keep, reason = r._restore_session_verdict(a, paths, restored)
+    if r.cfg.runtime_identity is not None and a.session_id and not keep:
+        return 'rejected_session_restore'
+    # Between-repository hooks may have refreshed permissions/config or observed a new owner.
+    drift, source = r._admission_drift(request['repo'], local=True)
+    if drift or fingerprint(source, r.env) != request['source']:
+        return 'rejected_source'
+    if not r._still_ours(r._task(a.task_id), a.mode):
+        return 'rejected_ownership'
+    if names - {s.name for s in r._attempt_repos(a)}:
+        return 'rejected_inventory'
+    marks = {_restore_key(a): '', **restored_marks(r, a, paths)}
+    if reason == 'workspace_restore_moved':
+        moved, _ = r._moved_marks(a, paths)
+        marks.update(moved)
+
+    def activate():
+        rows = r.pool._checkpoint_rows(a.id)
+        leased = [row for row in r.pool.rows() if row['attempt'] == a.id]
+        if (len(rows) != len(names) or {row['repo'] for row in rows} != names
+                or _journal_inventory(rows) != intent['journal']
+                or any(row['phase'] != 'restored' for row in rows)
+                or sorted(row['target'] for row in rows) != sorted(paths)
+                or any(row['state'] != 'leased' for row in leased)
+                or sorted((row['path'], row['pool']) for row in leased) != sorted(
+                    (row['target'], r.pool._pool(row['repo'])) for row in rows)):
+            return False
+        r.store.db.execute("UPDATE workspace_checkpoints SET phase='active' WHERE owner=? AND attempt=?",
+                           (r.pool.owner, a.id))
+        return True
+
+    if not _commit(r, a, request, marks, paths, validate=activate,
+                   session_id=a.session_id if keep else '', pid=0, stamp=''):
+        return 'failed_preserved'
+    r.store.event(a.id, 'restore_session', json.dumps({
+        'task': a.task_id, 'lane': a.agent, 'attempt': a.id, 'turn': a.turns + 1,
+        'intent': 'resume' if keep else 'start', 'reason': reason, 'workspaces': len(paths)}))
+    return r.store.get(a.id)
+
+
+def _handle(r, request: dict, receipt: dict) -> str:
+    a = r.store.get(request['attempt'])
+    if (a is None or request['agent'] != r.agent.name or a.agent != r.agent.name
+            or a.task_id != request['task'] or a.state != 'waiting'):
+        return 'rejected_identity_or_state'
+    if spool.generation(a) != request['generation']:
+        return 'rejected_wait_generation'
+    existing = next((b for b in bindings(r, a) if b['repo'] == request['repo']), None)
+    continuing = (existing and existing['binding_id'] == request['binding_id']
+                  and existing['generation'] == request['generation']
+                  and existing['source'] == request['source'])
+    if request['expires'] <= int(time.time()) and not continuing:
+        return 'expired'
+    if r._maintenance_held(a) or a.pid and group_alive(a.pid, a.stamp):
+        return 'rejected_active_writer'
+    if not r._still_ours(r._task(a.task_id), a.mode):
+        return 'rejected_ownership'
+    repo = request['repo']
+    if any(s.name == repo for s in r.lane_repos):
+        return 'rejected_inventory'
+    if not a.workspaces or len(set(a.workspaces)) != len(a.workspaces):
+        return 'rejected_inventory'
+    reason, source = r._admission_drift(repo, local=True)
+    if reason:
+        return 'rejected_config'
+    try:
+        if fingerprint(source, r.env) != request['source']:
+            return 'rejected_source'
+    except (ValueError, OSError, WorkspaceError):
+        return 'rejected_source'
+    spec = source.spec
+    receipt.update(identity=source.identity, canonical=str(source.canonical.resolve()),
+                   base=str(spec.base.resolve()), pool=r.pool._pool(repo))
+    if repo in r.pool.repos and r.pool.repos[repo] != spec:
+        return 'rejected_pool'
+    # Reject foreign/reused bindings before a restore can lease or replay anything.
+    if request['operation'] == 'revoke':
+        if (not existing or existing['binding_id'] != request['binding_id']
+                or existing['source'] != request['source']):
+            return 'rejected_binding'
+        if existing['phase'] == 'revoked':
+            return 'revoked'
+    elif existing and (not continuing or existing['phase'] == 'revoked'):
+        return 'rejected_binding'
+    elif existing is None and request['binding_id'] != request['request_id']:
+        raw = r.store.mark(a.agent, a.task_id, _restore_key(a))
+        intent = json.loads(raw[0]) if raw and raw[0] else None
+        if not isinstance(intent, dict) or intent.get('scope') != _restore_scope(request):
+            return 'rejected_binding'
+    adding = set() if request['operation'] == 'revoke' or existing and existing['phase'] == 'active' else repo
+    if r._admission_journal_unsafe(a, adding):
+        restored = _restore_waiting(r, a, request)
+        if isinstance(restored, str):
+            return restored
+        a = restored
+        existing = next((b for b in bindings(r, a) if b['repo'] == repo), None)
+        if r._admission_journal_unsafe(a, adding):
+            return 'rejected_inventory'
+    rows = [row for row in r.pool.rows() if row['attempt'] == a.id]
+    target = [row for row in rows if row['pool'] == r.pool._pool(repo)]
+    others = [row for row in rows if row['pool'] != r.pool._pool(repo)]
+    if (any(row['state'] != 'leased' for row in rows) or len(target) > 1
+            or len(set(a.workspaces)) != len(a.workspaces)):
+        return 'rejected_inventory'
+    binding_key = key(a, repo)
+    if request['operation'] == 'revoke':
+        if (not existing or existing['binding_id'] != request['binding_id']
+                or existing['source'] != request['source']):
+            return 'rejected_binding'
+        if existing['phase'] == 'revoked':
+            return 'revoked'
+        active = existing['phase'] == 'active'
+        expected = a.workspaces if active else [*a.workspaces, *(row['path'] for row in target)]
+        if (existing['phase'] not in ('active', 'intent') or len(target) > 1
+                or active and (len(target) != 1 or target[0]['path'] != existing['path'])
+                or sorted(row['path'] for row in rows) != sorted(expected)):
+            return 'rejected_inventory'
+        path = target[0]['path'] if target else ''
+        detached = {**existing, 'phase': 'revoked', 'revoked_by': request['request_id']}
+
+        def detach():
+            if not target:
+                return True
+            changed = r.store.db.execute(
+                "UPDATE slots SET state='held', attempt='', note=?, updated_at=? "
+                "WHERE path=? AND pool=? AND attempt=? AND state='leased' AND updated_at=?",
+                ('local canonical binding revoked: ' + request['binding_id'], iso(), path,
+                 r.pool._pool(repo), a.id, target[0]['updated_at'])).rowcount == 1
+            if changed:
+                r.store.db.execute("DELETE FROM workspace_checkpoints WHERE owner=? AND attempt=? "
+                                   "AND repo=? AND target=? AND phase='active'",
+                                   (r.pool.owner, a.id, repo, path))
+            return changed
+
+        ok = _commit(r, a, request, {binding_key: json.dumps(detached), r.ADMISSION_NOTICE: ''},
+                     [p for p in a.workspaces if p != path], validate=detach)
+        receipt['path'] = path
+        return 'revoked' if ok else 'failed_preserved'
+    if existing and (existing['binding_id'] != request['binding_id']
+                     or existing['source'] != request['source']
+                     or existing['generation'] != request['generation'] or existing['phase'] == 'revoked'):
+        return 'rejected_binding'
+    if existing and existing['phase'] == 'active':
+        if len(target) == 1 and sorted(row['path'] for row in rows) == sorted(a.workspaces):
+            receipt['path'] = target[0]['path']
+            return 'admitted'
+        return 'rejected_inventory'
+    if (sorted(row['path'] for row in others) != sorted(a.workspaces)
+            or target and existing is None):
+        return 'rejected_inventory'
+    if r.pool.disk_hold():
+        return 'rejected_disk'
+    registered = repo not in r.pool.repos
+    r.pool.repos[repo] = spec
+    if not target and r.pool.full(repo):
+        if registered:
+            r.pool.repos.pop(repo)
+        return 'rejected_pool_full'
+    binding = {**(existing or receipt), 'phase': 'intent'}
+    r.store.mark(a.agent, a.task_id, binding_key, json.dumps(binding))
+    path = target[0]['path'] if target else str(r.pool.lease(a.id, repo))
+    if fingerprint(source, r.env) != request['source']:
+        return 'rejected_source'
+    if r.pool._admin_reason(Path(path), spec):
+        return 'rejected_pool'
+    binding.update(phase='active', path=path)
+    notice = json.dumps({'attempt': a.id, 'repo': repo, 'path': path})
+    ok = _commit(r, a, request, {binding_key: json.dumps(binding), r.ADMISSION_NOTICE: notice},
+                 [*a.workspaces, path])
+    receipt['path'] = path
+    return 'admitted' if ok else 'failed_preserved'
+
+
+def consume(r) -> None:
+    spool.consume(r.cfg.state_dir, r.agent.name, lambda request: handle(r, request), SPOOL, validate)

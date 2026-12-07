@@ -25,7 +25,9 @@ class CrashAdapter(FakeAdapter):
 
     def spawn(self, launch, log_path):
         proc = super().spawn(launch, log_path)
-        self.witness.write_text(json.dumps({'pid': proc.pid, 'stamp': proc_stamp(proc.pid)}))
+        pending = self.witness.with_suffix('.pending')
+        pending.write_text(json.dumps({'pid': proc.pid, 'stamp': proc_stamp(proc.pid)}))
+        pending.replace(self.witness)
         os.kill(os.getpid(), signal.SIGSTOP)
         return proc
 
