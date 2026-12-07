@@ -307,6 +307,7 @@ class AgentConfig:
     on_limit_command: list[str] = field(default_factory=list)  # run on a provider limit; exit 0 = switched
     on_auth_command: list[str] = field(default_factory=list)  # exact auth hold; exit 0 = routed, never clears hold
     start_gate_command: list[str] = field(default_factory=list)  # before a start/resume: 0 go, 75 hold
+    quota_observations_file: Path | None = None  # this lane's local controller pools.json
     gate_owner_admission: dict | None = None  # SHA256-bound exact existing owner turn
     start_gate_implementation_files: list[Path] = field(default_factory=list)
     turn_end_command: list[str] = field(default_factory=list)    # after every turn, with the gate's output
@@ -1219,6 +1220,11 @@ def load(path: str | Path) -> RunnerConfig:
             raise ConfigError(f"agent {a['name']}: {exc}") from exc
         if owner_pin and a.get("human_gate_flag_holds", True) is not False:
             raise ConfigError(f"agent {a['name']}: gate_owner_admission requires human_gate_flag_holds=false")
+        quota_file = a.get("quota_observations_file")
+        if quota_file is not None:
+            quota_file = _path(quota_file) if isinstance(quota_file, str) else None
+            if quota_file is None or not quota_file.is_absolute():
+                raise ConfigError(f"agent {a['name']}: quota_observations_file requires an absolute path")
         agents.append(AgentConfig(
             name=a["name"],
             key=("" if ext_token is not None and not (a.get("key_file") or a.get("key_env"))
@@ -1239,6 +1245,7 @@ def load(path: str | Path) -> RunnerConfig:
             on_limit_command=list(a.get("on_limit_command") or []),
             on_auth_command=list(a.get("on_auth_command") or []),
             start_gate_command=list(a.get("start_gate_command") or []),
+            quota_observations_file=quota_file,
             gate_owner_admission=owner_pin,
             start_gate_implementation_files=_gate_implementation_files(a.get("start_gate_implementation_files", [])),
             turn_end_command=list(a.get("turn_end_command") or []),

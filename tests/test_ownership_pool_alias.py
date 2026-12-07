@@ -6,10 +6,11 @@ import json
 import threading
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import test_ownership_workspace_return as ownership
-from fakes import calls
-from mesh_runner import repo_access
+from fakes import AGENT_ID, calls
+from mesh_runner import repo_access, runner as rmod
 from mesh_runner.checkpoint import fingerprint
 from mesh_runner.checkpoint_admission import clone_identity
 from mesh_runner.workspace import RepoSpec, InventoryError, git
@@ -127,6 +128,59 @@ class OwnershipPoolAlias(Bench):
         self.assertEqual(again.state, 'waiting')
         self.assertEqual(fingerprint(Path(again.workspaces[0])), expected)
         self.assertEqual(fingerprint(Path(again.workspaces[1])), side_expected)
+
+    def test_revoked_binding_waits_across_ticks_and_restart_then_restores(self):
+        side = self.root / 'side'
+        side.mkdir()
+        self.agent.repos.append(RepoSpec('side', make_repo(side)))
+        r, original, first, holder, branch, head = self.departed(dirty=True)
+        side_spec = self.agent.repos.pop()
+        r.pool.repos.pop(side_spec.name)
+        task_id = original['id']
+        r.mesh.tasks[task_id]['assignee_id'] = AGENT_ID
+        before = self.snapshots(r, first)
+        journal = r.pool._checkpoint_rows(first.id)
+
+        def aborted(runner):
+            return runner.store.db.execute(
+                "SELECT COUNT(*) FROM attempts WHERE task_id=? AND state='aborted' AND pid=0 AND turns=0",
+                (task_id,),
+            ).fetchone()[0]
+
+        clock = [1000.]
+        counts = []
+        with patch.object(rmod.time, 'monotonic', side_effect=lambda: clock[0]):
+            r.tick()
+            counts.append(aborted(r))
+            clock[0] += 1
+            r.tick()
+            counts.append(aborted(r))
+            clock[0] += self.cfg.abort_backoff_minutes * 60 + 1
+            r.tick()
+            counts.append(aborted(r))
+            unrelated = self.root / 'unrelated'
+            unrelated.mkdir()
+            self.agent.repos.append(RepoSpec('unrelated', make_repo(unrelated)))
+            restarted = self.runner(r.mesh)
+            restarted.tick()
+            counts.append(aborted(restarted))
+        self.assertEqual(counts, [1, 1, 1, 1])
+        self.assertEqual(self.snapshots(restarted, first), before)
+        self.assertEqual(restarted.pool._checkpoint_rows(first.id), journal)
+        self.assertIn('repository no longer admitted',
+                      next(a.note for a in restarted.store.on_task(task_id) if a.state == 'aborted'))
+
+        self.agent.repos.append(side_spec)
+        restarted.pool.repos[side_spec.name] = side_spec
+        self.settle_all(restarted)
+        self.assertEqual(aborted(restarted), 1)
+        started = [a for a in restarted.store.on_task(task_id) if a.id != first.id and a.turns]
+        self.assertEqual([(a.state, a.turns) for a in started], [('waiting', 1)])
+        paths = {Path(p).parent.name: Path(p) for p in started[0].workspaces}
+        self.assertEqual(set(paths), {'app', 'side', 'unrelated'})
+        self.assertEqual(git(paths['app'], 'rev-parse', 'HEAD'), head)
+        self.assertEqual((paths['app'] / 'README').read_text(), self.expected_tree)
+        self.assertEqual(restarted.store.get(holder.id).state, 'waiting')
 
     def test_refusal_keeps_all_snapshots_and_journals_without_a_lease(self):
         r, original, first, holder, branch, head = self.departed(dirty=True)

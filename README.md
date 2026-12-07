@@ -792,6 +792,18 @@ Optional hooks per agent:
   holds only that task for 10 minutes. An observed update of the refused task permits a fresh gate decision; a
   successful local turn release also rechecks a capacity refusal. Neither event
   authorizes a start. Successful admission resets the backoff.
+  A named quota refusal at `admit` (`pool_exhausted:<pool>`, `pool_threshold:<pool>`, or
+  `pool_transfer:<pool>`) holds ordinary first starts across ticks and restarts. A verified
+  change for that pool or a change in the task's route permits a fresh reserve and admit.
+  Runner snapshots each source before calling `admit` and remembers verified blocks visible when it returns.
+  The lane workspace's catalog or the fleet gate's local file can confirm recovery with fresh
+  verified availability newer than that source's saved observation and any verified block.
+  A source absent from the snapshot can confirm recovery even if its measurement predates publication.
+  The fleet gate's file, `~/.fiddler/runtime-controller/pools.json`, also works
+  with `[catalog]` disabled. With `quota_observations_file` set to an absolute path, Runner reads
+  that file alongside the fleet gate's file and uses the configured file in place of the catalog.
+  Records use `state`, `verified`, `observed_at`, and optional
+  `window` / `reset_at`. A timestamp refresh, missing evidence, or elapsed backoff keeps the quota wait.
   An exit 76 may name a wake file: `HOLD_WAKE_FILE=<absolute path>` and
   `HOLD_WAKE_SIG=<what the gate read there before deciding>` (`[A-Za-z0-9_.:-]`,
   at most 128; `absent` for a missing or empty file). The hold then ends on the

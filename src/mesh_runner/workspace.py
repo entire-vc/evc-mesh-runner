@@ -137,6 +137,14 @@ class InventoryError(WorkspaceError):
     """The attempt's repository inventory cannot be proven; only a config/journal change heals it."""
 
 
+class OwnershipAdmissionRefused(InventoryError):
+    """Ownership adoption needs a different repository grant or snapshot."""
+
+    def __init__(self, message: str, *, required=None):
+        super().__init__(message)
+        self.required = required
+
+
 class RestoreRefused(WorkspaceError):
     """A checkpoint restore refused to overwrite its target. A fault of one card's working copies,
     never of the lane: the start path holds that card, not every start of the agent. ``target`` is

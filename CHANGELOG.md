@@ -1,8 +1,8 @@
-# Changelog
+## 0.2.194 — 2026-12-07
 
-## Unreleased
-
-Entries wait in `changelog.d/` until the release commit (`docs/release-process.md`).
+- **Keep pre-start refusals across restarts.** A task held by an ownership snapshot's repository
+  admission or a named quota pool no longer creates aborted attempts on each retry. A confirmed
+  change lets the task go through the ordinary start checks again.
 
 ## 0.2.193 — 2026-12-07
 
