@@ -61,7 +61,6 @@ from .runner_messages import (
     addressed,
     mention_request,
     GATE_PUBLIC_REASONS,
-    LEGACY_CAPACITY_REFUSAL,
     TASK_WRITER_REFUSAL,
     writer_hold,
     _writer_reason,
@@ -93,6 +92,7 @@ from . import receipt_spend
 from . import operator_alert
 from . import harness_hold
 from . import start_hold
+from . import prestart_hold
 from . import op_resolve
 from . import delivery_resolution
 from . import asks
@@ -171,7 +171,11 @@ from .wake import (_read_pinned, ci_result_detail, GitHub, GitLab, ProviderUnava
                    GITLAB_MR_URL, gitlab_mr_targets, vcs_event, typed_event, typed_wait, ci_delivery_key, ci_observation,
                    ci_observation_gen, ci_attempt_baseline, manual_pipeline_text, pipeline_host, owner_action_delivered, Delivered, PIPELINE_DONE,
                    blocked_mr_next_step, foreign_mr_next_step, mr_merge_blocker, is_foreign, split_provider, target_jobs_state, UnknownJobs)
-from .workspace import DIRTY_HOLD_NOTE, base_lock as maintenance_lock, RepoSpec, BranchInUse, InventoryError, MaintenanceHeld, RestoreRefused, WorkspaceError, WorkspacePool, CheckpointSuspendError, git
+from .workspace import (
+    DIRTY_HOLD_NOTE, BranchInUse, CheckpointSuspendError, InventoryError, MaintenanceHeld,
+    OwnershipAdmissionRefused, RepoSpec, RestoreRefused, WorkspaceError, WorkspacePool,
+    base_lock as maintenance_lock, git,
+)
 from .workspace_scope import (RECEIPT_KEY, assignment_problem, metadata_instructions, metadata_only, metadata_receipt,
                               read_only, recorded_scope)
 
@@ -696,6 +700,8 @@ class AgentRunner:
         self._neurohub_admits: dict[str, tuple] = {}         # fresh paid admit, consumed once by _spawn
         self._agent_gate_hold: tuple[str, float, str] | None = None
         self._pool_gate_hold: dict[str, dict] = {}
+        self.prestart = prestart_hold.Holds(self, GATE_HOLD_SECONDS, TASK_HOLD_SECONDS, TASK_PROFILE_VAR)
+        self._gate_quota_refusal: dict | None = None
         self._gate_failures: dict[tuple, int] = {}
         self._launch_obs: dict[str, tuple[str, float, launch_probe.Observation]] = {}   # task -> early candidate observation
         self._resume_hold: dict[str, float] = {}              # attempt -> until
@@ -1624,8 +1630,9 @@ class AgentRunner:
                 missing = sorted({Path(p).parent.name for p in (source.workspaces if source else
                                                                                note.get('workspaces', []))}
                                  - {r['repo'] for r in source_rows})
-                raise InventoryError(f"ownership checkpoint: {', '.join(missing) or 'source'}: "
-                                     'snapshot inventory incomplete; recover the original journal before retrying')
+                raise OwnershipAdmissionRefused(
+                    f"ownership checkpoint: {', '.join(missing) or 'source'}: "
+                    'snapshot inventory incomplete; recover the original journal before retrying')
             # Nothing whole is left to adopt (an older checkpoint pass removed all or some of the
             # snapshots): refusing would refuse forever. Start from the preferred paths as a legacy note does, say it on the card.
             note["checkpointed"], note["checkpoint_lost"] = False, a.id
@@ -1644,7 +1651,7 @@ class AgentRunner:
                 [*self.cfg.host_repositories, *self.agent.repos], self.lane_repos,
                 self.pool._checkpoints(), self.pool.repos, self.pool.env, access=self.access.current)
         elif {r["repo"] for r in source_rows} - {r.name for r in self.lane_repos}:
-            raise InventoryError("ownership checkpoint: repository no longer admitted")
+            raise OwnershipAdmissionRefused("ownership checkpoint: repository no longer admitted")
         if any(name is None for name in names.values()):
             if (note.get('task') != a.task_id or note.get('lane') != self.agent.name or not source
                     or sorted(note.get('workspaces', [])) != sorted(source.workspaces)):
@@ -1674,13 +1681,17 @@ class AgentRunner:
                     specs = {spec.name: spec for spec in configured}
                     for name, target in names.items():
                         if target is None and clone_identity(specs[name], self.pool.env) in required:
-                            raise InventoryError(f'{name}: required by a live VCS link; '
-                                                 'an authorized owner must recover the required repository')
+                            raise OwnershipAdmissionRefused(
+                                f'{name}: required by a live VCS link; '
+                                'an authorized owner must recover the required repository', required=required)
                     fresh_names = repository_names(source_rows, configured, self.lane_repos,
                         self.pool._checkpoints(), self.pool.repos, self.pool.env, access=grant)
                     if fresh_names != names:
                         raise InventoryError('inventory binding changed; retry with the current inventory')
                     return self.access.stamp()
+                except OwnershipAdmissionRefused as e:
+                    raise OwnershipAdmissionRefused(
+                        f'ownership checkpoint: {separated}: {e}', required=e.required) from e
                 except InventoryError as e:
                     raise InventoryError(f'ownership checkpoint: {separated}: {e}') from e
                 except (MeshError, OSError, ValueError, KeyError, TypeError) as e:
@@ -13969,6 +13980,7 @@ class AgentRunner:
         if phase != "transport":
             self._gate_task_only = False
             self._gate_pool_held = ""
+            self._gate_quota_refusal = None
         from . import access_recovery
         if phase in ("reserve", "admit") and self._codex_delivery_pending(
                 task_id, own_launch=attempt.id if attempt is not None else ""):
@@ -14011,6 +14023,8 @@ class AgentRunner:
         if quota_required:
             hook_env["MESH_RUNNER_REQUIRE_ACCOUNT_CAPACITY"] = "1"
         implementation = self._gate_implementation() if phase in ("reserve", "admit") else None
+        # A controller publication during the hook must remain visible as new evidence.
+        quota_snapshot = self.prestart.quota_snapshot() if phase == "admit" else None
         rc, out, err = self._run_hook(self.agent.start_gate_command,
                                       hook_env, timeout=15 if phase == "transport" else 120)
         post_route_obs = (self._capture_launch(task_id, attempt)
@@ -14064,7 +14078,7 @@ class AgentRunner:
             if rc == GATE_HOLD and phase in ("reserve", "admit"):
                 pool_ref = pool_hold_ref(out, gate)
                 if pool_ref:
-                    self._record_pool_hold(pool_ref, reason, task_id, phase, out, gate)
+                    self.prestart.record_pool_hold(pool_ref, reason, task_id, phase, out, gate, quota_snapshot)
                 elif not quota_required or (phase == "admit" and not _quota_only_gate_refusal(out)):
                     key = ("agent", reason)
                     failures = min(self._gate_failures.get(key, 0) + 1, 4)
@@ -14385,53 +14399,6 @@ class AgentRunner:
             return ""
         return str(getattr(target, "_base_profile", getattr(target, "profile", "")) or "")
 
-    def _record_pool_hold(self, pool_ref: str, reason: str, task_id: str,
-                          phase: str, out: str, gate: dict) -> None:
-        """Record a pool-scoped hold with bounded exponential backoff without blocking
-        tasks routed to other pools."""
-        existing = self._pool_gate_hold.get(pool_ref)
-        now_mono = time.monotonic()
-        if existing and now_mono < existing["until"]:
-            existing["tasks"].add(task_id)
-            self._gate_pool_held = pool_ref
-            self._gate_hold[task_id] = (reason, existing["until"])
-            return
-        key = ("pool", pool_ref, reason)
-        failures = min(self._gate_failures.get(key, 0) + 1, 4)
-        self._gate_failures = {
-            **{k: v for k, v in self._gate_failures.items()
-               if not (len(k) >= 2 and k[0] == "pool" and k[1] == pool_ref)},
-            key: failures,
-        }
-        until = now_mono + min(GATE_HOLD_SECONDS * 2 ** (failures - 1), TASK_HOLD_SECONDS)
-        task_override = self._task_route(task_id)
-        res_profile = str(gate.get("RES_PROFILE") or "")
-        res_task_route = str(gate.get("RES_TASK_ROUTE") or "")
-        if phase == "admit":
-            harness = self._routed_harness
-            profile = self._current_adapter_profile(harness)
-        elif not self.agent.env_command:
-            harness = task_override or self.agent.harness
-            profile = self._base_adapter_profile(harness)
-        else:
-            harness, profile = "", ""
-        self._gate_pool_held = pool_ref
-        self._pool_gate_hold[pool_ref] = {
-            "pool": pool_ref,
-            "reason": reason,
-            "until": until,
-            "source": task_id,
-            "tasks": {task_id},
-            "res_profile": res_profile,
-            "res_task_route": res_task_route,
-            "harness": harness,
-            "profile": profile,
-            "card_routed": bool(task_override or res_task_route),
-            "slot_only": any(LEGACY_CAPACITY_REFUSAL.match(line.strip()) or "pool_full:" in line
-                             for line in out.splitlines() if line.strip()),
-        }
-        self._gate_hold[task_id] = (reason, until)
-
     def _clear_pool_gate_hold(self, pool_ref: str, *, keep_streak: bool = False) -> None:
         held = self._pool_gate_hold.pop(pool_ref, None)
         if held:
@@ -14676,6 +14643,8 @@ class AgentRunner:
             return reason
         self._gate_event(task)
         self._route_event()
+        if reason := self.prestart.reason(task, mode, reconcile):
+            return reason
         if self._agent_gate_hold:
             reason, until, source = self._agent_gate_hold
             if source in self._gate_hold and time.monotonic() < until:
@@ -15218,6 +15187,8 @@ class AgentRunner:
         if held := self._matching_pool_hold(task["id"], gate, env_checked=False):
             self._turn_end(task["id"], mode, None, gate, "held")
             self._hold_matching_pool(task, mode, held, gate)
+            if refusal := held.get("quota_refusal"):
+                self.prestart.save_quota(task["id"], mode, refusal)
             return False
         self._clear_hold_log(task["id"][:8], "start")
         try:
@@ -15339,6 +15310,8 @@ class AgentRunner:
                 return False
             if held := self._matching_pool_hold(a.task_id, self._gate_of(a), env_checked=True):
                 self._hold_matching_pool(task, mode, held, self._gate_of(a))
+                if refusal := held.get("quota_refusal"):
+                    self.prestart.save_quota(a.task_id, mode, refusal, env_checked=True)
                 self._finish(a, "aborted", f"held: {held['reason']}")
                 return False
             if not self._launch_ready(a, env, ("starting",)):
@@ -15458,13 +15431,19 @@ class AgentRunner:
                 self.life.to_ready(a, note=str(e))
                 self._hold_for_branch(a, e)
                 return False
+            if isinstance(e, OwnershipAdmissionRefused):
+                self.prestart.save_ownership(task, mode, e)
             self._finish(a, "aborted", f"workspace: {e}")
             if isinstance(e, (InventoryError, RestoreRefused)):
                 # this card's snapshots or working copies: hold the card, keep the lane starting the
                 # others (live: 7 lanes stood 8 hours behind one such card each)
-                self._task_backoff[task["id"]] = backoff
-                log.warning("%s: #%s start held %d min: %s", self.agent.name, a.task8,
-                            self.cfg.abort_backoff_minutes, e)
+                if isinstance(e, OwnershipAdmissionRefused):
+                    log.warning("%s: #%s start held until repository admission or snapshot changes: %s",
+                                self.agent.name, a.task8, e)
+                else:
+                    self._task_backoff[task["id"]] = backoff
+                    log.warning("%s: #%s start held %d min: %s", self.agent.name, a.task8,
+                                self.cfg.abort_backoff_minutes, e)
                 # one note per distinct fault of the card, not per attempt or day: the card retries
                 # after its backoff, and the same fault on every retry says nothing new
                 if self.store.claim(self.agent.name, task["id"], "workspace_fault", f"{type(e).__name__}: {e}"):
@@ -15522,6 +15501,8 @@ class AgentRunner:
         if reason:
             self._record_gate_hold(task, reason, gate)
             self._log_hold("start at admit", a.task8, reason)
+            if refusal := self._gate_quota_refusal:
+                self.prestart.save_quota(a.task_id, mode, refusal, env_checked=True)
             self._finish(a, "aborted", f"held: {reason}")
             if mode == "review":
                 self._review_gate_refused(task, reason)
@@ -16900,6 +16881,11 @@ class Runner:
                 continue                               # another workspace's change never wakes this lane
             ar.invalidate_capacity_holds("pool state changed")
 
+    def _pools_observed(self, workspace_id: str, pools: dict) -> None:
+        # The catalog thread replaces the snapshot; lane threads own SQLite writes.
+        for ar in self.agents:
+            ar.prestart.catalog_pools[workspace_id] = pools
+
     def _start_catalog(self, stop: threading.Event) -> None:
         """Apply the runtime catalog of each `[[catalog.workspace]]` and report on it (`[catalog] enabled`)."""
         if not self.cfg.catalog.enabled:
@@ -16908,6 +16894,7 @@ class Runner:
         controllers = build_controllers(self.cfg)
         for ctl in controllers:
             ctl.on_change = self._pools_changed
+            ctl.on_observed = self._pools_observed
         threading.Thread(target=catalog_loop, name="catalog", daemon=True,
                          args=(controllers, stop, self.cfg.catalog.interval_seconds)).start()
         log.info("catalog controller %s for %d workspace(s)", self.cfg.catalog.controller_ref, len(controllers))

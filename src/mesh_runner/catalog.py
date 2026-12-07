@@ -750,6 +750,7 @@ class WorkspaceController:
     controller_ref: str = RUNNER_NAME
     version: str = __version__
     on_change: object = None         # callable(workspace_id), called once per accepted semantic change
+    on_observed: object = None       # callable(workspace_id, pools), for every accepted report
     _last_sig: object = None
 
     def _sync_desired(self, manifest: dict, now: float):
@@ -876,6 +877,12 @@ class WorkspaceController:
                                               "pools": local})
         if result.recorded:
             state["last_report_at"] = iso(now)
+            if callable(self.on_observed):
+                try:
+                    self.on_observed(self.workspace_id, local)
+                except Exception as e:
+                    log.warning("catalog %s: observation notice failed: %s", self.workspace_id[:8],
+                                type(e).__name__)
             self._notify_change(local)
         bad = result.recorded is False or info.get("desired_outcome") == "invalid"
         return done("error" if bad else "ok", outcome=result.outcome, http_status=result.http_status,

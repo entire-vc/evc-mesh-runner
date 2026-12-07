@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import repo_access
-from .workspace import InventoryError, WorkspaceError, git
+from .workspace import InventoryError, OwnershipAdmissionRefused, WorkspaceError, git
 
 
 def clone_identity(spec, env=None):
@@ -69,8 +69,9 @@ def repository_names(rows, configured, admitted, checkpoints, registered, env=No
                 # The handover must prove the snapshot clean and ancillary before committing it.
                 bindings[name] = None
                 continue
-            raise InventoryError(f'ownership checkpoint: {name}: repository no longer admitted; '
-                                 'restore an admitted inventory binding before retrying')
+            raise OwnershipAdmissionRefused(
+                f'ownership checkpoint: {name}: repository no longer admitted; '
+                'restore an admitted inventory binding before retrying')
         primaries = [spec for spec in candidates if not spec.pool_alias_of]
         if (len(primaries) != 1 or any(spec.pool_alias_of and spec.pool_alias_of != primaries[0].name
                                       for spec in candidates)):
@@ -135,10 +136,10 @@ def prove_detachable(manifest):
             or fp.get('submodules')
             or any(s.get('populated') is not False for s in manifest.get('submodules', []))
             or any(len(v) > 2 and v[0] == 'dir' and v[2] == 'repo' for v in fp['tree'].values())):
-        raise InventoryError('snapshot cleanliness unproven; recover its work under an authorized '
-                             'repository grant before retrying')
+        raise OwnershipAdmissionRefused(
+            'snapshot cleanliness unproven; recover its work under an authorized repository grant before retrying')
     delta = manifest.get('delta')
     if delta is not None and (not isinstance(delta, dict)
                              or any(delta.get(k) != [] for k in ('files', 'deleted', 'dirs'))):
-        raise InventoryError('snapshot contains work; recover it under an authorized repository grant '
-                             'before retrying')
+        raise OwnershipAdmissionRefused(
+            'snapshot contains work; recover it under an authorized repository grant before retrying')

@@ -1,14 +1,18 @@
 """Admit hold scope: task-only and pool-scoped server quota refusals do not
 starve candidates with another verified route on the same lane, while true
-global capacity/host holds and same-pool queues preserve bounded backoff
-without extra acquires."""
+global capacity/host holds preserve bounded backoff and same-pool queues
+wait for confirmed evidence."""
 import json
 import sys
 import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 from fakes import FakeMesh, FakeProfileAdapter, calls, task, wait_time, write_replies
 from mesh_runner import runner as rmod
+from mesh_runner.config import ConfigError, load
+from mesh_runner.store import iso, now
 from mesh_runner.runner import (
     GATE_HOLD,
     GATE_HOLD_SECONDS,
@@ -58,7 +62,8 @@ class AdmitHoldScope(Bench):
     def _setup_two_routes(self, tasks, *, task_local_ids=(), admit_rc=GATE_HOLD,
                           admit_out=POOL_REFUSAL, reserve_profiles=True, use_env=True,
                           task_route_labels=False, ack_phases=(), refuse_phase="admit",
-                          refuse_ids=None):
+                          refuse_ids=None, open_pool=None, pool_file=None, recover_during_admit=False,
+                          block_during_admit=False):
         """Configure a lane whose default route is kimi/acct/month and where
         ``task_local_ids`` have a saved allowed Codex route."""
         self.agent.harness = "claude"
@@ -82,6 +87,23 @@ class AdmitHoldScope(Bench):
             )
             self.agent.env_command = [sys.executable, "-c", env_script]
         hook_log = self.root / "gate-calls.jsonl"
+        first_block = (
+            "    if phase == 'admit' and not pool:\n"
+            "        from datetime import datetime, timedelta, timezone\n"
+            "        observed = datetime.now(timezone.utc) - timedelta(seconds=30)\n"
+            "        pool = dict(state='exhausted', verified=True, window='month',\n"
+            "                    observed_at=observed.strftime('%Y-%m-%dT%H:%M:%SZ'))\n"
+            f"        pathlib.Path(pool_file).write_text(json.dumps({{'pools': {{{POOL_KIMI!r}: pool}}}}))\n"
+        ) if block_during_admit else ""
+        # Catalog timestamps are rounded to seconds and can precede publication.
+        recovery = (
+            "        from datetime import datetime, timedelta, timezone\n"
+            "        observed = datetime.now(timezone.utc) - timedelta(seconds=5)\n"
+            f"        if {block_during_admit!r}:\n"
+            "            observed = datetime.fromisoformat(pool['observed_at']) + timedelta(seconds=1)\n"
+            "        pool.update(state='available', observed_at=observed.strftime('%Y-%m-%dT%H:%M:%SZ'))\n"
+            f"        pathlib.Path(pool_file).write_text(json.dumps({{'pools': {{{POOL_KIMI!r}: pool}}}}))\n"
+        ) if recover_during_admit else ""
         gate_script = (
             "import json, os, pathlib, sys\n"
             f"locals_set = set({local_list!r})\n"
@@ -95,6 +117,15 @@ class AdmitHoldScope(Bench):
             "    fh.write(json.dumps({'phase': phase, 'task': tid, 'req_cap': req_cap}) + '\\n')\n"
             "is_local = tid in locals_set\n"
             "should_refuse = (not is_local) if refuse_set is None else (tid in refuse_set)\n"
+            f"open_pool = {str(open_pool) if open_pool else ''!r}\n"
+            "if open_pool and pathlib.Path(open_pool).exists():\n"
+            "    should_refuse = False\n"
+            f"pool_file = {str(pool_file) if pool_file else ''!r}\n"
+            "if pool_file:\n"
+            f"    pool = json.loads(pathlib.Path(pool_file).read_text())['pools'].get({POOL_KIMI!r}, {{}})\n"
+            f"{first_block}"
+            "    if pool.get('verified') is True and pool.get('state') == 'available':\n"
+            "        should_refuse = False\n"
             "if phase == 'reserve':\n"
             f"    if {refuse_phase!r} == 'reserve' and should_refuse:\n"
             f"        print({admit_out!r})\n"
@@ -110,6 +141,7 @@ class AdmitHoldScope(Bench):
             "    sys.exit(0)\n"
             "if phase == 'admit':\n"
             f"    if {refuse_phase!r} == 'admit' and should_refuse:\n"
+            f"{recovery}"
             f"        print({admit_out!r})\n"
             f"        sys.exit({admit_rc!r})\n"
             "    print('RES_ADMITTED=1')\n"
@@ -223,46 +255,390 @@ class AdmitHoldScope(Bench):
         t3_admits = [e for e in self._gate_events(hook_log) if e["task"] == t3["id"] and e["phase"] == "admit"]
         self.assertEqual(t3_admits, [])
 
-    def test_same_pool_queue_keeps_bounded_backoff_without_extra_acquires(self):
+    def test_same_pool_queue_waits_across_ticks_and_restart_without_extra_acquires(self):
         t1, t2, t3 = task(1, "high"), task(2, "medium"), task(3, "low")
-        r, mesh, hook_log = self._setup_two_routes(
-            [t1, t2, t3], task_local_ids=set(), admit_rc=GATE_HOLD, admit_out=POOL_REFUSAL,
-        )
+        open_pool = self.root / "kimi-available"
+        write_replies(self.replies, {t["id"][:8]: wait_time(why="working turn") for t in (t1, t2, t3)})
+        r, mesh, hook_log = self._setup_two_routes([t1, t2, t3], open_pool=open_pool)
+        workspace = mesh.me()["workspace_id"]
+        baseline = {"state": "available", "verified": True, "window": "month", "observed_at": iso()}
+        r.prestart.catalog_pools = {workspace: {POOL_KIMI: baseline}}
+
+        def aborted(runner):
+            return runner.store.db.execute(
+                "SELECT COUNT(*) FROM attempts WHERE agent=? AND state='aborted' AND pid=0 AND turns=0",
+                (self.agent.name,),
+            ).fetchone()[0]
+
+        clock = [1000.0]
+        counts = []
+        with patch.object(rmod.time, "monotonic", side_effect=lambda: clock[0]):
+            r.tick()
+            counts.append(aborted(r))
+            self.assertEqual(mesh.checkout_calls, [t1["id"]])
+            self.assertEqual([e["task"] for e in self._gate_events(hook_log) if e["phase"] == "admit"], [t1["id"]])
+            for elapsed in (119, 121, 720):
+                clock[0] = 1000 + elapsed
+                r.tick()
+                counts.append(aborted(r))
+            restarted = self.runner(mesh)
+            restarted.adapter, restarted.alt_adapters = r.adapter, r.alt_adapters
+            restarted.tick()
+            counts.append(aborted(restarted))
+            self.assertEqual(counts, [1, 1, 1, 1, 1])
+            self.assertEqual(mesh.checkout_calls, [t1["id"]])
+
+            available = {**baseline, "observed_at": iso(now() + timedelta(seconds=1))}
+            restarted.prestart.catalog_pools["other-workspace"] = {POOL_KIMI: available}
+            restarted.prestart.catalog_pools[workspace] = {POOL_CODEX: available}
+            restarted.tick()
+            restarted.prestart.catalog_pools[workspace] = {POOL_KIMI: {**available, "verified": False}}
+            restarted.tick()
+            restarted.prestart.catalog_pools[workspace] = {POOL_KIMI: available}
+            restarted.tick()
+            self.assertEqual(aborted(restarted), 1)
+            self.assertEqual(mesh.checkout_calls, [t1["id"]])
+
+            restarted.prestart.catalog_pools[workspace] = {POOL_KIMI: {**available, "state": "exhausted"}}
+            restarted.tick()
+            self.assertEqual(aborted(restarted), 1)
+            open_pool.touch()
+            restarted.prestart.catalog_pools[workspace] = {
+                POOL_KIMI: {**available, "observed_at": iso(now() + timedelta(seconds=2))},
+            }
+            restarted.tick()
+        self.settle_all(restarted)
+        self.assertEqual(aborted(restarted), 1)
+        self.assertCountEqual(mesh.checkout_calls, [t1["id"], t1["id"], t2["id"], t3["id"]])
+        self.assertEqual([e["phase"] for e in self._gate_events(hook_log)
+                          if e["task"] == t1["id"] and e["phase"] in ("reserve", "admit")],
+                         ["reserve", "admit", "reserve", "admit"])
+        self.assertCountEqual([(a.state, a.turns) for a in restarted.store.on_task(t1["id"])],
+                              [("waiting", 1), ("aborted", 0)])
+        for peer in (t2, t3):
+            self.assertEqual([(a.state, a.turns) for a in restarted.store.on_task(peer["id"])],
+                             [("waiting", 1)])
+
+    def test_named_pool_recovers_from_local_controller_with_catalog_disabled(self):
+        queued = task(1, "high")
+        task_id = queued["id"]
+        write_replies(self.replies, {task_id[:8]: wait_time(why="working turn")})
+        pool_file = self.root / "pools.json"
+        r, mesh, hook_log = self._setup_two_routes([queued], pool_file=pool_file)
+        self.assertFalse(self.cfg.catalog.enabled)
+        key_file = self.root / "fixture-key"
+        key_file.write_text("fixture")
+        key_file.chmod(0o600)
+        config = self.root / "runner.toml"
+        agent_config = (f'[runner]\nmesh_url = "http://mesh.test"\nstate_dir = "{self.root}"\n'
+                        f'[[agents]]\nname = "builder"\nkey_file = "{key_file}"\nprofile_dir = "{self.root}"\n')
+        config.write_text(agent_config + 'quota_observations_file = "pools.json"\n')
+        with self.assertRaisesRegex(ConfigError, "quota_observations_file requires an absolute path"):
+            load(config)
+        config.write_text(agent_config + f'quota_observations_file = "{pool_file}"\n')
+        self.agent.quota_observations_file = load(config).agents[0].quota_observations_file
+
+        def publish(state, *, pool=POOL_KIMI, verified=True, observed_at=None):
+            stamp = observed_at or iso(now() + timedelta(seconds=1))
+            pool_file.write_text(json.dumps({"observed_at": stamp, "controller_ref": "fixture",
+                "pools": {pool: {"state": state, "verified": verified,
+                                 "window": "month", "observed_at": stamp}}}))
+
+        def attempts(runner):
+            return runner.store.db.execute(
+                "SELECT state, pid, turns FROM attempts WHERE agent=? AND task_id=?",
+                (self.agent.name, task_id),
+            ).fetchall()
+
+        old_stamp = iso(now() - timedelta(seconds=1))
+        publish("exhausted", observed_at=old_stamp)
         clock = [1000.0]
         with patch.object(rmod.time, "monotonic", side_effect=lambda: clock[0]):
             r.tick()
-            # Tick 1: only t1 checked out and reached admit; t2 & t3 stopped before checkout/admit.
-            self.assertEqual(mesh.checkout_calls, [t1["id"]])
-            events1 = self._gate_events(hook_log)
-            self.assertEqual([e["task"] for e in events1 if e["phase"] == "admit"], [t1["id"]])
-            self.assertEqual(r._gate_hold[t1["id"]][1] - clock[0], GATE_HOLD_SECONDS)
-            self.assertEqual(r._gate_hold[t2["id"]][1], r._gate_hold[t1["id"]][1])
-            self.assertEqual(r._gate_hold[t3["id"]][1], r._gate_hold[t1["id"]][1])
-
-            # Inside backoff window: no reserve, no checkout, no admit at all.
-            clock[0] += GATE_HOLD_SECONDS - 1
-            count_before = len(self._gate_events(hook_log))
-            r.tick()
-            self.assertEqual(len(self._gate_events(hook_log)), count_before)
-            self.assertEqual(mesh.checkout_calls, [t1["id"]])
-
-            # Bounded exponential backoff across retries: 120 -> 240 -> 480 -> 600 -> 600.
-            expected = [240, 480, TASK_HOLD_SECONDS, TASK_HOLD_SECONDS]
-            observed = [int(r._gate_hold[t1["id"]][1] - 1000.0)]
-            for step in expected:
-                clock[0] = r._gate_hold[t1["id"]][1] + 1.0
+            self.assertEqual([tuple(row) for row in attempts(r)], [("aborted", 0, 0)])
+            for elapsed in (121, 720, 1800):
+                clock[0] = 1000 + elapsed
                 r.tick()
-                observed.append(int(r._gate_hold[t1["id"]][1] - clock[0]))
-            self.assertEqual(observed, [120, 240, 480, 600, 600])
-            # t2 and t3 NEVER acquired Mesh checkout or server admit across all 5 cycles.
-            self.assertEqual(mesh.checkout_calls, [t1["id"]] * 5)
-            admitted_tasks = {e["task"] for e in self._gate_events(hook_log) if e["phase"] == "admit"}
-            self.assertEqual(admitted_tasks, {t1["id"]})
+                self.assertEqual([tuple(row) for row in attempts(r)], [("aborted", 0, 0)])
+            restarted = self.runner(mesh)
+            restarted.adapter, restarted.alt_adapters = r.adapter, r.alt_adapters
+            for state, pool, verified, stamp in (
+                ("exhausted", POOL_KIMI, True, None),
+                ("available", POOL_CODEX, True, None),
+                ("available", POOL_KIMI, False, None),
+                ("available", POOL_KIMI, True, old_stamp),
+                ("available", POOL_KIMI, True, iso(now() + timedelta(minutes=5))),
+            ):
+                publish(state, pool=pool, verified=verified, observed_at=stamp)
+                restarted.tick()
+                self.assertEqual([tuple(row) for row in attempts(restarted)], [("aborted", 0, 0)])
+            self.assertEqual(mesh.checkout_calls, [task_id])
+            publish("available")
+            restarted.tick()
+        self.settle_all(restarted)
+        rows = [tuple(row) for row in attempts(restarted)]
+        self.assertIn(("aborted", 0, 0), rows)
+        self.assertCountEqual([(state, turns) for state, _, turns in rows], [("aborted", 0), ("waiting", 1)])
+        self.assertEqual(mesh.checkout_calls, [task_id, task_id])
+        self.assertEqual([e["phase"] for e in self._gate_events(hook_log)
+                          if e["phase"] in ("reserve", "admit")],
+                         ["reserve", "admit", "reserve", "admit"])
 
-        # Semantic pool change invalidates the pool hold so the next tick asks again.
-        self.assertTrue(r.invalidate_capacity_holds("pools changed"))
-        self.assertNotIn(t1["id"], r._gate_hold)
-        self.assertNotIn(t2["id"], r._gate_hold)
+    def test_named_pool_recovers_from_default_external_controller_after_restart(self):
+        queued, independent = task(1, "high"), task(2, "medium")
+        task_id = queued["id"]
+        write_replies(self.replies, {
+            t["id"][:8]: wait_time(why="working turn") for t in (queued, independent)
+        })
+        pool_file = self.root / ".fiddler" / "runtime-controller" / "pools.json"
+        pool_file.parent.mkdir(parents=True)
+        r, mesh, hook_log = self._setup_two_routes(
+            [queued, independent], task_local_ids={independent["id"]}, pool_file=pool_file,
+        )
+        self.assertFalse(self.cfg.catalog.enabled)
+        self.assertIsNone(self.agent.quota_observations_file)
+
+        def publish(state, stamp):
+            pool_file.write_text(json.dumps({"pools": {POOL_KIMI: {
+                "state": state, "verified": True, "window": "month", "observed_at": iso(stamp),
+            }}}))
+
+        def attempts(runner):
+            return [(a.state, a.pid, a.turns) for a in runner.store.on_task(task_id)]
+
+        publish("exhausted", now() - timedelta(seconds=1))
+        clock = [1000.0]
+        with patch.object(Path, "home", return_value=self.root):
+            with patch.object(rmod.time, "monotonic", side_effect=lambda: clock[0]):
+                self.settle_all(r)
+                self.assertEqual(self.states(r)[independent["id"][:8]], "waiting")
+                self.assertEqual(attempts(r), [("aborted", 0, 0)])
+                restarted = self.runner(mesh)
+                restarted.adapter, restarted.alt_adapters = r.adapter, r.alt_adapters
+                for elapsed in (121, 720, 1800):
+                    clock[0] = 1000 + elapsed
+                    restarted.tick()
+                    self.assertEqual(attempts(restarted), [("aborted", 0, 0)])
+                publish("available", now() + timedelta(seconds=1))
+                restarted.tick()
+            self.settle_all(restarted)
+        self.assertCountEqual([(state, turns) for state, _, turns in attempts(restarted)],
+                              [("aborted", 0), ("waiting", 1)])
+        self.assertEqual([e["phase"] for e in self._gate_events(hook_log)
+                          if e["task"] == task_id and e["phase"] in ("reserve", "admit")],
+                         ["reserve", "admit", "reserve", "admit"])
+
+    def test_configured_observation_older_than_gate_block_waits_for_recovery(self):
+        queued = task(1, "high")
+        task_id = queued["id"]
+        write_replies(self.replies, {task_id[:8]: wait_time(why="working turn")})
+        controller = self.root / ".fiddler" / "runtime-controller" / "pools.json"
+        controller.parent.mkdir(parents=True)
+        configured = self.root / "configured-pools.json"
+        self.agent.quota_observations_file = configured
+        stamp = now()
+
+        def publish(path, state, offset):
+            path.write_text(json.dumps({"pools": {POOL_KIMI: {
+                "state": state, "verified": True, "window": "month",
+                "observed_at": iso(stamp + timedelta(seconds=offset)),
+            }}}))
+
+        publish(controller, "exhausted", -20)
+        r, mesh, hook_log = self._setup_two_routes([queued], pool_file=controller)
+        with patch.object(Path, "home", return_value=self.root):
+            r.tick()
+            first = [(a.state, a.pid, a.turns) for a in r.store.on_task(task_id)]
+            restarted = self.runner(mesh)
+            restarted.adapter, restarted.alt_adapters = r.adapter, r.alt_adapters
+
+            publish(configured, "available", -60)
+            counts = []
+            for _ in range(2):
+                restarted.tick()
+                counts.append(len(restarted.store.on_task(task_id)))
+
+            publish(controller, "available", 0)
+            publish(configured, "available", 0)
+            restarted.tick()
+            self.settle_all(restarted)
+
+        attempts = restarted.store.on_task(task_id)
+        self.assertEqual(first, [("aborted", 0, 0)])
+        self.assertEqual(counts + [len(attempts)], [1, 1, 2])
+        self.assertCountEqual([(a.state, a.turns) for a in attempts],
+                              [("aborted", 0), ("waiting", 1)])
+        self.assertEqual(mesh.checkout_calls, [task_id, task_id])
+        self.assertEqual([e["phase"] for e in self._gate_events(hook_log)
+                          if e["phase"] in ("reserve", "admit")],
+                         ["reserve", "admit", "reserve", "admit"])
+
+    def test_newest_verified_pool_observation_wakes_with_catalog_enabled(self):
+        queued = task(1, "high")
+        task_id = queued["id"]
+        write_replies(self.replies, {task_id[:8]: wait_time(why="working turn")})
+        pool_file = self.root / ".fiddler" / "runtime-controller" / "pools.json"
+        pool_file.parent.mkdir(parents=True)
+        self.cfg.catalog.enabled = True
+        r, mesh, hook_log = self._setup_two_routes([queued], pool_file=pool_file)
+        self.assertIsNone(self.agent.quota_observations_file)
+        workspace = mesh.me()["workspace_id"]
+        stamp = now()
+
+        def observation(state, offset, *, verified=True):
+            return {"state": state, "verified": verified, "window": "month",
+                    "observed_at": iso(stamp + timedelta(seconds=offset))}
+
+        def publish(entry, pool=POOL_KIMI):
+            pool_file.write_text(json.dumps({"pools": {pool: entry}}))
+
+        def attempts(runner):
+            return [(a.state, a.pid, a.turns) for a in runner.store.on_task(task_id)]
+
+        blocked = observation("exhausted", -1)
+        publish(blocked)
+        r.prestart.catalog_pools[workspace] = {POOL_KIMI: blocked}
+        with patch.object(Path, "home", return_value=self.root):
+            r.tick()
+            self.assertEqual(attempts(r), [("aborted", 0, 0)])
+            restarted = self.runner(mesh)
+            restarted.adapter, restarted.alt_adapters = r.adapter, r.alt_adapters
+            # The catalog retains its last accepted report while the gate reads the local file.
+            restarted.prestart.catalog_pools[workspace] = {POOL_KIMI: observation("exhausted", 3)}
+            restarted.prestart.catalog_pools["other-workspace"] = {POOL_KIMI: observation("exhausted", 9)}
+            negatives = (
+                (observation("available", 2), POOL_KIMI),
+                (observation("available", 3), POOL_KIMI),
+                (observation("available", 4, verified=False), POOL_KIMI),
+                (observation("available", 4), POOL_CODEX),
+                (observation("available", 300), POOL_KIMI),
+            )
+            for entry, pool in negatives:
+                publish(entry, pool)
+                restarted.tick()
+                self.assertEqual(attempts(restarted), [("aborted", 0, 0)])
+            restarted.prestart.catalog_pools[workspace] = {POOL_KIMI: observation("available", 4)}
+            publish(observation("exhausted", 4))
+            restarted.tick()
+            self.assertEqual(attempts(restarted), [("aborted", 0, 0)])
+            self.assertEqual(mesh.checkout_calls, [task_id])
+
+            after_cache_loss = self.runner(mesh)
+            after_cache_loss.adapter, after_cache_loss.alt_adapters = r.adapter, r.alt_adapters
+            publish(observation("available", 2))
+            after_cache_loss.tick()
+            self.assertEqual(attempts(after_cache_loss), [("aborted", 0, 0)])
+
+            after_cache_loss.prestart.catalog_pools[workspace] = {POOL_KIMI: observation("exhausted", 3)}
+            publish(observation("available", 5))
+            after_cache_loss.tick()
+            self.settle_all(after_cache_loss)
+        self.assertCountEqual([(state, turns) for state, _, turns in attempts(after_cache_loss)],
+                              [("aborted", 0), ("waiting", 1)])
+        self.assertEqual(mesh.checkout_calls, [task_id, task_id])
+        self.assertEqual([e["phase"] for e in self._gate_events(hook_log)
+                          if e["phase"] in ("reserve", "admit")],
+                         ["reserve", "admit", "reserve", "admit"])
+
+    def test_local_recovery_wakes_after_refusal_with_available_catalog(self):
+        queued = task(1, "high")
+        task_id = queued["id"]
+        write_replies(self.replies, {task_id[:8]: wait_time(why="working turn")})
+        pool_file = self.root / ".fiddler" / "runtime-controller" / "pools.json"
+        pool_file.parent.mkdir(parents=True)
+        self.cfg.catalog.enabled = True
+        r, mesh, hook_log = self._setup_two_routes([queued], pool_file=pool_file)
+        workspace = mesh.me()["workspace_id"]
+        stamp = now()
+
+        def observation(state, offset):
+            return {"state": state, "verified": True, "window": "month",
+                    "observed_at": iso(stamp + timedelta(seconds=offset))}
+
+        def publish(state, offset):
+            pool_file.write_text(json.dumps({"pools": {POOL_KIMI: observation(state, offset)}}))
+
+        def attempts(runner):
+            return [(a.state, a.pid, a.turns) for a in runner.store.on_task(task_id)]
+
+        publish("exhausted", -2)
+        r.prestart.catalog_pools[workspace] = {POOL_KIMI: observation("available", -1)}
+        clock = [1000.0]
+        with patch.object(Path, "home", return_value=self.root):
+            with patch.object(rmod.time, "monotonic", side_effect=lambda: clock[0]):
+                r.tick()
+                self.assertEqual(attempts(r), [("aborted", 0, 0)])
+                restarted = self.runner(mesh)
+                restarted.adapter, restarted.alt_adapters = r.adapter, r.alt_adapters
+                publish("exhausted", 1)
+                for elapsed, offset in ((121, 2), (720, 3), (1800, 4)):
+                    clock[0] = 1000 + elapsed
+                    restarted.prestart.catalog_pools[workspace] = {POOL_KIMI: observation("available", offset)}
+                    restarted.tick()
+                    self.assertEqual(attempts(restarted), [("aborted", 0, 0)])
+                self.assertEqual(mesh.checkout_calls, [task_id])
+
+                restarted.prestart.catalog_pools[workspace] = {POOL_KIMI: observation("available", 6)}
+                publish("available", 5)
+                restarted.tick()
+            self.settle_all(restarted)
+        self.assertCountEqual([(state, turns) for state, _, turns in attempts(restarted)],
+                              [("aborted", 0), ("waiting", 1)])
+        self.assertEqual(mesh.checkout_calls, [task_id, task_id])
+        self.assertEqual([e["phase"] for e in self._gate_events(hook_log)
+                          if e["phase"] in ("reserve", "admit")],
+                         ["reserve", "admit", "reserve", "admit"])
+
+    def test_verified_recovery_during_admit_survives_restart(self):
+        self._check_recovery_from_admit(recover_during_admit=True)
+
+    def test_pool_first_observed_during_admit_recovers_after_restart(self):
+        self._check_recovery_from_admit(first_block=True)
+
+    def test_pool_first_observed_and_recovered_during_admit(self):
+        self._check_recovery_from_admit(first_block=True, recover_during_admit=True)
+
+    def _check_recovery_from_admit(self, *, first_block=False, recover_during_admit=False):
+        queued = task(1, "high")
+        task_id = queued["id"]
+        write_replies(self.replies, {task_id[:8]: wait_time(why="working turn")})
+        pool_file = self.root / ".fiddler" / "runtime-controller" / "pools.json"
+        pool_file.parent.mkdir(parents=True)
+        block = {
+            "state": "exhausted", "verified": True, "window": "month",
+            "observed_at": (now() - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        pool_file.write_text(json.dumps({"pools": {} if first_block else {POOL_KIMI: block}}))
+        r, mesh, hook_log = self._setup_two_routes([queued], pool_file=pool_file,
+                                                 recover_during_admit=recover_during_admit,
+                                                 block_during_admit=first_block)
+
+        with patch.object(Path, "home", return_value=self.root):
+            r.tick()
+            self.assertEqual([(a.state, a.pid, a.turns) for a in r.store.on_task(task_id)], [("aborted", 0, 0)])
+            seen = json.loads(pool_file.read_text())["pools"][POOL_KIMI]
+            self.assertEqual(seen["state"], "available" if recover_during_admit else "exhausted")
+            restarted = self.runner(mesh)
+            restarted.adapter, restarted.alt_adapters = r.adapter, r.alt_adapters
+            if not recover_during_admit:
+                # The gate's block remains authoritative against earlier evidence.
+                for evidence in (seen, {**seen, "state": "available", "observed_at": block["observed_at"]}):
+                    pool_file.write_text(json.dumps({"pools": {POOL_KIMI: evidence}}))
+                    restarted.tick()
+                    self.assertEqual([(a.state, a.pid, a.turns) for a in restarted.store.on_task(task_id)],
+                                     [("aborted", 0, 0)])
+                # Publish a newer measurement with the controller's usual skew/precision.
+                recovered_at = datetime.fromisoformat(seen["observed_at"]) + timedelta(seconds=1)
+                recovered = {**seen, "state": "available", "observed_at": recovered_at.strftime("%Y-%m-%dT%H:%M:%SZ")}
+                pool_file.write_text(json.dumps({"pools": {POOL_KIMI: recovered}}))
+            restarted.tick()
+            self.settle_all(restarted)
+        self.assertCountEqual([(a.state, a.turns) for a in restarted.store.on_task(task_id)],
+                              [("aborted", 0), ("waiting", 1)])
+        self.assertEqual(mesh.checkout_calls, [task_id, task_id])
+        self.assertEqual([e["phase"] for e in self._gate_events(hook_log)
+                          if e["phase"] in ("reserve", "admit")],
+                         ["reserve", "admit", "reserve", "admit"])
 
     def test_unrelated_task_local_admit_does_not_clear_exhausted_pool_backoff(self):
         t1 = task(1, "high")
@@ -282,9 +658,10 @@ class AdmitHoldScope(Bench):
             self.assertIn(t3["id"], r._gate_hold)
             clock[0] = r._gate_hold[t1["id"]][1] + 1.0
             r.tick()
-            # t1 retries after 120s and grows to 240s (streak was not wiped by t2's codex admit).
-            self.assertEqual(int(r._gate_hold[t1["id"]][1] - clock[0]), 240)
-            self.assertEqual(mesh.checkout_calls, [t1["id"], t2["id"], t1["id"]])
+            # Admitting t2 on Codex and expiring the quick retry timer leave the Kimi wait intact.
+            self.assertEqual(mesh.checkout_calls, [t1["id"], t2["id"]])
+            self.assertEqual([e["task"] for e in self._gate_events(hook_log) if e["phase"] == "admit"],
+                             [t1["id"], t2["id"]])
 
     def test_negative_control_global_capacity_refusal_stops_all_candidates_with_bounded_backoff(self):
         for global_out in (GLOBAL_REFUSAL, "HOLD_REASON_CODE=capacity"):

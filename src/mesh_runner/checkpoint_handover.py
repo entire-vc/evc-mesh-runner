@@ -5,7 +5,7 @@ from pathlib import Path
 from .checkpoint import _IO_LOCK, manifest_digest
 from .checkpoint_admission import prove_detachable
 from .store import OPEN
-from .workspace import InventoryError, MaintenanceHeld, WorkspaceError
+from .workspace import InventoryError, OwnershipAdmissionRefused, MaintenanceHeld, WorkspaceError
 
 
 def adopt_reduced(pool, previous_id, attempt_id, names, validate):
@@ -69,6 +69,8 @@ def _adopt_reduced_locked(pool, previous_id, attempt_id, names, validate):
                 if manifest_digest(path) != digest:
                     raise InventoryError('snapshot changed during validation')
                 sources.append([repo, str(path), row['source'], digest])
+            except OwnershipAdmissionRefused as e:
+                raise OwnershipAdmissionRefused(f'ownership checkpoint: {repo}: {e}') from e
             except (WorkspaceError, OSError, ValueError, KeyError, TypeError) as e:
                 raise InventoryError(f'ownership checkpoint: {repo}: {e}; '
                                      'recover the bound original snapshot before retrying') from e

@@ -207,12 +207,23 @@ class CatalogPassTest(unittest.TestCase):
 
     def test_forbidden_report_is_an_error(self):
         class Denied(FakeMesh):
+            deny = True
+
             def open(self, req, timeout=None):
-                if req.get_method() == "POST":
+                if self.deny and req.get_method() == "POST":
                     raise urllib.error.HTTPError(req.full_url, 403, "forbidden", {}, io.BytesIO(b"{}"))
                 return super().open(req, timeout)
-        st = self.controller(Denied(desired())).tick(NOW)
+        accepted = []
+        mesh = Denied(desired())
+        ctl = self.controller(mesh)
+        ctl.on_observed = lambda workspace, pools: accepted.append((workspace, pools))
+        st = ctl.tick(NOW)
         self.assertEqual((st["status"], st["outcome"], st["recorded"]), ("error", "forbidden", False))
+        self.assertEqual(accepted, [])
+        mesh.deny = False
+        self.assertTrue(ctl.tick(NOW + 120)["recorded"])
+        self.assertEqual([(workspace, sorted(pools)) for workspace, pools in accepted],
+                         [(WS, ["claude/alpha/5h", "claude/alpha/7d"])])
 
     def test_state_files_are_private(self):
         self.controller(FakeMesh(desired())).tick(NOW)

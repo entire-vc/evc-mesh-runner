@@ -3,8 +3,9 @@ import json
 import sqlite3
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
-from mesh_runner import repo_access
+from mesh_runner import repo_access, runner as rmod
 from mesh_runner.checkpoint import fingerprint
 from mesh_runner.workspace import InventoryError, RepoSpec, git
 import test_ownership_pool_alias as aliases
@@ -101,6 +102,71 @@ class RevokedRepositoryReturn(Bench):
         r.mesh.links = {task['id']: [{'link_type': 'pr', 'status': 'open',
                                      'url': 'http://' + '127.0.0.1/g/side/-/merge_requests/1'}]}
         self.assert_refused(r, task, previous, 'side.*required by a live VCS link')
+
+    def test_only_snapshot_grants_and_vcs_requirements_wake_the_start(self):
+        r, task, previous, *_ = self.revoked()
+        task_id = task['id']
+        side_link = {'link_type': 'pr', 'status': 'open',
+                     'url': 'http://127.0.0.1/g/side/-/merge_requests/1'}
+        unrelated_link = {**side_link, 'url': 'http://127.0.0.1/g/unrelated/-/merge_requests/2'}
+        r.mesh.links = {task_id: [side_link]}
+        before = self.snapshots(r, previous)
+
+        def attempts(runner):
+            return [(a.state, a.pid, a.turns) for a in runner.store.on_task(task_id) if a.id != previous.id]
+
+        clock = [1000.0]
+        with patch.object(rmod.time, 'monotonic', side_effect=lambda: clock[0]):
+            r.tick()
+            self.assertEqual(attempts(r), [('aborted', 0, 0)])
+            original_me = r.mesh.me
+            unrelated = repo_access.identity('gitlab', '127.0.0.1', 'g/unrelated')
+            grant = repo_access.Access(3, r.access.current.repositories | {unrelated})
+            r.mesh.me = lambda: {**original_me(), 'repository_access': json.loads(grant.to_json())}
+            r.mesh.links[task_id].append(unrelated_link)
+            restarted = self.runner(r.mesh)
+            restarted.tick()
+            self.assertEqual(restarted.access.current, grant)
+            self.assertEqual(attempts(restarted), [('aborted', 0, 0)])
+            self.assertEqual(self.snapshots(restarted, previous), before)
+            r.mesh.links[task_id] = [unrelated_link]
+            clock[0] += rmod.GATE_HOLD_SECONDS + 1
+            restarted.tick()
+        self.settle_all(restarted)
+        self.assertCountEqual([(state, turns) for state, _, turns in attempts(restarted)],
+                              [('aborted', 0), ('waiting', 1)])
+        self.assertEqual({row['repo']: row['phase'] for row in restarted.pool._checkpoint_rows(previous.id)},
+                         {'app': 'transferred', 'side': 'detached'})
+
+    def test_readmitting_every_snapshot_wakes_even_with_a_malformed_unrelated_link(self):
+        r, task, previous, *_ = self.revoked()
+        task_id = task['id']
+        r.mesh.links = {task_id: [{'link_type': 'pr', 'status': 'open',
+                                   'url': 'http://127.0.0.1/g/side/-/merge_requests/1'}]}
+        before = self.snapshots(r, previous)
+
+        def attempts(runner):
+            return [(a.state, a.pid, a.turns) for a in runner.store.on_task(task_id) if a.id != previous.id]
+
+        r.tick()
+        self.assertEqual(attempts(r), [('aborted', 0, 0)])
+        r.mesh.links[task_id].append({'link_type': 'pr', 'status': 'open', 'url': 'unparseable'})
+        restarted = self.runner(r.mesh)
+        restarted.tick()
+        self.assertEqual(attempts(restarted), [('aborted', 0, 0)])
+        self.assertEqual(self.snapshots(restarted, previous), before)
+
+        original_me = r.mesh.me
+        grant = repo_access.Access(3, frozenset(spec.project for spec in self.cfg.host_repositories))
+        r.mesh.me = lambda: {**original_me(), 'repository_access': json.loads(grant.to_json())}
+        restored = self.runner(r.mesh)
+        self.settle_all(restored)
+        self.assertEqual(restored.access.current, grant)
+        self.assertCountEqual([(state, turns) for state, _, turns in attempts(restored)],
+                              [('aborted', 0), ('waiting', 1)])
+        self.assertEqual(self.snapshots(restored, previous), before)
+        self.assertEqual({row['repo']: row['phase'] for row in restored.pool._checkpoint_rows(previous.id)},
+                         {'app': 'transferred', 'side': 'transferred'})
 
     def test_unstaged_snapshot_is_not_detached(self):
         r, task, previous, *_ = self.revoked(lambda path: (path / 'README').write_text('work\n'))
