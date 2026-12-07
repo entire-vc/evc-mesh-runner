@@ -4,6 +4,10 @@
 
 Entries wait in `changelog.d/` until the release commit (`docs/release-process.md`).
 
+## 0.2.192 — 2026-12-07
+
+- **Resume author merges after work outside the runner.** An independent SHIP starts the normal merge gate under the author's identity when GitLab and Mesh confirm the exact push and review handoff. A full pool for an unrelated repository no longer delays this merge wait.
+
 ## 0.2.191 — 2026-12-07
 
 - **Accept attested NeuroHub wallets with a positive balance and no known cap.** Catalog observations preserve absent usage ratios and require fresh complete evidence after resets.

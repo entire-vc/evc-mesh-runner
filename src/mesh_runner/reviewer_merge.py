@@ -315,20 +315,25 @@ def _serialized(lock_dir: str | None, key: str):
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-def check_identity(env: dict, req: dict, base_url: str, *, opener=urllib.request.urlopen) -> str:
-    """Raise ``Refused`` unless the GitLab user behind ``env``'s token is the selected reviewer.
+def check_identity(env: dict, req: dict, base_url: str, *, opener=None) -> str:
+    """Check the token of the selected merge-only reviewer."""
+    return check_gitlab_identity(env, str(req["reviewer_username"]), base_url, opener=opener)
+
+
+def check_gitlab_identity(env: dict, expected: str, base_url: str, *, opener=None) -> str:
+    """Raise ``Refused`` unless the GitLab user behind ``env``'s token is the expected user.
 
     Only the username is read from /user; the token, the env and the response body are never
     printed or returned."""
     token = env.get("GITLAB_TOKEN") or env.get("GITLAB_PRIVATE_TOKEN") or ""
-    if not token or not base_url:
+    if not token or not base_url or not expected:
         raise Refused("identity-missing")
     r = urllib.request.Request(f"{base_url.rstrip('/')}/api/v4/user", headers={"PRIVATE-TOKEN": token})
     try:
-        with opener(r, timeout=20) as resp:
+        with (opener or urllib.request.urlopen)(r, timeout=20) as resp:
             who = str(json.loads(resp.read()).get("username") or "")
     except Exception:                                    # noqa: BLE001 - any failure refuses
         raise Refused("identity-unreadable") from None
-    if who.casefold() != str(req["reviewer_username"]).casefold():
-        raise Refused(f"identity-mismatch:{who or 'unknown'}!={req['reviewer_username']}")
+    if who.casefold() != expected.casefold():
+        raise Refused(f"identity-mismatch:{who or 'unknown'}!={expected}")
     return who

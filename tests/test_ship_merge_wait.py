@@ -5,9 +5,18 @@ author (todo). Anything else (the author's own verdict, no commit named, two ope
 declaration, the merge gate off, someone else speaking after the verdict, a DO-NOT-SHIP) keeps the ordinary
 path. FakeMesh and FakeGitLab are the external boundaries; Runner, Store and the merge gate command are real."""
 import datetime as dt
+import io
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from fakes import AGENT_ID, FakeGitLab, FakeMesh, calls, task, write_replies
+from mesh_runner.config import AgentConfig, RepoSpec
 from mesh_runner.mesh import MeshError
+from mesh_runner.runner import AgentRunner, Runner, ShipDue, TaskOwners
+from mesh_runner.store import iso
+from mesh_runner.wake import GitLab
+from test_workspace import make_repo
 from test_merge_wait import MergeBench, OTHER, PROJECT, SHA, TARGET, mr_row
 
 MR_URL = "https://git.example/g/app/-/merge_requests/56"
@@ -281,6 +290,238 @@ class HandedBack(ShipBench):
         self.assertEqual(len(aborted), 1)
         self.assertIn("runner merge wait refused", aborted[0].note)
         self.assertEqual(len(self.work_prompts()), 2, self.prompts())
+
+
+class ExternalHandBack(ShipBench):
+    def setUp(self):
+        super().setUp()
+        other_root = self.root / "other"
+        other_root.mkdir()
+        other_base = make_repo(other_root)
+        self.agent.repos.append(RepoSpec("other", other_base, max_slots=1))
+        route = patch("mesh_runner.repo_requirements.clone_project",
+                      side_effect=lambda base, remote: "g/other" if base == other_base else PROJECT)
+        route.start()
+        self.addCleanup(route.stop)
+
+    def flow_from_external_author(self, *, verdict_sha=SHA, verdict_by="reviewer-id", push_by="builder",
+                                  handoff_by="reviewer-id", handoff_to=None, joint_verdict=False, full=None,
+                                  review_state="completed", push_offset=-10, verdict_offset=10):
+        t = task(len(getattr(self, "_runners", [])) + 1)
+        mesh, gl = FakeMesh([t]), FakeGitLab()
+        mesh.links = {t["id"]: [pr()]}
+        branch = "builder/change"
+        gl.mr_rows[TARGET] = mr_row(head=(10, "success"), source_branch=branch,
+                                   source_project_id=42, target_project_id=42,
+                                   author={"id": 5, "username": "builder"})
+        review_start = soon(-20).replace(microsecond=0)
+        pushed_at = review_start + dt.timedelta(seconds=push_offset)
+        pushes = {(PROJECT, branch): {"project_id": 42, "author_id": 5,
+                                      "author": {"username": push_by}, "id": 21,
+                                      "created_at": iso(pushed_at), "push_data": {"commit_to": SHA}}}
+        gl.latest_branch_push = lambda project, ref: pushes.get((project, ref))
+        self.cfg.gitlab_url = gl.base_url
+        self.agent.env_command = [sys.executable, "-c", "print('LANE_ID=author-lane\\nGITLAB_TOKEN=test-token')"]
+        r = self.runner(mesh, gl)
+        r.refresh_me()
+        reviewer = SimpleNamespace(agent=SimpleNamespace(name="reviewer"), agent_id="reviewer-id")
+        r.lanes = [r, reviewer]
+        review = r.store.create("reviewer", t["id"], "codex", t["title"], mode="review")
+        r.store.update(review, state=review_state, turns=1, created_at=iso(review_start))
+        verdict = f"Verify: SHIP @{verdict_sha}"
+        if not joint_verdict:
+            mesh.add_comment(t["id"], verdict, author=verdict_by,
+                             at=review_start + dt.timedelta(seconds=verdict_offset))
+        handed_at = soon(0)
+        mesh.outcomes = {t["id"]: [{"id": "handoff-receipt", "kind": "handoff", "task_id": t["id"],
+                                     "agent_id": handoff_by, "created_at": handed_at.isoformat()}]}
+        to = handoff_to or r.me.get("name") or self.agent.name
+        note = verdict if joint_verdict else "Merge the reviewed head."
+        receipt = mesh.add_comment(t["id"], f"Handed over to {to}.\n\n{note}",
+                                   author=handoff_by, at=handed_at)
+        receipt["metadata"] = {"typed_outcome": {"kind": "handoff", "outcome_id": "handoff-receipt"}}
+        if full:
+            for index in range(r.pool.repos[full].max_slots):
+                r.pool.lease(f"unrelated-task-{index}", full)
+            self.assertTrue(r.pool.full(full))
+        # mock: external boundary — GitLab /user for the token passed to the merge command.
+        identity = patch("mesh_runner.reviewer_merge.urllib.request.urlopen",
+                         side_effect=lambda *a, **kw: io.BytesIO(b'{"username":"builder"}'))
+        self.identity = identity.start()
+        self.addCleanup(identity.stop)
+        self.assertEqual(r.store.work_agents(t["id"]), [])
+        return r, t, mesh, gl
+
+    def assert_external_merge(self, r, t, mesh):
+        a = self.started(r)
+        self.assertEqual((a.agent, a.mode, a.turns, a.workspaces),
+                         (self.agent.name, "work", 0, []))
+        self.assertEqual(len(mesh.declared), 1)
+        self.assertEqual(self.runs(), [f"56 {PROJECT} {SHA}"])
+        self.assertIn("|author-lane|", (self.gate_dir / "seen.log").read_text())
+        evidence = a.wait["merge"]["external_ship"]
+        self.assertEqual((evidence["handoff"], evidence["push_event"]), ("handoff-receipt", 21))
+
+    def test_external_author_handoff_without_pool_contention(self):
+        r, t, mesh, _ = self.flow_from_external_author()
+        r.ship_due.add([self.agent.name], t["id"])
+        r._ship_due_pass()
+        self.assert_external_merge(r, t, mesh)
+
+    def test_external_ship_can_be_in_the_typed_handoff_itself(self):
+        r, t, mesh, _ = self.flow_from_external_author(joint_verdict=True)
+        r.ship_due.add([self.agent.name], t["id"])
+        r._ship_due_pass()
+        self.assert_external_merge(r, t, mesh)
+
+    def test_native_author_handoff_with_unrelated_pool_full(self):
+        r, t, mesh, _ = self.flow()
+        r.pool.lease("unrelated-task", "other")
+        self.assertTrue(r.pool.full("other"))
+        self.assertFalse(r._carry_fits(t["id"]))
+        mesh.add_comment(t["id"], f"Verify: SHIP @{SHA}", author="agent-reviewer", at=soon())
+        mesh.set_category(t["id"], "todo")
+        r._hold_cache.clear()
+        r.start_new(1)
+        self.started(r)
+        self.assertEqual(self.runs(), [f"56 {PROJECT} {SHA}"])
+
+    def test_external_author_handoff_with_unrelated_pool_full_and_no_event(self):
+        r, t, mesh, _ = self.flow_from_external_author(full="other")
+        self.assertFalse(r.pool.full("app"))
+        r.start_new(1)
+        self.assert_external_merge(r, t, mesh)
+        a = r.store.open_for_task(self.agent.name, t["id"])
+        r.life.to_completed(a, note="merge gate answered")
+        # A later mark may replace the lane's last SHIP. The original verdict still cannot replay.
+        r.store.mark(self.agent.name, t["id"], "ship_merge_wait", "a later SHIP")
+        r.ship_due.add([self.agent.name], t["id"])
+        r._ship_due_pass()
+        self.assertEqual(len(mesh.declared), 1)
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_missing_author_ship_or_handoff_provenance(self):
+        for override in ({"push_by": "someone-else"}, {"verdict_by": "other-reviewer"},
+                         {"verdict_sha": OTHER}, {"verdict_sha": SHA[:12]},
+                         {"handoff_by": "other-reviewer"}, {"handoff_to": "different-author"},
+                         {"push_offset": 1}, {"push_offset": 0}, {"verdict_offset": -1}):
+            with self.subTest(override=override):
+                r, t, mesh, _ = self.flow_from_external_author(**override)
+                r.ship_due.add([self.agent.name], t["id"])
+                r._ship_due_pass()
+                self.assertEqual(getattr(mesh, "declared", []), [])
+                self.assertEqual(self.runs(), [])
+
+    def test_assignment_before_review_settlement_keeps_merge_due_without_start_room(self):
+        r, t, mesh, _ = self.flow_from_external_author(full="other", review_state="running")
+        run = Runner.__new__(Runner)
+        run._wake_gen, run._task_owner = {}, TaskOwners()
+        run.agents = r.lanes
+        run.ship_due = r.ship_due = ShipDue(run.wake)
+        tid = t["id"]
+        self.assertFalse(r.pool.full("app"))
+        self.assertFalse(r._local_writer(tid))
+        run.wake_event("task.assigned", {"task_id": tid, "assignee_id": r.agent_id, "author_id": "reviewer-id"})
+        self.assertEqual(r.start_new(0), 0)
+        with patch("mesh_runner.runner.SHIP_DUE_RECHECK_SECONDS", 0):
+            r._ship_due_pass()
+            self.assertEqual(getattr(mesh, "declared", []), [])
+            self.assertEqual(r.ship_due.due(self.agent.name), [tid])
+            r.life.to_completed(r.store.latest_review(tid))
+            r._ship_due_pass()
+        self.assert_external_merge(r, t, mesh)
+
+    def test_new_review_without_turns_cannot_reuse_previous_review_for_work_start(self):
+        r, t, mesh, _ = self.flow_from_external_author()
+        r.store.create("reviewer", t["id"], "codex", t["title"], mode="review")
+        self.assertFalse(r._ship_merge_wait(t, "work"))
+        self.assertEqual(getattr(mesh, "declared", []), [])
+
+    def test_review_settlement_wakes_author_even_if_the_assignment_hint_expired(self):
+        r, t, mesh, _ = self.flow_from_external_author(full="other", review_state="running")
+        cfg = AgentConfig(name="reviewer", key="k2", harness="codex", profile_dir=self.agent.profile_dir,
+                          repos=self.agent.repos, env=self.agent.env)
+        rev = AgentRunner(self.cfg, cfg, r.store, mesh=mesh, adapter=self.adapter)
+        self._runners.append(rev)
+        rev.ship_due, rev.lanes, r.lanes = r.ship_due, [r, rev], [r, rev]
+        rev.me = {"id": "reviewer-id", "name": "reviewer"}
+        tid = t["id"]
+        with patch("mesh_runner.runner.SHIP_DUE_TTL_SECONDS", 0):
+            r.ship_due.add([self.agent.name], tid)
+            r._ship_due_pass()
+        self.assertEqual(r.ship_due.due(self.agent.name), [])
+        rev._finish(r.store.latest_review(tid), "completed")
+        r._ship_due_pass()
+        self.assert_external_merge(r, t, mesh)
+
+    def test_operator_disk_and_mesh_checkout_hold_external_handoff(self):
+        r, t, mesh, _ = self.flow_from_external_author()
+        self.agent.paused = True
+        r.ship_due.add([self.agent.name], t["id"])
+        r._ship_due_pass()
+        self.assertEqual(getattr(mesh, "declared", []), [])
+        self.agent.paused = False
+        r.ship_due.add([self.agent.name], t["id"])
+        r.pool.min_free_gb = 10 ** 9
+        r._ship_due_pass()
+        self.assertEqual(getattr(mesh, "declared", []), [])
+        r.pool.min_free_gb = 0
+        mesh.refuse_checkout.add(t["id"])
+        r.ship_due.add([self.agent.name], t["id"])
+        r._ship_due_pass()
+        self.assertEqual(getattr(mesh, "declared", []), [])
+        self.assertEqual(self.runs(), [])
+        self.assertIn("checkout refused", r.store.by_state(self.agent.name, ("aborted",))[0].note)
+
+    def test_order_holds_the_gate_and_changed_head_needs_fresh_ship(self):
+        r, t, mesh, gl = self.flow_from_external_author()
+        mesh.tasks[t["id"]]["description"] = f"merge-after: {TARGET2}"
+        gl.mr_rows[TARGET2] = mr_row()
+        r.ship_due.add([self.agent.name], t["id"])
+        r._ship_due_pass()
+        a = self.parked(r)
+        self.assertIn("waits for the merge order", a.wait["note"])
+        self.assertEqual(self.runs(), [])
+        gl.mr_rows[TARGET2] = mr_row("merged")
+        gl.mr_rows[TARGET]["sha"] = OTHER
+        a = self.check(r, a)
+        self.assertIn("the review covers the old head", a.wake_text)
+        self.assertEqual(self.runs(), [])
+
+    def test_gate_requires_the_author_token(self):
+        r, t, mesh, _ = self.flow_from_external_author()
+        self.identity.side_effect = lambda *a, **kw: io.BytesIO(b'{"username":"other"}')
+        r.ship_due.add([self.agent.name], t["id"])
+        r._ship_due_pass()
+        a = r.store.open_for_task(self.agent.name, t["id"])
+        self.assertIn("author identity check failed", a.wake_text)
+        self.assertEqual(self.runs(), [])
+
+    def test_lane_requires_the_linked_repo(self):
+        r, t, mesh, _ = self.flow_from_external_author()
+        self.agent.repos.clear()
+        r.ship_due.add([self.agent.name], t["id"])
+        r._ship_due_pass()
+        self.assertEqual(getattr(mesh, "declared", []), [])
+        self.assertEqual(self.runs(), [])
+
+    def test_full_workspace_still_holds_ordinary_work(self):
+        r, t, mesh, _ = self.flow_from_external_author(full="other")
+        mesh.comment_log.clear()
+        mesh.links[t["id"]] = [pr("https://git.example/g/other/-/merge_requests/12")]
+        r.start_new(1)
+        self.assertEqual(r.store.work_agents(t["id"]), [])
+        self.assertIsNone(r.store.open_for_task(self.agent.name, t["id"]))
+        self.assertIn("worktree pool full: other", r._pool_hold)
+
+    def test_branch_push_uses_the_most_recent_event_for_exact_ref(self):
+        gl = GitLab("https://git.example", "test-token")
+        unrelated = {"id": 3, "push_data": {"ref_type": "branch", "ref": "builder/change-2"}}
+        latest = {"id": 2, "push_data": {"ref_type": "branch", "ref": "builder/change", "commit_to": OTHER}}
+        old = {"id": 1, "push_data": {"ref_type": "branch", "ref": "builder/change", "commit_to": SHA}}
+        with patch.object(gl, "get", return_value=[unrelated, latest, old]) as request:
+            self.assertEqual(gl.latest_branch_push(PROJECT, "builder/change"), latest)
+        request.assert_called_once_with("projects/g%2Fapp/events?action=pushed&sort=desc&per_page=100&page=1")
 
 
 class SpokenAfter(ShipBench):

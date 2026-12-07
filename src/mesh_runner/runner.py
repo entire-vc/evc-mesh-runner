@@ -101,7 +101,7 @@ from . import limit_hold
 from .limit_routing import LimitRequest, LimitRouter
 from . import deploy_inventory
 from . import next_action
-from . import merge_order
+from . import merge_order, ship_handoff
 from . import reviewer_merge
 from . import source_review
 from . import source_requests
@@ -389,8 +389,7 @@ HOLD_WAKE_SIG = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 SHIP_MERGE_DECLARED = "review: SHIP on the head; the runner declared the merge wait"
 SHIP_PREFIX = "review verdict SHIP by "
 SHIP_MERGE_MARK = "ship_merge_wait"     # store mark: the SHIP verdict a runner merge wait was declared (or refused) on
-# A card handed back while the reviewer's turn still holds its writer slot is looked at again this often between
-# the steps of the author's tick, for at most SHIP_DUE_TTL_SECONDS; after that the ordinary start path has it.
+# A hand-back is rechecked between steps while the review settles. Settlement refreshes an expired hint.
 SHIP_DUE_RECHECK_SECONDS = 5
 SHIP_DUE_TTL_SECONDS = 600
 SHIP_DUE_EVENTS = ("task.assigned", "task.updated")     # Mesh events that can carry a hand-back to a lane
@@ -2300,7 +2299,9 @@ class AgentRunner:
             kept = [("?", f"release failed: {e}")]
         if kept:
             note = (note + "; " if note else "") + "worktrees: " + ", ".join(f"{p} ({r})" for p, r in kept)
-        self.life.to(a, state, note=note[:1000])
+        ended = self.life.to(a, state, note=note[:1000])
+        if ended and state == "completed" and a.mode == "review" and a.turns:
+            self._ship_handed_back(a)          # the writer may have been released before settlement
         self.procs.pop(a.id, None)
         if emit:                                  # emit=False: the caller writes this event itself
             self.emit(state, a, note=note[:300])
@@ -10350,7 +10351,8 @@ class AgentRunner:
         if state == "locked":
             return ""                          # GitLab is merging it right now
         head = str(mr.get("sha") or "")
-        if not m.get("job_trigger") and head != m["sha"] and re.fullmatch(r"[0-9a-f]{40,64}", head) \
+        if not (m.get("job_trigger") or m.get("external_ship")) and head != m["sha"] \
+                and re.fullmatch(r"[0-9a-f]{40,64}", head) \
                 and int(m.get("follows", 0) or 0) < MERGE_FOLLOWS:
             # A server rebase moved the head. Not a verdict: the gate re-reads the review evidence
             # and carries the SHIP over only when the MR's own diff is unchanged, else it refuses
@@ -10641,8 +10643,8 @@ class AgentRunner:
 
     def _merge_start(self, a: Attempt, wait: dict, m: dict, mr: dict) -> str:
         """Start the next gate run when one is due ('' = not now, or a wake text)."""
-        if self.paused():
-            return ""                          # observation continues; the operator holds new merge effects
+        if self.paused() or (m.get("external_ship") and self.pool.disk_hold()):
+            return ""                          # observe the MR while starts are held
         runs = int(m.get("runs", 0) or 0)
         last = parse_time(m.get("last_run"))
         if runs:
@@ -10673,7 +10675,7 @@ class AgentRunner:
             return ""                          # the card could not be read just now: try again later
         if refusal:
             return refusal
-        if self.paused():
+        if self.paused() or (m.get("external_ship") and self.pool.disk_hold()):
             return ""                          # a token may have arrived during environment/identity reads
         receipt = None
         if m.get("job_trigger"):
@@ -10818,6 +10820,15 @@ class AgentRunner:
                 return f"cannot read the card to check the merge request ({type(e).__name__}); not merging"
             return None
         m.pop("task_errors", None)
+        if m.get("external_ship"):
+            if (task.get("assignee_id") != self.agent_id or self.cats.category(task) not in WORKING
+                    or task.get("human_gate") or not ship_handoff.repo_allowed(
+                        self.mesh, self.gitlab.base_url, self.lane_repos, self.access.current, a.task_id, wait["target"])):
+                return "external SHIP: the author or repository no longer admits this merge"
+            try:
+                reviewer_merge.check_gitlab_identity(env, self.agent.gitlab_username, self.cfg.gitlab_url)
+            except reviewer_merge.Refused as e:
+                return f"external SHIP: author identity check failed ({e})"
         labelled = reviewer_merge.LABEL in [str(l.get("name") if isinstance(l, dict) else l) for l in task.get("labels") or []]
         if not labelled and reviewer_merge.MARKER not in text:
             return ""
@@ -13232,12 +13243,14 @@ class AgentRunner:
           to the author with that verdict;
         - ``work``: the reviewer handed the card back (todo / in progress) and the work start would open
           the author's session on it; the verdict is the newest one since the author's own last work.
+          For work outside this runner, require the independent handoff and the author's GitLab push.
         False = not this case, or the declaration failed: the author's session starts as before. Never for
         the author's own verdict, a gated card, a paused lane, a verdict someone else spoke after (the
         author reads that in a session), or a second time for the same verdict."""
         tid = task["id"]
         if not self.merge_enabled or task.get("human_gate") or self.paused():
             return False
+        external = None
         if mode == "review":
             fed = str((self._review_why.get(tid) or {}).get("event") or "")
             if not fed.startswith(SHIP_PREFIX):
@@ -13245,18 +13258,33 @@ class AgentRunner:
             since = parse_time((self._review_why.get(tid) or {}).get("since"))
             comments = self._comments(tid)
         elif mode == "work":
-            if self.store.previous_work(self.agent.name, tid, "") is None:
-                return False                   # the lane never worked on it: no verdict of its work to merge
             fed = ""
-            comments = self._comments(tid)
-            own = self._own_work(tid, comments)
-            since = own[1] if own else None
+            if self.store.previous_work(self.agent.name, tid, "") is None:
+                if task.get("assignee_id") != self.agent_id or self.cats.category(task) not in WORKING:
+                    return False
+                review = self.store.latest_review(tid)
+                if not review or not review.turns or review.state != "completed" or review.agent == self.agent.name:
+                    return False
+                reviewer = next((ar.agent_id for ar in self.lanes if ar.agent.name == review.agent), "")
+                if not reviewer or reviewer == self.agent_id:
+                    return False
+                external = ship_handoff.latest(self.mesh, tid, review, reviewer, CLOCK_SLACK)
+                if external is None:
+                    return False
+                since = external[1]
+                comments = self._comments(tid)
+            else:
+                comments = self._comments(tid)
+                own = self._own_work(tid, comments)
+                since = own[1] if own else None
         else:
             return False
         if since is None:
             return False
         hit: list = []
-        event = self._verdict_event(comments, since, lambda: self._task_heads(tid), hit, task=task)
+        # For an external handoff a newer stale verdict still supersedes an older one. Check the
+        # current head only after selecting the newest verdict.
+        event = self._verdict_event(comments, since, lambda: [] if external else self._task_heads(tid), hit, task=task)
         if not event.startswith(SHIP_PREFIX) or not hit or (fed and event != fed):
             return False
         verdict = hit[0]
@@ -13275,33 +13303,52 @@ class AgentRunner:
             if author not in (by, self.agent_id) and not (c.get("body") or "").startswith("[runner"):
                 return False                   # someone else spoke after the verdict: the author reads it
         named = SHIP_SHA.search(line)
-        target = self._ship_merge_target(task, named.group(1).lower()) if named else None
+        if not named:
+            return False
+        try:
+            target = ship_handoff.merge_target(
+                self.mesh, self.gitlab.base_url, _GitLabReads(self).get_mr, tid, named.group(1).lower())
+        except (MeshError, OSError, _GitLabDown, _TargetUnreadable):
+            return False
         if target is None:
             return False
-        project, iid, head = target
-        after = self._ship_order_carry(task, f"{project}!{iid}")
+        project, iid, head, mr = target
+        external_key = ""
+        evidence = {}
+        if external:
+            handoff, review_started_at, handed_at = external
+            verdict_at = parse_time(verdict.get("created_at"))
+            if (not verdict.get("id") or by != handoff["agent_id"] or not verdict_at or verdict_at > handed_at
+                    or named.group(1).lower() != head
+                    or not ship_handoff.to_author(
+                        self.me.get("name") or self.agent.name, handoff, handed_at, [verdict, *after])):
+                return False
+            external_key = f"ship_external_verdict:{verdict['id']}"
+            if self.store.mark(self.agent.name, tid, external_key):
+                return False
+            if not ship_handoff.repo_allowed(self.mesh, self.gitlab.base_url, self.lane_repos,
+                                             self.access.current, tid, f"{project}!{iid}"):
+                return False
+            push = ship_handoff.author_push(self.gitlab, self.agent.gitlab_username, project, mr, head, review_started_at)
+            if push is None:
+                return False
+            evidence = {"verdict": verdict["id"], "handoff": handoff["id"], "push_event": push}
+        after = merge_order.carried_wait(self.mesh, tid, self.agent_id, f"{project}!{iid}")
         if after is None:
             # the merge wait replaces the author's wait in Mesh: one not read is never replaced (and its
             # order never lost); the runner declares nothing and the verdict goes the ordinary way
             log.info("%s: #%s SHIP: the author's wait cannot be read; no runner merge wait, the author reads "
                      "the verdict", self.agent.name, task["id"][:8])
             return False
-        state, why = self._ship_order_state(task, after)
-        if state == merge_order.BROKEN:
-            # declared all the same: the gate's first check wakes the author with the reason
-            note = (f"SHIP @{head[:12]}: the merge order cannot be met ({why[:300]}); the merge gate does not run "
-                    "(declared by the runner on the verdict)")
-        elif state in (merge_order.HELD, merge_order.MISSING):
-            note = (f"SHIP @{head[:12]}: the merge gate waits for the merge order ({why[:300]}) and starts once it is "
-                    "met (declared by the runner on the verdict)")
-        else:
-            note = f"SHIP @{head[:12]}: the merge gate runs now (declared by the runner on the verdict)"
+        note = merge_order.verdict_note(self.mesh, self.gitlab, self.cats, task, after, head)
         outcome = from_typed({"kind": "wait"}, {"kind": "merge", "project_path": project, "mr_iid": iid,
                                                 "after_sha": head, "note": note}, now(), task["id"][:8], merge=True)
         if outcome.kind != "merge":
             return False
         if after:
             outcome.extra["merge"]["after"] = after
+        if evidence:
+            outcome.extra["merge"]["external_ship"] = evidence
         try:
             a = self.store.create(self.agent.name, task["id"], self.agent.harness, task.get("title", ""),
                                   mode=mode)
@@ -13309,6 +13356,9 @@ class AgentRunner:
             return False
         if not self._acquire(a):
             self.life.to_aborted(a, note="runner merge wait: checkout refused")
+            return False
+        if external_key and not self.store.add_mark(self.agent.name, tid, external_key, signature):
+            self._finish(a, "aborted", "runner merge wait: external verdict already used")
             return False
         try:
             res = self.mesh.wait_for(task["id"], {"on": "merge", "project_path": project, "mr_iid": iid,
@@ -13351,50 +13401,6 @@ class AgentRunner:
             self._guard(current, "wake", self._wake_budgeted)
         return True
 
-    def _ship_order_carry(self, task: dict, own: str) -> list[str] | None:
-        """The author's own open ``wait_for on=mr until=merged`` on another GitLab merge request than ``own``
-        (the one being merged), as a merge order reference; the runner's merge wait replaces that wait in
-        Mesh, so the order it held is carried into the merge wait. [] when there is none; None when Mesh
-        cannot say which wait the author holds, or holds one on a merge request it does not name readably
-        (the caller then declares nothing). Read from the raw wait row, never from a parse or a default
-        baseline of it: a wait without (or with a partial) ``after_sha``/``after_status``, on a merge
-        request GitLab does not answer for, is still an order."""
-        try:
-            wait = self.mesh.active_wait(task["id"], self.agent_id)
-        except Exception:                      # noqa: BLE001 - unreadable: never assumed without an order
-            return None
-        if not isinstance(wait, dict) or not wait.get("id"):
-            return []
-        if str(wait.get("kind") or "") != "mr" or str(wait.get("until") or "") != "merged":
-            return []
-        if str(wait.get("provider") or "gitlab") != "gitlab":
-            return []                          # a GitHub pull request: not this GitLab's merge order
-        project = wait.get("project_path")
-        try:
-            iid = int(wait.get("mr_iid") or 0)
-        except (TypeError, ValueError):
-            iid = 0
-        if not isinstance(project, str) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", project) or iid < 1:
-            return None                        # a merge wait it cannot name: never dropped as "none"
-        target = f"{project}!{iid}"
-        return [] if target == own else [f"mr:{target}"]
-
-    def _ship_order_state(self, task: dict, after: list[str]) -> tuple[str, str]:
-        """The card's merge order at the verdict (``merge_order``): (state, text). The gate itself checks it
-        again before every run; this one only words the declaration and keeps a broken order undeclared."""
-        try:
-            text = merge_order.description(task)
-        except ValueError:                     # a list row without its description: read the card itself
-            try:
-                fresh = self.mesh.task(task["id"])
-                text = merge_order.description(fresh.get("task", fresh) if isinstance(fresh, dict) else {})
-            except (MeshError, OSError, ValueError):
-                text = ""                      # the gate reads the card again before it runs
-        order = merge_order.refs(text, after)
-        if not order:
-            return merge_order.MET, ""
-        return merge_order.evaluate(order, self.mesh, self.gitlab, self.cats)
-
     def _ship_due_pass(self) -> None:
         """Between the steps of a tick (and between the cards of its long loops): the cards that may have
         come back to this lane with a reviewer's SHIP (``ShipDue``) get the runner's merge wait now. The
@@ -13423,16 +13429,19 @@ class AgentRunner:
             if step:
                 progress.step(step)
 
-    def _ship_due_one(self, tid: str) -> bool:
-        """One handed-back card; True = look again shortly (the reviewer's turn still holds it)."""
+    def _ship_due_one(self, tid: str, task: dict | None = None) -> bool:
+        """One handed-back card; True = look again shortly while the review settles."""
         if self.store.open_for_task(self.agent.name, tid):
             return False                       # an attempt holds the card: its own paths read the verdict
-        if self.store.previous_work(self.agent.name, tid, "") is None:
-            return False                       # never this lane's work: no verdict of its work to merge
         if self._local_writer(tid):
             return True                        # the reviewer's turn still holds the card's writer slot
+        review = self.store.latest_review(tid)
+        if review and review.state in OPEN and self.store.previous_work(self.agent.name, tid, "") is None:
+            return True                        # external work needs a settled review, even after writer release
         try:
-            task = self.mesh.task(tid)
+            task = task if task is not None else self._task(tid)
+            if not task:
+                return False
             category = self.cats.category(task)
         except (MeshError, OSError):
             return False                       # the start path reads it again
@@ -13451,36 +13460,14 @@ class AgentRunner:
             return
         here = {ar.agent.name for ar in self.lanes}
         authors = [n for n in self.store.work_agents(a.task_id) if n != self.agent.name and n in here]
-        self.ship_due.add(authors, a.task_id, poke=True)
-
-    def _ship_merge_target(self, task: dict, sha: str) -> tuple[str, int, str] | None:
-        """(project, iid, full head) of the card's one open, non-draft GitLab merge request whose head the
-        verdict names; None when there is none, more than one is open, or anything is unreadable."""
         try:
-            links = self.mesh.vcs_links(task["id"])
-        except (MeshError, OSError):
-            return None
-        gl = _GitLabReads(self)
-        found = []
-        for target in gitlab_mr_targets(links, self.gitlab.base_url):
-            try:
-                row = gl.get_mr(target)
-            except (_GitLabDown, _TargetUnreadable):
-                return None
-            state = row.get("state") if isinstance(row, dict) else None
-            if state not in ("opened", "locked", "merged", "closed"):
-                return None
-            if state in ("opened", "locked"):
-                found.append((target, row))
-        if len(found) != 1:
-            return None
-        target, row = found[0]
-        head = str(row.get("sha") or "").lower()
-        if (row.get("state") != "opened" or row.get("draft") or row.get("work_in_progress")
-                or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) or not head.startswith(sha)):
-            return None
-        project, _, iid = target.rpartition("!")
-        return project, int(iid), head
+            task = self._safe_task(a.task_id)
+        except OSError:
+            task = None
+        if task and self.cats.category(task) in WORKING:
+            authors.extend(ar.agent.name for ar in self.lanes if ar.agent.name not in (*authors, self.agent.name)
+                           and ar.agent_id and ar.agent_id == task.get("assignee_id"))
+        self.ship_due.add(authors, a.task_id, poke=True)
 
     def _review_without_verdict(self, attempt_id: str) -> bool:
         """The review attempt ``attempt_id`` is over and decided nothing: its last word was no verdict
@@ -15132,6 +15119,8 @@ class AgentRunner:
             if (task.get("_mode") != source_review.MODE and self._pool_full()
                     and not self._workspace_free_candidate(task, task.get("_mode", "work"))
                     and not self._carry_fits(tid)):
+                if self.merge_enabled and task.get("_mode", "work") == "work":
+                    self._ship_due_one(tid, task)  # a sessionless merge wait only needs a Mesh checkout
                 self._break_review_streaks()
                 continue                       # a later typed decision may need no Git slot
             review = task.get("_mode") == "review"

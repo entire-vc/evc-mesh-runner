@@ -174,3 +174,53 @@ def evaluate(order: list[str], mesh, gitlab, cats) -> tuple[str, str]:
         if found[state]:
             return state, "; ".join(found[BROKEN] if state == BROKEN else found[MISSING] + found[HELD])
     return MET, ", ".join(_name(r) for r in order)
+
+
+def carried_wait(mesh, task_id: str, agent_id: str, own: str) -> list[str] | None:
+    """The author's own open ``wait_for on=mr until=merged`` on another GitLab merge request than ``own``
+    (the one being merged), as a merge order reference; the runner's merge wait replaces that wait in
+    Mesh, so the order it held is carried into the merge wait. [] when there is none; None when Mesh
+    cannot say which wait the author holds, or holds one on a merge request it does not name readably
+    (the caller then declares nothing). Read from the raw wait row, never from a parse or a default
+    baseline of it: a wait without (or with a partial) ``after_sha``/``after_status``, on a merge
+    request GitLab does not answer for, is still an order."""
+    try:
+        wait = mesh.active_wait(task_id, agent_id)
+    except Exception:                      # noqa: BLE001 - unreadable: never assumed without an order
+        return None
+    if not isinstance(wait, dict) or not wait.get("id"):
+        return []
+    if str(wait.get("kind") or "") != "mr" or str(wait.get("until") or "") != "merged":
+        return []
+    if str(wait.get("provider") or "gitlab") != "gitlab":
+        return []                          # a GitHub pull request: not this GitLab's merge order
+    project = wait.get("project_path")
+    try:
+        iid = int(wait.get("mr_iid") or 0)
+    except (TypeError, ValueError):
+        iid = 0
+    if not isinstance(project, str) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", project) or iid < 1:
+        return None                        # a merge wait it cannot name: never dropped as "none"
+    target = f"{project}!{iid}"
+    return [] if target == own else [f"mr:{target}"]
+
+
+def verdict_note(mesh, gitlab, categories, task: dict, after: list[str], head: str) -> str:
+    """Describe the current order in the wait note. The gate checks it again before every run."""
+    try:
+        text = description(task)
+    except ValueError:                     # a list row without its description: read the card itself
+        try:
+            fresh = mesh.task(task["id"])
+            text = description(fresh.get("task", fresh) if isinstance(fresh, dict) else {})
+        except (MeshError, OSError, ValueError):
+            text = ""                      # the gate reads the card again before it runs
+    order = refs(text, after)
+    state, why = evaluate(order, mesh, gitlab, categories) if order else (MET, "")
+    if state == BROKEN:
+        detail = f"the merge order cannot be met ({why[:300]}); the merge gate does not run"
+    elif state in (HELD, MISSING):
+        detail = f"the merge gate waits for the merge order ({why[:300]}) and starts once it is met"
+    else:
+        detail = "the merge gate runs now"
+    return f"SHIP @{head[:12]}: {detail} (declared by the runner on the verdict)"
