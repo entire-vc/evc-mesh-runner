@@ -14,11 +14,12 @@ from pathlib import Path
 
 from . import repo_admission, workspace_requests as spool
 from .adapters.base import group_alive
-from .store import iso
-from .workspace import RepoSpec, WorkspaceError, git
+from .store import OPEN, iso
+from .workspace import OwnershipAdmissionRefused, RepoSpec, WorkspaceError, git
 
 SPOOL = 'local-canon-admission'
 PREFIX = 'local_canon:'
+HANDBACK = 'local_canon_handback:'
 FIELDS = spool.FIELDS | {'operation', 'repo', 'source', 'binding_id'}
 
 
@@ -98,7 +99,7 @@ def validate(request: dict, agent: str) -> None:
     if set(request) != FIELDS:
         raise ValueError('request schema mismatch')
     spool.validate({k: request[k] for k in spool.FIELDS}, agent)
-    if request['operation'] not in ('admit', 'revoke'):
+    if request['operation'] not in ('admit', 'revoke', 'handback'):
         raise ValueError('invalid operation')
     if (not isinstance(request['repo'], str) or not request['repo'] or len(request['repo']) > 128
             or '/' in request['repo'] or '\\' in request['repo']):
@@ -193,8 +194,23 @@ def restored_marks(r, a, paths: list[str]) -> dict[str, str]:
                 and row['pool'] == r.pool._pool(binding['repo']) and row['state'] == 'leased']
         if len(rows) != 1 or rows[0]['path'] not in paths:
             raise WorkspaceError('local canonical restored lease is ambiguous')
+        binding.pop('handback_pin', None)
         marks[key(a, binding['repo'])] = json.dumps({**binding, 'path': rows[0]['path']})
     return marks
+
+
+def handback_pins(r, a) -> dict[str, tuple[str, str]]:
+    """Pins survive a parked or interrupted adoption until its restore is committed."""
+    pins = {}
+    for binding in bindings(r, a):
+        if binding['phase'] != 'active' or 'handback_pin' not in binding:
+            continue
+        pin = binding['handback_pin']
+        if (not isinstance(pin, list) or len(pin) != 2 or not isinstance(pin[0], str)
+                or not isinstance(pin[1], str) or len(pin[1]) != 64):
+            raise WorkspaceError('checkpoint: invalid local canonical handback pin')
+        pins[binding['repo']] = tuple(pin)
+    return pins
 
 
 def validate_paths(r, a) -> None:
@@ -214,11 +230,138 @@ def handle(r, request: dict) -> dict:
     receipt = {k: request[k] for k in FIELDS - {'version', 'created', 'expires'}}
     receipt['at'] = int(time.time())
     try:
-        receipt['status'] = _handle(r, request, receipt)
+        receipt['status'] = (_authorize_handback(r, request) if request['operation'] == 'handback'
+                             else _handle(r, request, receipt))
     except (ValueError, OSError, WorkspaceError):
         # Git output may contain credential URLs: never copy exceptions into receipts.
         receipt['status'] = 'failed_preserved'
     return receipt
+
+
+def _handback_key(repo):
+    return HANDBACK + repo
+
+
+def pending_handbacks(r, task_id):
+    return r.store.task_marks(r.agent.name, task_id, HANDBACK)
+
+
+def _handback_source(r, request, task, *, destination=''):
+    """Prove the old writer, original grant, registered clone and exact saved snapshot."""
+    task_id, repo = request['task'], request['repo']
+    if not task or task['id'] != task_id or not r._still_ours(task):
+        raise ValueError('task owner changed')
+    _, note = r._ownership_checkpoint_note(task_id, task)
+    old = r.store.get(request['attempt'])
+    if (not old or old.state != 'completed' or not old.turns
+            or old.agent != r.agent.name or request['agent'] != old.agent or old.task_id != task_id
+            or note.get('task') != task_id or note.get('lane') != old.agent
+            or note.get('attempt') != old.id or sorted(note.get('workspaces', [])) != sorted(old.workspaces)):
+        raise ValueError('owner or handback source changed')
+    if (old.pid and group_alive(old.pid, old.stamp)
+            or r.pool.leased_to(old.id)
+            or any(a.agent == old.agent and a.state in OPEN and a.id != destination
+                   for a in r.store.on_task(task_id))):
+        raise ValueError('writer has not finished')
+    binding = next((b for b in bindings(r, old) if b['repo'] == repo), None)
+    if (not binding or binding['phase'] != 'active' or binding['binding_id'] != request['binding_id']
+            or binding['source'] != request['source']):
+        raise ValueError('historic admission does not match')
+    drift, source = r._admission_drift(repo, local=True)
+    if (drift or any(s.name == repo or s.base.resolve() == source.spec.base.resolve()
+                     for s in r.lane_repos)
+            or r.pool.repos.get(repo, source.spec) != source.spec
+            or fingerprint(source, r.env) != request['source']):
+        raise ValueError('registered local source changed')
+    rows = r.pool._checkpoint_rows(old.id)
+    row = next((row for row in rows if row['repo'] == repo), None)
+    if (not row or row['phase'] not in ('released', 'transferred') or row['source'] != binding['path']
+            or sorted(i['source'] for i in rows) != sorted(old.workspaces)):
+        raise ValueError('original snapshot journal differs')
+    checkpoint = Path(row['checkpoint'])
+    checkpoints = r.pool._checkpoints()
+    if checkpoint.parent != checkpoints.root:
+        raise ValueError('snapshot location differs')
+    manifest = checkpoints.parse_manifest(checkpoint, expected_sha256=request['generation'])
+    metadata = manifest.get('metadata')
+    if (not isinstance(metadata, dict) or metadata.get('task') != task_id
+            or metadata.get('attempt') != old.id or metadata.get('repo') != repo
+            or manifest.get('source') != row['source']):
+        raise ValueError('saved snapshot binding differs')
+    return source.spec, row
+
+
+def _authorize_handback(r, request):
+    task_id, repo = request['task'], request['repo']
+    mark = _handback_key(repo)
+    saved = pending_handbacks(r, task_id).get(mark)
+    previous = json.loads(saved) if saved else {}
+    if previous.get('request') == request:
+        return 'handback_authorized'  # Immutable receipt retry, even after the grant is used.
+    if request['expires'] <= int(time.time()):
+        return 'expired'
+    prior_request = previous.get('request')
+    if (prior_request and not previous.get('target') and prior_request['expires'] > int(time.time())
+            and prior_request['attempt'] == request['attempt']):
+        return 'rejected_pending_handback'
+    if prior_request and prior_request['created'] >= request['created']:
+        return 'stale_handback'
+    _handback_source(r, request, r._task(task_id))
+    if r._maintenance_held(r.store.get(request['attempt'])):
+        return 'rejected_maintenance'
+    r.store.mark(r.agent.name, task_id, mark, json.dumps({'request': request}))
+    return 'handback_authorized'
+
+
+def prepare_handback(r, a, task, source, rows):
+    """Resolve only local rows with an operator grant for this handback."""
+    local_names = {s.spec.name for s in r.cfg.local_canon_repositories}
+    if source and source.agent == a.agent and source.task_id == a.task_id:
+        local_names.update(b['repo'] for b in bindings(r, source))
+    local_rows = {row['repo']: row for row in rows if row['repo'] in local_names}
+    grants, specs = {}, {}
+    pending = pending_handbacks(r, a.task_id) if local_rows else {}
+    for repo, row in local_rows.items():
+        try:
+            raw = pending[_handback_key(repo)]
+            grant = json.loads(raw)
+            request = grant['request']
+            validate(request, a.agent)
+            if (request['operation'] != 'handback' or request['repo'] != repo
+                    or request['attempt'] != source.id or request['task'] != a.task_id
+                    or a.mode != 'work' or not grant.get('target') and request['expires'] <= int(time.time())
+                    or grant.get('target', a.id) != a.id):
+                raise ValueError('grant is stale')
+            spec, current = _handback_source(r, request, task, destination=a.id)
+            if current != row:
+                raise ValueError('source row changed')
+        except (AttributeError, KeyError, TypeError, ValueError, OSError, WorkspaceError) as exc:
+            raise OwnershipAdmissionRefused(
+                f'ownership checkpoint: {repo}: local canonical handback requires a fresh exact admission') from exc
+        grants[repo] = grant
+        specs[repo] = spec
+    return grants, specs
+
+
+def bind_handback(r, a, grants, rows):
+    """Commit the one-shot grant and attempt binding in the journal adoption transaction."""
+    destination = r.store.get(a.id)
+    if (not destination or destination.state not in ('starting', 'ready')
+            or destination.agent != a.agent or destination.task_id != a.task_id
+            or destination.mode != 'work'):
+        raise OwnershipAdmissionRefused('ownership checkpoint: handback destination changed')
+    journals = {row['repo']: row for row in rows}
+    for repo, grant in grants.items():
+        if grant.get('target') == a.id:
+            continue
+        request = grant['request']
+        row = journals[repo]
+        binding = dict(phase='active', agent=a.agent, task=a.task_id, attempt=a.id, repo=repo,
+                       binding_id=request['request_id'], source=request['source'], generation=spool.generation(a),
+                       path=row['source'], handback_from=request['binding_id'],
+                       handback_pin=[row['checkpoint'], request['generation']])
+        r.store.mark(a.agent, a.task_id, key(a, repo), json.dumps(binding))
+        r.store.mark(a.agent, a.task_id, _handback_key(repo), json.dumps({**grant, 'target': a.id}))
 
 
 def _commit(r, a, request: dict, marks: dict, paths: list[str], validate=None, **changes) -> bool:

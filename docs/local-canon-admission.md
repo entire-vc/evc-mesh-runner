@@ -72,6 +72,31 @@ The additional path travels through ordinary resume and workspace issue. It is
 revalidated at launch, survives restart and checkpoint restore, and is never added
 to the lane's Mesh repository list or another attempt's inventory.
 
+## Authorize owner handback
+
+After Mesh assigns the task back to its original lane, an operator can authorize
+the next ordinary work attempt to adopt one saved local-canon checkout. Use the
+completed source attempt from the ownership checkpoint, its original active
+binding ID and the SHA-256 digest of the saved `manifest.json` for that repository.
+Read the journal and manifest without editing them. Submit a fresh request ID.
+
+```sh
+mesh-runner admit-workspace-handback --config "$CONFIG" \
+  --agent "$LANE" --task "$TASK_ID" --attempt "$SOURCE_ATTEMPT" \
+  --repo workspace --binding-id "$ORIGINAL_BINDING" \
+  --checkpoint-sha256 "$MANIFEST_SHA256" --request-id "$REQUEST_ID" --ttl-seconds 300
+```
+
+The `handback_authorized` receipt confirms the scoped request. The ordinary task
+start checks the owner, original binding, source identity and journal again,
+then consumes the request for one new attempt. The request ID becomes the new
+binding ID. The runner compares the admitted digest with the exact bytes it
+uses for restore, including after a start was parked for space or a free slot.
+The original snapshots remain available and the forge checkouts still pass
+their usual admission checks. Repeat the command with the same
+request ID to read its receipt without renewing the deadline or creating
+another binding.
+
 ## Revoke the binding
 
 Use the binding ID from the successful admission receipt, a fresh request ID and

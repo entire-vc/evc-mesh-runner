@@ -1645,62 +1645,8 @@ class AgentRunner:
                                      "branch and the MR before going on.",
                           key=f"ownership-snapshots-lost|{note['attempt']}")
             return []
-        names = {}
-        if self.access.mesh:
-            from .checkpoint_admission import repository_names
-            names = repository_names(source_rows,
-                [*self.cfg.host_repositories, *self.agent.repos], self.lane_repos,
-                self.pool._checkpoints(), self.pool.repos, self.pool.env, access=self.access.current)
-        elif {r["repo"] for r in source_rows} - {r.name for r in self.lane_repos}:
-            raise OwnershipAdmissionRefused("ownership checkpoint: repository no longer admitted")
-        if any(name is None for name in names.values()):
-            if (note.get('task') != a.task_id or note.get('lane') != self.agent.name or not source
-                    or sorted(note.get('workspaces', [])) != sorted(source.workspaces)):
-                raise InventoryError('ownership checkpoint: loss note task/owner/snapshot binding differs; '
-                                     'recover the original ownership note before retrying')
-            expected = self.access.current
-            def validate():
-                from .checkpoint_admission import clone_identity, required_repositories
-                separated = ', '.join(sorted(k for k, v in names.items() if v is None))
-                try:
-                    fresh = self.mesh.me()
-                    fresh = fresh.get('agent', fresh)
-                    grant = repo_access.parse(fresh.get('repository_access'))
-                    if (fresh.get('id') != self.agent_id or grant != expected
-                            or self.access.current != expected):
-                        raise InventoryError('admission changed; refresh the current grant and retry')
-                    saved = self.store.mark(self.agent.name, repo_access.STORE_TASK, repo_access.STORE_KEY)
-                    if not saved or repo_access.parse(json.loads(saved[0])) != expected:
-                        raise InventoryError('persisted admission changed; refresh the current grant and retry')
-                    fresh_task = self._task(a.task_id)
-                    if not self._still_ours(fresh_task, a.mode):
-                        raise InventoryError('task owner/status changed; return the task to its owner before retrying')
-                    if self.store.mark(self.agent.name, a.task_id, self.OWNERSHIP_LOSS) != raw:
-                        raise InventoryError('ownership note changed; retry from the current source')
-                    required = required_repositories(self.mesh.vcs_links(a.task_id))
-                    configured = [*self.cfg.host_repositories, *self.agent.repos]
-                    specs = {spec.name: spec for spec in configured}
-                    for name, target in names.items():
-                        if target is None and clone_identity(specs[name], self.pool.env) in required:
-                            raise OwnershipAdmissionRefused(
-                                f'{name}: required by a live VCS link; '
-                                'an authorized owner must recover the required repository', required=required)
-                    fresh_names = repository_names(source_rows, configured, self.lane_repos,
-                        self.pool._checkpoints(), self.pool.repos, self.pool.env, access=grant)
-                    if fresh_names != names:
-                        raise InventoryError('inventory binding changed; retry with the current inventory')
-                    return self.access.stamp()
-                except OwnershipAdmissionRefused as e:
-                    raise OwnershipAdmissionRefused(
-                        f'ownership checkpoint: {separated}: {e}', required=e.required) from e
-                except InventoryError as e:
-                    raise InventoryError(f'ownership checkpoint: {separated}: {e}') from e
-                except (MeshError, OSError, ValueError, KeyError, TypeError) as e:
-                    raise InventoryError(f'ownership checkpoint: {separated}: fresh admission/VCS '
-                                         f'proof unavailable; restore that evidence before retrying ({type(e).__name__})') from e
-            validate()
-            return self.pool.adopt_checkpoints(note['attempt'], a.id, repo_names=names, validate=validate)
-        return self.pool.adopt_checkpoints(note["attempt"], a.id, repo_names=names)
+        from .checkpoint_handover import adopt_ownership
+        return adopt_ownership(self, a, task, raw, note, source, source_rows)
 
     TURN_CAP_CARRY = "turn_cap_carry"
 
@@ -11383,6 +11329,9 @@ class AgentRunner:
                     or normal_leased_repos != normal_configured_repos and not journal):
                 self._release_gate(a, "metadata-workspaces-changed")
                 return
+            pins = local_canon.handback_pins(self, a)
+            if pins and all(r["phase"] == "active" for r in journal):
+                raise InventoryError("checkpoint: local canonical handback journal missing or already active")
             if journal and any(r["phase"] != "active" for r in journal):
                 # Finish an interrupted release even below the disk floor: verified
                 # checkpoints make returning source slots safe and may free space.
@@ -11416,7 +11365,7 @@ class AgentRunner:
                     self._log_hold("resume", a.task8, "no free worktree", episode="resume workspace")
                     return
                 try:
-                    paths, restored = self.pool.restore(a.id, expected_repos=expected_repos)
+                    paths, restored = self.pool.restore(a.id, expected_repos=expected_repos, pins=pins)
                 except RestoreRefused as e:
                     self._restore_refused(a, e)
                     raise
@@ -11441,10 +11390,9 @@ class AgentRunner:
                     self.store.event(a.id, "workspace_moved", json.dumps({"count": count}))
                 moved_marks.update(local_canon.restored_marks(self, a, paths))
                 # the guard's map and the kept session land together: never a kept session without it
-                self.store.update_with_marks(a, moved_marks, workspaces=paths,
-                                             session_id=a.session_id if keep else "", pid=0, stamp="")
-                self.store.db.execute("UPDATE workspace_checkpoints SET phase='active' "
-                                      "WHERE owner=? AND attempt=?", (self.pool.owner, a.id))
+                if not self.pool.activate_restore(a, paths, moved_marks, expect="ready",
+                                                  session_id=a.session_id if keep else "", pid=0, stamp=""):
+                    raise InventoryError("checkpoint: attempt changed before restore completed")
             elif not journal and needs_normal_admission:
                 owned = [r for r in self.pool.rows() if r["attempt"] == a.id]
                 if not (text_only or (was_metadata and metadata_only(task, a.mode) and not owned)):
@@ -15393,7 +15341,8 @@ class AgentRunner:
             # a turn-cap continuation goes on in the card's own working copies (``_turn_cap_carry``)
             carried_from, carried = (frozenset(), {}) if no_workspace else self._turn_cap_carry(a.task_id, a.id)
             snapshots = {r["repo"] for r in journal}
-            plan = repo_admission.workspace_plan(lane, targets, snapshots | set(carried))
+            inventory = self._attempt_repos(a) if journal else lane
+            plan = repo_admission.workspace_plan(inventory, targets, snapshots | set(carried))
             inheritable = {name: p for name, p in carried.items()
                            if name not in snapshots and self.pool.inheritable(p, carried_from)}
             self.store.mark(self.agent.name, a.task_id, RECEIPT_KEY,
@@ -15414,7 +15363,8 @@ class AgentRunner:
             if journal:
                 # Adoption durably recorded the source inventory before the first restore.
                 try:
-                    restored_paths, _ = self.pool.restore(a.id, expected_repos=snapshots)
+                    restored_paths, _ = self.pool.restore(a.id, expected_repos=snapshots,
+                                                          pins=local_canon.handback_pins(self, a))
                 except RestoreRefused as e:
                     self._restore_refused(a, e)
                     raise
@@ -15422,9 +15372,9 @@ class AgentRunner:
                     if str(e).startswith("no free worktree") or self.pool.disk_hold():
                         return self._hold_adopted_start(a)
                     raise
-                self.store.update(a, workspaces=restored_paths)
-                self.store.db.execute("UPDATE workspace_checkpoints SET phase='active' "
-                                      "WHERE owner=? AND attempt=?", (self.pool.owner, a.id))
+                marks = local_canon.restored_marks(self, a, restored_paths)
+                if not self.pool.activate_restore(a, restored_paths, marks, expect='starting'):
+                    raise InventoryError('ownership checkpoint: new attempt changed before restore completed')
                 additions = None if targets is None else targets | set(carried)
                 repo_admission.resume_repositories(self, a, additions, previous=previous, inherit_from=carried_from)
                 paths = a.workspaces
