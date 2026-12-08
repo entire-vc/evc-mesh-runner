@@ -775,8 +775,9 @@ def _copy_file(src, dst):
     return dst
 
 
-def manifest_digest(checkpoint: Path) -> str:
-    """Hash a regular manifest without following a checkpoint/manifest symlink."""
+@contextlib.contextmanager
+def _manifest_stream(checkpoint: Path):
+    """Open a regular manifest without following a checkpoint or manifest symlink."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     root = os.open(checkpoint.parent, flags)
     try:
@@ -786,11 +787,16 @@ def manifest_digest(checkpoint: Path) -> str:
             with os.fdopen(fd, 'rb') as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise WorkspaceError('checkpoint pin: manifest is not a regular file')
-                return hashlib.file_digest(stream, 'sha256').hexdigest()
+                yield stream
         finally:
             os.close(directory)
     finally:
         os.close(root)
+
+
+def manifest_digest(checkpoint: Path) -> str:
+    with _manifest_stream(checkpoint) as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def _copy(src: Path, dst: Path, excludes: frozenset = frozenset()) -> None:
@@ -1552,19 +1558,26 @@ class Checkpoints:
             shutil.copy2(gd / 'index', dest / 'index')
             (dest / 'index').chmod(0o600)
 
-    def read(self, checkpoint: Path) -> dict:
+    def read(self, checkpoint: Path, *, expected_sha256: str = '') -> dict:
         with _IO_LOCK:      # a compaction holds this lock across its two renames
             retired = checkpoint.parent / f'.retired-{checkpoint.name}'
             if not os.path.lexists(checkpoint) and retired.is_dir():
                 os.rename(retired, checkpoint)       # crash between the swap's two renames
-        return self.parse_manifest(checkpoint)
+        return self.parse_manifest(checkpoint, expected_sha256=expected_sha256)
 
     @staticmethod
-    def parse_manifest(checkpoint: Path) -> dict:
+    def parse_manifest(checkpoint: Path, *, expected_sha256: str = '') -> dict:
         """The validated manifest of a snapshot, without the IO lock or the retired-swap recovery
         (`read`): for a reader that only judges it and must not wait for a capture."""
         try:
-            data = json.loads((checkpoint / 'manifest.json').read_text())
+            if expected_sha256:
+                with _manifest_stream(checkpoint) as stream:
+                    raw = stream.read()
+                if hashlib.sha256(raw).hexdigest() != expected_sha256:
+                    raise WorkspaceError('checkpoint: manifest digest differs from the handback admission')
+                data = json.loads(raw)
+            else:
+                data = json.loads((checkpoint / 'manifest.json').read_text())
             if data['version'] not in (1, 2, 3):
                 raise ValueError()
             for entry in data.get('submodules', []):
@@ -1638,8 +1651,9 @@ class Checkpoints:
                 raise WorkspaceError('checkpoint: ' + message)
 
     def _replay(self, checkpoint: Path, target: Path, prove: bool = True, *,
-                completed: bool = False, marker: Path | None = None) -> None:
-        data = self.read(checkpoint)
+                completed: bool = False, marker: Path | None = None, data: dict | None = None) -> None:
+        if data is None:
+            data = self.read(checkpoint)
         # Validate stored tree before touching the destination (no link-following extraction).
         subs = data.get('submodules', [])
         excludes = tuple(data.get('excludes', []))
@@ -2790,14 +2804,14 @@ class Checkpoints:
     def _result_digest(data: dict) -> str:
         return hashlib.sha256(json.dumps(data['fingerprint'], sort_keys=True).encode()).hexdigest()
 
-    def restore(self, checkpoint: Path, target: Path) -> dict:
+    def restore(self, checkpoint: Path, target: Path, *, expected_sha256: str = '') -> dict:
         """Replay over target. A completed restore leaves a marker holding the digest of its
         result; a later restore of the same checkpoint refuses if target moved on since. An
         in-progress marker for this checkpoint, or no marker at all (fresh/freed slot, or an
         earlier runner killed mid-replay), allows retrying over a provably partial replay. Any
         unexpected, corrupt, symlinked or foreign restore marker fails closed."""
         with _IO_LOCK:
-            data = self.read(checkpoint)
+            data = self.read(checkpoint, expected_sha256=expected_sha256)
             expected_digest = self._result_digest(data)
             marker = self._marker(target)
             completed = False
@@ -2828,6 +2842,6 @@ class Checkpoints:
                 if current != done.get('result'):
                     raise RestoreRefused('checkpoint: target has newer work since completed restore; refused')
             self._budget(target, data['bytes'] + data['object_bytes'])
-            self._replay(checkpoint, target, completed=completed, marker=marker)
+            self._replay(checkpoint, target, completed=completed, marker=marker, data=data)
             atomic_json(marker, {'checkpoint': checkpoint.name, 'result': expected_digest})
             return data

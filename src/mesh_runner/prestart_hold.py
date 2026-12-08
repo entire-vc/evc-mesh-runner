@@ -9,7 +9,7 @@ from datetime import datetime
 from functools import cache
 from pathlib import Path
 
-from . import chat_diag
+from . import chat_diag, local_canon
 from .catalog import EVIDENCE_MAX_AGE, read_json
 from .checkpoint import manifest_digest
 from .checkpoint_admission import clone_identity, required_repositories
@@ -124,9 +124,11 @@ def ownership_version(ar, task: dict, required=None, *, read_links: bool = False
     names = {row["repo"] for row in rows}
     names.update(Path(path).parent.name for path in (workspaces or note.get("workspaces", [])))
     binding = [note.get(k) for k in ("attempt", "task", "lane")] + [sorted(note.get("workspaces", []))]
+    local_grants = local_canon.pending_handbacks(ar, task['id']) if note else {}
+    scope = [local_grants] if local_grants else []
     if not ar.access.mesh:
         # Legacy admission checks the journal's names against the lane's admitted names.
-        return digest([binding, workspaces, snapshots, sorted(names & {r.name for r in ar.lane_repos})])
+        return digest([binding, workspaces, snapshots, sorted(names & {r.name for r in ar.lane_repos}), *scope])
 
     configured = [r for r in (*ar.cfg.host_repositories, *ar.agent.repos) if r.name in names]
     sources = {r.name: r for r in configured}
@@ -153,7 +155,7 @@ def ownership_version(ar, task: dict, required=None, *, read_links: bool = False
 
     return digest([binding, workspaces, snapshots, identities, specs(configured),
                    specs(candidates, True), specs(registered, True),
-                   sorted(detached), sorted(detached & (required or set()))])
+                   sorted(detached), sorted(detached & (required or set())), *scope])
 
 
 class Holds:

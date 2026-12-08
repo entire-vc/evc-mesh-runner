@@ -392,7 +392,8 @@ class LocalCanonAdmission(RealConfigFixture):
         # Positive forge control: the existing ordinary path remains Mesh-authorized.
         text += (f'\n[[repositories]]\nname = "app"\nbase = "{self.agent.repos[0].base}"\n'
                  f'max_slots = {self.agent.repos[0].max_slots}\n'
-                 'provider = "gitlab"\nhost = "git.example"\nproject_path = "g/app"\n')
+                 f'provider = "gitlab"\nhost = "{getattr(self, "forge_host", "git.example")}"\n'
+                 'project_path = "g/app"\n')
         with self.toml.open('a') as out:
             out.write(text)
 
@@ -403,7 +404,7 @@ class LocalCanonAdmission(RealConfigFixture):
         r, attempts = self.parked(count)
         self.write_local_config()
         r.access.observe({'repository_access': {'revision': 2, 'repositories': [
-            {'provider': 'gitlab', 'host': 'git.example', 'project_path': 'g/app'}]}})
+            {'provider': 'gitlab', 'host': getattr(self, 'forge_host', 'git.example'), 'project_path': 'g/app'}]}})
         r._apply_access()
         r.tick()
         return r, [r.store.get(a.id) for a in attempts]
@@ -420,7 +421,11 @@ class LocalCanonAdmission(RealConfigFixture):
                       wait_generation=requests.generation(a), request_id=request_id or str(uuid.uuid4()),
                       repo='extra')
         fields.update(changes)
-        args = [('admit-workspace-repo' if operation == 'admit' else 'revoke-workspace-repo'),
+        commands = {'admit': 'admit-workspace-repo', 'revoke': 'revoke-workspace-repo',
+                    'handback': 'admit-workspace-handback'}
+        if operation == 'handback':
+            fields.pop('wait_generation')
+        args = [commands[operation],
                 '--config', str(self.toml), '--local-canon']
         for key, value in fields.items():
             args.extend(['--' + key.replace('_', '-'), value])
@@ -442,6 +447,191 @@ class LocalCanonAdmission(RealConfigFixture):
         receipt = requests._read(requests.directory(self.cfg.state_dir, a.agent, local_canon.SPOOL)
                                  / (result['request']['request_id'] + '.receipt.json'))
         return result['request'], receipt
+
+    def completed_local_owner(self):
+        from functools import partial
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+        from mesh_runner.checkpoint import manifest_digest
+        from mesh_runner.workspace import git
+        from test_ownership_pool_alias import QuietFiles
+
+        self.forge_host = '127.0.0.1'
+        base = self.agent.repos[0].base
+        origin = Path(git(base, 'remote', 'get-url', 'origin'))
+        web_root = self.root / 'forge'
+        (web_root / 'g').mkdir(parents=True)
+        (web_root / 'g' / 'app.git').symlink_to(origin, target_is_directory=True)
+        git(origin, 'update-server-info')
+        server = ThreadingHTTPServer((self.forge_host, 0), partial(QuietFiles, directory=str(web_root)))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        thread.start()
+        git(base, 'remote', 'set-url', 'origin', f'http://{self.forge_host}:{server.server_port}/g/app.git')
+        r, (a,) = self.local_parked()
+        _, admitted = self.local_request(r, a)
+        self.assertEqual(admitted['status'], 'admitted')
+        a = r.store.get(a.id)
+        r.store.update(a, turns=1)
+        path = Path(admitted['path'])
+        (path / 'README').write_text('local-only commit\n')
+        git(path, 'commit', '-qam', 'local work')
+        head = git(path, 'rev-parse', 'HEAD')
+        self.assertNotEqual(head, git(path, 'rev-parse', 'origin/main'))
+        self.assertEqual(git(path, 'status', '--porcelain'), '')
+        r.mesh.tasks[a.task_id]['assignee_id'] = 'agent-lead'
+        r.tick()
+        a = r.store.get(a.id)
+        self.assertEqual(a.state, 'completed')
+        row = next(row for row in r.pool._checkpoint_rows(a.id) if row['repo'] == 'extra')
+        self.assertEqual(row['phase'], 'released')
+        return r, a, head, dict(operation='handback', binding_id=admitted['binding_id'],
+                                checkpoint_sha256=manifest_digest(Path(row['checkpoint'])))
+
+    def test_local_canon_handback_restores_exact_head_with_new_scoped_binding(self):
+        from mesh_runner import local_canon
+        from mesh_runner.checkpoint import manifest_digest
+        from mesh_runner.workspace import git
+        r, old, head, scope = self.completed_local_owner()
+        original = next(row for row in r.pool._checkpoint_rows(old.id) if row['repo'] == 'extra')
+        r.mesh.tasks[old.task_id]['assignee_id'] = AGENT_ID
+        r.tick()
+        self.assertEqual([(a.turns, a.pid) for a in r.store.on_task(old.task_id) if a.state == 'aborted'],
+                         [(0, 0)])
+        self.assertEqual(r.pool.leased_to(old.id), [])
+        write_replies(self.replies, {old.task8: wait_time()})
+        request, queued = self.local_request(r, old, **scope)
+        self.assertEqual(queued['status'], 'handback_authorized')
+        self.settle_all(r)
+        active = r.store.open_for_task(old.agent, old.task_id)
+        self.assertIsNotNone(active, [(a.state, a.note) for a in r.store.on_task(old.task_id)])
+        self.assertNotEqual(active.id, old.id)
+        self.assertEqual(active.turns, 1)
+        local_canon.validate_paths(r, active)
+        binding, = local_canon.bindings(r, active)
+        self.assertEqual(binding['binding_id'], request['request_id'])
+        path = Path(binding['path'])
+        self.assertEqual(git(path, 'rev-parse', 'HEAD'), head)
+        self.assertIn(str(path), calls(self.calls)[-1]['prompt'])
+        self.assertEqual([repo.name for repo in r.lane_repos], ['app'])
+        self.assertEqual(manifest_digest(Path(original['checkpoint'])), scope['checkpoint_sha256'])
+        self.assertEqual(self.local_cli(old, request_id=request['request_id'], **scope)[1]['receipt'], queued)
+        self.assertEqual(sum(a.turns > 0 for a in r.store.on_task(old.task_id)), 2)
+
+    def test_local_canon_handback_refuses_inexact_or_stale_proof_without_leasing(self):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import git
+        r, old, _, scope = self.completed_local_owner()
+        baseline = r.pool._checkpoint_rows(old.id), r.pool.rows()
+        _, foreign_owner = self.local_request(r, old, **scope)
+        self.assertEqual(foreign_owner['status'], 'failed_preserved')
+        r.mesh.tasks[old.task_id]['assignee_id'] = AGENT_ID
+        for change in ({'task': str(uuid.uuid4())}, {'checkpoint_sha256': '0' * 64},
+                       {'binding_id': str(uuid.uuid4())}):
+            with self.subTest(change=change):
+                _, receipt = self.local_request(r, old, **{**scope, **change})
+                self.assertEqual(receipt['status'], 'failed_preserved')
+                self.assertNotIn('path', receipt)
+        code, submitted, err = self.local_cli(old, **scope)
+        self.assertEqual(code, 0, err)
+        request = submitted['request']
+        foreign_lane = local_canon.handle(r, {**request, 'agent': 'another-lane'})
+        self.assertEqual(foreign_lane['status'], 'failed_preserved')
+        expired = local_canon.handle(r, {**request, 'created': 1, 'expires': 2})
+        self.assertEqual(expired['status'], 'expired')
+        binding, = local_canon.bindings(r, old)
+        key = local_canon.key(old, binding['repo'])
+        r.store.mark(old.agent, old.task_id, key, json.dumps({**binding, 'phase': 'revoked'}))
+        self.assertEqual(local_canon.handle(r, request)['status'], 'failed_preserved')
+        r.store.mark(old.agent, old.task_id, key, json.dumps(binding))
+        git(self.canonical, 'config', 'mesh-runner.localCanonIdentity', str(uuid.uuid4()))
+        self.assertEqual(local_canon.handle(r, request)['status'], 'failed_preserved')
+        self.assertEqual((r.pool._checkpoint_rows(old.id), r.pool.rows()), baseline)
+        self.assertFalse(local_canon.pending_handbacks(r, old.task_id))
+        git(self.canonical, 'config', 'mesh-runner.localCanonIdentity', self.local_identity)
+        local_canon.consume(r)
+        self.assertTrue(local_canon.pending_handbacks(r, old.task_id))
+        git(self.canonical, 'config', 'mesh-runner.localCanonIdentity', str(uuid.uuid4()))
+        r.tick()
+        self.assertEqual((r.pool._checkpoint_rows(old.id), r.pool.rows()), baseline)
+        self.assertFalse(any(a.turns or a.pid for a in r.store.on_task(old.task_id) if a.id != old.id))
+
+    def authorize_local_handback(self):
+        from mesh_runner import local_canon
+        r, old, head, scope = self.completed_local_owner()
+        r.mesh.tasks[old.task_id]['assignee_id'] = AGENT_ID
+        write_replies(self.replies, {old.task8: wait_time()})
+        code, _, err = self.local_cli(old, **scope)
+        self.assertEqual(code, 0, err)
+        local_canon.consume(r)
+        self.assertTrue(local_canon.pending_handbacks(r, old.task_id))
+        return r, old, head
+
+    def park_local_handback(self):
+        from mesh_runner import local_canon
+        r, old, head = self.authorize_local_handback()
+
+        def pressure_after_adoption():
+            attempt = r.store.open_for_task(old.agent, old.task_id)
+            return bool(attempt and r.pool._checkpoint_rows(attempt.id))
+
+        with patch.object(r.pool, 'disk_hold', side_effect=pressure_after_adoption):
+            r.start_new(1)
+        parked = r.store.open_for_task(old.agent, old.task_id)
+        self.assertIsNotNone(parked)
+        self.assertEqual((parked.state, parked.turns, parked.pid), ('ready', 0, 0))
+        self.assertEqual(r.pool.leased_to(parked.id), [])
+        row = next(row for row in r.pool._checkpoint_rows(parked.id) if row['repo'] == 'extra')
+        self.assertEqual(row['phase'], 'released')
+        self.assertEqual(local_canon.handback_pins(r, parked)['extra'][0], row['checkpoint'])
+        r._resume_hold.clear()
+        return r, parked, head, Path(row['checkpoint']) / 'manifest.json'
+
+    def test_local_canon_handback_ready_verifies_the_original_checkpoint(self):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import git
+        r, parked, head, _ = self.park_local_handback()
+        r.resume_ready(1)
+        active = r.store.get(parked.id)
+        self.assertEqual(active.turns, 1)
+        local_canon.validate_paths(r, active)
+        self.assertEqual(local_canon.handback_pins(r, active), {})
+        binding, = local_canon.bindings(r, active)
+        self.assertEqual(git(Path(binding['path']), 'rev-parse', 'HEAD'), head)
+
+    def test_local_canon_handback_ready_refuses_changed_manifest_before_leasing(self):
+        r, parked, _, manifest = self.park_local_handback()
+        before = list(calls(self.calls))
+        manifest.write_bytes(manifest.read_bytes() + b'\n')
+        r.resume_ready(1)
+        resumed = r.store.get(parked.id)
+        self.assertEqual((resumed.turns, resumed.pid), (0, 0))
+        self.assertEqual(r.pool.leased_to(parked.id), [])
+        self.assertEqual(list(calls(self.calls)), before)
+
+    def test_local_canon_handback_start_refuses_changed_manifest_before_leasing(self):
+        r, old, _ = self.authorize_local_handback()
+        before = list(calls(self.calls))
+        changed = []
+
+        def inspect_after_adoption():
+            attempt = r.store.open_for_task(old.agent, old.task_id)
+            if attempt and not changed:
+                for row in r.pool._checkpoint_rows(attempt.id):
+                    if row['repo'] == 'extra':
+                        manifest = Path(row['checkpoint']) / 'manifest.json'
+                        manifest.write_bytes(manifest.read_bytes() + b'\n')
+                        changed.append(attempt.id)
+            return False
+
+        with patch.object(r.pool, 'disk_hold', side_effect=inspect_after_adoption):
+            r.start_new(1)
+        attempt_id, = changed
+        attempt = r.store.get(attempt_id)
+        self.assertEqual((attempt.state, attempt.turns, attempt.pid), ('aborted', 0, 0))
+        self.assertEqual(r.pool.leased_to(attempt_id), [])
+        self.assertEqual(list(calls(self.calls)), before)
 
     def test_scoped_mesh_admission_receipt_and_ordinary_resume(self):
         r, (a, foreign) = self.local_parked(2)

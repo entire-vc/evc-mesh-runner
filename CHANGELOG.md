@@ -1,3 +1,10 @@
+## 0.2.197 — 2026-12-08
+
+- **Restore local canonical workspaces after owner handback.** An operator can authorize
+  the next work attempt to restore the saved checkout with `admit-workspace-handback`.
+  The request pins the original attempt, binding and snapshot and leaves the lane's
+  repository inventory unchanged.
+
 ## 0.2.196 — 2026-12-07
 
 - **Darwin artifact brokers can verify the running lane and physical checkout.** The opt-in

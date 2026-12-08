@@ -1614,6 +1614,11 @@ class WorkspacePool:
             signature = lambda items: sorted((r['repo'], r['checkpoint'], r['source']) for r in items)
             if existing and signature(existing) != signature(rows):
                 raise InventoryError('checkpoint handover: target journal already differs')
+            if validate is not None:
+                if self.store.db.execute("SELECT 1 FROM maintenance_windows WHERE state='held' "
+                                         'AND attempt IN (?,?)', (previous_id, attempt_id)).fetchone():
+                    raise MaintenanceHeld('maintenance window held; workspace untouched')
+                validate()
             if not existing:
                 for row in rows:
                     self.store.db.execute('INSERT INTO workspace_checkpoints VALUES(?,?,?,?,?,?,?)',
@@ -1699,27 +1704,30 @@ class WorkspacePool:
             log.info("%s: detached stale slot %s (state %s) to free branch %s for attempt %s",
                      self.owner, row["path"], row["state"], name, attempt_id[:8])
 
-    def _settle_row(self, attempt_id: str, row: dict, checkpoints) -> None:
+    def _settle_row(self, attempt_id: str, row: dict, checkpoints, manifest: dict | None = None) -> None:
         """Settle the branch one journal row will restore. Caller holds the base lock."""
         if row["phase"] not in ("released", "restoring"):
             return
         try:
-            branch = checkpoints.read(Path(row["checkpoint"])).get("branch")
+            data = manifest if manifest is not None else checkpoints.read(Path(row["checkpoint"]))
+            branch = data.get("branch")
         except WorkspaceError:
             return                                        # restore itself reports an unreadable snapshot
         if isinstance(branch, str) and branch.startswith("refs/heads/"):
             self._settle_branch(attempt_id, self.repos[row["repo"]], branch,
                                 Path(row["target"]) if row["target"] else None)
 
-    def _settle_branches(self, attempt_id: str, rows: list[dict], checkpoints) -> None:
+    def _settle_branches(self, attempt_id: str, rows: list[dict], checkpoints,
+                         pinned_manifests: dict[str, dict]) -> None:
         """Before any lease or replay of any repository: every branch to restore must be free, so a
         multi-repo restore does not stop half way. restore() settles each row again under the lock it
         leases and replays with: nothing can take the branch between that check and the checkout."""
         for row in rows:
             with base_lock(self.repos[row["repo"]].base):
-                self._settle_row(attempt_id, row, checkpoints)
+                self._settle_row(attempt_id, row, checkpoints, pinned_manifests.get(row["repo"]))
 
-    def restore(self, attempt_id: str, *, expected_repos: set[str] | None = None) -> tuple[list[str], list[dict]]:
+    def restore(self, attempt_id: str, *, expected_repos: set[str] | None = None,
+                pins: dict[str, tuple[str, str]] | None = None) -> tuple[list[str], list[dict]]:
         """Fresh leases; failed replay retains its lease and cannot admit a writer."""
         self._maintenance_guard(attempt_id)
         checkpoints = self._checkpoints()
@@ -1728,16 +1736,27 @@ class WorkspacePool:
         known = {r["repo"] for r in rows}
         leased = {r["pool"].split("/", 1)[1] for r in self.rows()
                   if r["attempt"] == attempt_id and r["state"] == "leased"}
-        if leased - known or (expected_repos is not None and known != expected_repos):
+        pins = pins or {}
+        if leased - known or set(pins) - known or (expected_repos is not None and known != expected_repos):
             raise WorkspaceError("checkpoint: incomplete repository inventory; leases retained")
-        self._settle_branches(attempt_id, rows, checkpoints)
+        pinned_manifests = {}
+        for row in rows:
+            if row["repo"] in pins:
+                checkpoint, digest = pins[row["repo"]]
+                if checkpoint != row["checkpoint"]:
+                    raise WorkspaceError("checkpoint: journal differs from the handback admission")
+                pinned_manifests[row["repo"]] = checkpoints.read(Path(checkpoint), expected_sha256=digest)
+        self._settle_branches(attempt_id, rows, checkpoints, pinned_manifests)
         for row in rows:
             if row["phase"] not in ("released", "restoring", "restored"):
                 raise WorkspaceError("checkpoint: suspension incomplete; lease retained")
             repo = self.repos[row["repo"]]
+            checkpoint = Path(row["checkpoint"])
+            _, digest = pins.get(row["repo"], ("", ""))
             with base_lock(repo.base):
                 self._maintenance_guard(attempt_id)
-                self._settle_row(attempt_id, row, checkpoints)      # same lock as the lease and the checkout
+                pinned = checkpoints.read(checkpoint, expected_sha256=digest) if digest else None
+                self._settle_row(attempt_id, row, checkpoints, pinned)  # same lock as lease and checkout
                 # Restart recovery may already own a target lease, bypassing lease()'s
                 # admission guard. Check before changing the journal or replaying bytes.
                 # A completed restore is read-only and remains safe to re-enter.
@@ -1759,14 +1778,14 @@ class WorkspacePool:
                     raise WorkspaceError("checkpoint: restore lease ownership lost")
                 if row["phase"] == "restored":
                     # Re-entry after persisting completion must not overwrite later edits.
-                    manifest = checkpoints.read(Path(row["checkpoint"]))
+                    manifest = pinned if pinned is not None else checkpoints.read(checkpoint)
                 else:
                     # A target already owned (restart recovery) did not pass lease()'s admission checks.
                     if why := self._admin_reason(target, repo):
                         raise WorkspaceError(f"checkpoint: restore target {target}: {POOL_ADMIN_HOLD_NOTE}: "
                                              f"{why}; lease retained")
                     try:
-                        manifest = checkpoints.restore(Path(row["checkpoint"]), target)
+                        manifest = checkpoints.restore(checkpoint, target, expected_sha256=digest)
                     except RestoreRefused as e:
                         e.target = str(target)
                         raise
@@ -1776,6 +1795,16 @@ class WorkspacePool:
                 manifests.append(manifest)
             self.between_repos()                # one restore of a lane's repositories took up to 14 min
         return paths, manifests
+
+    def activate_restore(self, a, paths, marks, *, expect, **changes) -> bool:
+        """Publish restored paths, journal and binding updates together."""
+        def activate():
+            self.store.db.execute("UPDATE workspace_checkpoints SET phase='active' "
+                                  "WHERE owner=? AND attempt=?", (self.owner, a.id))
+            return True
+
+        return self.store.update_with_marks(a, marks, expect=expect, validate=activate,
+                                            workspaces=paths, **changes)
 
     def between_repos(self) -> None:
         """The owner's ``between`` hook, between the repositories one start leases or restores and

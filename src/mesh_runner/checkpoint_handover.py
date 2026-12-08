@@ -1,11 +1,94 @@
-"""Serialized, retryable separation of clean snapshots outside the current grant."""
+"""Adopt snapshots after an owner returns and preserve those outside the current grant."""
 import json
 from pathlib import Path
 
+from . import local_canon, repo_access
 from .checkpoint import _IO_LOCK, manifest_digest
 from .checkpoint_admission import prove_detachable
+from .mesh import MeshError
 from .store import OPEN
 from .workspace import InventoryError, OwnershipAdmissionRefused, MaintenanceHeld, WorkspaceError
+
+
+def adopt_ownership(r, a, task, raw, note, source, source_rows):
+    """Resolve the current forge inventory and commit any scoped local binding with the journal."""
+    grants, local_specs = local_canon.prepare_handback(r, a, task, source, source_rows)
+    forge_rows = [row for row in source_rows if row['repo'] not in local_specs]
+    local_names = {name: name for name in local_specs}
+    names = {}
+    if r.access.mesh:
+        from .checkpoint_admission import repository_names
+        names = repository_names(forge_rows,
+            [*r.cfg.host_repositories, *r.agent.repos], r.lane_repos,
+            r.pool._checkpoints(), r.pool.repos, r.pool.env, access=r.access.current)
+    elif {r["repo"] for r in forge_rows} - {r.name for r in r.lane_repos}:
+        raise OwnershipAdmissionRefused("ownership checkpoint: repository no longer admitted")
+    if set(local_names) & set(names.values()):
+        raise OwnershipAdmissionRefused('ownership checkpoint: local canonical checkout conflicts with forge inventory')
+    names.update(local_names)
+
+    def bind_local(fresh_task):
+        fresh_grants, fresh_specs = local_canon.prepare_handback(r, a, fresh_task, source, source_rows)
+        if grants != fresh_grants or local_specs != fresh_specs:
+            raise OwnershipAdmissionRefused('ownership checkpoint: local canonical grant changed')
+        local_canon.bind_handback(r, a, grants, source_rows)
+
+    adopt = None
+    if any(name is None for name in names.values()):
+        if (note.get('task') != a.task_id or note.get('lane') != r.agent.name or not source
+                or sorted(note.get('workspaces', [])) != sorted(source.workspaces)):
+            raise InventoryError('ownership checkpoint: loss note task/owner/snapshot binding differs; '
+                                 'recover the original ownership note before retrying')
+        expected = r.access.current
+        def validate(commit=False):
+            from .checkpoint_admission import clone_identity, required_repositories
+            separated = ', '.join(sorted(k for k, v in names.items() if v is None))
+            try:
+                fresh = r.mesh.me()
+                fresh = fresh.get('agent', fresh)
+                grant = repo_access.parse(fresh.get('repository_access'))
+                if (fresh.get('id') != r.agent_id or grant != expected
+                        or r.access.current != expected):
+                    raise InventoryError('admission changed; refresh the current grant and retry')
+                saved = r.store.mark(r.agent.name, repo_access.STORE_TASK, repo_access.STORE_KEY)
+                if not saved or repo_access.parse(json.loads(saved[0])) != expected:
+                    raise InventoryError('persisted admission changed; refresh the current grant and retry')
+                fresh_task = r._task(a.task_id)
+                if not r._still_ours(fresh_task, a.mode):
+                    raise InventoryError('task owner/status changed; return the task to its owner before retrying')
+                if r.store.mark(r.agent.name, a.task_id, r.OWNERSHIP_LOSS) != raw:
+                    raise InventoryError('ownership note changed; retry from the current source')
+                required = required_repositories(r.mesh.vcs_links(a.task_id))
+                configured = [*r.cfg.host_repositories, *r.agent.repos]
+                specs = {spec.name: spec for spec in configured}
+                for name, target in names.items():
+                    if target is None and clone_identity(specs[name], r.pool.env) in required:
+                        raise OwnershipAdmissionRefused(
+                            f'{name}: required by a live VCS link; '
+                            'an authorized owner must recover the required repository', required=required)
+                fresh_names = repository_names(forge_rows, configured, r.lane_repos,
+                    r.pool._checkpoints(), r.pool.repos, r.pool.env, access=grant)
+                if {**fresh_names, **local_names} != names:
+                    raise InventoryError('inventory binding changed; retry with the current inventory')
+                if commit and grants:
+                    bind_local(fresh_task)
+                return r.access.stamp()
+            except OwnershipAdmissionRefused as e:
+                raise OwnershipAdmissionRefused(
+                    f'ownership checkpoint: {separated}: {e}', required=e.required) from e
+            except InventoryError as e:
+                raise InventoryError(f'ownership checkpoint: {separated}: {e}') from e
+            except (MeshError, OSError, ValueError, KeyError, TypeError) as e:
+                raise InventoryError(f'ownership checkpoint: {separated}: fresh admission/VCS '
+                                     f'proof unavailable; restore that evidence before retrying ({type(e).__name__})') from e
+        validate()
+        def adopt():
+            return validate(commit=True)
+    elif grants:
+        def adopt():
+            bind_local(r._task(a.task_id))
+    r.pool.repos.update(local_specs)  # Pool metadata only. Adoption consumes the scoped grant.
+    return r.pool.adopt_checkpoints(note['attempt'], a.id, repo_names=names, validate=adopt)
 
 
 def adopt_reduced(pool, previous_id, attempt_id, names, validate):
