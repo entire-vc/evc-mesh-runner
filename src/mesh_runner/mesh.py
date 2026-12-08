@@ -765,11 +765,13 @@ class MeshClient:
         return Checkout(task_id, token, int(gen) if gen is not None else None,
                         res.get("expires_at", ""), session_id, request_id)
 
-    def heartbeat(self, co: Checkout, ttl_minutes: int = 120) -> None:
+    def heartbeat(self, co: Checkout, ttl_minutes: int = 120) -> str | None:
         body = {"checkout_token": co.token, "session_id": co.session_id, "ttl_minutes": ttl_minutes}
         if co.generation is not None:
             body["generation"] = co.generation
-        self.request("PATCH", f"/tasks/{co.task_id}/checkout", body)
+        result = self.request("PATCH", f"/tasks/{co.task_id}/checkout", body)
+        expiry = result.get("expires_at") if isinstance(result, dict) else None
+        return expiry if isinstance(expiry, str) else None
 
     def release(self, co: Checkout) -> None:
         body = {"checkout_token": co.token, "session_id": co.session_id}
