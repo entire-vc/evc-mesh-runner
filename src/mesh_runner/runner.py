@@ -42,6 +42,7 @@ from types import SimpleNamespace
 from pathlib import Path
 
 from . import answer_desk
+from . import artifact_peer
 from .runner_messages import (
     verdict_line,
     QUOTA_HINT,
@@ -1890,6 +1891,7 @@ class AgentRunner:
         still hold the lease, and without the token it can be neither released nor replaced until it
         expires, so the token moves to a per-task ``release_pending`` mark that ``retry_releases``
         and the next checkout of the task use."""
+        self._revoke_artifact_peer(a)
         if not a.checkout.get("token"):
             return
         lease = {"token": a.checkout["token"], "generation": a.checkout.get("generation"),
@@ -1976,6 +1978,7 @@ class AgentRunner:
         a = self._holding(task_id)
         if a is None or code != checkout_fence.LOCK_LOST:
             return
+        self._revoke_artifact_peer(a)
         task = self._safe_task(a.task_id)
         why = self._lock_loss_reason(a, task, body)
         self._lock_lost(a, why, task)
@@ -2017,6 +2020,7 @@ class AgentRunner:
         """The lock of the running attempt is gone and the card is not closed: stop the turn. Nothing more
         is written under this attempt; settle ends it with ``why`` (see ``_lock_loss_stop``).
         ``task``: the card as Mesh shows it now, when the caller read it."""
+        self._revoke_artifact_peer(a)
         if self._lock_loss_stop(a) is not None:
             return                                   # already stopping this turn
         own = self._released_by_own_turn(a)
@@ -2108,6 +2112,7 @@ class AgentRunner:
             return
         lost = [r for r in self._fence_refusals(a) if r.code == checkout_fence.LOCK_LOST]
         if lost:
+            self._revoke_artifact_peer(a)
             task = self._safe_task(a.task_id)
             if task is not None and self.cats.category(task) in ("done", "cancelled"):
                 return                               # closed: the heartbeat's closed path stops it
@@ -2293,9 +2298,12 @@ class AgentRunner:
             # only way back to it (a crash or a failed update here must not lose both).
             incarnation = json.dumps({"attempt": a.id, "generation": co.generation,
                                       "session_id": co.session_id, "request_id": co.request_id}, sort_keys=True)
+            checkout = {"token": co.token, "generation": co.generation,
+                        "session_id": co.session_id, "request_id": co.request_id}
+            if self._artifact_peer_producer() is not None:
+                checkout["expires_at"] = co.expires_at
             self.store.update_with_marks(a, {named_result_wait.CHECKOUT_INCARNATION: incarnation},
-                checkout={"token": co.token, "generation": co.generation,
-                          "session_id": co.session_id, "request_id": co.request_id})
+                                         checkout=checkout)
             self.store.mark(self.agent.name, a.task_id, CHECKOUT_PENDING, "")
             if self._read_pending(a.task_id) is not None:
                 self._write_pending(a.task_id, None)      # a new lease: the old token is dead for good
@@ -3468,6 +3476,9 @@ class AgentRunner:
                 interrupt_group(proc.pid, signal.SIGTERM)
                 self.procs.pop(a.id, None)
                 raise RuntimeError("attempt state changed while starting; session stopped")
+            producer = self._artifact_peer_producer()
+            if producer is not None and not interactive_driver:
+                producer.register(a, issued)
 
         launch_env = self._writer_launch_env(a, env, expect)
         if routed in neurohub.HARNESSES and (launch_env.get("MESH_RUNNER_TASK") != a.task_id
@@ -4244,7 +4255,17 @@ class AgentRunner:
     def _turn_wall_start(self, a: Attempt) -> str:
         return turn_usage.wall_start(self.store.events(a.id), a.turns)
 
+    def _artifact_peer_producer(self) -> artifact_peer.Producer | None:
+        producer = getattr(self, "artifact_peer", None)
+        return producer if producer is not None and self.agent.name in producer.settings.broker_sockets else None
+
+    def _revoke_artifact_peer(self, a: Attempt) -> None:
+        producer = self._artifact_peer_producer()
+        if producer is not None:
+            producer.revoke(a.id)
+
     def _kill(self, a: Attempt) -> None:
+        self._revoke_artifact_peer(a)
         proc = self.procs.get(a.id)
 
         def alive() -> bool:
@@ -4273,6 +4294,7 @@ class AgentRunner:
     def settle(self, a: Attempt) -> None:
         """A turn finished: decide what happens to the attempt. A fenced write of the Runner refused for a
         lost lock while it settles ends the attempt and stops here (``LockLost``)."""
+        self._revoke_artifact_peer(a)
         self._settling = a.id
         try:
             self._settle(a)
@@ -6929,9 +6951,10 @@ class AgentRunner:
         co = Checkout(a.task_id, a.checkout["token"], a.checkout.get("generation"), "",
                       a.checkout.get("session_id", a.id), a.checkout.get("request_id", ""))
         try:
-            self.mesh.heartbeat(co, self.cfg.checkout_ttl_minutes)
+            expires_at = self.mesh.heartbeat(co, self.cfg.checkout_ttl_minutes)
         except MeshError as e:
             if e.status in (403, 404, 409):
+                self._revoke_artifact_peer(a)
                 # The agent checked the task out itself (same identity, new token) or
                 # someone took it over. Either way our token is dead: stop renewing it.
                 try:
@@ -6967,6 +6990,7 @@ class AgentRunner:
             # server run lease is gone (renew: writer_lease_mismatch); read the status too,
             # and stop on the second consecutive closed observation as above.
             if self._card_closed(a):
+                self._revoke_artifact_peer(a)
                 if a.id not in self._closed_seen:
                     self._closed_seen.add(a.id)
                     return
@@ -6977,6 +7001,8 @@ class AgentRunner:
                 self._kill(a)
             else:
                 self._closed_seen.discard(a.id)
+                if expires_at and self._artifact_peer_producer() is not None:
+                    self.store.update(a, checkout={**a.checkout, "expires_at": expires_at})
 
     def _card_closed(self, a: Attempt) -> bool | None:
         """True/False once Mesh answered whether the card is done/cancelled; None when it
@@ -16942,9 +16968,12 @@ class Runner:
                 ar._merge_job_service = True
                 threads.append(threading.Thread(target=self._merge_job_loop, args=(ar, stop),
                                                 name=f"merge-job-{ar.agent.name}", daemon=True))
+        admission_thread = services.start_artifact_peer(self, stop)
         self._start_catalog(stop)
         for t in threads:
             t.start()
+        if admission_thread is not None:
+            threads.append(admission_thread)
         self._start_announce(stop)
         self._start_chat(stop)
         self.answer_desk = answer_desk.build(self.cfg, self.agents)    # None unless cardless_question_lanes

@@ -1,3 +1,9 @@
+## 0.2.196 — 2026-12-07
+
+- **Darwin artifact brokers can verify the running lane and physical checkout.** The opt-in
+  Runner endpoint uses kernel peer credentials and the current checkout lease. See
+  [peer admission v1](docs/artifact-peer-admission-v1.md).
+
 ## 0.2.195 — 2026-12-07
 
 - **Open decision requests are processed across all inbox pages.** A full page from an older server or a failed page read leaves missing requests pending.

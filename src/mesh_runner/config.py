@@ -69,7 +69,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import asks, catalog_launch, effort_policy
+from . import artifact_peer, asks, catalog_launch, effort_policy
 from . import runtime_identity
 from . import api_mode as _api_mode
 from . import pricing as _pricing
@@ -763,6 +763,7 @@ class RunnerConfig:
     source: Path | None = field(default=None, compare=False, repr=False)   # file this was loaded from
     runtime_identity: runtime_identity.RuntimeIdentity | None = None
     workspace_pool_root: Path | None = None
+    artifact_peer_admission: artifact_peer.Settings | None = None
 
     @property
     def pool_root(self) -> Path:
@@ -1303,6 +1304,7 @@ def load(path: str | Path) -> RunnerConfig:
         state_dir=_path(r.get("state_dir") or _default_state_dir()),
         workspace_pool_root=_workspace_pool_root(r.get("workspace_pool_root")),
         agents=agents,
+        artifact_peer_admission=artifact_peer.parse_settings(r.get("artifact_peer_admission"), agents),
         host_repositories=_host_repositories(raw.get("repositories")),
         local_canon_repositories=_local_canon_repositories(raw.get("local_canon_repositories")),
         source_preparation_enabled=_source_preparation_enabled(r),

@@ -1,8 +1,8 @@
 """Side services the runner process hosts next to the task lifecycle.
 
-Agent Chat, the session-metadata receiver, the Mesh extension endpoint (with the editor-job bridge and the
-native-result adoption), the controller announcement and the extension token rotation are products of their
-own. They run as threads of the runner process because they share its agents, its host capacity and its
+Agent Chat, the session-metadata receiver, the Mesh extension endpoint (with the editor-job bridge and
+native-result adoption), artifact peer admission, the controller announcement and extension token
+rotation run as threads of the runner process because they share its agents, its host capacity and its
 state directory, but none of them is a step in the life of a task: nothing in `AgentRunner` starts them and
 the task loop does not wait for them. `Runner.run_forever` starts each through the function here.
 
@@ -25,6 +25,24 @@ from . import native_result_config, native_result_wait
 from .mesh import MeshError
 
 log = logging.getLogger("mesh_runner")
+
+
+def start_artifact_peer(runner, stop: threading.Event) -> threading.Thread | None:
+    """Start the opted-in producer under the supervisor lock before the lanes run."""
+    settings = getattr(runner.cfg, "artifact_peer_admission", None)
+    if settings is None or getattr(runner, "_lock", None) is None:
+        return None
+    from . import artifact_peer
+
+    try:
+        producer = artifact_peer.Producer(settings, runner.store.path, stop)
+        thread = producer.start()
+    except (OSError, artifact_peer.Denied):
+        log.exception("artifact peer admission unavailable")
+        return None
+    for ar in runner.agents:
+        ar.artifact_peer = producer
+    return thread
 
 
 def start_announce(runner, stop: threading.Event) -> None:

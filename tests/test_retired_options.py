@@ -60,7 +60,7 @@ workspace_pool_root workspace_wait_release_minutes
 PROTOCOL_KEYS = frozenset(native_result_config.FIELDS)
 # Structured installation identity pin, independently validated before any secret read;
 # not a tunable scalar option. Covered by test_runtime_identity.
-INSTALLATION_TABLES = frozenset({"runtime_identity"})
+INSTALLATION_TABLES = frozenset({"runtime_identity", "artifact_peer_admission"})
 
 RECIPIENT = "66666666-7777-8888-9999-000000000000"
 
