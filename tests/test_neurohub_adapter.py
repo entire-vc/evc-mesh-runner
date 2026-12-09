@@ -783,7 +783,7 @@ class NeuroHubDelivery(Bench):
                 self.assertEqual(argv[-2:], ["--model", "second"])
                 self.assertEqual(launch_route(harness, argv).harness, harness)
 
-    def test_pi_harness_routes_claude_review_and_gemini_work_with_decoupled_providers(self):
+    def test_pi_harness_routes_review_and_work_with_decoupled_providers(self):
         from mesh_runner.config import HARNESSES as CONFIG_HARNESSES
         self.assertIn("pi", neurohub.HARNESSES)
         self.assertIn("pi", CONFIG_HARNESSES)
@@ -796,6 +796,7 @@ class NeuroHubDelivery(Bench):
         for idx, (acct, mode, model, want_provider, ro) in enumerate((
             ("neurohub/claude", "review", "claude-sonnet-5-5", "anthropic", True),
             ("neurohub/gemini", "work", "gemini-4-neon", "google", False),
+            ("neurohub/kimi", "work", "kimi-test-fixture", "moonshot", False),
         )):
             with self.subTest(account=acct, mode=mode):
                 (self.root / "sessions.jsonl").unlink(missing_ok=True)
@@ -825,7 +826,7 @@ class NeuroHubDelivery(Bench):
                 self.addCleanup(self.r.store.db.close)
                 self.r.store.update(self.current(), state="aborted")
                 self.r.refresh_me()
-                self.assertTrue(self.r._start_one(card))
+                self.assertTrue(self.r._start_one(card), self.r.store.on_task(card["id"]))
                 started, = self.r.store.by_state(self.agent.name, ("running",))
                 self.assertEqual(self.r.procs[started.id].wait(timeout=10), 0)
                 self.r.settle_finished()
@@ -833,9 +834,21 @@ class NeuroHubDelivery(Bench):
                 scope = json.loads(rec["scope"])
                 self.assertEqual(scope["read_only"], ro)
                 self.assertEqual(rec["read_only"], ro)
-                self.assertEqual(self.mesh.reports[0]["model"], model)
+                self.assertEqual(scope["checkout_generation"], str(started.checkout["generation"]))
+                self.assertEqual(scope["checkout_request"], started.checkout["request_id"])
+                self.assertEqual(scope["checkout_session"], started.checkout["session_id"])
+                payment = rec["payment_env"]
+                self.assertEqual(payment["MESH_RUNNER_GATE_RES_PROFILE"], f"{acct}/api")
+                self.assertEqual(payment["MESH_RUNNER_GATE_RES_BACKEND"], "server")
+                self.assertEqual(payment["MESH_RUNNER_GATE_RES_CONSUMED"], "1")
+                self.assertEqual(payment["MESH_RUNNER_GATE_RES_GENERATION"], scope["checkout_generation"])
+                self.assertEqual(self.mesh.reports, [
+                    {"task": card["id"], "in": 140, "out": 9, "model": model, "cost": 0.0015},
+                ])
                 self.assertEqual(self.mesh.report_turns[0]["provider"], want_provider)
                 self.assertEqual(self.mesh.report_turns[0]["account_ref"], acct)
+                self.assertEqual(self.mesh.report_turns[0]["billing_mode"], "api")
+                self.assertEqual(self.mesh.report_turns[0]["cache_read"], 120)
 
         # Negative control: grok remains refused for working scope
         self.agent.harness = "grok"
@@ -844,9 +857,101 @@ class NeuroHubDelivery(Bench):
         self.adapter = make_adapter(self.agent)
         self.r = self.runner(self.mesh)
         self.addCleanup(self.r.store.db.close)
-        a_grok = self.r.store.create(self.agent.name, task(999)["id"], "grok")
+        a_grok = self.r.store.create(self.agent.name, task(1000)["id"], "grok")
         with self.assertRaisesRegex(Exception, "NeuroHub working scope no longer admitted"):
             self.r._neurohub_work_scope(a_grok, self.agent.inline_env)
+
+    def test_kimi_paid_route_cannot_take_over_existing_attempt(self):
+        self.agent.alt = {"pi": {"binary": self.agent.binary, "args": self.agent.args}}
+        self.r = self.runner(self.mesh)
+        self.r.refresh_me()
+        _, initial = self.run_turn()
+        self.assertEqual((initial.state, initial.turns), ("ready", 1))
+
+        self.route.write_text("pi")
+        self.gate_variant.write_text("pi:neurohub/kimi")
+        self.agent.inline_env.update({
+            "MESH_RUNNER_HARNESS": "pi",
+            neurohub.ACCOUNT_VAR: "neurohub/kimi",
+            neurohub.ROUTE_GENERATION_VAR: "1234.6",
+            "FIXTURE_MODEL": "kimi-test-fixture",
+        })
+        self.r._resume_one(initial)
+
+        held = self.current()
+        self.assertEqual((held.state, held.turns, held.harness, held.session_id, held.checkout),
+                         ("ready", 1, initial.harness, initial.session_id, {}))
+        self.assertIn("the admitted route changed", held.note)
+        self.assertEqual(self.r.procs, {})
+        self.assertEqual(len(self.mesh.reports), 1)
+
+    def test_kimi_paid_session_cannot_resume_on_another_pi_account(self):
+        self.agent.alt = {"pi": {"binary": self.agent.binary, "args": self.agent.args}}
+        self.route.write_text("pi")
+        self.gate_variant.write_text("pi:neurohub/kimi")
+        self.agent.inline_env.update({
+            "MESH_RUNNER_HARNESS": "pi",
+            neurohub.ACCOUNT_VAR: "neurohub/kimi",
+            neurohub.ROUTE_GENERATION_VAR: "1234.6",
+            "FIXTURE_MODEL": "kimi-test-fixture",
+        })
+        self.r = self.runner(self.mesh)
+        self.r.refresh_me()
+        _, initial = self.run_turn()
+        self.assertEqual((initial.state, initial.turns, initial.harness), ("ready", 1, "pi"))
+
+        self.gate_variant.write_text("pi:neurohub/claude")
+        self.agent.inline_env.update({
+            neurohub.ACCOUNT_VAR: "neurohub/claude",
+            "FIXTURE_MODEL": "claude-sonnet-5-5",
+        })
+        self.r._resume_one(initial)
+
+        held = self.current()
+        self.assertEqual((held.state, held.turns, held.session_id, held.checkout),
+                         ("ready", 1, initial.session_id, {}))
+        self.assertIn("the admitted route changed", held.note)
+        self.assertEqual(self.r.procs, {})
+        self.assertEqual(len(self.mesh.reports), 1)
+
+        card = self.mesh.tasks[held.task_id]
+        self.r._note_ownership_loss(held, card)
+        self.r._finish(held, "completed", "task left the lane")
+        self.assertFalse(self.r._start_one(card))
+
+        returned, = self.r.store.by_state(self.agent.name, ("ready",))
+        self.assertNotEqual(returned.id, held.id)
+        self.assertEqual((returned.turns, returned.harness, returned.session_id, returned.checkout),
+                         (0, "pi", initial.session_id, {}))
+        self.assertIn("the admitted route changed", returned.note)
+        self.assertEqual(self.r.procs, {})
+        self.assertEqual(len(self.mesh.reports), 1)
+
+    def test_kimi_paid_route_resumes_its_own_session(self):
+        self.agent.alt = {"pi": {"binary": self.agent.binary, "args": self.agent.args}}
+        self.route.write_text("pi")
+        self.gate_variant.write_text("pi:neurohub/kimi")
+        self.agent.inline_env.update({
+            "MESH_RUNNER_HARNESS": "pi",
+            neurohub.ACCOUNT_VAR: "neurohub/kimi",
+            neurohub.ROUTE_GENERATION_VAR: "1234.6",
+            "FIXTURE_MODEL": "kimi-test-fixture",
+        })
+        self.r = self.runner(self.mesh)
+        self.r.refresh_me()
+
+        _, initial = self.run_turn()
+        # A previous launch may have recorded its facts before the process was started.
+        launch = self.r.store.mark(self.agent.name, initial.task_id, "turn_launch")
+        facts = json.loads(launch[0])
+        facts["turn"] = initial.turns + 1
+        self.r.store.mark(self.agent.name, initial.task_id, "turn_launch", json.dumps(facts))
+        _, resumed = self.run_turn()
+
+        self.assertEqual((resumed.harness, resumed.turns, resumed.session_id),
+                         ("pi", 2, initial.session_id))
+        launches = [json.loads(line) for line in (self.root / "sessions.jsonl").read_text().splitlines()]
+        self.assertEqual([entry["resume"] for entry in launches], [False, True])
 
     def test_pi_quota_switch_and_delivery_unknown(self):
         native = self.agent.binary

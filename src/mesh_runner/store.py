@@ -399,11 +399,12 @@ class Store:
             args += [*OPEN, iso(since)]
         return [self._row(r) for r in self.db.execute(q + " ORDER BY created_at", args)]
 
-    def codex_delivery_candidates(self, task_id: str) -> list[Attempt]:
-        rows = self.db.execute("SELECT * FROM attempts WHERE task_id=? AND harness='codex' "
+    def delivery_candidates(self, task_id: str) -> list[Attempt]:
+        rows = self.db.execute("SELECT * FROM attempts WHERE task_id=? "
                                "AND state NOT IN ('ready','waiting') AND "
                                "(json_type(wait,'$.interactive_prompt_intent')='object' OR "
-                               "(state='unknown' AND json_extract(wait,'$.codex_resolution_attempt')=id))",
+                               "(state='unknown' AND (json_extract(wait,'$.delivery_resolution_attempt')=id OR "
+                               "json_extract(wait,'$.codex_resolution_attempt')=id)))",
                                (task_id,))
         return [self._row(row) for row in rows]
 
@@ -489,17 +490,25 @@ class Store:
             (iso(since),)).fetchone()[0])
 
     def starts_today(self, agent: str, task_id: str) -> int:
-        """Attempts this agent began on this task since UTC midnight that ran at least
-        one turn that was not a provider outage (a start the gate held before it ran is not a start).
-        A start that an event woke (see ``informed_start``) is not counted: only restarts with nothing
-        new behind them make a loop."""
+        """Starts since UTC midnight with a turn beyond proven outages and terminal non-delivery.
+
+        A durable refusal or busy archive identifies the exact registered launch that reached no
+        session input. Count earlier turns as before, and keep ambiguous or legacy starts in the
+        budget when the store has no proof. Informed starts do not contribute to a loop."""
         midnight = iso(now().replace(hour=0, minute=0, second=0, microsecond=0))
-        row = self.db.execute("SELECT COUNT(*) FROM attempts WHERE agent=? AND task_id=? AND created_at>=? "
-                              "AND mode='work' AND turns > (SELECT COUNT(DISTINCT detail) FROM events "
-                              "WHERE attempt=attempts.id AND kind='provider_outage') "
-                              "AND NOT EXISTS (SELECT 1 FROM events WHERE attempt=attempts.id "
-                              "AND kind='informed_start')",
-                              (agent, task_id, midnight)).fetchone()   # outage-only turns are not a start
+        ended = ",".join("?" for _ in lifecycle.ENDED)
+        row = self.db.execute(
+            "SELECT COUNT(*) FROM attempts WHERE agent=? AND task_id=? AND created_at>=? AND mode='work' "
+            "AND NOT EXISTS (SELECT 1 FROM events WHERE attempt=attempts.id AND kind='informed_start') "
+            "AND turns > (SELECT COUNT(DISTINCT detail) FROM events "
+            "WHERE attempt=attempts.id AND kind='provider_outage') + "
+            f"(state IN ({ended}) AND EXISTS (SELECT 1 FROM marks "
+            "WHERE marks.agent=attempts.agent AND marks.task_id=attempts.task_id AND "
+            "((key='terminal_unsent_turn:' || attempts.id AND value=CAST(turns AS TEXT)) OR "
+            "(key IN ('start_refused_intent:' || attempts.id, 'busy_unsent_intent:' || attempts.id) AND "
+            "CASE WHEN json_valid(value) THEN json_extract(value,'$.intent.turn')=turns AND "
+            "json_extract(value,'$.intent.log_path')=attempts.log_path END))))",
+            (agent, task_id, midnight, *lifecycle.ENDED)).fetchone()
         return int(row[0]) if row else 0
 
     def review_starts_today(self, agent: str, task_id: str, since: "dt.datetime | None" = None) -> int:

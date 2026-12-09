@@ -11,7 +11,7 @@ from test_runner import Bench
 
 
 class PrePasteBusy(Bench):
-    def prepare(self, harness="codex"):
+    def prepare(self, harness="codex", turn=2):
         self.agent.harness = harness
         self.t = task(1, cat="in_progress")
         self.mesh = FakeMesh([self.t])
@@ -23,10 +23,10 @@ class PrePasteBusy(Bench):
         self.prompt = "Pending wake: resume only after the exact failed pipeline."
         self.intent = {"version": 1, "kind": "interactive", "harness": harness, "token": "fixture-busy-token",
                        "sha256": hashlib.sha256(self.prompt.encode()).hexdigest(), "prompt": self.prompt,
-                       "turn": 2, "log_path": str(self.root / "turn.jsonl"),
-                       "prior": {"turns": 1, "session_id": "old", "log_path": "", "turn_started_at": ""}}
+                       "turn": turn, "log_path": str(self.root / "turn.jsonl"),
+                       "prior": {"turns": turn - 1, "session_id": "old", "log_path": "", "turn_started_at": ""}}
         self.pending = {"ci_delivery": {"key": "fixture-pending-ci", "value": "sha:failed"}}
-        self.r.store.update(self.a, state="running", turns=2, pid=0, log_path=self.intent["log_path"],
+        self.r.store.update(self.a, state="running", turns=turn, pid=0, log_path=self.intent["log_path"],
                             wait={**self.pending, "interactive_prompt_intent": self.intent})
         interactive.write_delivery(self.directory, self.a.id,
                                    {"token": self.intent["token"], "sha256": self.intent["sha256"], "phase": "received"})
@@ -73,12 +73,20 @@ class PrePasteBusy(Bench):
         kinds = [kind for _, kind, _ in restarted.store.events(self.a.id)]
         self.assertNotIn("prompt_unsent_reconciled", kinds)
         self.assertEqual(kinds.count("prompt_ended_before_paste_busy"), 1)
+        self.assertEqual(restarted.store.starts_today(self.agent.name, self.t["id"]), 1)
 
     def test_codex_recovery_hands_up_once_and_never_replays_pending_prompt(self):
         self.assert_hands_up("codex")
 
     def test_claude_recovery_hands_up_once_and_never_replays_pending_prompt(self):
         self.assert_hands_up("claude")
+
+    def test_terminal_first_turn_busy_refusal_does_not_consume_start_cap(self):
+        self.prepare("claude", turn=1)
+        self.assertFalse(self.r._reconcile_interactive_prompt(self.r.store.get(self.a.id)))
+        restarted = self.runner(self.mesh)
+        self.assertEqual(restarted.store.get(self.a.id).turns, 1)
+        self.assertEqual(restarted.store.starts_today(self.agent.name, self.t["id"]), 0)
 
     def test_a_card_that_left_during_hand_up_is_not_reassigned_or_replayed(self):
         self.prepare()

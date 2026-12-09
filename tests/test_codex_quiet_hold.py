@@ -204,6 +204,7 @@ class CodexQuietHold(Bench):
         self.assertFalse(decision.exists())
         archive = self.r.store.mark(self.agent.name, self.card["id"], "operator_resolved_intent:" + self.a.id)
         self.assertEqual(json.loads(archive[0])["intent"]["token"], self.intent["token"])
+        self.assertEqual([kind for _, kind, _ in self.r.store.events(self.a.id)].count("operator_resolution"), 1)
 
     def test_delivery_fence_survives_checkout_loss_and_terminal_state(self):
         self.settle_and_age()

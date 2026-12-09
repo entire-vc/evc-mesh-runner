@@ -1,5 +1,6 @@
 """Scoped additive repo admission: new repo attached, existing state preserved, fail closed."""
 import copy
+import io
 import json
 import os
 import uuid
@@ -1257,8 +1258,15 @@ class TaskRepositoryScope(AdmissionFixture):
     def setup_runner(self, *cards):
         mesh = FakeMesh(list(cards), max_concurrent=2)
         me = mesh.me
-        mesh.me = lambda: {**me(), "repository_access": {
-            "revision": self.revision, "repositories": [spec.project._asdict() for spec in self.grants]}}
+
+        def me_with_access():
+            response = me()
+            if self.revision is not None:
+                response["repository_access"] = {
+                    "revision": self.revision, "repositories": [spec.project._asdict() for spec in self.grants]}
+            return response
+
+        mesh.me = me_with_access
         mesh.links = {}
         r = self.runner(mesh, FakeGitLab())
         r.refresh_me()
@@ -1294,6 +1302,306 @@ class TaskRepositoryScope(AdmissionFixture):
         self.assertEqual(r.pool.leased_to(started.id), started.workspaces)
         self.assertEqual((Path(started.workspaces[0]) / "README").read_text(), "x\n")
         self.assertEqual([line.split()[0] for line in self.gate_log.read_text().splitlines()], ["reserve", "admit"])
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+        self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
+
+    def bob_scope_runner(self, *cards):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import git
+
+        owner = "00000000-0000-4000-8000-000000000003"
+        fake_identity = patch("fakes.AGENT_ID", owner)
+        fake_identity.start()
+        self.addCleanup(fake_identity.stop)
+        for card in cards:
+            card["assignee_id"] = owner
+        self.extra = replace(self.extra, name="riker-workspace", project=())
+        self.agent.repos = [self.app, self.extra]
+        self.cfg.host_repositories = [self.app]
+        self.grants, self.revision = [self.app], None
+        canonical = self.extra.base.parent / "origin.git"
+        identity = str(uuid.uuid4())
+        git(canonical, "config", "mesh-runner.localCanonIdentity", identity)
+        source = local_canon.Source(self.extra, canonical, identity)
+        self.cfg.local_canon_repositories = [source]
+        self.cfg.bob_checkout_scope = self.root / "checkout-scope.json"
+        rows = [dict(workspace=card["workspace_id"], project=card["project_id"], task=card["id"],
+                     owner=card["assignee_id"], stage="author", repo=self.extra.name,
+                     source=local_canon.fingerprint(source), revision=1, active=True) for card in cards]
+        protected_read = patch("mesh_runner.bob_checkout_scope._read_policy",
+                               side_effect=lambda path: json.dumps({"version": 1, "bindings": rows}).encode())
+        protected_read.start()
+        self.addCleanup(protected_read.stop)
+        r, mesh = self.setup_runner(*cards)
+        me = mesh.me
+        mesh.me = lambda: {**me(), "workspace_id": cards[0]["workspace_id"]}
+        mesh.vcs_links_for_checkout = lambda task_id: (mesh.vcs_links(task_id), True)
+        r.refresh_me()
+        return r, mesh, rows
+
+    def bob_card(self, index=1, **fields):
+        return task(index, **fields, project_id="00000000-0000-4000-8000-000000000001",
+                    workspace_id="00000000-0000-4000-8000-000000000002")
+
+    def test_verified_bob_starts_with_a_single_lease_despite_an_unrelated_full_pool(self):
+        from mesh_runner import local_canon
+
+        card = self.bob_card()
+        r, mesh, _ = self.bob_scope_runner(card)
+        self.assertEqual(local_canon.configured_source(r.cfg, "riker-workspace"),
+                         r.cfg.local_canon_repositories[0])
+        other, app_path = self.occupy_app(r)
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+
+        r.start_new(1)
+
+        self.assertEqual(len(r.store.on_task(card["id"])), 1, "verified Bob card should start")
+        attempt, = r.store.on_task(card["id"])
+        self.assertEqual(attempt.state, "running")
+        self.assertEqual([Path(p).parent.name for p in attempt.workspaces], ["riker-workspace"])
+        self.assertEqual(r.pool.leased_to(attempt.id), attempt.workspaces)
+        self.assertEqual([line.split()[0] for line in self.gate_log.read_text().splitlines()], ["reserve", "admit"])
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+        self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
+
+    def test_partial_vcs_response_still_routes_visible_mrs_to_preflight(self):
+        from mesh_runner.mesh import MeshClient
+
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        r.cfg.bob_checkout_scope = self.root / "checkout-scope.json"
+        response = dict(items=[self.link("unauthorized")], has_more=True)
+        client = MeshClient("https://mesh.example", "k",
+                            opener=lambda req, timeout: io.BytesIO(json.dumps(response).encode()))
+        mesh.vcs_links_for_checkout = client.vcs_links_for_checkout
+
+        r.start_new(1)
+
+        attempt, = r.store.on_task(card["id"])
+        self.assertEqual((attempt.state, attempt.note), ("aborted", "repository preflight: no_membership"))
+        self.assertEqual(r.pool.leased_to(attempt.id), [])
+        self.assertNotIn(card["id"], mesh.checkouts)
+
+    def test_bob_forge_inventory_collision_keeps_the_ordinary_plan(self):
+        card = self.bob_card()
+        r, mesh, _ = self.bob_scope_runner(card)
+        twin = replace(self.extra, project=repo_access.identity("gitlab", "git.example", "g/bob"))
+        r.cfg.host_repositories.append(twin)
+        self.grants, self.revision = [self.app, twin], 2
+        r.refresh_me()
+        self.assertIn(twin, r.lane_repos)
+        other, app_path = self.occupy_app(r)
+
+        r.start_new(1)
+
+        self.assertEqual(r.store.on_task(card["id"]), [])
+        self.assertNotIn(card["id"], mesh.checkouts)
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+
+    def test_unconfirmed_closed_and_multirepo_bob_scope_keeps_the_ordinary_plan(self):
+        missing, foreign, inactive, closed, multi, unreadable, incomplete = [self.bob_card(i) for i in range(1, 8)]
+        r, mesh, rows = self.bob_scope_runner(missing, foreign, inactive, closed, multi, unreadable, incomplete)
+        rows[1]["workspace"] = rows[1]["project"]
+        rows[2]["active"] = False
+        rows.pop(0)
+        mesh.links[closed["id"]] = [{**self.link("extra"), "status": "closed"}]
+        mesh.links[multi["id"]] = [self.link("extra"), self.link("app")]
+        links = mesh.vcs_links_for_checkout
+
+        def read_links(task_id):
+            from mesh_runner.mesh import MeshError
+            if task_id == unreadable["id"]:
+                raise MeshError(0, "VCS links unavailable")
+            if task_id == incomplete["id"]:
+                return [], False
+            return links(task_id)
+
+        mesh.vcs_links_for_checkout = read_links
+        other, app_path = self.occupy_app(r)
+
+        r.start_new(2)
+
+        for card in (missing, foreign, inactive, closed, multi, unreadable, incomplete):
+            with self.subTest(card=card["id"]):
+                self.assertEqual(r.store.on_task(card["id"]), [])
+                self.assertNotIn(card["id"], mesh.checkouts)
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+
+    def test_prechange_scope_needs_independent_reviewer_and_preserves_route_gate(self):
+        from mesh_runner import checkout_scope
+
+        card = self.bob_card(cat="review", pre_review_assignee_id="00000000-0000-4000-8000-000000000004")
+        r, mesh, rows = self.bob_scope_runner(card)
+        rows[0]["stage"] = "pre-change"
+        other, app_path = self.occupy_app(r)
+        self.assertFalse(r._workspace_candidate_fits(card, "review"))
+        r._remember_prechange_task(card["id"], "review-profile", "f" * 64, r.agent.harness, "review")
+        self.assertFalse(r._workspace_candidate_fits({**card, "pre_review_assignee_id": r.agent_id}, "review"))
+        self.assertTrue(r._workspace_candidate_fits(card, "review"))
+        first = checkout_scope.read(r, card, "review").pin
+        changed = checkout_scope.read(r, {**card, "pre_review_assignee_id":
+                                      "00000000-0000-4000-8000-000000000005"}, "review").pin
+        self.assertTrue(first and changed)
+        self.assertNotEqual(first, changed)
+
+        r.start_new(1)
+
+        self.assertFalse(any(r.pool.leased_to(a.id) for a in r.store.on_task(card["id"])))
+        self.assertNotIn(card["id"], mesh.checkouts)
+        self.assertNotIn("admit", self.gate_log.read_text())
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+
+    def test_bob_prechange_admits_independent_review_with_only_its_checkout(self):
+        import sys
+
+        from mesh_runner import bob_checkout_scope, prechange_verdict
+        from mesh_runner.workspace import git
+
+        author = "00000000-0000-4000-8000-000000000004"
+        card = self.bob_card(cat="review", pre_review_assignee_id=author)
+        r, mesh, rows = self.bob_scope_runner(card)
+        rows[0]["stage"] = "pre-change"
+        base = git(self.extra.base, "rev-parse", "HEAD")
+        git(self.extra.base, "commit", "-q", "--allow-empty", "-m", "Review candidate")
+        head = git(self.extra.base, "rev-parse", "HEAD")
+        git(self.extra.base, "push", "-q", "origin", "HEAD:main")
+        profile = f"{r.agent.harness}/reviewer/subscription"
+        route = dict(kind="prechange_task_profile", source_task_id=card["id"],
+                     project_id=card["project_id"], workspace_id=card["workspace_id"],
+                     artifact_id=str(uuid.uuid4()), artifact_sha256="a" * 64, repo=self.extra.name,
+                     head_sha=head, base_sha=base, provenance_revision="b" * 64,
+                     agent_id=r.agent_id, author_id=author, profile_id=profile,
+                     harness=r.agent.harness, binding_fingerprint="c" * 64)
+        route["review_policy"] = dict(version=1, family_preference="other-family-first",
+                                      reviewer_id=r.agent_id, author_id=author,
+                                      excluded_actor_ids=[author], author_families=["codex"])
+        digest = prechange_verdict.compute_prechange_digest(
+            route, profile, route["binding_fingerprint"], review_policy=route["review_policy"])
+        route["prechange_digest"] = digest
+        (self.root / prechange_verdict.PRECHANGE_FILE).write_text(json.dumps({
+            "schema_version": 1, "routes": {card["id"]: route},
+        }))
+
+        # Stubs for the operator's two commands. The Runner still checks the
+        # reservation, launch environment, Mesh writer, and typed admit reply.
+        self.agent.env_command = [sys.executable, "-c", "import os\n"
+            f"if os.environ.get('MESH_RUNNER_TASK') == {card['id']!r}:\n"
+            f" print('MESH_RUNNER_TASK_PROFILE={profile}\\nMESH_RUNNER_PRECHANGE_DIGEST={digest}')"]
+        gate = f"""\
+import json, os
+phase, reviewer, mode, generation, pin = [os.environ.get('MESH_RUNNER_' + name) for name in (
+    'PHASE', 'AGENT_ID', 'MODE', 'CHECKOUT_GENERATION', 'GATE_RES_PRECHANGE_DIGEST')]
+with open({str(self.gate_log)!r}, 'a') as log:
+    print(json.dumps([phase, reviewer, mode, generation, pin]), file=log)
+print('RES_PRECHANGE_PROFILE={profile}')
+print('RES_PRECHANGE_HARNESS={r.agent.harness}')
+print('RES_PRECHANGE_DIGEST={digest}')
+if phase == 'admit':
+    print('RES_PRECHANGE_ADMITTED=1')
+"""
+        self.agent.start_gate_command = [sys.executable, "-c", gate]
+        other, app_path = self.occupy_app(r)
+        self.assertTrue(r.pool.full(self.app.name))
+        self.assertEqual(mesh.vcs_links(card["id"]), [])
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+
+        with patch.dict(os.environ, {"RUNTIME_ROUTE_HOME": str(self.root)}):
+            self.assertEqual(r.start_new(1), 0)
+            attempt, = r.store.on_task(card["id"])
+            pin = bob_checkout_scope.pin(r, card, "review", [])
+
+        self.assertEqual((attempt.state, attempt.mode), ("running", "review"))
+        self.assertEqual([json.loads(line) for line in self.gate_log.read_text().splitlines()], [
+            ["reserve", r.agent_id, "review", None, None],
+            ["admit", r.agent_id, "review", str(attempt.checkout["generation"]), digest],
+        ])
+        self.assertEqual(r.pool.leased_to(attempt.id), attempt.workspaces)
+        path, = map(Path, attempt.workspaces)
+        self.assertEqual(path.parent.name, self.extra.name)
+        self.assertEqual((git(path, "rev-parse", "HEAD"), git(path, "rev-parse", "HEAD^")), (head, base))
+        self.assertTrue(pin)
+        self.assertEqual(bob_checkout_scope.saved_pin(r, attempt), pin)
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+        self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
+
+    def test_policy_reader_refuses_a_lane_writable_ancestor(self):
+        from mesh_runner import bob_checkout_scope, lane_writer_lock
+
+        policy = self.root / "scope.json"
+        policy.write_text('{"version": 1, "bindings": []}')
+        policy.chmod(0o444)
+        self.root.chmod(0o777)
+        with self.assertRaises((ValueError, OSError, lane_writer_lock.Refused)):
+            bob_checkout_scope._read_policy(policy.resolve())
+
+    def bob_scope_changes_at_checkout(self, change):
+        card = self.bob_card()
+        r, mesh, rows = self.bob_scope_runner(card)
+        other, app_path = self.occupy_app(r)
+        checkout = mesh.checkout
+
+        def checkout_then_change(*args, **kwargs):
+            receipt = checkout(*args, **kwargs)
+            change(rows)
+            return receipt
+
+        mesh.checkout = checkout_then_change
+        r.start_new(1)
+
+        attempt, = r.store.on_task(card["id"])
+        self.assertEqual(attempt.state, "aborted")
+        self.assertEqual(attempt.note, "Bob checkout scope changed after checkout")
+        self.assertEqual(r.pool.leased_to(attempt.id), [])
+        self.assertNotIn(card["id"], mesh.checkouts)
+        self.assertNotIn("admit", self.gate_log.read_text())
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+        self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
+
+    def test_bob_revision_drift_after_checkout_releases_only_the_mesh_checkout(self):
+        self.bob_scope_changes_at_checkout(lambda rows: rows[0].update(revision=2))
+
+    def test_bob_access_revoke_after_checkout_refuses_the_lease(self):
+        def revoke(_):
+            self.grants, self.revision = [self.app], 2
+
+        self.bob_scope_changes_at_checkout(revoke)
+
+    def bob_checkpoint(self):
+        card = self.bob_card()
+        r, mesh, rows = self.bob_scope_runner(card)
+        write_replies(self.replies, {card["id"][:8]: wait_time(why="external work")})
+        r.start_new(1)
+        self.settle_all(r)
+        other, app_path = self.occupy_app(r)
+        attempt, = r.store.on_task(card["id"])
+        source, = attempt.workspaces
+        (Path(source) / "README").write_text("edit before wait\n")
+        r._suspend_waiting(attempt, requested=True)
+        self.assertEqual(r.pool.leased_to(attempt.id), [])
+        self.assertEqual(len(r.pool._checkpoint_rows(attempt.id)), 1)
+        r.store.update(r.store.get(attempt.id), state="ready", wake_text="continue")
+        return r, attempt, Path(source), rows, other, app_path, mesh
+
+    def test_bob_resume_preserves_scope_and_restores_its_checkpoint(self):
+        r, attempt, source, _, other, app_path, _ = self.bob_checkpoint()
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual((resumed.state, resumed.session_id), ("running", attempt.session_id))
+        self.assertEqual(resumed.workspaces, [str(source)])
+        self.assertEqual((source / "README").read_text(), "edit before wait\n")
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+
+    def test_bob_resume_after_scope_is_closed_keeps_the_checkpoint(self):
+        r, attempt, _, rows, other, app_path, mesh = self.bob_checkpoint()
+        checkpoint = r.pool._checkpoint_rows(attempt.id)
+        rows[0]["active"] = False
+        r.resume_ready(1)
+
+        self.assertEqual(r.store.get(attempt.id).state, "ready")
+        self.assertEqual(r.pool._checkpoint_rows(attempt.id), checkpoint)
+        self.assertEqual(r.pool.leased_to(attempt.id), [])
+        self.assertNotIn(attempt.task_id, mesh.checkouts)
         self.assertEqual(r.pool.leased_to(other), [str(app_path)])
         self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
 

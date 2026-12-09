@@ -646,9 +646,25 @@ class MeshClient:
         link's state current from provider webhooks: ``status`` (open/merged/closed)
         with ``status_synced_at``, ``pipeline_status`` with ``pipeline_updated_at``."""
         res = self.request("GET", f"/tasks/{task_id}/vcs-links")
-        if isinstance(res, dict) and isinstance(res.get("vcs_links"), list):
-            return res["vcs_links"]
-        return _items(res)
+        return _visible_vcs_links(res)
+
+    def vcs_links_for_checkout(self, task_id: str) -> tuple[list[dict], bool]:
+        """Return visible links for preflight and whether they establish the full scope."""
+        res = self.request("GET", f"/tasks/{task_id}/vcs-links")
+        visible = _visible_vcs_links(res)
+        links = [row for row in visible if isinstance(row, dict)]
+        if isinstance(res, list):
+            return links, len(links) == len(res)
+        if not isinstance(res, dict):
+            return links, False
+        keys = [key for key in ("vcs_links", "items", "data") if key in res]
+        total = res.get("total_count")
+        complete = (len(keys) == 1 and res[keys[0]] is visible and len(links) == len(visible)
+                    and res.get("has_more", False) is False
+                    and not res.get("next_cursor") and not res.get("next_page")
+                    and res.get("total_pages") in (None, 0, 1)
+                    and (total is None or type(total) is int and total == len(links)))
+        return links, complete
 
     def put_runtime_state(self, task_id: str, state: dict) -> None:
         self.request("PUT", f"/tasks/{task_id}/runtime-state", state)
@@ -793,6 +809,12 @@ def _stamp(value: str) -> float:
     if t.tzinfo is None:
         t = t.replace(tzinfo=datetime.timezone.utc)
     return t.timestamp()
+
+
+def _visible_vcs_links(res: Any) -> list[dict]:
+    if isinstance(res, dict) and isinstance(res.get("vcs_links"), list):
+        return res["vcs_links"]
+    return _items(res)
 
 
 def _items(res: Any) -> list[dict]:

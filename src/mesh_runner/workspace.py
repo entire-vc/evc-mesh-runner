@@ -1402,9 +1402,11 @@ class WorkspacePool:
             kept.append((str(path), reason))
         return kept
 
-    def suspend(self, attempt_id: str, metadata: dict, *, writer_stopped: bool = False) -> list[str]:
+    def suspend(self, attempt_id: str, metadata: dict, *, writer_stopped: bool = False,
+                capture_revoked=None) -> list[str]:
         try:
-            return self._suspend(attempt_id, metadata, writer_stopped=writer_stopped)
+            return self._suspend(attempt_id, metadata, writer_stopped=writer_stopped,
+                                 capture_revoked=capture_revoked)
         except MaintenanceHeld:
             raise
         except WorkspaceError as exc:
@@ -1417,7 +1419,8 @@ class WorkspacePool:
                                        if r["phase"] not in ("active", "restored")}}
             raise CheckpointSuspendError(exc, binding) from exc
 
-    def _suspend(self, attempt_id: str, metadata: dict, *, writer_stopped: bool = False) -> list[str]:
+    def _suspend(self, attempt_id: str, metadata: dict, *, writer_stopped: bool = False,
+                 capture_revoked=None) -> list[str]:
         """Checkpoint every owned lease before release. Caller proves the process group stopped.
 
         A durable journal makes release and restore retryable after any runner restart.
@@ -1435,6 +1438,14 @@ class WorkspacePool:
         rows = [dict(r) for r in self.store.db.execute(
             "SELECT * FROM slots WHERE attempt=? AND state='leased' AND pool LIKE ?",
             (attempt_id, f"{self.owner}/%"))]
+        missing = {slot["pool"].split("/", 1)[1] for slot in rows} - self.repos.keys()
+        if missing:
+            if capture_revoked is None:
+                raise InventoryError("checkpoint: " + ", ".join(sorted(missing))
+                                     + ": repository no longer admitted; leases retained")
+            result.extend(capture_revoked([slot for slot in rows
+                                          if slot["pool"].split("/", 1)[1] in missing]))
+            rows = [slot for slot in rows if slot["pool"].split("/", 1)[1] not in missing]
         for slot in rows:
             repo_name = slot["pool"].split("/", 1)[1]
             repo, path = self.repos[repo_name], Path(slot["path"])

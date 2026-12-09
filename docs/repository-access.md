@@ -79,6 +79,59 @@ Operator-registered local bare canonical sources use a separate, attempt-scoped
 registry and `--local-canon` admission/revocation. They never enter the forge
 inventory or widen Mesh permissions; see [local canonical admission](local-canon-admission.md).
 
+## Operator-confirmed checkout scope
+
+To enable exact checkout for the registered `riker-workspace` local canonical repository, add
+the optional installation table with an absolute, normalized policy path.
+
+```toml
+[runner.bob_checkout_scope]
+policy_file = "/path/to/bob-checkout-scope.json"
+```
+
+Use an operator-managed path that worker identities cannot write or replace. The Runner opens
+the file read-only. Each ancestor must be root-owned and non-writable by group and others.
+The file must be root-owned with mode `0444` and one hard link. Symlinks and extended ACLs
+are refused. Confirm the publication path and its permissions before enabling the option.
+
+The JSON document contains `version: 1` and a `bindings` array with at most one row per task.
+Each row has these fields.
+
+| Field | Value |
+|---|---|
+| `workspace`, `project`, `task`, `owner` | Mesh UUIDs for the task and its current assignee |
+| `stage` | `author` or `pre-change` |
+| `repo` | `riker-workspace` |
+| `source` | Local canonical source fingerprint from the installed Runner |
+| `revision` | Positive integer for the binding version. Advance it when a binding changes. |
+| `active` | Boolean. Set it to false to close the binding. |
+
+Use the installed Runner's Python environment to read the fingerprint from the configured source.
+
+```sh
+python - "$CONFIG" <<'PYTHON'
+import sys
+from mesh_runner.config import load
+from mesh_runner.local_canon import fingerprint
+
+source, = (source for source in load(sys.argv[1]).local_canon_repositories
+           if source.spec.name == "riker-workspace")
+print(fingerprint(source))
+PYTHON
+```
+
+An active row requires the registered local canonical source in the lane's current authorized
+inventory. The same source registration serves WAIT and handback. An explicit Mesh ACL takes
+precedence over the legacy lane inventory and can remove a local-only pool from it.
+Exact checkout requires a complete VCS list with no conflicting links. Preflight still checks any
+visible MR links when the response is incomplete. A PRE-CHANGE binding requires a typed
+PRE-CHANGE task and a reviewer distinct from the original assignee. Existing source and runtime
+pins still apply.
+
+The Runner reads the binding again after Mesh checkout and records an attempt pin before
+leasing. If the binding becomes unavailable or changes after use, resume holds the attempt
+with its checkpoint intact. New attempts with unavailable scope use ordinary admission.
+
 ## Who is told about a refusal
 
 `undeclared_repo`, `no_membership` and `missing_approved_clone` need whoever grants repository

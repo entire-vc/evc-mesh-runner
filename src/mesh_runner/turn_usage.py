@@ -27,9 +27,13 @@ import datetime as dt
 import json
 import math
 import re
+from typing import TYPE_CHECKING
 
 from . import auth
 from .adapters import neurohub
+
+if TYPE_CHECKING:
+    from .store import Attempt, Store
 
 MAX_TURN_ID = 200
 MAX_PROVIDER = 64
@@ -98,6 +102,36 @@ def launch_facts(harness: str, env: dict[str, str], api_account: str = "", alias
     if ref:
         out["account_ref"] = ref
     return out
+
+
+def pi_launch_account(store: Store, attempt: Attempt) -> str:
+    """Return the account recorded for this Pi attempt or its carried session."""
+    if attempt.harness != "pi":
+        return ""
+    launch = store.mark(attempt.agent, attempt.task_id, "turn_launch")
+    try:
+        previous = json.loads(launch[0]) if launch and launch[0] else {}
+    except ValueError:
+        return ""
+    if not isinstance(previous, dict) or previous.get("billing_mode") != "api":
+        return ""
+    origin = attempt
+    previous_id = previous.get("attempt")
+    if previous_id != attempt.id:
+        # An ownership return can carry this same Pi session into a new attempt.
+        if attempt.turns or not attempt.session_id or not isinstance(previous_id, str):
+            return ""
+        origin = store.get(previous_id)
+        if origin is None or (origin.agent, origin.task_id, origin.harness, origin.session_id) != (
+                attempt.agent, attempt.task_id, attempt.harness, attempt.session_id):
+            return ""
+    # A refused spawn can record the next turn before it starts.
+    turn = previous.get("turn")
+    account = previous.get("account_ref")
+    if (type(turn) is not int or turn not in (origin.turns, origin.turns + 1)
+            or not isinstance(account, str)):
+        return ""
+    return neurohub.account_ref("pi", {neurohub.ACCOUNT_VAR: account})
 
 
 def provider(model: str, harness: str, launch: dict | None = None) -> str:

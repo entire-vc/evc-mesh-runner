@@ -143,3 +143,52 @@ def prove_detachable(manifest):
                              or any(delta.get(k) != [] for k in ('files', 'deleted', 'dirs'))):
         raise OwnershipAdmissionRefused(
             'snapshot contains work; recover it under an authorized repository grant before retrying')
+
+
+def _legacy_names(runner, rows):
+    """Use legacy lane names for retained clones, canonical inventory for a removed clone."""
+    admitted = {spec.name: spec for spec in runner.lane_repos}
+    inventory = {spec.name: spec for spec in runner.cfg.host_repositories}
+    pool = runner.pool
+    retained_projects = {clone_identity(spec, pool.env) for spec in admitted.values()}
+    names = {}
+    for row in rows:
+        name = row['repo']
+        if name in admitted and pool.repos.get(name) == admitted[name]:
+            names[name] = name
+            continue
+        spec = inventory.get(name)
+        identity = clone_identity(spec, pool.env) if spec else None
+        if (name in admitted or name in pool.repos or identity is None or spec.project != identity
+                or identity in retained_projects):
+            raise OwnershipAdmissionRefused(
+                f'ownership checkpoint: {name}: repository no longer admitted; '
+                'recover an unambiguous canonical inventory binding')
+        source = Path(row['source'])
+        try:
+            if (source.parent != pool.root / name or source.is_symlink()
+                    or _git_common_dir(spec.base, pool.env) != _git_common_dir(source, pool.env)):
+                raise InventoryError(f'ownership checkpoint: {name}: source clone binding differs')
+        except WorkspaceError as e:
+            raise InventoryError(f'ownership checkpoint: {name}: source clone binding unavailable') from e
+        names[name] = None
+    return names
+
+
+def _git_common_dir(path, env):
+    return Path(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir', env=env)).resolve()
+
+
+def _validate_legacy_config(runner):
+    from .config import ConfigError, load
+
+    if runner.cfg.source is None:
+        raise InventoryError('legacy repository config unavailable')
+    try:
+        fresh = load(runner.cfg.source)
+    except (ConfigError, OSError, ValueError) as e:
+        raise InventoryError('legacy repository config unreadable') from e
+    lanes = [agent for agent in fresh.agents if agent.name == runner.agent.name]
+    if (len(lanes) != 1 or lanes[0].repos != runner.lane_repos
+            or fresh.host_repositories != runner.cfg.host_repositories):
+        raise InventoryError('legacy repository config changed; refresh the current configuration and retry')

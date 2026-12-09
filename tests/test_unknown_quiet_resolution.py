@@ -1,10 +1,7 @@
-"""A turn whose driver gave up after the paste leaves its prompt delivery unproven (``unknown``). Such attempts
-used to stand until an operator token ended them. Now:
+"""A turn whose driver gave up after the paste leaves its prompt delivery unproven (``unknown``).
 
 - the transition signals the operator once and tells the card in plain words what happens next;
-- once the turn's process group is gone and its native evidence stays unchanged for UNKNOWN_QUIET_MINUTES, the
-  runner ends the attempt the way an operator token does: the prompt is archived, never replayed, and the card
-  starts in a new attempt; a live process or changing evidence keeps it;
+- the hold survives driver exit, silence and runner restart until native evidence or an operator decision;
 - a driver claims its window under the host start lock, so another driver's make_room cannot close the window of
   a turn that has begun; a window whose prompt went in and whose driver is gone is never closed as idle;
 - no window starts while the host is under the memory floor, read right before the window (not a cached reading).
@@ -19,11 +16,12 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import replace
 from unittest import mock
 from pathlib import Path
 
 from fakes import FakeMesh, ask_agent, calls, task, wait_time, write_replies
-from mesh_runner import delivery_requests, host_admission, hostmem, interactive, runner as runner_mod, tui_driver
+from mesh_runner import delivery_requests, host_admission, hostmem, interactive, op_resolve, runner as runner_mod, tui_driver
 from mesh_runner.adapters.base import interrupt_group, proc_stamp
 from test_runner import Bench
 
@@ -46,9 +44,12 @@ class UnknownAfterPaste(Bench):
         self.mesh = FakeMesh([self.t])
         self.r = self.runner(self.mesh)
         self.children = []
-        a = self.r.store.create(self.agent.name, self.t["id"], "claude", self.t["title"], mode=self.MODE)
         self.directory = interactive.agent_dir(self.cfg.state_dir, self.agent.name)
         self.directory.mkdir(parents=True, exist_ok=True)
+        self.register_ambiguous_attempt()
+
+    def register_ambiguous_attempt(self):
+        a = self.r.store.create(self.agent.name, self.t["id"], "claude", self.t["title"], mode=self.MODE)
         log = self.root / f"{a.id}.turn2.claude.jsonl"
         log.write_text(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
                                    "result": "the session did not take the prompt: ..."}) + "\n")
@@ -86,9 +87,29 @@ class UnknownAfterPaste(Bench):
 
     def age_quiet_clock(self, minutes):
         key = "unknown_quiet:" + self.a.id
-        mark = json.loads(self.r.store.mark(self.agent.name, self.t["id"], key)[0])
-        mark["since"] -= minutes * 60
+        mark = {"evidence": delivery_requests.evidence(self.cfg.state_dir, self.r.store.get(self.a.id)),
+                "since": runner_mod.time.time() - minutes * 60}
         self.r.store.mark(self.agent.name, self.t["id"], key, json.dumps(mark))
+
+    def test_expired_quiet_clocks_never_readmit_the_same_input(self):
+        self.r.settle_finished()
+        restarted = self.runner(self.mesh)
+        a = self.r.store.get(self.a.id)
+        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 1)
+        for _ in range(3):
+            restarted.tick()
+        self.assertEqual(len(restarted.store.on_task(self.t["id"])), 1)
+        self.assertEqual(restarted.store.get(self.a.id).state, "unknown")
+        self.assertEqual(restarted.store.get(self.a.id).updated_at, a.updated_at)
+        self.assertIn("HOLD: mandatory delivery pending", a.note)
+        self.assertEqual(restarted.store.open_for_task(self.agent.name, self.t["id"]).id, self.a.id)
+        self.assertEqual(calls(self.calls), [])
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual([k for _, k, _ in restarted.store.events(a.id)].count("prompt_delivery_unknown"), 1)
+        self.assertEqual(restarted.store.starts_today(self.agent.name, self.t["id"]), int(self.MODE == "work"))
+        restarted.agent = replace(restarted.agent, name="second-lane")
+        self.assertEqual(restarted._gate("reserve", self.t["id"], "work")[0], "Prompt delivery pending")
+        self.assertEqual(restarted._gate("admit", self.t["id"], "work")[0], "Prompt delivery pending")
 
     def test_unknown_signals_once_and_explains_itself(self):
         for _ in range(3):
@@ -102,58 +123,43 @@ class UnknownAfterPaste(Bench):
         self.assertEqual(len(held), 1)
         self.assertIn("did not confirm that it received the last prompt", held[0])
         self.assertIn("is not sent again", held[0])
-        self.assertIn(f"in {runner_mod.UNKNOWN_QUIET_MINUTES} min", held[0])
+        self.assertIn("native delivery evidence or operator resolution", held[0])
 
-    def test_dead_driver_quiet_for_n_minutes_ends_the_attempt_without_replay(self):
-        self.r.settle_finished()                          # -> unknown, quiet clock starts
+    def test_only_the_held_attempts_operator_token_ends_it_without_replay(self):
+        self.r.settle_finished()
+        unrelated = op_resolve.path(self.cfg.state_dir, str(uuid.uuid4()))
+        unrelated.parent.mkdir(exist_ok=True)
+        unrelated.write_text("decision for another attempt\n")
         self.r.settle_finished()
         self.assertEqual(self.r.store.get(self.a.id).state, "unknown")
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES - 1)
-        self.r.settle_finished()
-        self.assertEqual(self.r.store.get(self.a.id).state, "unknown", "not before N minutes")
-        self.age_quiet_clock(2)
+        decision = op_resolve.path(self.cfg.state_dir, self.a.id)
+        decision.write_text("operator checked this turn\n")
         self.r.settle_finished()
         a = self.r.store.get(self.a.id)
         self.assertEqual(a.state, "completed")
         self.assertNotIn("interactive_prompt_intent", a.wait)
-        self.assertIn("quiet_resolution", [k for _, k, _ in self.r.store.events(a.id)])
+        self.assertIn("operator_resolution", [k for _, k, _ in self.r.store.events(a.id)])
         archived = json.loads(self.r.store.mark(self.agent.name, self.t["id"], "operator_resolved_intent:" + a.id)[0])
         self.assertEqual(archived["intent"]["token"], self.intent["token"])
-        self.assertEqual(self.r.store.terminal_with_intent(self.agent.name), [])
-        # the card is free for a new attempt; nothing carries the old prompt
-        for other in self.r.store.by_state(self.agent.name, ("starting", "running", "ready", "waiting", "unknown")):
-            self.assertNotEqual((other.wait or {}).get("interactive_prompt_intent", {}).get("token"),
-                                self.intent["token"])
-        self.assertTrue(any("The held turn is closed" in c and "not sent again" in c for c in self.comments()))
+        self.assertTrue(unrelated.exists())
+        self.assertFalse(decision.exists())
+        self.assertEqual(self.r._gate("reserve", self.t["id"], "work")[0], "")
+        self.assertEqual(calls(self.calls), [])
 
-    def test_changing_evidence_restarts_the_quiet_clock(self):
+    def test_late_exact_ack_resumes_the_original_attempt(self):
         self.r.settle_finished()
-        self.r.settle_finished()
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 5)
-        with open(self.directory / f"{self.a.id}.events.jsonl", "a") as fh:
-            fh.write(json.dumps({"hook_event_name": "SessionStart", "session_id": self.intent["session_id"]}) + "\n")
-        self.r.settle_finished()
-        self.assertEqual(self.r.store.get(self.a.id).state, "unknown")
-
-    def test_an_unreadable_evidence_read_is_no_proof_of_quiet(self):
-        self.r.settle_finished()
-        self.r.settle_finished()
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 5)
-        changing = mock.patch.object(runner_mod.delivery_requests, "evidence",
-                                     side_effect=ValueError("native-evidence-changing"))
-        with changing:
-            for _ in range(3):                            # the evidence keeps changing for longer than N minutes
-                self.r.settle_finished()
-                mark = self.r.store.mark(self.agent.name, self.t["id"], "unknown_quiet:" + self.a.id)
-                if mark and mark[0]:
-                    self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 5)
-            self.r.settle_finished()
-        self.assertEqual(self.r.store.get(self.a.id).state, "unknown", "a failed read never expires the clock")
-        self.r.settle_finished()                          # readable again: the clock restarts from now
-        self.assertEqual(self.r.store.get(self.a.id).state, "unknown")
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 1)
-        self.r.settle_finished()
-        self.assertEqual(self.r.store.get(self.a.id).state, "completed")
+        log = Path(self.intent["log_path"])
+        ack = {"type": "mesh_runner.prompt_ack", "token": self.intent["token"], "sha256": self.intent["sha256"]}
+        with log.open("a") as fh:
+            fh.write(json.dumps({**ack, "token": "another-launch"}) + "\n")
+        self.assertFalse(self.r._reconcile_interactive_prompt(self.r.store.get(self.a.id)))
+        with log.open("a") as fh:
+            fh.write(json.dumps(ack) + "\n")
+        self.assertTrue(self.r._reconcile_interactive_prompt(self.r.store.get(self.a.id)))
+        running = self.r.store.get(self.a.id)
+        self.assertEqual((running.state, running.turns), ("running", self.intent["turn"]))
+        self.assertNotIn("interactive_prompt_intent", running.wait)
+        self.assertEqual(calls(self.calls), [])
 
     def test_a_live_process_keeps_the_attempt(self):
         self.r.settle_finished()
@@ -171,8 +177,7 @@ class UnknownAfterPaste(Bench):
 
 class TakenThenFailed(UnknownAfterPaste):
     """The driver saw the session take the prompt (journal ``accepted``), the session worked and then failed with no
-    native record of the prompt. Same hold and the same quiet ending, without
-    a replay (every inherited test runs on this journal), but its own reason and words, never "did not confirm"."""
+    native record of the prompt. The same delivery hold applies, with a reason that records the prompt was taken."""
 
     PHASE = "accepted"
 
@@ -206,9 +211,7 @@ class TakenThenFailed(UnknownAfterPaste):
 
 
 class ReviewUnknownAfterNext(UnknownAfterPaste):
-    """A reviewer's first turn ended in NEXT (a readable outcome, no verdict); its second turn is the incident's
-    unknown paste. The quiet rule closes it: nobody reviewed the card, so it is fed again at once, not after the
-    refeed window."""
+    """A reviewer's NEXT remains readable while its second turn is held for delivery evidence."""
 
     MODE, CATEGORY = "review", "review"
 
@@ -216,19 +219,16 @@ class ReviewUnknownAfterNext(UnknownAfterPaste):
         self.r._hold_cache.clear()
         return self.r.hold_reason(dict(self.mesh.tasks[self.t["id"]], _mode="review"), "review")
 
-    def close_by_the_quiet_rule(self):
-        self.r.settle_finished()
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 1)
-        self.r.settle_finished()
-        self.assertEqual(self.r.store.get(self.a.id).state, "completed")
-
-    def test_a_review_closed_by_the_quiet_rule_after_next_is_fed_again(self):
+    def test_review_with_next_is_fed_again_after_operator_resolution(self):
         self.r.store.event(self.a.id, "readable_outcome", "next")       # what settle writes for turn 1's NEXT
         self.r.store.mark(self.agent.name, self.t["id"], "review_fed", self.a.id)
         self.r.settle_finished()
         self.assertEqual(self.r.store.get(self.a.id).state, "unknown")
-        self.assertEqual(self.review_hold(), "review: already reviewed; waits for a new comment")  # still live
-        self.close_by_the_quiet_rule()
+        self.assertEqual(self.review_hold(), "Prompt delivery pending")
+        decision = op_resolve.path(self.cfg.state_dir, self.a.id)
+        decision.parent.mkdir(exist_ok=True)
+        decision.write_text("operator checked this review turn\n")
+        self.r.settle_finished()
         self.assertEqual(self.review_hold(), "")
 
     def test_a_review_whose_last_word_decided_still_holds(self):
@@ -439,7 +439,7 @@ class MissingDeliveryJournal(UnknownAfterPaste):
         self.assertEqual(a.wait["interactive_prompt_intent"]["resolution"], "native-evidence-unreadable")
         self.assertEqual(len(self.alerts()), 1)
 
-    def test_missing_journal_yields_stable_evidence_and_closes_quietly(self):
+    def test_missing_journal_yields_stable_evidence_and_keeps_the_hold(self):
         digest_a = delivery_requests.evidence(self.cfg.state_dir, self.a)
         digest_b = delivery_requests.evidence(self.cfg.state_dir, self.a)
         self.assertEqual(len(digest_a), 64)
@@ -449,22 +449,11 @@ class MissingDeliveryJournal(UnknownAfterPaste):
         a = self.r.store.get(self.a.id)
         self.assertEqual(a.state, "unknown")
         self.assertEqual(a.wait["interactive_prompt_intent"]["resolution"], "native-evidence-unreadable")
-        key = "unknown_quiet:" + self.a.id
-        first = json.loads(self.r.store.mark(self.agent.name, self.t["id"], key)[0])
-        self.assertEqual(first["evidence"], digest_a)
-
-        self.r.settle_finished()
-        second = json.loads(self.r.store.mark(self.agent.name, self.t["id"], key)[0])
-        self.assertEqual(second["since"], first["since"], "missing journal must not reset the quiet timer")
-
         self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 1)
         self.r.settle_finished()
-        a = self.r.store.get(self.a.id)
-        self.assertEqual(a.state, "completed")
-        self.assertNotIn("interactive_prompt_intent", a.wait)
-        self.assertIn("quiet_resolution", [k for _, k, _ in self.r.store.events(a.id)])
+        self.assertEqual(self.r.store.get(a.id).state, "unknown")
 
-    def test_corrupt_journal_still_resets_quiet_timer(self):
+    def test_corrupt_journal_keeps_the_hold(self):
         self.r.settle_finished()
         self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 5)
         interactive.delivery_path(self.directory, self.a.id).write_text("{corrupt")
@@ -472,10 +461,8 @@ class MissingDeliveryJournal(UnknownAfterPaste):
             delivery_requests.evidence(self.cfg.state_dir, self.a)
         self.r.settle_finished()
         self.assertEqual(self.r.store.get(self.a.id).state, "unknown")
-        mark = self.r.store.mark(self.agent.name, self.t["id"], "unknown_quiet:" + self.a.id)
-        self.assertEqual(mark[0], "")
 
-    def test_io_error_reading_journal_still_resets_quiet_timer(self):
+    def test_io_error_reading_journal_keeps_the_hold(self):
         self.r.settle_finished()
         self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 5)
         with mock.patch.object(interactive, "read_delivery", side_effect=PermissionError("denied")):
@@ -483,8 +470,6 @@ class MissingDeliveryJournal(UnknownAfterPaste):
                 delivery_requests.evidence(self.cfg.state_dir, self.a)
             self.r.settle_finished()
         self.assertEqual(self.r.store.get(self.a.id).state, "unknown")
-        mark = self.r.store.mark(self.agent.name, self.t["id"], "unknown_quiet:" + self.a.id)
-        self.assertEqual(mark[0], "")
 
 
 class WriteDeliveryDurability(Bench):

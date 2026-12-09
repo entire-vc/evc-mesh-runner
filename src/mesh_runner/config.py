@@ -233,6 +233,18 @@ def _workspace_pool_root(value) -> Path | None:
     return Path(raw)
 
 
+def _bob_checkout_scope(value) -> Path | None:
+    if value is None:
+        return None
+    key = "[runner.bob_checkout_scope].policy_file"
+    if not isinstance(value, dict) or set(value) != {"policy_file"} or not isinstance(value["policy_file"], str):
+        raise ConfigError(f"{key} is required as the sole field in the installation table")
+    try:
+        return _workspace_pool_root(value["policy_file"])
+    except ConfigError:
+        raise ConfigError(f"{key} must be an explicit normalized absolute path") from None
+
+
 def _writer_lock(value) -> Path | None:
     try:
         return _workspace_pool_root(value)
@@ -764,6 +776,7 @@ class RunnerConfig:
     runtime_identity: runtime_identity.RuntimeIdentity | None = None
     workspace_pool_root: Path | None = None
     artifact_peer_admission: artifact_peer.Settings | None = None
+    bob_checkout_scope: Path | None = None
 
     @property
     def pool_root(self) -> Path:
@@ -1301,6 +1314,7 @@ def load(path: str | Path) -> RunnerConfig:
     cfg = RunnerConfig(
         mesh_url=r["mesh_url"],
         runtime_identity=identity_pin,
+        bob_checkout_scope=_bob_checkout_scope(r.get("bob_checkout_scope")),
         state_dir=_path(r.get("state_dir") or _default_state_dir()),
         workspace_pool_root=_workspace_pool_root(r.get("workspace_pool_root")),
         agents=agents,

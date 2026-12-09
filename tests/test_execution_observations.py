@@ -84,9 +84,10 @@ def rows(server):
 
 
 class NeuroHubRouteTest(unittest.TestCase):
-    def test_pi_route_identity_survives_publication_for_both_accounts(self):
+    def test_pi_route_identity_survives_publication(self):
         for account, provider, model in (("neurohub/claude", "anthropic", "claude-sonnet-5-5"),
-                                         ("neurohub/gemini", "google", "gemini-4-neon")):
+                                         ("neurohub/gemini", "google", "gemini-4-neon"),
+                                         ("neurohub/kimi", "moonshot", "kimi-test-fixture")):
             with self.subTest(account=account):
                 env = {neurohub.ACCOUNT_VAR: account, neurohub.ROUTE_GENERATION_VAR: "185.1"}
                 facts = launch_facts("pi", env)

@@ -58,9 +58,8 @@ workspace_pool_root workspace_wait_release_minutes
 # Not operator options: the native-result adoption protocol reads and CAS-checks these two keys in the
 # file itself (native_result_config.py, docs/native-result-config.md), so the loader keeps reading them.
 PROTOCOL_KEYS = frozenset(native_result_config.FIELDS)
-# Structured installation identity pin, independently validated before any secret read;
-# not a tunable scalar option. Covered by test_runtime_identity.
-INSTALLATION_TABLES = frozenset({"runtime_identity", "artifact_peer_admission"})
+# Structured installation tables have their own validation and do not enter the scalar budget.
+INSTALLATION_TABLES = frozenset({"runtime_identity", "artifact_peer_admission", "bob_checkout_scope"})
 
 RECIPIENT = "66666666-7777-8888-9999-000000000000"
 
@@ -198,6 +197,20 @@ class RetiredOptions(Base):
 
 class RunnerOptions(Base):
     """The [runner] keys the loader reads are exactly RUNNER_OPTIONS (+ the two protocol keys)."""
+
+    def test_bob_checkout_scope_is_a_validated_installation_table(self):
+        self.assertIsNone(self.load().bob_checkout_scope)
+        path = Path(self.tmp) / "scope.json"
+        self.assertEqual(self.load(f'[runner.bob_checkout_scope]\npolicy_file = "{path}"').bob_checkout_scope, path)
+        for extra in (
+            f'bob_checkout_scope = "{path}"',
+            '[runner.bob_checkout_scope]',
+            '[runner.bob_checkout_scope]\npolicy_file = "scope.json"',
+            f'[runner.bob_checkout_scope]\npolicy_file = "{path.parent}/../scope.json"',
+            f'[runner.bob_checkout_scope]\npolicy_file = "{path}"\nextra = true',
+        ):
+            with self.subTest(extra=extra), self.assertRaises(config_mod.ConfigError):
+                self.load(extra)
 
     def full(self) -> tuple:
         values = _settable(self.tmp)
