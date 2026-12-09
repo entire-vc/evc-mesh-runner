@@ -1,3 +1,10 @@
+## 0.2.199 — 2026-12-08
+
+- Complete card-wait diagnostics can record full task and gate owner UUIDs in the local SQLite mark, so readers can distinguish cards that share a short ID.
+- The SQLite `launch` event records the harness used for each turn, so earlier turns remain attributable after an attempt changes harnesses.
+- **PRE-CHANGE review recognizes Google and Gemini as the same family.** The Runner accepts the Google label in author histories and matches Google reviewer routes to attested Gemini executions. Both labels count as the same family when checking overlap with the author.
+- Recover the active Mesh wait recorded by an exited interactive turn when its native session is unbound. The existing wait and any human gate stay in effect.
+
 ## 0.2.198 — 2026-12-08
 
 - **Preserve CI transitions during a merge gate run.** If the gate returns a pipeline wait after CI settles, the next check can retry the gate without waiting for the retry interval.

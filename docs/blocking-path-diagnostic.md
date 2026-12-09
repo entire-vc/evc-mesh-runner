@@ -52,5 +52,15 @@ an authorization receipt or generation acknowledgement. A new WAIT for the
 same card/target can share a recent diagnostic observation; all actual wake
 checks remain independent. No state migration is required.
 
+On a complete, untruncated refresh, the mark can include `evidence`. Its
+`paths` lists branches of full task UUIDs starting at the wait target resolved
+by Mesh. The waiting task is already the mark key. Branches may share a suffix.
+Its `gates` lists observed active human gates as `{task_id, owner_agent_id}`
+objects. A gate without a valid owner UUID has `owner_agent_id: null`. An
+empty `gates` list means there were no active gates in the observed paths.
+Old marks and incomplete diagnostics omit `evidence`. Repeated observations
+of a shared task must agree on its status, gate and gate owner. The mark also
+omits `evidence` if it would exceed the 4096-character cache limit.
+
 Rollback is a code revert. The marks can remain: older versions ignore them.
 Do not delete or edit attempts, leases, protocol watermarks or SQLite rows.

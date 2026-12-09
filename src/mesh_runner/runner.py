@@ -1498,8 +1498,8 @@ class AgentRunner:
             return False
 
     def _record_launch(self, a: Attempt, resume: bool, delivery: str = "") -> str:
-        """Attribution event for every launched turn (``a`` already carries this turn's count): the actual intent, the restart reason (a
-        separate axis) and the assignee observed at launch. A foreign assignee is only
+        """Attribution event for every launched turn. ``a`` carries this turn's count and selected harness.
+        Record the actual intent, restart reason and assignee observed at launch. A foreign assignee is only
         ``unknown`` here: the runner has no proof of a read-only mention. No secrets or prompts.
         ``delivery`` is the launch's prompt token; an unsent end of this launch names the same token."""
         try:
@@ -1541,6 +1541,7 @@ class AgentRunner:
                             "previous_note": (prev.note or "")[:200]}
         self.store.event(a.id, "launch", json.dumps({
             "task": a.task_id, "lane": self.agent.name, "attempt": a.id, "turn": a.turns,
+            "harness": a.harness,
             "intent": "resume" if resume else "start", "restart_reason": reason, **previous,
             "delivery": delivery,
             "workspace_id": (self.me or {}).get("workspace_id") or "",
@@ -4060,13 +4061,14 @@ class AgentRunner:
             return OutcomeRead(outcome, at, "typed")
         return OutcomeRead(None, self._anchor(comments))
 
-    def _typed_outcome(self, a: Attempt, started: dt.datetime | None):
+    def _typed_outcome(self, a: Attempt, started: dt.datetime | None, *, prompt_wait: bool = False):
         """(Outcome, its created_at) of the newest turn outcome this agent recorded through Mesh's turn
         commands after this turn started; None when there is none; ``TYPED_UNREADABLE`` when Mesh could
         not be read. A Mesh without the turn-outcomes read (404) has none.
 
         A wait outcome is stood on only while its wait is still the agent's active one: a wait met,
-        superseded or cancelled since is an ``unparsed`` outcome that says so, never a silent "nothing"."""
+        superseded or cancelled since is an ``unparsed`` outcome that says so, never a silent "nothing".
+        For prompt recovery, only a parseable wait with its exact active receipt is proof."""
         try:
             rows = self.mesh.turn_outcomes(a.task_id)
         except MeshError as e:
@@ -4081,10 +4083,16 @@ class AgentRunner:
                 break                                    # newest first: the rest predate this turn
             if row.get("agent_id") != self.agent_id:
                 continue
+            if prompt_wait and (
+                    row.get("kind") != "wait" or not row.get("id") or not row.get("wait_id")
+                    or row.get("task_id") not in (None, "", a.task_id)
+                    or row.get("session_id") not in (None, "", a.id)
+                    or row.get("turn_id") not in (None, "", str(a.turns))):
+                return None
             wait = None
             if row.get("kind") == "wait":
                 try:
-                    if row.get("wait_server_observed") is True and row.get("wait_id"):
+                    if not prompt_wait and row.get("wait_server_observed") is True and row.get("wait_id"):
                         # The target may finish before the agent process exits.
                         # Read this exact receipt even when it is already resolved.
                         wait = self.mesh.wait_receipt(a.task_id, row["wait_id"])
@@ -4093,14 +4101,21 @@ class AgentRunner:
                 except (MeshError, OSError):
                     return TYPED_UNREADABLE
                 if not wait or (row.get("wait_id") and wait.get("id") != row.get("wait_id")):
+                    if prompt_wait:
+                        return None
                     outcome = typed_unparsed(row, None, "its wait is no longer the active one on this card "
                                                         "(met, superseded or cancelled since)")
                     self.store.event(a.id, "typed_outcome", f"{row.get('kind')}:{row.get('id') or ''}")
                     return outcome, row.get("created_at") or ""
+                if prompt_wait and (wait.get("task_id") not in (None, "", a.task_id)
+                                    or wait.get("agent_id") not in (None, "", self.agent_id)):
+                    return None
             outcome = from_typed(row, wait, now(), a.task8, merge=self.merge_enabled,
                                  shared_result=self.cfg.shared_result_waits)
             if outcome.extra.get("ci_default") or outcome.extra.get("mr_default"):
                 outcome = self._default_baseline(outcome)
+            if prompt_wait and outcome.kind == "unparsed":
+                return None
             self.store.event(a.id, "typed_outcome", f"{row.get('kind')}:{row.get('id') or ''}")
             return outcome, row.get("created_at") or ""
         return None
@@ -4237,18 +4252,18 @@ class AgentRunner:
             time.sleep(0.2)
             alive()
 
-    def settle(self, a: Attempt) -> None:
+    def settle(self, a: Attempt, mesh_wait: OutcomeRead | None = None) -> None:
         """A turn finished: decide what happens to the attempt. A fenced write of the Runner refused for a
         lost lock while it settles ends the attempt and stops here (``LockLost``)."""
         self._revoke_artifact_peer(a)
         self._settling = a.id
         try:
-            self._settle(a)
+            self._settle(a, mesh_wait)
         finally:
             self._settling = None
             getattr(self, "_limit_released", {}).pop(a.id, None)
 
-    def _settle(self, a: Attempt) -> None:
+    def _settle(self, a: Attempt, mesh_wait: OutcomeRead | None = None) -> None:
         gate = self._gate_of(a)
         prechange_gate = self._is_prechange_gate(gate)
         if prechange_gate:
@@ -4312,6 +4327,11 @@ class AgentRunner:
             source_review.settle(self, a, result)
             return
         task = self._task(a.task_id)
+        if mesh_wait is not None:
+            comments = self._comments(a.task_id)
+            if not self._consume_prompt_intent(a, a.wait["interactive_prompt_intent"], native_ack=False):
+                return
+            self.store.event(a.id, "prompt_mesh_wait_recovered", mesh_wait.outcome.typed["wait_id"])
         if self._still_ours(task, a.mode) and not self._settle_native(a, task):
             return
         auth_profile = None
@@ -4331,6 +4351,10 @@ class AgentRunner:
             self._end_limit_streak(a)
             self._finish(a, "completed", "task left the agent's working statuses",
                          report=done and auth_profile is None)
+            return
+        if mesh_wait is not None:
+            self._close_no_outcome_window(a)
+            self._settle_outcome(a, task, result, comments, mesh_wait)
             return
         if auth_profile is not None:
             self._end_limit_streak(a)                  # not a limit: a later one starts a new streak
@@ -7274,11 +7298,53 @@ class AgentRunner:
         return "completed", ("headless.native-accepted" if accepted and not result.finished
                              else "headless.bound-terminal")
 
-    def _reconcile_interactive_prompt(self, a: Attempt) -> bool:
-        """Only an exact driver acknowledgement consumes the durable prompt outbox.
+    def _prompt_wait_outcome(self, a: Attempt) -> OutcomeRead | None:
+        """Read a wait accepted by Mesh during this launch, with its active receipt.
 
-        No ack is ambiguous, even if the driver exited: keep the pending wake and
-        authority in UNKNOWN rather than retry a possibly accepted prompt.
+        The checkout holder records the wait and gives up the lease in the same
+        transaction. Use the launch clock since the comment cursor can predate
+        an earlier turn on the same task.
+        """
+        started = parse_time(self._turn_wall_start(a))
+        if started is None or self._lock_loss_stop(a) is not None:
+            return None
+        typed = self._typed_outcome(a, started, prompt_wait=True)
+        if typed is None or typed is TYPED_UNREADABLE:
+            return None
+        outcome, at = typed
+        return OutcomeRead(outcome, at, "typed")
+
+    def _consume_prompt_intent(self, a: Attempt, intent: dict, *, native_ack: bool = True) -> bool:
+        wait = dict(a.wait)
+        marks = {}
+        for key in ("ci_delivery", "ci_action_delivery", "queue_delivery"):
+            delivery = wait.pop(key, None)
+            if delivery:
+                marks[delivery["key"]] = delivery["value"]
+                marks.update(delivery.get("terminal_marks", {}))
+                if key == "queue_delivery":
+                    marks[queue_wait.FLOOR_KEY] = delivery["floor"]
+        if (self.store.mark(self.agent.name, a.task_id, START_REFUSED) or ("",))[0]:
+            marks[START_REFUSED] = ""       # a delivered prompt ends a run of refused starts
+        harness, fp = str(intent.get("harness") or a.harness), str(intent.get("start_fp") or "")
+        if native_ack and fp and start_hold.succeeded(self.store, harness, fp):
+            # the probe (or a launch of the same configuration) got a conversation: the host's start
+            # hold of that configuration lifts for every lane
+            self.store.event(a.id, "start_hold_lifted", harness)
+            self.emit("start_hold_lifted", a, harness=harness)
+            log.warning("%s: #%s the %s CLI started a conversation again; host start hold lifted",
+                        self.agent.name, a.task8, harness)
+        wait.pop("interactive_prompt_intent")
+        wait.pop("unsent_scope_recovery", None)
+        return self.life.to_running(a, marks=marks, expect=a.state, expect_wait=a.wait,
+                                    wait=wait, wake_text="", note="", source_read_at=intent["source_read_at"])
+
+    def _reconcile_interactive_prompt(self, a: Attempt, *, settle_mesh_wait: bool = False) -> bool:
+        """Reconcile the durable prompt outbox from native or Mesh evidence.
+
+        Ambiguous delivery holds the wake in UNKNOWN. On the settle path, an
+        exited interactive turn with no bound session can also end on its own
+        accepted Mesh wait.
         """
         intent = (a.wait or {}).get("interactive_prompt_intent")
         if not isinstance(intent, dict):
@@ -7376,31 +7442,14 @@ class AgentRunner:
                 self.store.event(a.id, "prompt_native_result_recovered", proof)
                 self.emit("prompt_native_result_recovered", a)
                 ack = exact_ack()
-        if ack and a.turns == intent.get("turn") and a.log_path == intent.get("log_path"):
-            wait = dict(a.wait)
-            marks = {}
-            for key in ("ci_delivery", "ci_action_delivery", "queue_delivery"):
-                delivery = wait.pop(key, None)
-                if delivery:
-                    marks[delivery["key"]] = delivery["value"]
-                    marks.update(delivery.get("terminal_marks", {}))
-                    if key == "queue_delivery":
-                        marks[queue_wait.FLOOR_KEY] = delivery["floor"]
-            if (self.store.mark(self.agent.name, a.task_id, START_REFUSED) or ("",))[0]:
-                marks[START_REFUSED] = ""       # a delivered prompt ends a run of refused starts
-            harness, fp = str(intent.get("harness") or a.harness), str(intent.get("start_fp") or "")
-            if fp and start_hold.succeeded(self.store, harness, fp):
-                # the probe (or a launch of the same configuration) got a conversation: the host's start
-                # hold of that configuration lifts for every lane
-                self.store.event(a.id, "start_hold_lifted", harness)
-                self.emit("start_hold_lifted", a, harness=harness)
-                log.warning("%s: #%s the %s CLI started a conversation again; host start hold lifted",
-                            self.agent.name, a.task8, harness)
-            wait.pop("interactive_prompt_intent")
-            wait.pop("unsent_scope_recovery", None)
-            return self.life.to_running(a, marks=marks, expect=a.state, expect_wait=a.wait,
-                       wait=wait, wake_text="", note="",
-                       source_read_at=intent["source_read_at"])
+        if a.turns == intent.get("turn") and a.log_path == intent.get("log_path"):
+            if ack:
+                return self._consume_prompt_intent(a, intent)
+            if settle_mesh_wait and resolution == "session-unbound" and a.pid and intent.get("kind") == "interactive":
+                read = self._prompt_wait_outcome(a)
+                if read is not None:
+                    self.settle(a, read)
+                    return False
         if not ack and (self._end_after_own_lock_stop(a, intent, resolution)
                         or self._end_after_own_cut(a, intent, resolution)):
             return False
@@ -7795,7 +7844,7 @@ class AgentRunner:
                 self._guard(a, "operator-resolution", self._operator_resolution)
                 return
             self._guard(a, "prompt-delivery", lambda x:
-                self._reconcile_interactive_prompt(x) and self._turn_over(x) and self.settle(x))
+                self._reconcile_interactive_prompt(x, settle_mesh_wait=True) and self._turn_over(x) and self.settle(x))
             current = self.store.get(a.id)
             if current is not None and current.state == "unknown":
                 self._guard(current, "quiet-resolution", self._quiet_resolution)
