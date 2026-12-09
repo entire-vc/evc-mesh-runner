@@ -1,3 +1,7 @@
+## 0.2.198 — 2026-12-08
+
+- **Preserve CI transitions during a merge gate run.** If the gate returns a pipeline wait after CI settles, the next check can retry the gate without waiting for the retry interval.
+
 ## 0.2.197 — 2026-12-08
 
 - **Restore local canonical workspaces after owner handback.** An operator can authorize

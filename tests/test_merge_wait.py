@@ -350,6 +350,39 @@ class Gate(MergeBench):
         a = self.check(r, a)
         self.assertEqual(len(self.runs()), 2)
 
+    def test_reruns_if_the_head_settles_before_wait_is_processed(self):
+        r, a, _, gl = self.waiting()
+        pipeline = f"{PROJECT}#10"
+        gl.mr_rows[TARGET] = mr_row(head=(10, "running"))
+        gl.pipeline_rows[pipeline] = {"status": "running"}
+        self.say(f"⏳ WAIT pipeline:{pipeline} — own wave running\n", rc=3)
+        a = self.check(r, a)                              # start with the head active
+        gl.mr_rows[TARGET] = mr_row(head=(10, "success"))
+        gl.pipeline_rows[pipeline] = {"status": "success"}
+        a = self.check(r, a)                              # process WAIT after CI finished
+        self.assertEqual((len(self.runs()), a.state), (1, "waiting"))
+        a = self.check(r, a)                              # the next tick must start the gate
+        self.assertEqual((len(self.runs()), a.state), (2, "waiting"))
+        for _ in range(2):
+            a = self.check(r, a)                          # a second WAIT on the same terminal state
+        self.assertEqual((len(self.runs()), a.state), (2, "waiting"))
+
+    def test_reruns_if_the_already_named_pipeline_settles_during_a_retry(self):
+        r, a, _, gl = self.waiting()
+        gl.mr_rows[TARGET] = mr_row(head=(10, "running"))
+        gl.pipeline_rows[QUEUE] = {"status": "running"}
+        self.say(f"⏳ WAIT pipeline:{QUEUE} — behind it\n", rc=3)
+        a = self.check(r, a)
+        a = self.check(r, a)                              # bind the queued pipeline
+        gl.mr_rows[TARGET] = mr_row(head=(10, "success"))
+        a = self.check(r, a)                              # the head change starts a retry
+        self.assertEqual(len(self.runs()), 2)
+        gl.pipeline_rows[QUEUE] = {"status": "success"}
+        a = self.check(r, a)                              # process WAIT for the already named pipeline
+        self.assertEqual((len(self.runs()), a.state), (2, "waiting"))
+        a = self.check(r, a)
+        self.assertEqual((len(self.runs()), a.state), (3, "waiting"))
+
     def test_fallback_rerun_is_rate_limited(self):
         r, a, t, gl = self.waiting()
         gl.pipeline_rows[QUEUE] = {"status": "running"}
