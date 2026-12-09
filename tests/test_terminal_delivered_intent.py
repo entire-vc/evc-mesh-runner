@@ -190,8 +190,10 @@ class TerminalDeliveredIntent(unittest.TestCase):
         key = self.launch(phase="reserved", ack="none")
         self.close_without_protocol(key)
         self.settle()
-        self.assertNotIn("interactive_prompt_intent", self.store.get(key).wait)
+        a = self.store.get(key)
+        self.assertNotIn("interactive_prompt_intent", a.wait)
         self.assertIn(("prompt_intent_retired", "proven-unsent"), self.emitted)
+        self.assertEqual(self.store.starts_today(AGENT, a.task_id), 0)
 
 
 if __name__ == "__main__":

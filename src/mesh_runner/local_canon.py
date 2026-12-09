@@ -74,21 +74,24 @@ def configured_source(cfg, name: str) -> Source:
 
 def fingerprint(source: Source, env=None) -> str:
     """Verify identity and both effective/raw origin before any fetch or workspace write."""
+    def inspect(cwd, *args):
+        return git(cwd, *args, env=env, timeout=5, recover_locks=False)
+
     spec, canonical = source.spec, source.canonical
     if canonical.is_symlink() or spec.base.is_symlink():
         raise ValueError('local source must not be a symlink')
     canonical = canonical.resolve(strict=True)
-    if git(canonical, 'rev-parse', '--is-bare-repository', env=env) != 'true':
+    if inspect(canonical, 'rev-parse', '--is-bare-repository') != 'true':
         raise ValueError('canonical source must be bare')
-    if git(canonical, 'config', '--local', '--get', 'mesh-runner.localCanonIdentity', env=env) != source.identity:
+    if inspect(canonical, 'config', '--local', '--get', 'mesh-runner.localCanonIdentity') != source.identity:
         raise ValueError('canonical identity mismatch')
     for args in (('config', '--get-all', f'remote.{spec.remote}.url'),
                  ('remote', 'get-url', '--all', spec.remote),
                  ('remote', 'get-url', '--push', '--all', spec.remote)):
-        url = git(spec.base, *args, env=env)
+        url = inspect(spec.base, *args)
         if not Path(url).is_absolute() or Path(url).resolve(strict=True) != canonical:
             raise ValueError('origin is not the registered canonical source')
-    common = Path(git(spec.base, 'rev-parse', '--path-format=absolute', '--git-common-dir', env=env))
+    common = Path(inspect(spec.base, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
     # Canonical identity and filesystem identity survive commits, but not source replacement.
     stats = [(str(p.resolve(strict=True)), p.stat().st_dev, p.stat().st_ino) for p in (canonical, common)]
     raw = json.dumps([repo_admission.spec_digest(spec), source.identity, stats], sort_keys=True).encode()

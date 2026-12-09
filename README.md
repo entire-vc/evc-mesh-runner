@@ -580,11 +580,11 @@ mesh-runner status --config runner.toml   # local view of attempts
 
 ### `[runner]` options
 
-The `[runner]` table has 51 options, plus the structured `runtime_identity` installation pin,
-the two native-result adoption paths, `artifact_peer_admission` and retired options. All are optional
-except `mesh_url`.
+All `[runner]` settings except `mesh_url` are optional. The table also includes the two
+native-result adoption paths and the installation tables described below.
 The identity pin and retained pool path are described in [Runtime identity](docs/runtime-identity.md).
 The Darwin broker endpoint is described in [Artifact peer admission v1](docs/artifact-peer-admission-v1.md).
+The Bob installation policy is described in [Operator-confirmed checkout scope](docs/repository-access.md#operator-confirmed-checkout-scope).
 
 | group | keys |
 |---|---|

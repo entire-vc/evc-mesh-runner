@@ -12,14 +12,17 @@ each one +15 min of a held card and an operator alert saying "the session did no
 """
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
-from fakes import AGENT_ID, FakeMesh, task
-from mesh_runner import interactive
+from fakes import AGENT_ID, FakeMesh, calls, task
+from mesh_runner import interactive, op_resolve
 from mesh_runner.adapters.base import group_alive, proc_stamp
 from test_runner import Bench
 
@@ -165,6 +168,163 @@ class OwnLockStopEndsTheTurn(InteractiveTurn):
         self.assertEqual(a.state, "unknown")
         self.assertEqual(self.details("prompt_delivery_unknown"), ["cursor-mismatch"])
         self.assertIsNone(self.r.store.mark(self.agent.name, self.t["id"], "lock_lost_intent:" + a.id))
+
+
+class CheckoutLostBeforeAcceptance(InteractiveTurn):
+    PHASE = "send-intent"
+
+    def lose_checkout(self):
+        self.mesh.tasks[self.t["id"]]["checked_out_by"] = None
+        self.assertEqual(self.stop_for_lost_lock(), RELEASED)
+        self.r.settle_finished()
+        return self.r.store.get(self.a.id)
+
+    def test_expired_failure_backoff_does_not_readmit_the_same_prompt(self):
+        a = self.lose_checkout()
+        self.assertEqual(a.state, "failed")
+        self.assertEqual(a.checkout, {})
+        restarted = self.runner(self.mesh)
+        restarted.refresh_me()
+        # Move past only the ordinary failed-start cooldown, with the same task inputs.
+        restarted.cfg.failed_cooldown_hours = 0
+        candidate = restarted._task(self.t["id"])
+        self.assertFalse(restarted._start_one(candidate))
+        self.assertEqual(len(restarted.store.on_task(self.t["id"])), 1)
+        self.assertEqual(calls(self.calls), [])
+        restarted.agent = replace(restarted.agent, name="second-lane")
+        self.assertEqual(restarted._gate("reserve", self.t["id"], "work")[0], "Prompt delivery pending")
+        self.assertEqual(restarted._gate("admit", self.t["id"], "work")[0], "Prompt delivery pending")
+        self.assertIn("HOLD", a.note)
+        self.assertEqual(a.wait["interactive_prompt_intent"]["token"], self.intent["token"])
+        self.assertIsNone(self.r.store.mark(self.agent.name, self.t["id"], "fixture-ci"))
+        for _ in range(3):
+            self.r.settle_finished()
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual(self.held(), [])
+
+    def test_checkout_loss_keeps_an_existing_unknown_hold(self):
+        self.process_ends_by_itself()
+        self.r.settle_finished()
+        a = self.r.store.get(self.a.id)
+        self.assertEqual(a.state, "unknown")
+        self.r._lock_lost(a, RELEASED)
+        a = self.r.store.get(a.id)
+        self.assertEqual(a.state, "failed")
+        self.assertIn("HOLD", a.note)
+        self.assertEqual(self.r._gate("reserve", a.task_id, "work")[0], "Prompt delivery pending")
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_only_exact_late_ack_consumes_the_held_wake(self):
+        a = self.lose_checkout()
+        journal = interactive.read_delivery(self.directory, a.id)
+        journal["phase"] = "accepted"
+        interactive.write_delivery(self.directory, a.id, journal)
+        ack = {"type": "mesh_runner.prompt_ack", "token": self.intent["token"], "sha256": "wrong"}
+        log = Path(a.log_path)
+        log.write_text(json.dumps(ack) + "\n")
+        self.r._terminal_intent_next = 0
+        self.r.settle_finished()
+        self.assertEqual(self.r._gate("reserve", a.task_id, "work")[0], "Prompt delivery pending")
+        self.assertIsNone(self.r.store.mark(self.agent.name, a.task_id, "fixture-ci"))
+
+        log.write_text(json.dumps({**ack, "sha256": self.intent["sha256"]}) + "\n")
+        self.r._terminal_intent_next = 0
+        self.r.settle_finished()
+        self.assertEqual(self.r.store.get(a.id).state, "failed")
+        self.assertEqual(self.r._gate("admit", a.task_id, "work")[0], "")
+        self.assertEqual(self.r.store.mark(self.agent.name, a.task_id, "fixture-ci")[0], "failed:1")
+
+    def test_terminal_hold_honors_only_exact_operator_token_after_writer_stops(self):
+        a = self.lose_checkout()
+        unrelated = op_resolve.path(self.cfg.state_dir, str(uuid.uuid4()))
+        unrelated.parent.mkdir()
+        unrelated.write_text("operator checked another attempt")
+        self.r._terminal_intent_next = 0
+        self.r.settle_finished()
+        self.assertEqual(self.r._gate("reserve", a.task_id, "work")[0], "Prompt delivery pending")
+
+        decision = op_resolve.path(self.cfg.state_dir, a.id)
+        decision.write_text("operator checked this attempt")
+        occupied = [(interactive.session_name(self.agent.name), a.id)]
+        for windows in (None, occupied):
+            self.r._terminal_intent_next = 0
+            with mock.patch.object(self.r._tmux, "windows_strict", return_value=windows):
+                self.r.settle_finished()
+            self.assertTrue(decision.exists())
+            self.assertEqual(self.r._gate("admit", a.task_id, "work")[0], "Prompt delivery pending")
+
+        self.settle_with_native_processes()
+        self.assertTrue(unrelated.exists())
+        self.assertFalse(decision.exists())
+        self.assertEqual(self.r.store.get(a.id).state, "failed")
+        self.assertEqual(self.r._gate("reserve", a.task_id, "work")[0], "")
+        self.assertIsNone(self.r.store.mark(self.agent.name, a.task_id, "fixture-ci"))
+        archive = self.r.store.mark(self.agent.name, a.task_id, "operator_resolved_intent:" + a.id)
+        self.assertEqual(json.loads(archive[0])["intent"]["token"], self.intent["token"])
+        self.assertEqual(self.kinds().count("operator_resolution"), 1)
+
+    def settle_with_native_processes(self, *pids):
+        run = subprocess.run
+
+        def process_inventory(args, **kwargs):
+            if args == ["/bin/ps", "-ax", "-o", "pid=,uid="]:
+                rows = "".join(f"{pid} {os.geteuid()}\n" for pid in (os.getpid(), *pids))
+                return subprocess.CompletedProcess(args, 0, stdout=rows, stderr="")
+            return run(args, **kwargs)
+
+        self.r._terminal_intent_next = 0
+        # Scope the inventory to fixture processes. The guard reads each process's real argv.
+        with mock.patch.object(self.r._tmux, "windows_strict", return_value=[]), \
+             mock.patch("mesh_runner.delivery_recovery.subprocess.run", side_effect=process_inventory):
+            self.r.settle_finished()
+
+    def assert_resolution_with_damaged_journal(self, a, journal):
+        original = journal.read_bytes() if journal.exists() else None
+        self.settle_with_native_processes()
+        self.assertEqual(self.r._gate("reserve", a.task_id, "work")[0], "Prompt delivery pending")
+        decision = op_resolve.path(self.cfg.state_dir, a.id)
+        decision.parent.mkdir()
+        decision.write_text("operator checked this attempt")
+        native = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
+                                   "--resume", self.intent["session_id"]], start_new_session=True)
+        self.children.append(native)
+        self.settle_with_native_processes(native.pid)
+        self.assertTrue(decision.exists())
+        self.assertEqual(self.r._gate("admit", a.task_id, "work")[0], "Prompt delivery pending")
+        native.terminate()
+        native.wait(timeout=5)
+
+        for _ in range(3):
+            self.settle_with_native_processes()
+        self.assertEqual(journal.read_bytes() if journal.exists() else None, original)
+        self.assertFalse(decision.exists())
+        self.assertEqual(self.r.store.get(a.id).state, "failed")
+        self.assertEqual(self.r._gate("admit", a.task_id, "work")[0], "")
+        self.assertIsNone(self.r.store.mark(self.agent.name, a.task_id, "fixture-ci"))
+        self.assertEqual(self.kinds().count("operator_resolution"), 1)
+
+    def test_operator_resolution_uses_registered_session_when_journal_is_missing(self):
+        a = self.lose_checkout()
+        journal = interactive.delivery_path(self.directory, a.id)
+        journal.unlink()
+        self.assert_resolution_with_damaged_journal(a, journal)
+
+    def test_operator_resolution_uses_registered_session_when_journal_is_corrupt(self):
+        a = self.lose_checkout()
+        journal = interactive.delivery_path(self.directory, a.id)
+        journal.write_bytes(b'{"phase":')
+        self.assert_resolution_with_damaged_journal(a, journal)
+
+    def test_operator_resolution_keeps_hold_for_conflicting_journal_identity(self):
+        a = self.lose_checkout()
+        journal = interactive.read_delivery(self.directory, a.id)
+        interactive.write_delivery(self.directory, a.id, {**journal, "session_id": str(uuid.uuid4())})
+        decision = op_resolve.path(self.cfg.state_dir, a.id)
+        decision.parent.mkdir()
+        decision.write_text("operator checked this attempt")
+        self.settle_with_native_processes()
+        self.assertTrue(decision.exists())
+        self.assertEqual(self.r._gate("admit", a.task_id, "work")[0], "Prompt delivery pending")
 
 
 class CursorMismatchWithoutOwnStop(InteractiveTurn):

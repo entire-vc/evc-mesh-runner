@@ -18,6 +18,26 @@ class Refused(RuntimeError):
 
 
 def _no_acl(path: Path) -> None:
+    try:
+        if sys.platform == 'linux':
+            # A trusted ancestor may grant traversal without directory read access.
+            _check_linux_acl(os.listxattr(path, follow_symlinks=False))
+            return
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            require_no_acl(fd)
+        finally:
+            os.close(fd)
+    except (OSError, AttributeError, ValueError):
+        raise Refused('unsafe_lane_writer_anchor') from None
+
+
+def _check_linux_acl(names: list[str]) -> None:
+    if any(name in ('system.posix_acl_access', 'system.posix_acl_default') for name in names):
+        raise Refused('unsafe_lane_writer_anchor')
+
+
+def require_no_acl(fd: int) -> None:
     # Mode bits alone do not rule out additional Darwin ACL permissions.
     try:
         if sys.platform == 'darwin':
@@ -30,13 +50,9 @@ def _no_acl(path: Path) -> None:
             libc.acl_get_entry.restype = ctypes.c_int
             libc.acl_free.argtypes = [ctypes.c_void_p]
             libc.acl_free.restype = ctypes.c_int
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-            try:
-                ctypes.set_errno(0)
-                acl = libc.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
-                error = ctypes.get_errno()
-            finally:
-                os.close(fd)
+            ctypes.set_errno(0)
+            acl = libc.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
+            error = ctypes.get_errno()
             if not acl:
                 # Darwin also returns ENOENT for an absent extended ACL. The
                 # open descriptor distinguishes that from a nonexistent path.
@@ -52,9 +68,7 @@ def _no_acl(path: Path) -> None:
             finally:
                 libc.acl_free(acl)
         elif sys.platform == 'linux':
-            if any(name in ('system.posix_acl_access', 'system.posix_acl_default')
-                   for name in os.listxattr(path, follow_symlinks=False)):
-                raise Refused('unsafe_lane_writer_anchor')
+            _check_linux_acl(os.listxattr(fd))
         else:
             raise Refused('unsafe_lane_writer_anchor')
     except (OSError, AttributeError, ValueError):

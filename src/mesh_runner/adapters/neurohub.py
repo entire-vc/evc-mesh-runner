@@ -15,7 +15,12 @@ from .base import Adapter, TurnResult, read_events
 from .neurohub_receipt import ReceiptError, decode_event, validate_meter_event
 
 PROVIDERS = {"deepseek": "deepseek", "qwen": "alibaba", "grok": "xai"}
-PI_ACCOUNTS = {"neurohub/claude": "anthropic", "neurohub/gemini": "google"}
+KIMI_ACCOUNT = "neurohub/kimi"
+PI_ACCOUNTS = {
+    "neurohub/claude": "anthropic",
+    "neurohub/gemini": "google",
+    KIMI_ACCOUNT: "moonshot",
+}
 HARNESSES = (*PROVIDERS, "pi")
 WORK_HARNESSES = ("qwen", "deepseek", "pi")
 PROFILE_REFS = (*(f"{harness}/neurohub/api" for harness in PROVIDERS), *(f"{acct}/api" for acct in PI_ACCOUNTS))

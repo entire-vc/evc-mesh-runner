@@ -1,3 +1,20 @@
+## 0.2.202 — 2026-12-09
+
+- **Operator-confirmed checkout scope for local canonical work without an MR.** With
+  `bob_checkout_scope` configured, the runner can start a confirmed card while an unrelated
+  worktree pool is full. The runner rechecks repository access and scope before leasing a worktree
+  and preserves the card's checkpoint if the scope changes during a wait. See
+  [Repository access](docs/repository-access.md).
+
+## 0.2.201 — 2026-12-08
+
+- Support a separately admitted Kimi API profile on the metered Pi transport. Switching other attempts to this profile requires a fresh attempt.
+- Preserve clean withdrawn live leases as held worktrees and verified snapshots before ordinary suspension, without restoring repository access. Legacy ownership returns can separate clean ancillary snapshots using fresh configuration, owner and VCS checks; incomplete inventories, work, ambiguous identities and changed admission retain their leases or journals with an actionable refusal.
+
+## 0.2.200 — 2026-12-08
+
+- **Preserve the hold for unconfirmed prompt delivery.** The hold survives checkout loss and clears when delivery evidence or an operator decision arrives. Terminal launches with proof of non-delivery leave the working-start budget available.
+
 ## 0.2.199 — 2026-12-08
 
 - Complete card-wait diagnostics can record full task and gate owner UUIDs in the local SQLite mark, so readers can distinguish cards that share a short ID.

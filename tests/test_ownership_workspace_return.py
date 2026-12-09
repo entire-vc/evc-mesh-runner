@@ -406,12 +406,15 @@ class CheckpointFaultsStayWithTheCard(OwnershipWorkspaceReturn):
         self.assertIn(original['id'], r._task_backoff)
         self.assertEqual(r._start_error, '')
 
-    def test_partly_lost_snapshots_start_fresh_too(self):
+    def test_missing_withdrawn_snapshot_keeps_the_original_journal(self):
         r, original, first, holder, branch, head = self.departed()
         r.store.update(r.store.get(first.id), workspaces=first.workspaces + ['/gone/slot-9'])
+        before = r.pool._checkpoint_rows(first.id)
         later = self.give_back(r, original)
-        self.assertNotIn(later.state, ('aborted', 'aborted-notified'))
-        self.assertEqual(len(later.workspaces), 1)
+        self.assertEqual(later.state, 'aborted')
+        self.assertEqual(r.pool._checkpoint_rows(first.id), before)
+        self.assertEqual(r.pool.leased_to(later.id), [])
+        self.assertIn('gone: snapshot inventory incomplete', later.note)
         self.assertEqual(r._starts_paused_until, 0.0)
 
     def test_same_fault_is_said_once_across_retries(self):

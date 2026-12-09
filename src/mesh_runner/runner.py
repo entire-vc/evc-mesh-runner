@@ -42,6 +42,8 @@ from types import SimpleNamespace
 from pathlib import Path
 
 from . import answer_desk
+from . import bob_checkout_scope
+from . import checkout_scope
 from . import artifact_peer
 from .runner_messages import (
     verdict_line,
@@ -50,7 +52,6 @@ from .runner_messages import (
     POLICY_REFUSAL_HINT,
     NO_SESSION_HINT,
     unknown_comment,
-    quiet_comment,
     unsent_scope_comment,
     own_cut_comment,
     public_harness_error,
@@ -1328,7 +1329,9 @@ class AgentRunner:
         the exception goes on to the caller's step boundary unchanged. ``site`` names the caller:
         ownership (settle of a card that left the lane), wait, resume or start."""
         try:
-            self.pool.suspend(a.id, self._suspend_metadata(a), writer_stopped=True)
+            from .revoked_lease_capture import capture
+            self.pool.suspend(a.id, self._suspend_metadata(a), writer_stopped=True,
+                              capture_revoked=lambda slots: capture(self, a, slots))
         except MaintenanceHeld:
             raise                       # an open maintenance window: nothing was refused
         except WorkspaceError as e:
@@ -1628,10 +1631,10 @@ class AgentRunner:
         if not self.pool._checkpoint_rows(a.id) and (
                 not source_rows or (source is not None and sorted(r["source"] for r in source_rows)
                                     != sorted(source.workspaces))):
-            if self.access.mesh:
-                missing = sorted({Path(p).parent.name for p in (source.workspaces if source else
-                                                                               note.get('workspaces', []))}
-                                 - {r['repo'] for r in source_rows})
+            source_paths = source.workspaces if source else note.get('workspaces', [])
+            source_names = {Path(p).parent.name for p in source_paths}
+            if self.access.mesh or source_names - {repo.name for repo in self.lane_repos}:
+                missing = sorted(source_names - {r['repo'] for r in source_rows})
                 raise OwnershipAdmissionRefused(
                     f"ownership checkpoint: {', '.join(missing) or 'source'}: "
                     'snapshot inventory incomplete; recover the original journal before retrying')
@@ -1683,22 +1686,7 @@ class AgentRunner:
         return frozenset([capped.id, *(b.id for b in later)]), paths
 
     def _workspace_candidate_fits(self, task: dict, mode: str) -> bool:
-        """Advisory selection under pool pressure. Recompute the plan after Mesh checkout."""
-        if self.pool.disk_hold():
-            return False
-        if self._workspace_free_candidate(task, mode):
-            return True
-        carried_from, carried = self._turn_cap_carry(task["id"])
-        lane = self.lane_repos
-        targets = self._workspace_targets(self._workspace_links(task["id"]), lane)
-        if targets is None and not carried_from:
-            return False
-        _, note = self._ownership_checkpoint_note(task["id"], task)
-        snapshots = {r["repo"] for r in self.pool._checkpoint_rows(note["attempt"])} if note else set()
-        plan = repo_admission.workspace_plan(lane, targets, snapshots | set(carried))
-        return all(not self.pool.full(r.name) or (r.name not in snapshots
-                   and self.pool.inheritable(carried.get(r.name), carried_from))
-                   for r in plan)
+        return checkout_scope.candidate_fits(self, task, mode)
 
     def _ownership_return_verdict(self, a: Attempt, task: dict) -> tuple[str, str, dict]:
         """(session to keep or "", reason, loss note) for the first turn of an attempt admitted after
@@ -2002,7 +1990,19 @@ class AgentRunner:
                     self._close_window(a)
             return              # settle (the next tick) ends it with ``why``
         # not running, or settle() is ending this turn now: the attempt ends here
-        self._finish(a, "failed", f"checkout lost: {why}", lock_lost=True)
+        note = f"checkout lost: {why}"
+        intent = a.wait.get("interactive_prompt_intent")
+        if isinstance(intent, dict) and delivery_resolution.claude_pending_outbox(a, intent):
+            directory = interactive.agent_dir(self.cfg.state_dir, self.agent.name)
+            if not (self._turn_gone(a) and delivery_recovery.proven_unsent(
+                    directory, a.id, intent, self.store.other_sessions(a.id))):
+                resolution = intent.get("resolution") or "checkout-lost-before-reconciliation"
+                wait = {**a.wait, "interactive_prompt_intent": {**intent, "resolution": resolution}}
+                if not self.store.update_with_marks(a, {}, expect=a.state, expect_wait=a.wait, wait=wait):
+                    return
+                note += f"; HOLD: mandatory delivery pending: {resolution}"
+                self._unknown_alert(a, intent, resolution, delivery_recovery.journal_accepted(directory, a.id, intent))
+        self._finish(a, "failed", note, lock_lost=True)
 
     def _left_to_review(self, a: Attempt, task: dict | None) -> bool:
         """A work turn's card is in ``review`` now, whoever is its assignee."""
@@ -2794,13 +2794,17 @@ class AgentRunner:
                     and env.get("MESH_RUNNER_LANE") == self.agent.name)
 
     def _neurohub_route_changed(self, a: Attempt, env: dict) -> bool:
-        """A paid reservation cannot authorize a different profile or generation."""
+        """Check the paid reservation and preserve existing Kimi attempt ownership."""
         gate = self._gate_of(a)
+        account = neurohub.account_ref(self._routed_harness, env)
+        if (account == neurohub.KIMI_ACCOUNT or a.harness == "pi") and (a.turns or a.session_id):
+            previous = turn_usage.pi_launch_account(self.store, a)
+            if account != previous and neurohub.KIMI_ACCOUNT in (account, previous):
+                return True
         if (gate.get("RES_TASK_ROUTE") not in neurohub.PROFILE_REFS
                 and gate.get("RES_PROFILE") not in neurohub.PROFILE_REFS
                 and a.id not in self._neurohub_admits):
             return False
-        account = neurohub.account_ref(self._routed_harness, env)
         generation = neurohub.route_generation(env)
         profile = f"{account}/api"
         return (not account or not generation or gate.get("RES_PROFILE") != profile
@@ -3563,9 +3567,9 @@ class AgentRunner:
                 self._api_unspent(a, api_attempt)
                 return self._deny_launch(a, intent, pending_wait, "exact owner admission differs",
                                          before_spawn if reserved else None)
-            if self._codex_delivery_pending(a.task_id, own_launch=a.id):
+            if delivery_hold := delivery_resolution.pending_reason(self.store, a.task_id, own_launch=a.id):
                 self._api_unspent(a, api_attempt)
-                return self._deny_launch(a, intent, pending_wait, "Codex delivery pending",
+                return self._deny_launch(a, intent, pending_wait, delivery_hold,
                                          before_spawn if reserved else None)
             proc = adapter.spawn(Launch(argv, self.agent.profile_dir,
                                        launch_env, prompt_text,
@@ -7456,7 +7460,8 @@ class AgentRunner:
         if a.state != "unknown" or intent.get("resolution") != resolution:
             wait = {**a.wait, "interactive_prompt_intent": {**intent, "resolution": resolution}}
             if self.life.to_unknown(a, marks={}, expect=a.state, expect_wait=a.wait, wait=wait,
-                                 note="mandatory delivery pending: " + resolution + "; native evidence or owner resolution required"):
+                                 note="HOLD: mandatory delivery pending: " + resolution
+                                      + "; native evidence or operator resolution required"):
                 self.store.event(a.id, "prompt_delivery_unknown", resolution)
                 if a.harness in neurohub.HARNESSES and a.log_path == intent.get("log_path"):
                     partial = self.adapter_for(a.harness).parse(Path(a.log_path))
@@ -7472,8 +7477,7 @@ class AgentRunner:
                 diagnostic = ("; " + public_harness_error(stderr)) if stderr.strip() else ""
                 taken = (resolution == delivery_recovery.TAKEN_THEN_FAILED or delivery_recovery.journal_accepted(
                     interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id, intent))
-                self._comment(a.task_id, unknown_comment(resolution, diagnostic, self._turn_gone(a), taken,
-                              manual_resolution=delivery_resolution.needs_codex_resolution(a, intent)),
+                self._comment(a.task_id, unknown_comment(resolution, diagnostic, taken),
                               key=f"unknown|{a.id}|{a.turns}")
                 self.emit("prompt_delivery_unknown", a, pending=True, reason=resolution,
                           action="native-evidence-reconciliation")
@@ -7483,20 +7487,23 @@ class AgentRunner:
         return False
 
     def _end_after_own_lock_stop(self, a: Attempt, intent: dict, resolution: str) -> bool:
-        """This turn was stopped by the Runner itself for a lost lock (``lock_lost_stop`` of this turn) and its
-        process group is gone: the end of the turn is known, whatever native recovery can still read. (The stop
-        closes the window, and ``interactive.forget`` drops its hook events with it, so recovery reads
-        ``cursor-mismatch``.) The attempt ends as a settled lock-lost turn ends: ``failed``, ``checkout lost: …``,
-        nothing written on the card. The intent is archived in a mark, never consumed or replayed (as
-        ``_end_unknown`` archives it), so pending wake deliveries stay undelivered. No ``unknown`` hold and no
-        operator alert. False when the Runner did not stop this turn for a lost lock, or the attempt moved."""
+        """Settle a turn the Runner stopped on checkout loss and keep unresolved delivery fenced.
+
+        For Claude an exact accepted journal establishes delivery before the stop. Without that proof the
+        outbox survives settlement and blocks a fresh attempt. No card write is made after loss of authority.
+        """
         if intent.get("turn") != a.turns:
             return False
         lost = self._lock_loss_stop(a)
         if lost is None:
             return False
         wait = dict(a.wait)
-        if not delivery_resolution.needs_codex_resolution(a, intent):
+        claude_held = (delivery_resolution.claude_pending_outbox(a, intent)
+                       and not delivery_recovery.journal_accepted(
+                           interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id, intent))
+        if claude_held:
+            wait["interactive_prompt_intent"] = {**intent, "resolution": resolution}
+        elif not delivery_resolution.needs_codex_resolution(a, intent):
             wait.pop("interactive_prompt_intent")
         record = json.dumps({"intent": intent, "reason": "checkout lost: " + lost, "observed": resolution,
                              "at": iso()})
@@ -7508,7 +7515,11 @@ class AgentRunner:
         self.emit("prompt_ended_by_lock_loss", a, reason=lost, observed=resolution)
         log.info("%s: #%s turn %s stopped for a lost lock (%s): its prompt is archived, not replayed",
                  self.agent.name, a.task8, intent.get("turn"), lost)
-        self._finish(a, "failed", f"checkout lost: {lost}", lock_lost=True)
+        note = f"checkout lost: {lost}"
+        if claude_held:
+            note += f"; HOLD: mandatory delivery pending: {resolution}"
+            self._unknown_alert(a, intent, resolution)
+        self._finish(a, "failed", note, lock_lost=True)
         return True
 
     OWN_CUTS = ("turn exceeded ", "turn watchdog: ")
@@ -7671,7 +7682,10 @@ class AgentRunner:
         if not proven:
             return False
         wait = {k: v for k, v in a.wait.items() if k != "interactive_prompt_intent"}
-        if self.store.update_with_marks(a, {}, expect=a.state, expect_wait=a.wait, wait=wait):
+        marks = {}
+        if a.state not in OPEN and a.turns == intent.get("turn") and a.log_path == intent.get("log_path"):
+            marks["terminal_unsent_turn:" + a.id] = str(a.turns)
+        if self.store.update_with_marks(a, marks, expect=a.state, expect_wait=a.wait, wait=wait):
             self.store.event(a.id, "prompt_intent_retired", intent.get("token", ""))
             self.emit("prompt_intent_retired", a, reason="proven-unsent")
             return True
@@ -7736,8 +7750,8 @@ class AgentRunner:
         return not a.pid or not group_alive(a.pid, a.stamp)
 
     def _unknown_alert(self, a: Attempt, intent: dict, resolution: str, taken: bool = False) -> None:
-        """One operator signal per attempt and prompt that went to ``unknown`` (not per tick, not per lane):
-        the same structured ``operator_alert`` event the host's events bridge pages, plus a warning. ``taken``:
+        """One operator signal per attempt and prompt whose delivery needs resolution.
+        The structured ``operator_alert`` event is used by the host's events bridge. ``taken``:
         the driver's journal shows the session took this prompt."""
         key = "unknown:" + a.id + ":" + str(intent.get("token") or "")
         if not self.store.add_mark("_runtime", "_operator_alert_" + key, "sent", iso()):
@@ -7749,40 +7763,19 @@ class AgentRunner:
         if resolution == NEUROHUB_DELIVERY_UNKNOWN:
             text = (f"{self.agent.name} #{a.task8}: the request may have reached NeuroHub ({resolution}). "
                     f"The card needs delivery evidence or operator resolution at resolve.d/{a.id}.")
-        elif delivery_resolution.needs_codex_resolution(a, intent):
-            text = (f"{self.agent.name} #{a.task8}: {what} ({resolution}); "
-                    f"the card waits for native evidence or an operator decision at resolve.d/{a.id}.")
         else:
             text = (f"{self.agent.name} #{a.task8}: {what} ({resolution}); "
-                    f"the card is held. It ends by itself {UNKNOWN_QUIET_MINUTES} min after its process is gone with no "
-                    f"new evidence; resolve.d/{a.id} ends it now.")
+                    f"the card waits for native evidence or an operator decision at resolve.d/{a.id}.")
         log.warning("operator alert [%s]: %s", key, text)
         self.emit("operator_alert", a, alert=key, since=iso(), text=text[:500], reason=resolution)
 
-    def _codex_delivery_pending(self, task_id: str, *, own_launch: str = "") -> bool:
-        return delivery_resolution.codex_pending(self.store, task_id, own_launch=own_launch)
-
     def _quiet_resolution(self, a: Attempt) -> None:
-        """End an ``unknown`` attempt nobody can settle any more: its turn process group is gone and the native
-        evidence (journal, hook events, turn log, transcript) did not change for ``UNKNOWN_QUIET_MINUTES``. The
-        same path as an operator token when no manual delivery resolution is required. A live process or a
-        changing evidence set is left to the ordinary paths.
-
-        A retryable (proven-unsent) intent reaches ``unknown`` only when its scope changed under it (workspaces or
-        harness, ``prompt_retry_scope_changed``); no ordinary path ends it but the narrow restored-scope recovery,
-        tried first on every pass. It ends here the same way: on 2026-11-16/17 twelve such attempts stood for
-        40 h with their cards, three of them questions other lanes waited on."""
+        """Retire a proven-unsent prompt held by a scope change after restored-scope recovery has had time
+        to run. The timer gives that recovery a chance. Delivery proof comes from the earlier reconciliation."""
         a = self.store.get(a.id) or a
         intent = (a.wait or {}).get("interactive_prompt_intent")
-        if a.state != "unknown" or not isinstance(intent, dict):
+        if a.state != "unknown" or not isinstance(intent, dict) or intent.get("retryable") is not True:
             return
-        if delivery_resolution.needs_codex_resolution(a, intent):
-            # Driver exit and silence do not prove that the separate Codex session never took the prompt.
-            return
-        if intent.get("harness") in neurohub.HARNESSES and intent.get("resolution") == NEUROHUB_DELIVERY_UNKNOWN:
-            # Time cannot establish whether the paid request reached the gateway.
-            return
-        unsent = bool(intent.get("retryable"))
         key = "unknown_quiet:" + a.id
         if a.pid and not self._turn_over(a):
             self.store.mark(self.agent.name, a.task_id, key, "")       # alive: the quiet clock starts again
@@ -7805,14 +7798,14 @@ class AgentRunner:
         if quiet < UNKNOWN_QUIET_MINUTES * 60:
             return
         reason = (f"runner: the turn process is gone and its evidence did not change for {int(quiet // 60)} min "
-                  f"({'unsent prompt, scope changed' if unsent else intent.get('resolution') or 'delivery unproven'})")
+                  "(unsent prompt, scope changed)")
         if not self._end_unknown(a, reason, "quiet_resolution", reason):
             return
         self.store.mark(self.agent.name, a.task_id, key, "")
-        self._comment(a.task_id, (unsent_scope_comment if unsent else quiet_comment)(int(quiet // 60)),
+        self._comment(a.task_id, unsent_scope_comment(int(quiet // 60)),
                       key=f"quiet|{a.id}|{a.turns}")
-        log.info("%s: #%s unknown attempt ended after %d quiet min (%s), no replay; the card returns to the queue",
-                 self.agent.name, a.task8, quiet // 60, "unsent, scope changed" if unsent else "delivery unproven")
+        log.info("%s: #%s unknown attempt ended after %d quiet min (unsent, scope changed), no replay; "
+                 "the card returns to the queue", self.agent.name, a.task8, quiet // 60)
 
     def settle_terminal_intents(self) -> None:
         """Retire proven-unsent or proven-delivered intents left on ended attempts, at most once a minute."""
@@ -7836,7 +7829,7 @@ class AgentRunner:
         """Settle one active attempt if its turn is over (the body of ``settle_finished``)."""
         if self._settle_rendezvous(a):
             return
-        if a.state == "unknown" and a.wait.get("codex_resolution_attempt") == a.id:
+        if a.state == "unknown" and delivery_resolution.operator_cleanup_pending(a):
             self._guard(a, "operator-resolution", self._operator_resolution)
             return
         if (a.wait or {}).get("interactive_prompt_intent"):
@@ -11333,14 +11326,24 @@ class AgentRunner:
             ordinary = not (metadata or retry.get("retryable") or scope_recovery or text_only
                             or metadata_only(fresh_task, a.mode))
             targets = None
+            saved_bob = bob_checkout_scope.saved_pin(self, a)
+            if ordinary or saved_bob:
+                scope = checkout_scope.read(self, fresh_task, a.mode, fresh=True, expected=saved_bob)
+                if saved_bob and scope.pin != saved_bob:
+                    self._release_gate(a, "workspace-admission-held")
+                    self._release_checkout(a)
+                    self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS,
+                                          "Bob checkout scope changed before resume")
+                    return
             if ordinary:
-                links = self._workspace_links(a.task_id)
                 if self._repo_preflight_refused(a, fresh_task, time.monotonic() + GATE_HOLD_SECONDS,
-                                                resume=True, links=links):
+                                                resume=True, links=scope.links):
                     self._release_gate(a, "repository-preflight-held")
                     self._release_checkout(a)
                     return
-                targets = self._workspace_targets(links, self.lane_repos)
+                targets = scope.targets(self, self.lane_repos)
+                if scope.pin and not saved_bob:
+                    bob_checkout_scope.record(self, a, scope.pin)
             journal = self.pool._checkpoint_rows(a.id)
             carried_from, carried = (self._turn_cap_carry(a.task_id, a.id) if ordinary and journal and not a.turns
                                      else (frozenset(), {}))
@@ -14013,10 +14016,10 @@ class AgentRunner:
             self._gate_pool_held = ""
             self._gate_quota_refusal = None
         from . import access_recovery
-        if phase in ("reserve", "admit") and self._codex_delivery_pending(
-                task_id, own_launch=attempt.id if attempt is not None else ""):
+        if phase in ("reserve", "admit") and (delivery_hold := delivery_resolution.pending_reason(
+                self.store, task_id, own_launch=attempt.id if attempt is not None else "")):
             self._gate_task_only = True
-            return "Codex delivery pending", gate
+            return delivery_hold, gate
         if phase in ("reserve", "admit") and access_recovery.held(self.store, self.agent.name, task_id):
             self._gate_task_only = True
             return access_recovery.REASON, gate
@@ -14643,8 +14646,8 @@ class AgentRunner:
         return reason
 
     def _hold_reason(self, task: dict, mode: str, reconcile: bool = False) -> str:
-        if self._codex_delivery_pending(task["id"]):
-            return "Codex delivery pending"
+        if delivery_hold := delivery_resolution.pending_reason(self.store, task["id"]):
+            return delivery_hold
         if reason := single_start.hold(self.store, self.agent.name, task["id"], resume=mode != "work"):
             return reason
         if mode == source_review.MODE:
@@ -15064,6 +15067,7 @@ class AgentRunner:
                     kept = True
                     self._break_review_streaks()
                 continue                       # the ramp keeps the next slot for a heavier wait root
+            task.pop("_bob_checkout_pin", None)
             if (task.get("_mode") != source_review.MODE and self._pool_full()
                     and not self._workspace_candidate_fits(task, task.get("_mode", "work"))):
                 if self.merge_enabled and task.get("_mode", "work") == "work":
@@ -15348,8 +15352,19 @@ class AgentRunner:
             if not self._launch_ready(a, env, ("starting",)):
                 return False
             text_only = self._neurohub_text_scope(a, task, env)
-            if not (text_only or metadata_only(task, mode)) and self._repo_preflight_refused(a, task, backoff):
-                return False                   # before any Mesh checkout, lease or model turn
+            planned_bob = task.pop("_bob_checkout_pin", None)
+            if not (text_only or metadata_only(task, mode)):
+                links = None
+                if self.cfg.bob_checkout_scope is not None:
+                    scope = checkout_scope.read(self, task, mode)
+                    links = scope.links
+                    if planned_bob and scope.pin != planned_bob:
+                        self.life.to_aborted(a, note="Bob checkout scope changed before checkout")
+                        self._task_backoff[a.task_id] = time.monotonic() + GATE_HOLD_SECONDS
+                        return False
+                    planned_bob = scope.pin
+                if self._repo_preflight_refused(a, task, backoff, links=links):
+                    return False               # before any Mesh checkout, lease or model turn
             self._start_mark("preflight")
             acquired = self._acquire(a)
             self._start_mark("checkout")
@@ -15389,11 +15404,16 @@ class AgentRunner:
                 return False
             text_only = self._neurohub_text_scope(a, task, env)
             no_workspace = text_only or metadata_only(task, mode)
-            links = [] if no_workspace else self._workspace_links(a.task_id)
-            if not no_workspace and self._repo_preflight_refused(a, task, backoff, links=links, checked_out=True):
+            scope = (checkout_scope.Scope([]) if no_workspace else
+                     checkout_scope.read(self, task, mode, fresh=True, expected=planned_bob))
+            if planned_bob != scope.pin:
+                self._finish(a, "aborted", "Bob checkout scope changed after checkout")
+                self._task_backoff[a.task_id] = time.monotonic() + GATE_HOLD_SECONDS
+                return False
+            if not no_workspace and self._repo_preflight_refused(a, task, backoff, links=scope.links, checked_out=True):
                 return False
             lane = [] if no_workspace else self.lane_repos
-            targets = self._workspace_targets(links, lane)
+            targets = scope.targets(self, lane)
             journal = [] if no_workspace else self._ownership_checkpoints(a, task)
             # a turn-cap continuation goes on in the card's own working copies (``_turn_cap_carry``)
             carried_from, carried = (frozenset(), {}) if no_workspace else self._turn_cap_carry(a.task_id, a.id)
@@ -15415,6 +15435,8 @@ class AgentRunner:
             had_workspaces = bool(self.pool.leased_to(a.id))
             self._start_mark("task")           # auth, the card read again, its checkpoints and carried slots
             previous = {} if no_workspace else {**self._previous_workspaces(a), **carried}
+            if scope.pin:
+                bob_checkout_scope.record(self, a, scope.pin)
             paths = []
             restored_paths: list[str] = []
             if journal:
@@ -15607,35 +15629,6 @@ class AgentRunner:
 
     REPO_PREFLIGHT = "repo_preflight"
 
-    def _workspace_links(self, task_id: str) -> list[dict]:
-        try:
-            return self.mesh.vcs_links(task_id)
-        except (MeshError, OSError) as exc:
-            log.warning("%s: VCS scope unreadable for #%s: %s", self.agent.name, task_id[:8], exc)
-            return []
-
-    def _workspace_targets(self, links: list[dict], repos: list[RepoSpec]) -> set[str] | None:
-        """Resolve the whole live typed scope to an unambiguous set of admitted pools.
-
-        An empty, unreadable or partially matched scope keeps the lane inventory.
-        The links do not grant any repository or prove ownership of a worktree.
-        """
-        try:
-            required = checkpoint_admission.required_repositories(links)
-        except (InventoryError, TypeError, ValueError, AttributeError):
-            return None
-        if not required:
-            return None
-        resolved: dict = {}
-        for repo in repos:
-            ident = repo.project if self.access.mesh else checkpoint_admission.clone_identity(repo, self.pool.env)
-            if ident not in required:
-                continue
-            if ident in resolved or self.pool.repos.get(repo.name) != repo:
-                return None
-            resolved[ident] = repo.name
-        return set(resolved.values()) if resolved.keys() == required else None
-
     def _repo_preflight_refused(self, a: Attempt, task: dict, backoff: float, resume: bool = False, *,
                                 links: list[dict] | None = None, checked_out: bool = False) -> bool:
         """Refuse a code/review start whose required repository this lane cannot reach, before any
@@ -15644,7 +15637,7 @@ class AgentRunner:
         if not self.gitlab:
             return False
         if links is None:
-            links = self._workspace_links(a.task_id)
+            links = checkout_scope.visible_links(self, a.task_id)
         if not links:
             return False                       # unreadable or absent: the normal path decides
         approved = [s for ag in self.cfg.agents for s in ag.repos]

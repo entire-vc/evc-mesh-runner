@@ -208,6 +208,16 @@ class ProtectedAnchor(unittest.TestCase):
         self.assertEqual((third.returncode, out.strip(), err), (0, 'acquired', ''))
         self.assertEqual(self.anchor.read_bytes(), b'')
 
+    def test_traverse_only_parent_keeps_anchor_admitted(self):
+        parent = self.root / 'traverse-only'
+        parent.mkdir()
+        parent.chmod(0o711)
+        self.anchor = self.anchor.rename(parent / self.anchor.name)
+
+        child = self.child(12001)
+        out, err = child.communicate(timeout=10)
+        self.assertEqual((child.returncode, out.strip(), err), (0, 'acquired', ''))
+
     def test_mutable_or_linked_anchor_and_writable_parent_refused(self):
         lane_writer_lock.WriterLock.claim(self.anchor).close()
         self.anchor.chmod(0o644)

@@ -5,9 +5,21 @@ An attempt goes to `unknown` when the Runner cannot prove whether a prompt reach
 nothing until native evidence settles the delivery. That is the safe default: a prompt that may have been
 accepted is never sent twice.
 
-Sometimes the evidence can never appear: the provider refused the harness, the session is gone, the
-restored workspace no longer matches the unsent prompt. Then the attempt stands for ever, and moving the
-card to another status does not end it.
+Driver exit, missing receipts and unchanged evidence leave the hold in place, including after a Runner
+restart. While the hold is active, other lanes also wait. When the journal has already proved that a
+prompt was unsent, the Runner can retry it in its original scope. If the workspaces or harness changed,
+the Runner gives restored-scope recovery 15 quiet minutes before retiring that unsent intent.
+
+| Interactive adapter | Evidence the Runner can use |
+| --- | --- |
+| Claude | An exact prompt receipt, or a single matching `UserPromptSubmit` followed by a matching `Stop` or `StopFailure` and a readable result from that session's transcript. |
+| Codex | An exact prompt receipt, or a matching native turn notification and rollout with a readable terminal result. Recovery also supports a session-bound, typed failure with matching rollout and prompt evidence. |
+
+Both adapters can prove non-delivery from their token- and digest-bound journal before the send.
+An accepted journal alone leaves the end of the turn unresolved. For Claude, an exact accepted
+journal and the Runner's own checkout-loss stop together establish delivery and settlement.
+A terminal startup refusal or a typed pre-paste busy timeout can exclude that launch from the work
+START CAP. Earlier working turns still count.
 
 ## Ending the attempt
 
@@ -19,10 +31,11 @@ echo "Operator: harness refused by the provider, the prompt was never taken" \
   > ~/.mesh-runner/resolve.d/<attempt id>
 ```
 
-The attempt id is in `status.json` (`attempts[].id` with `prompt_delivery.resolution_required`) and in
-`runner.sqlite`.
+For an active hold, find the attempt ID in `status.json` (`attempts[].id` with
+`prompt_delivery.resolution_required`). For a hold after checkout loss, use the exact attempt ID in
+the operator alert. Both kinds of attempt are recorded in `runner.sqlite`.
 
-On its next pass the Runner that owns the attempt:
+On its next pass the Runner that owns an `unknown` attempt:
 
 1. archives the unconsumed prompt intent in the mark `operator_resolved_intent:<attempt id>`;
 2. ends the attempt as `completed` with the note `operator resolution: <reason>`, releasing the Mesh
@@ -30,11 +43,17 @@ On its next pass the Runner that owns the attempt:
 3. writes `OPERATOR RESOLUTION` with the reason on the card and the event `operator_resolution`;
 4. removes the token.
 
+For a terminal attempt, the Runner archives the outbox, records `operator_resolution` and removes the
+token. The terminal state and its original note remain in the attempt history.
+
 The card, still assigned and in a working status, starts in a new attempt. The pending prompt is not
 replayed.
 
-## What a token never does
+## When a token applies
 
-- It does not end an attempt whose process group is still alive: that turn's own end settles the delivery.
-- It does not touch an attempt that is not in `unknown`; the token stays until it applies or is removed.
-- A symlink, a directory or an empty file is not a decision.
+- The file must be a regular file with a reason on its first line.
+- The process group must have ended before the Runner consumes the token.
+- The token applies to an attempt in `unknown` or to a terminal interactive attempt whose unresolved delivery
+  still blocks admission. A terminal attempt needs verified evidence that its native writer stopped.
+- If an interactive Claude delivery journal is unavailable, the Runner verifies writer absence using the launch
+  UUID stored in the prompt intent. A conflicting journal identity leaves the hold in place.

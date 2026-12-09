@@ -91,8 +91,8 @@ class HeadlessStartRefused(Bench):
         self.a = None
 
     def launch(self, stream, stderr, returncode=1, session="", requested=None, harness="agy",
-               phase="native-exited", mode="work"):
-        """Turn 2 of the attempt (a new one on the first call) ended with ``stream``, ``stderr`` and the
+               phase="native-exited", mode="work", turn=2):
+        """A turn of the attempt (a new one on the first call) ended with ``stream``, ``stderr`` and the
         gate's journal ``phase`` with ``returncode`` (None: not recorded)."""
         if self.a is None:
             self.n = getattr(self, "n", 1) + 1                    # each new attempt on a card of its own
@@ -102,17 +102,17 @@ class HeadlessStartRefused(Bench):
             self.workspaces = [str(self.r.pool.lease(a.id, "app"))]
         else:
             a = self.r.store.get(self.a.id)
-        log = self.root / f"{a.id}.turn2.{harness}.jsonl"
+        log = self.root / f"{a.id}.turn{turn}.{harness}.jsonl"
         log.write_text("".join(json.dumps(e) + "\n" for e in stream))
         log.with_suffix(".stderr").write_text(stderr)
         if harness == "agy":
             log.with_suffix(".agy").write_text(json.dumps({"conversation": session if requested is None
                                                            else requested}))
-        self.intent = {"version": 1, "token": uuid.uuid4().hex, "turn": 2, "log_path": str(log),
+        self.intent = {"version": 1, "token": uuid.uuid4().hex, "turn": turn, "log_path": str(log),
                        "sha256": hashlib.sha256(self.PROMPT.encode()).hexdigest(), "prompt": self.PROMPT,
                        "kind": "headless", "harness": harness, "session_id": session, "resume": bool(session),
                        "workspaces": self.workspaces, "source_read_at": "pending-source",
-                       "prior": {"turns": 1, "session_id": session, "log_path": "", "turn_started_at": "",
+                       "prior": {"turns": turn - 1, "session_id": session, "log_path": "", "turn_started_at": "",
                                  "source_read_at": "previous-source"}}
         journal = {"version": 1, "token": self.intent["token"], "sha256": self.intent["sha256"], "phase": phase}
         if returncode is not None:
@@ -120,7 +120,7 @@ class HeadlessStartRefused(Bench):
         interactive.write_delivery(self.directory, a.id, journal)
         self.pending = {"ci_delivery": {"key": "fixture-ci-" + self.intent["token"][:8], "value": "failed:1"}}
         pid, stamp = dead_pid()
-        self.assertTrue(self.r.store.update(a, state="running", pid=pid, stamp=stamp, turns=2, session_id=session,
+        self.assertTrue(self.r.store.update(a, state="running", pid=pid, stamp=stamp, turns=turn, session_id=session,
                                             log_path=str(log), workspaces=self.workspaces, wake_text="pending wake",
                                             wait={**self.pending, "interactive_prompt_intent": self.intent}))
         self.a = self.r.store.get(a.id)
@@ -252,6 +252,18 @@ class HeadlessStartRefused(Bench):
         ended = self.emitted("prompt_ended_by_start_refusal")
         self.assertEqual([(e["delivery"], e["delivered"], e["launched_turn"]) for e in ended],
                          [(self.intent["token"], False, 2)])
+        self.assertEqual(self.r.store.starts_today(self.agent.name, self.t["id"]), 1,
+                         "the first turn still counts when the second was refused")
+
+    def test_terminal_first_turn_refusal_does_not_spend_work_start_cap(self):
+        self.cfg.max_startup_failures = 1
+        self.launch(REFUSED, REFUSED_STDERR, turn=1)
+        self.assertFalse(self.reconcile())
+        ended = self.r.store.get(self.a.id)
+        self.assertIn(ended.state, ("failed", "completed"))
+        self.assertEqual(ended.turns, 1, "the recorded launch remains readable")
+        restarted = self.runner(self.mesh)   # reads a preexisting attempt and the existing archive format
+        self.assertEqual(restarted.store.starts_today(self.agent.name, self.t["id"]), 0)
 
     def test_the_cli_words_on_the_card_stay_inside_their_code_span(self):
         crafted = "error: unknown flag `--x` [docs](https://example.invalid/d) **bold**\n"

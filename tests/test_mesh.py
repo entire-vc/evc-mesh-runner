@@ -34,6 +34,26 @@ class BasicAuth(unittest.TestCase):
         self.assertNotIn("agent-key", repr(c))
 
 
+class CompleteVCSLinks(unittest.TestCase):
+    def test_checkout_scope_keeps_visible_links_from_incomplete_responses(self):
+        link = {"link_type": "pr", "status": "open", "url": "https://git.example/g/app/-/merge_requests/7"}
+        for response, links, complete in [
+            ({"vcs_links": []}, [], True),
+            ({"items": [], "has_more": False, "total_count": 0}, [], True),
+            ({"items": [link], "total_count": 1}, [link], True),
+            ({"items": [link], "total_count": 9}, [link], False),
+            ({"vcs_links": [link], "next_cursor": "page2"}, [link], False),
+            ({"items": [link], "total_pages": 2}, [link], False),
+            ({"vcs_links": [link, None]}, [link], False),
+            ({"unexpected": []}, [], False),
+            (None, [], False),
+        ]:
+            with self.subTest(response=response):
+                client = MeshClient("https://mesh.example", "k",
+                                    opener=lambda req, timeout: io.BytesIO(json.dumps(response).encode()))
+                self.assertEqual(client.vcs_links_for_checkout("task"), (links, complete))
+
+
 class DecisionInboxPages(unittest.TestCase):
     def client(self, pages):
         requests = []

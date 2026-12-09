@@ -40,20 +40,13 @@ POLICY_REFUSAL_HINT = re.compile(r"flagged for possible cybersecurity risk", re.
 NO_SESSION_HINT = re.compile(r"no conversation found|no saved session found|session .*not found|thread .*not found", re.I)
 
 
-def unknown_comment(resolution: str, diagnostic: str, process_gone: bool, taken: bool = False, *,
-                    manual_resolution: bool = False) -> str:
+def unknown_comment(resolution: str, diagnostic: str, taken: bool = False) -> str:
     """The card's comment when a turn's prompt delivery cannot be proven: what happened, what it means for the
     card, what happens next. Readable without the code; the technical reason stays on the last line. ``taken``:
     the driver's journal shows the session took this prompt, so "did not confirm" would be false."""
     if resolution == NEUROHUB_DELIVERY_UNKNOWN:
         return ("[runner] The request may have reached NeuroHub. The card is held for delivery evidence "
                 "or operator resolution.\nTechnical: MANDATORY DELIVERY PENDING: " + resolution + diagnostic)
-    after = (f"If nothing new appears, the runner ends this attempt by itself in {UNKNOWN_QUIET_MINUTES} min and "
-             "the card starts again in a fresh session." if process_gone else
-             f"Its process still runs; once it ends with nothing new, the attempt ends by itself after "
-             f"{UNKNOWN_QUIET_MINUTES} min and the card starts again in a fresh session.")
-    if manual_resolution:
-        after = "The card waits for native delivery evidence or operator resolution."
     if resolution == delivery_recovery.TAKEN_THEN_FAILED:
         what = ("[runner] The session took the last prompt and worked on it, then failed before its result was "
                 "recorded, so this turn's result is unknown. The prompt is not sent again (the session had it), ")
@@ -64,14 +57,8 @@ def unknown_comment(resolution: str, diagnostic: str, process_gone: bool, taken:
     else:
         what = ("[runner] The session did not confirm that it received the last prompt, so this turn's result is "
                 "unknown. The prompt is not sent again (it may have reached the session), ")
-    return (what + "and the card is held meanwhile; nothing is needed from the card's owner. " + after + "\n"
+    return (what + "and the card waits for native delivery evidence or operator resolution.\n"
             "Technical: MANDATORY DELIVERY PENDING: " + resolution + diagnostic + "; operator signalled.")
-
-
-def quiet_comment(minutes: int) -> str:
-    return ("[runner] The held turn is closed: its session process is gone and nothing new arrived for "
-            f"{minutes} min, so whether it received the prompt cannot be settled any more. The prompt was not "
-            "sent again; the card starts in a fresh session, which reads the card and continues from its state.")
 
 
 def unsent_scope_comment(minutes: int) -> str:

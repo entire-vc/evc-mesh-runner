@@ -190,15 +190,27 @@ def _session_process_absent(session_id: str, key: str) -> bool:
         return False
 
 
-def codex_writer_stopped(directory: Path, key: str, intent: dict, agent: str, tmux: Tmux) -> bool:
+def native_writer_stopped(directory: Path, key: str, intent: dict, harness: str, agent: str, tmux: Tmux) -> bool:
     """An operator token on a terminal row must also exclude its identifiable native writer."""
     try:
         journal = read_delivery(directory, key)
+    except (OSError, ValueError):
+        journal = {}
+    try:
+        binding = {'harness': harness, 'token': intent['token'], 'sha256': intent['sha256']}
+        registered = intent.get('session_id')
         session = journal.get('session_id')
-        if (journal.get('harness') != 'codex' or journal.get('token') != intent['token']
-                or journal.get('sha256') != intent['sha256'] or not isinstance(session, str)
-                or re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', session) is None
-                or intent.get('session_id') not in (None, '', session)):
+        if harness == 'claude' and intent.get('harness') == harness and registered:
+            # Claude receives this UUID in its launch argv. Preserve any conflicting journal evidence.
+            session = registered
+            binding['session_id'] = registered
+            if any(journal.get(field) not in (None, '', value) for field, value in binding.items()):
+                return False
+        elif (any(journal.get(field) != value for field, value in binding.items())
+              or registered not in (None, '', session)):
+            return False
+        if (not isinstance(session, str)
+                or re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', session) is None):
             return False
         windows = tmux.windows_strict()
         return (windows is not None and (session_name(agent), key) not in windows

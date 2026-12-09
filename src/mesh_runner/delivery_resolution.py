@@ -14,28 +14,45 @@ def needs_codex_resolution(attempt: Attempt, intent: dict) -> bool:
             and intent.get("retryable") is not True)
 
 
-def codex_pending(store: Store, task_id: str, *, own_launch: str = "") -> bool:
-    for attempt in store.codex_delivery_candidates(task_id):
+def claude_pending_outbox(attempt: Attempt, intent: dict) -> bool:
+    return (attempt.harness == "claude" and intent.get("kind") == "interactive"
+            and intent.get("retryable") is not True)
+
+
+def needs_terminal_resolution(attempt: Attempt, intent: dict) -> bool:
+    return needs_codex_resolution(attempt, intent) or (
+        claude_pending_outbox(attempt, intent) and bool(intent.get("resolution")))
+
+
+def operator_cleanup_pending(attempt: Attempt) -> bool:
+    return attempt.id in (attempt.wait.get("delivery_resolution_attempt"),
+                          attempt.wait.get("codex_resolution_attempt"))  # before the shared hold
+
+
+def pending_reason(store: Store, task_id: str, *, own_launch: str = "") -> str:
+    for attempt in store.delivery_candidates(task_id):
         if attempt.id == own_launch and attempt.state in ("starting", "running"):
             continue
         intent = attempt.wait.get("interactive_prompt_intent")
-        if (attempt.wait.get("codex_resolution_attempt") == attempt.id
-                or isinstance(intent, dict) and needs_codex_resolution(attempt, intent)):
-            return True
-    return False
+        held = isinstance(intent, dict) and (
+            needs_terminal_resolution(attempt, intent)
+            or (attempt.state == "unknown" and intent.get("retryable") is not True))
+        if operator_cleanup_pending(attempt) or held:
+            return "Codex delivery pending" if attempt.harness == "codex" else "Prompt delivery pending"
+    return ""
 
 
 def retire_terminal_intent(runner, attempt: Attempt) -> bool:
     if runner._retire_proven_unsent_intent(attempt) or runner._retire_proven_delivered_intent(attempt):
         return True
     intent = attempt.wait.get("interactive_prompt_intent")
-    if (not isinstance(intent, dict) or attempt.state in OPEN or not needs_codex_resolution(attempt, intent)
+    if (not isinstance(intent, dict) or attempt.state in OPEN or not needs_terminal_resolution(attempt, intent)
             or not runner._turn_gone(attempt)):
         return False
     reason = op_resolve.read(runner.cfg.state_dir, attempt.id)
-    if reason is None or not delivery_recovery.codex_writer_stopped(
+    if reason is None or not delivery_recovery.native_writer_stopped(
             interactive.agent_dir(runner.cfg.state_dir, runner.agent.name), attempt.id, intent,
-            runner.agent.name, runner._tmux):
+            attempt.harness, runner.agent.name, runner._tmux):
         return False
     wait = dict(attempt.wait)
     wait.pop("interactive_prompt_intent")
@@ -57,7 +74,7 @@ def operator_resolution(runner, attempt: Attempt) -> None:
         return
     if attempt.pid and not runner._turn_over(attempt):
         return
-    if attempt.wait.get("codex_resolution_attempt") == attempt.id:
+    if operator_cleanup_pending(attempt):
         # Resume interrupted cleanup of this exact decision without replacing the archived intent.
         runner._close_window(attempt)
         runner._finish(attempt, "completed", "operator resolution: " + reason)
@@ -74,15 +91,15 @@ def end_unknown(runner, attempt: Attempt, reason: str, event: str, note: str) ->
     """Archive an unproven intent by compare-and-set, without consuming or replaying it."""
     intent = attempt.wait.get("interactive_prompt_intent")
     wait = {k: v for k, v in attempt.wait.items() if k != "interactive_prompt_intent"}
-    if event == "operator_resolution" and isinstance(intent, dict) and needs_codex_resolution(attempt, intent):
-        wait["codex_resolution_attempt"] = attempt.id
+    if event == "operator_resolution":
+        wait["delivery_resolution_attempt"] = attempt.id
     archive = "operator_resolved_intent:" + attempt.id
     record = json.dumps({"intent": intent, "reason": reason, "at": iso()})
     if not runner.store.update_with_marks(attempt, {archive: record}, expect="unknown",
                                           expect_wait=attempt.wait, wait=wait):
         return False
     attempt = runner.store.get(attempt.id)
-    runner._close_window(attempt)
     runner.store.event(attempt.id, event, reason)
+    runner._close_window(attempt)
     runner._finish(attempt, "completed", note)
     return True
