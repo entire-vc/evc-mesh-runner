@@ -51,6 +51,11 @@ _INLINE_PROFILE_FIELD_RE = re.compile(
 ATTESTABLE_FAMILIES = frozenset(turn_usage._PROVIDER_FAMILIES.values())
 
 
+def _comparison_family(family: str) -> str:
+    """Compare the registered Google route label with the attested Gemini family."""
+    return "gemini" if family == "google" else family
+
+
 def _canonical_json(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -101,8 +106,9 @@ def _independent_review_policy(policy, author_id, reviewer_id, author_families) 
             or any(not isinstance(actor, str) or not _UUID_RE.fullmatch(actor) for actor in excluded)
             or excluded != sorted(set(excluded)) or author_id not in excluded or reviewer_id in excluded
             or not isinstance(families, list) or not families
-            or any(not isinstance(family, str) or family not in ATTESTABLE_FAMILIES for family in families)
-            or families != sorted(set(families)) or set(families) != author_families):
+            or any(not isinstance(family, str) for family in families)
+            or families != sorted(set(families))
+            or {_comparison_family(family) for family in families} != author_families):
         return False
     return True
 
@@ -508,13 +514,15 @@ def validate_verdict(contract: dict | None, route_record: dict | None, comment: 
     if not expected_provider or not actual_provider or actual_provider != expected_provider:
         return False, "actual provider mismatch"
     actual_family = str(execution_receipt.get("actual_family") or "").strip().lower()
-    if actual_family not in ATTESTABLE_FAMILIES or actual_family != route_record.get("family"):
+    if actual_family not in ATTESTABLE_FAMILIES or actual_family != _comparison_family(route_record.get("family")):
         return False, "actual model family mismatch"
     derived_provider, derived_family = turn_usage.attested_identity(actual_model)
     if (not derived_provider or derived_provider != actual_provider
             or not derived_family or derived_family != actual_family):
         return False, "actual model identity mismatch"
-    author_fams = {str(f).lower() for f in (route_record.get("author_families") or ())}
+    author_fams = {_comparison_family(str(f).lower()) for f in (route_record.get("author_families") or ())}
+    if not author_fams or not author_fams <= ATTESTABLE_FAMILIES:
+        return False, "invalid author families"
     independent = _independent_review_policy(policy, author_id, reviewer_id, author_fams)
     if "review_policy" in route_record and (not independent or authorization is not None):
         return False, "invalid independent review policy"
@@ -523,7 +531,7 @@ def validate_verdict(contract: dict | None, route_record: dict | None, comment: 
             prechange_authorization.proof_time(authorization["technical_review"]),
             prechange_authorization.proof_time(authorization["author_result"]))):
         return False, "invalid scoped same-family authorization"
-    if not author_fams or (actual_family in author_fams and not (authorized or independent)):
+    if actual_family in author_fams and not (authorized or independent):
         return False, "actual model overlaps author family"
 
     body = str(comment.get("body") or "")

@@ -62,6 +62,44 @@ class IndependentReviewTests(unittest.TestCase):
         route["review_policy"]["excluded_actor_ids"].append("77777777-7777-7777-7777-777777777777")
         self.assertEqual(pv.validate_verdict(contract, route, policy_bind(contract, route)), (True, "ok"))
 
+    def test_codex_verdict_with_google_in_author_journal(self):
+        for route_families in (["codex", "google"], ["codex", "gemini"]):
+            with self.subTest(route_families=route_families):
+                contract, route = policy_route()
+                route["author_families"] = route_families
+                route["review_policy"]["author_families"] = ["codex", "google"]
+                comment = policy_bind(contract, route)
+                saved_route = copy.deepcopy(route)
+                self.assertEqual(pv.validate_verdict(contract, route, comment), (True, "ok"))
+                self.assertEqual(route, saved_route)
+
+    def test_gemini_receipt_for_google_route(self):
+        contract, route = policy_route()
+        route.update(profile_id="agy/account/subscription", harness="agy", family="google", provider="google")
+        comment = policy_bind(contract, route)
+        route["execution"].update(actual_model="gemini-3-pro", actual_provider="google", actual_family="gemini")
+        self.assertEqual(pv.validate_verdict(contract, route, comment), (True, "ok"))
+
+        for field, value in (("actual_provider", "openai"), ("actual_model", "gpt-6.2-sol"),
+                             ("actual_model", "unregistered-runtime"), ("actual_family", "unregistered"),
+                             ("checkout_request_id", ""), ("reviewer_id", route["author_id"])):
+            with self.subTest(field=field, value=value):
+                bad_route = copy.deepcopy(route)
+                bad_route["execution"][field] = value
+                self.assertFalse(pv.validate_verdict(contract, bad_route, comment)[0])
+
+    def test_google_and_gemini_overlap_without_independent_policy(self):
+        contract, route = fixture()
+        del route["same_family_authorization"]
+        route.update(profile_id="agy/account/subscription", harness="agy", family="gemini", provider="google")
+        comment = bind(contract, route)
+        route["execution"].update(actual_model="gemini-3-pro", actual_provider="google", actual_family="gemini")
+        route["author_families"] = ["codex"]
+        self.assertEqual(pv.validate_verdict(contract, route, comment), (True, "ok"))
+
+        route["author_families"] = ["google"]
+        self.assertEqual(pv.validate_verdict(contract, route, comment), (False, "actual model overlaps author family"))
+
     def test_digest_matches_the_producer_wire_format(self):
         contract, route = policy_route()
         policy_bind(contract, route)
@@ -96,6 +134,7 @@ class IndependentReviewTests(unittest.TestCase):
             ("reviewer_id", "77777777-7777-7777-7777-777777777777"),
             ("author_families", []), ("author_families", ["claude"]),
             ("author_families", ["codex", "codex"]),
+            ("author_families", ["unregistered"]),
             ("author_families", [["codex"]]),
             ("excluded_actor_ids", []), ("excluded_actor_ids", "author"),
             ("excluded_actor_ids", ["not-an-identity"]),

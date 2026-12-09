@@ -63,6 +63,149 @@ class BlockingPathTests(unittest.TestCase):
     def resolver(self, mesh):
         return BlockingPath(mesh, self.store, 'lane')
 
+    def saved_mark(self):
+        return json.loads(self.store.mark('lane', self.a.task_id, MARK)[0])
+
+    def test_saved_evidence_distinguishes_mesh_uuids_from_local_prefix_collisions(self):
+        local = self.store.create('lane', self.b['id'], 'codex')
+        self.store.update(local, state='waiting', wait={'kind': 'card', 'target': self.c['id']})
+        self.store.create('lane', self.c['id'], 'codex')
+        local_path = [local.task_id, self.store.get(local.id).wait['target']]
+        other_root = dict(self.b, id=self.b['id'].replace('-0000-', '-ffff-'))
+        other_gate = dict(self.c, id=self.c['id'].replace('-0000-', '-ffff-'))
+        owner = task(20)['id']
+        for root, leaf in ((self.b, self.c), (other_root, self.c), (self.b, other_gate)):
+            with self.subTest(root=root['id'], leaf=leaf['id']):
+                self.store.mark('lane', self.a.task_id, MARK, '')
+                gate = dict(leaf, human_gate=True, human_gate_info={'owner_agent_id': owner})
+                mesh = Reads([root, gate], {root['id']: [edge(gate)]})
+
+                reason = self.resolver(mesh).resolve(self.a, Budget())
+                mark = self.saved_mark()
+                self.assertEqual(mark['target'], self.b['id'][:8])
+                self.assertEqual(mark['reason'], reason)
+                self.assertIn(f"#{self.b['id'][:8]} -> #{self.c['id'][:8]}", reason)
+                self.assertEqual(mark['evidence'], {
+                    'paths': [[root['id'], gate['id']]],
+                    'gates': [{'task_id': gate['id'], 'owner_agent_id': owner}],
+                })
+                self.assertEqual(mark['evidence']['paths'][0] == local_path,
+                                 root is self.b and leaf is self.c)
+                self.assertEqual([path for path, _ in mesh.calls], [
+                    '/tasks/by-short-id/' + self.b['id'][:8],
+                    '/tasks/' + root['id'] + '/dependencies',
+                    '/tasks/' + gate['id'],
+                    '/tasks/' + gate['id'] + '/dependencies',
+                ])
+
+    def test_saved_evidence_keeps_both_paths_through_shared_gate_and_its_suffix(self):
+        left, right, shared, leaf = (node(n) for n in range(3, 7))
+        shared.update(human_gate=True, human_gate_info={'owner_agent_id': 'asker-id'})
+        leaf.update(status_category='done', human_gate=True)
+        mesh = Reads([self.b, left, right, shared, leaf], {
+            self.b['id']: [edge(right), edge(left)],
+            left['id']: [edge(shared)],
+            right['id']: [edge(shared)],
+            shared['id']: [edge(leaf)],
+        })
+
+        reason = self.resolver(mesh).resolve(self.a, Budget())
+
+        self.assertIn('gate_owner=asker-id', reason)
+        self.assertIn('#' + left['id'][:8], reason)
+        self.assertNotIn('#' + right['id'][:8], reason)
+        self.assertEqual(self.saved_mark()['evidence'], {
+            'paths': [[self.b['id'], branch['id'], shared['id'], leaf['id']]
+                      for branch in (left, right)],
+            'gates': [{'task_id': shared['id'], 'owner_agent_id': None}],
+        })
+        calls = [path for path, _ in mesh.calls]
+        self.assertEqual(calls.count('/tasks/' + shared['id'] + '/dependencies'), 1)
+        self.assertEqual(calls.count('/tasks/' + leaf['id']), 1)
+        self.assertEqual(len(calls), 10)
+
+    def test_saved_evidence_requires_consistent_shared_node_reads(self):
+        left, right, shared = (node(n) for n in range(3, 6))
+        owner = task(20)['id']
+        shared.update(human_gate=True, human_gate_info={'owner_agent_id': owner})
+        shared_url = '/tasks/' + shared['id']
+        edges = {self.b['id']: [edge(left), edge(right)],
+                 left['id']: [edge(shared)], right['id']: [edge(shared)]}
+
+        class RepeatRead(Reads):
+            def bounded_get(self, path, *, timeout):
+                row = super().bounded_get(path, timeout=timeout)
+                if path == shared_url and sum(url == path for url, _ in self.calls) == 2:
+                    return dict(row, **second_read)
+                return row
+
+        cases = [
+            ({}, True),
+            ({'title': 'Updated title'}, True),
+            ({'human_gate': False}, False),
+            ({'human_gate': 1}, False),
+            ({'human_gate_info': {'owner_agent_id': task(21)['id']}}, False),
+            ({'status_category': 'done'}, False),
+        ]
+        reference_reason = None
+        checked_at = dt.datetime(2026, 10, 20, tzinfo=dt.timezone.utc)
+        for second_read, consistent in cases:
+            with self.subTest(second_read=second_read):
+                self.store.mark('lane', self.a.task_id, MARK, '')
+                mesh = RepeatRead([self.b, left, right, shared], edges)
+                with mock.patch('mesh_runner.blocking_path.now', return_value=checked_at):
+                    reason = self.resolver(mesh).resolve(self.a, Budget())
+                if reference_reason is None:
+                    reference_reason = reason
+                self.assertEqual(reason, reference_reason)
+                self.assertIn('gate_owner=' + owner, reason)
+                calls = [path for path, _ in mesh.calls]
+                self.assertEqual(calls.count(shared_url), 2)
+                self.assertEqual(calls.count(shared_url + '/dependencies'), 1)
+                self.assertEqual(len(calls), 9)
+
+                mark = self.saved_mark()
+                if consistent:
+                    self.assertEqual(mark['evidence']['gates'],
+                                     [{'task_id': shared['id'], 'owner_agent_id': owner}])
+                else:
+                    self.assertNotIn('evidence', mark)
+
+    def test_saved_evidence_omits_dag_with_a_branch_beyond_depth_budget(self):
+        left, right, middle, shared, leaf = (node(n) for n in range(3, 8))
+        leaf['status_category'] = 'done'
+        mesh = Reads([self.b, left, right, middle, shared, leaf], {
+            self.b['id']: [edge(left), edge(right)],
+            left['id']: [edge(shared)],
+            right['id']: [edge(middle)],
+            middle['id']: [edge(shared)],
+            shared['id']: [edge(leaf)],
+        })
+        # The second branch would exceed the depth limit if expanded. The
+        # legacy text skips that shared subtree and still reports the first.
+        reason = self.resolver(mesh).resolve(self.a, Budget())
+        self.assertTrue(reason.startswith('Blocking path diagnostic: '))
+        self.assertNotIn('evidence', self.saved_mark())
+        self.assertEqual(len(mesh.calls), 12)
+
+    def test_legacy_mark_stays_cached_until_regular_refresh(self):
+        mesh = Reads([self.b])
+        checked = dt.datetime(2026, 10, 20, tzinfo=dt.timezone.utc)
+        legacy = {
+            'target': self.a.wait['target'],
+            'checked_at': checked.isoformat(),
+            'reason': 'legacy reason',
+        }
+        self.store.mark('lane', self.a.task_id, MARK, json.dumps(legacy))
+        with mock.patch('mesh_runner.blocking_path.now', return_value=checked + dt.timedelta(seconds=299)):
+            self.assertEqual(self.resolver(mesh).resolve(self.a, Budget()), legacy['reason'])
+        self.assertEqual(self.saved_mark(), legacy)
+        self.assertEqual(mesh.calls, [])
+        with mock.patch('mesh_runner.blocking_path.now', return_value=checked + dt.timedelta(seconds=300)):
+            self.resolver(mesh).resolve(self.a, Budget())
+        self.assertEqual(self.saved_mark()['evidence'], {'paths': [[self.b['id']]], 'gates': []})
+        self.assertEqual(len(mesh.calls), 2)
+
     def test_chain_gate_owner_separate_from_unknown_addressee_ref_and_state_unchanged(self):
         self.c.update(human_gate=True, human_gate_info={'owner_agent_id':'asker-id'}, assignee_id='assignee-id')
         mesh = Reads([self.b,self.c], {self.b['id']:[edge(self.c)]})
@@ -108,6 +251,7 @@ class BlockingPathTests(unittest.TestCase):
         # Eight nodes need16GETs; the public12GET cap is separately tested.
         reason = self.resolver(mesh).resolve(self.a, Budget(max_gets=16))
         self.assertIn('UNKNOWN (output overflow)', reason)
+        self.assertNotIn('evidence', self.saved_mark())
         self.assertIn('omitted_fields=', reason)
         self.assertIn('addressee=unknown; observed_at=', reason)
         self.assertIn('#' + self.a.task8 + ' -> #' + nodes[0]['id'][:8], reason)
@@ -131,6 +275,7 @@ class BlockingPathTests(unittest.TestCase):
                 self.assertNotIn('gate_owner=asker', result)
                 if gate is not False:
                     self.assertIn('UNKNOWN', result)
+                    self.assertNotIn('evidence', self.saved_mark())
                 self.store.mark('lane', self.a.task_id, MARK, '')
 
     def test_cycle_and_429_unknown_cached_including_restart(self):

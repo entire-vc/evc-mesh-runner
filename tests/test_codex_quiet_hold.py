@@ -1,17 +1,22 @@
 """A dead interactive Codex driver does not prove that the prompt was never sent."""
 
+import datetime as dt
 import hashlib
 import json
 import os
 import subprocess
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 from uuid import uuid4
 
-from fakes import FakeMesh, task
+from fakes import FakeMesh, calls, mesh_turn, task, turn_rows
 from mesh_runner import delivery_requests, interactive, op_resolve
+from mesh_runner.adapters.base import proc_stamp
+from mesh_runner.mesh import MeshError
 from mesh_runner.runner import AgentRunner
+from mesh_runner.store import iso, now
 from test_runner import Bench
 
 
@@ -39,6 +44,108 @@ class CodexQuietHold(Bench):
         self.r.store.update(a, expect="starting", state="running", log_path=str(log),
                             turns=1, wait={"interactive_prompt_intent": self.intent})
         self.a = self.r.store.get(a.id)
+
+    def mesh_human_wait(self, *, alive=False):
+        self.card["human_gate"] = True
+        self.other["human_gate"] = True
+        started = now() - dt.timedelta(minutes=1)
+        with mock.patch("mesh_runner.store.iso", return_value=iso(started)):
+            self.r.store.event(self.a.id, "fence_published", json.dumps({"turn": 1, "generation": 1}))
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                start_new_session=True)
+
+        def stop():
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+
+        self.addCleanup(stop)
+        self.r.procs[self.a.id] = proc
+        self.r.store.update(self.a, pid=proc.pid, stamp=proc_stamp(proc.pid),
+                            turn_started_at=iso(started - dt.timedelta(minutes=5)))
+        if not alive:
+            stop()
+        row, wait = turn_rows(mesh_turn("ask_human", to="owner", question="Approve this change?"),
+                              at=iso(started + dt.timedelta(seconds=1)))
+        self.mesh.outcomes = {self.card["id"]: [row]}
+        self.mesh.waits = {self.card["id"]: wait}
+        return row, wait
+
+    def assert_mesh_human_wait_applied(self, row, wait):
+        comments = list(self.mesh.comment_log.get(self.card["id"], []))
+        self.r.tick()
+        current = self.r.store.get(self.a.id)
+        self.assertEqual(current.state, "waiting")
+        self.assertNotIn("interactive_prompt_intent", current.wait)
+        self.assertEqual(current.wait["kind"], "blocking")
+        self.assertEqual(current.wait["human_gate_ref"], wait["human_gate_ref"])
+        self.assertTrue(self.mesh.tasks[self.card["id"]]["human_gate"])
+        self.assertEqual(self.mesh.active_wait(self.card["id"], row["agent_id"]), wait)
+        self.assertEqual(current.turns, 1)
+        self.assertFalse(calls(self.calls))
+        self.assertEqual(self.mesh.comment_log.get(self.card["id"], []), comments)
+        events = [(kind, detail) for _, kind, detail in self.r.store.events(current.id)]
+        self.assertIn(("prompt_mesh_wait_recovered", wait["id"]), events)
+        self.assertIn(("readable_outcome", "blocking"), events)
+        with open(current.log_path) as log:
+            self.assertEqual(log.read(), "")
+
+    def test_dead_turn_applies_its_mesh_wait_with_no_native_ack(self):
+        row, wait = self.mesh_human_wait()
+        self.assert_mesh_human_wait_applied(row, wait)
+        self.assertNotIn("prompt_delivery_unknown", [kind for _, kind, _ in self.r.store.events(self.a.id)])
+
+    def test_mesh_recovery_applies_wait_after_unknown(self):
+        row, wait = self.mesh_human_wait()
+        self.mesh.typed_error = MeshError(503, "Mesh unavailable")
+        self.assert_wait_delivery_held()
+        self.mesh.typed_error = None
+        self.assert_mesh_human_wait_applied(row, wait)
+
+    def assert_wait_delivery_held(self, state="unknown"):
+        self.r.tick()
+        current = self.r.store.get(self.a.id)
+        self.assertEqual(current.state, state)
+        self.assertEqual(current.wait["interactive_prompt_intent"]["token"], self.intent["token"])
+        if state == "unknown":
+            self.assertEqual(current.wait["interactive_prompt_intent"]["resolution"], "session-unbound")
+        self.assertTrue(self.mesh.tasks[self.card["id"]]["human_gate"])
+        self.assertEqual(current.turns, 1)
+        self.assertFalse(calls(self.calls))
+
+    def test_foreign_agent_outcome_keeps_delivery_unknown(self):
+        row, _ = self.mesh_human_wait()
+        row["agent_id"] = str(uuid4())
+        self.assert_wait_delivery_held()
+
+    def test_previous_turn_outcome_after_comment_cursor_keeps_delivery_unknown(self):
+        row, _ = self.mesh_human_wait()
+        row["created_at"] = iso(now() - dt.timedelta(minutes=2))
+        self.assert_wait_delivery_held()
+
+    def test_other_session_outcome_keeps_delivery_unknown(self):
+        row, _ = self.mesh_human_wait()
+        row["session_id"] = str(uuid4())
+        self.assert_wait_delivery_held()
+
+    def test_other_turn_outcome_keeps_delivery_unknown(self):
+        row, _ = self.mesh_human_wait()
+        row.update(session_id=self.a.id, turn_id="2")
+        self.assert_wait_delivery_held()
+
+    def test_wrong_wait_receipt_keeps_delivery_unknown(self):
+        _, wait = self.mesh_human_wait()
+        wait["id"] = str(uuid4())
+        self.assert_wait_delivery_held()
+
+    def test_unavailable_wait_receipt_keeps_delivery_unknown(self):
+        self.mesh_human_wait()
+        self.mesh.wait_error = MeshError(503, "Mesh wait unavailable")
+        self.assert_wait_delivery_held()
+
+    def test_live_turn_does_not_consume_accepted_wait(self):
+        self.mesh_human_wait(alive=True)
+        self.assert_wait_delivery_held(state="running")
 
     def settle_and_age(self):
         self.r.settle_finished()
