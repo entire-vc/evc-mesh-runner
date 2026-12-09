@@ -10292,8 +10292,16 @@ class AgentRunner:
         m["history"] = (list(m.get("history") or []) + [f"{iso()} exit {rc}: {last.strip()[:160]}"])[-MERGE_HISTORY:]
         queued = MERGE_QUEUED.match(last)
         if queued:
-            m["pipeline"] = queued["target"]
-            m["obs"] = self._merge_obs(mr, m["pipeline"], m.get("obs"))
+            pipeline = queued["target"]
+            observed = m.get("obs") or {}
+            if pipeline != m.get("pipeline") or not observed:
+                # Bind the newly named pipeline but preserve the head observation
+                # from before the gate so the next tick can detect a change.
+                readback = self._merge_obs(mr, pipeline)
+                if "mr" in observed:
+                    readback["mr"] = observed["mr"]
+                m["obs"] = readback
+            m["pipeline"] = pipeline
             return ""                          # queued behind other work: nothing for a model to do
         rights = MERGE_RIGHTS.match(last)
         if rights and rc != 0 and rights["target"] == wait["target"]:
