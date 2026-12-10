@@ -520,6 +520,9 @@ class FakeMesh:
     def vcs_links(self, tid):
         return [dict(link) for link in getattr(self, "links", {}).get(tid, [])]
 
+    def vcs_links_for_checkout(self, tid):
+        return self.vcs_links(tid), True
+
     def dependencies(self, tid):
         # edges the runner added through add_dependency are real rows in Mesh too
         known = {e.get("id") for e in self.deps.get(tid, [])}
@@ -888,7 +891,7 @@ class FakeGitLab:
         self.retried_jobs = {}   # jobs hidden by GitLab's default latest-attempt listing
 
     def get_mr(self, target):
-        return dict(self.mr_rows.get(target, {}))
+        return dict(self.mr_rows.get(target.removeprefix("gitlab:"), {}))
 
     def get_pipeline(self, target):
         if target in self.pipeline_errors:

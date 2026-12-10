@@ -494,6 +494,8 @@ class HTTPRepository(Repository):
 
 class ConfigRefusalRecoveryTests(HTTPRepository):
     ERROR = b'Error loading config.toml: invalid transport\nin `mcp_servers."cua_repl"`\n\n'
+    STARTUP = (f'{{"type":"thread.started","thread_id":"{SESSION}"}}\n'
+               '{"type":"turn.started"}\n').encode()
 
     def failed_native(self):
         unit = self.unit()
@@ -532,6 +534,36 @@ class ConfigRefusalRecoveryTests(HTTPRepository):
         args.update(changes)
         return review.dispatch(self.cfg, self.owner, self.mesh, self.ledger, TASK,
                                self.repo, self.commit, self.files, **args)
+
+    def test_interrupted_codex_recovery_requires_exact_startup_only_evidence(self):
+        previous = self.failed_native()
+        native_before = self.ledger.native(previous["id"])
+        self.error_log.write_bytes(b"")
+        for output in (b"", self.STARTUP.splitlines(keepends=True)[0], self.STARTUP[:-1],
+                       self.STARTUP + b'{"type":"item.completed"}\n',
+                       self.STARTUP + b'{"type":"turn.completed"}\n',
+                       self.STARTUP.replace(b'"type":"turn.started"',
+                                            b'"type":"turn.completed","type":"turn.started"')):
+            self.log.write_bytes(output)
+            with self.subTest(output=output), self.assertRaisesRegex(review.Refused, "interruption-not-proven"):
+                self.retry(previous, retry_config_refusal=False, retry_interrupted_native=True)
+
+        self.log.write_bytes(self.STARTUP)
+        with self.assertRaisesRegex(review.Refused, "released-unlaunched"):
+            self.retry(previous, retry_config_refusal=False)
+        with self.assertRaisesRegex(review.Refused, "retry-requires"):
+            self.retry(previous, retry_config_refusal=False, retry_interrupted_native=True,
+                       criteria="Changed scope.")
+        new = self.retry(previous, retry_config_refusal=False, retry_interrupted_native=True)
+        self.assertEqual(new["unit"]["retry_of"], previous["id"])
+        proof = new["unit"]["interrupted_native"]
+        self.assertEqual(proof["stdout_sha256"], hashlib.sha256(self.STARTUP).hexdigest())
+        self.assertEqual(proof["stderr_sha256"], hashlib.sha256(b"").hexdigest())
+        self.assertEqual(proof["pid"], native_before["pid"])
+        self.selector.unlink()
+        self.assertEqual(self.retry(previous, retry_config_refusal=False, retry_interrupted_native=True), new)
+        self.assertEqual(self.ledger.get(previous["id"]), previous)
+        self.assertEqual(self.ledger.native(previous["id"]), native_before)
 
     def test_explicit_config_recovery_retains_old_receipt_and_reselects_idempotently(self):
         previous = self.failed_native()

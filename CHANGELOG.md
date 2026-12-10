@@ -1,3 +1,29 @@
+## 0.2.206 — 2026-12-09
+
+- Preserve pre-admission local checkpoints on work and review starts when the
+  lane still admits the registered clone. Scoped local handbacks continue to
+  require their exact operator admission.
+
+## 0.2.205 — 2026-12-09
+
+- **Resume ready attempts with withdrawn checkouts.** Preserve a clean detached checkout if a remote-tracking branch contains its commit and the task still belongs to the same owner.
+- Resume a ready attempt with its admitted workspaces after verifying and archiving a clean withdrawn lease. Keep the archived snapshot and the retained repositories' working state across retries and ownership returns.
+
+## 0.2.204 — 2026-12-09
+
+- **Recover an interrupted Codex PRE-CHANGE review.** The source owner can use
+  `--retry-interrupted-native` with unchanged inputs after the original lease is
+  released and the logs confirm the turn stopped after its startup events.
+- **Bind verified headless enrollment to the Runner configuration at startup.** The launch
+  guard verifies the approved Seatbelt wrapper and records the TOML digest. The CLI
+  opens peer admission only after it confirms that it parsed those same bytes. See
+  [peer admission host configuration](docs/artifact-peer-admission-v1.md#host-configuration-and-trust)
+  for the wrapper pin file.
+
+## 0.2.203 — 2026-12-09
+
+- **Keep checkout scoped when resuming after a native merge wait.** The Runner rechecks the exact merge, the task's merge request binding and current repository permissions before resuming with the required worktree and the attempt's verified workspace state.
+
 ## 0.2.202 — 2026-12-09
 
 - **Operator-confirmed checkout scope for local canonical work without an MR.** With

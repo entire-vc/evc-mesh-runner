@@ -83,20 +83,38 @@ class HostAdmissionTests(Repository):
 
 
 class DeliveryTests(HTTPRepository):
-    def interrupted_native(self, is_error=False, environment=None):
+    def interrupted_native(self, is_error=False, environment=None, heartbeat=False):
+        family = "codex" if heartbeat else "claude"
+        if heartbeat:
+            selector = self.selector.read_text()
+            self.selector.write_text(selector.replace("'codex'", "'claude'", 1)
+                                     .replace("'family': 'claude'", "'family': 'codex'")
+                                     .replace("claude/subscription", "codex/subscription"))
         self.ledger = review.Ledger(self.root / "ops-prechange.sqlite3")
         self.addCleanup(self.ledger.close)
         row = self.dispatch()
         binary = self.root / "provider"
         binary.write_text(f"#!{sys.executable}\n" + '''
-import json,sys
+import json,sys,time
 from pathlib import Path
 sys.stdin.read()
 counter=Path(__file__).with_suffix('.calls')
-counter.write_text(str(int(counter.read_text())+1) if counter.exists() else '1')
+count=int(counter.read_text())+1 if counter.exists() else 1
+counter.write_text(str(count))
+''' + (f"sys.stdout.write({fixtures.ConfigRefusalRecoveryTests.STARTUP.decode()!r})\n" + '''
+sys.stdout.flush()
+renewed=Path(__file__).with_name('account-gate.renewed')
+deadline=time.monotonic()+45
+while not renewed.exists() and time.monotonic()<deadline:
+    time.sleep(.05)
+assert renewed.exists() and count==2
+print(json.dumps(dict(type='item.completed', item=dict(type='agent_message',
+    text='SHIP\\nRecovered native assessment.'))))
+print(json.dumps(dict(type='turn.completed')))
+''' if heartbeat else '''
 sid=sys.argv[sys.argv.index('--session-id')+1]
 ''' + f"print(json.dumps(dict(type='result', subtype='success', is_error={is_error!r}, "
-       "session_id=sid, result='SHIP\\nRecovered native assessment.')))\n")
+       "session_id=sid, result='SHIP\\nRecovered native assessment.')))\n"))
         binary.chmod(0o700)
         external = self.root / "account-gate.py"
         # mock: external boundary — configured account-gate process only.
@@ -116,18 +134,26 @@ def main():
     assert 'generation' not in writer
     phase=os.environ['MESH_RUNNER_PHASE']
     if phase=='reserve':
-        print('RES_ID=fixture\\nRES_BACKEND=local\\nRES_PROFILE=claude/subscription\\nACCOUNT_CAPACITY_READY=1')
+        print('RES_ID='+writer['session_id']+'\\nRES_BACKEND=local\\nRES_PROFILE=FAMILY/subscription\\nACCOUNT_CAPACITY_READY=1')
     elif phase=='admit':
         print('RES_CONSUMED=1\\nRES_GENERATION='+writer['session_id'])
-    elif phase=='end':
-        counter=Path(__file__).with_suffix('.ends')
+    elif phase=='renew':
+        counter=Path(__file__).with_suffix('.renews')
         count=int(counter.read_text())+1 if counter.exists() else 1
         counter.write_text(str(count))
         if count==1:
             return 75
+        Path(__file__).with_suffix('.renewed').touch()
+    elif phase=='end':
+        counter=Path(__file__).with_suffix('.ends')
+        count=int(counter.read_text())+1 if counter.exists() else 1
+        counter.write_text(str(count))
+        if FAMILY!='codex' and count==1:
+            return 75
         print('RELEASE_CONFIRMED=1')
     return 0
-'''.replace('API', repr(self.cfg.mesh_url)))
+'''.replace('FAMILY/subscription', family + '/subscription')
+                .replace('FAMILY', repr(family)).replace('API', repr(self.cfg.mesh_url)))
         key = self.root / "reviewer.key"
         key.write_text("fixture-reviewer-key")
         key.chmod(0o600)
@@ -141,7 +167,7 @@ def main():
         config.write_text('[runner]\nmesh_url=' + json.dumps(self.cfg.mesh_url)
             + '\nstate_dir=' + json.dumps(str(self.root))
             + '\nmemory_hold_free_pct=0\nmemory_hold_swap_mb=0\nload_hold_per_cpu=1000000\n'
-            + '[[agents]]\nname="reviewer"\nharness="claude"\nmax_parallel=1\nkey_file='
+            + f'[[agents]]\nname="reviewer"\nharness="{family}"\nmax_parallel=1\nkey_file='
             + json.dumps(str(key)) + '\nprofile_dir=' + json.dumps(str(self.root))
             + '\nbinary=' + json.dumps(str(binary)) + '\nstart_gate_command='
             + json.dumps([sys.executable, str(external)]) + '\nturn_end_command='
@@ -205,6 +231,42 @@ def main():
         self.assertEqual(self.ledger.get(row["id"]), before)
         self.assertEqual(self.ledger.native(row["id"]), native_before)
         self.assertEqual((self.root / "provider.calls").read_text(), "1")
+        self.assertEqual(sum(c["body"].startswith("Verify:") for c in self.comments), 1)
+        self.assertEqual(self.source, before_source)
+
+    def test_interrupted_codex_heartbeat_recovers_with_one_verdict_and_new_lease(self):
+        cfg, config, row = self.interrupted_native(heartbeat=True)
+        before_source = copy.deepcopy(self.source)
+        renewals = self.root / "account-gate.renews"
+        started = time.monotonic()
+        with self.assertRaisesRegex(review.Refused, "native-account-gate-refused"):
+            worker.run(cfg, config, self.ledger, row)
+        self.assertGreaterEqual(time.monotonic() - started, worker.HEARTBEAT_SECONDS)
+        self.assertEqual(renewals.read_text(), "1")
+        previous = self.ledger.get(row["id"])
+        native_before = self.ledger.native(row["id"])
+        self.assertEqual(previous["error"], "native-execution-refused")
+        self.assertEqual(native_before["phase"], "end-done")
+        self.assertEqual(native_before["gate"]["RELEASE_CONFIRMED"], "1")
+        self.assertFalse(worker.group_alive(native_before["pid"]))
+        self.assertFalse(any(c["body"].startswith("Verify:") for c in self.comments))
+
+        def retry():
+            return review.dispatch(self.cfg, self.owner, self.mesh, self.ledger, fixtures.TASK,
+                self.repo, self.commit, self.files, row["unit"]["criteria"],
+                retry_request=row["id"], retry_interrupted_native=True)
+
+        retried = retry()
+        completed = worker.run(cfg, config, self.ledger, retried)
+        self.assertEqual(completed["state"], "completed")
+        self.assertEqual(worker.run(cfg, config, self.ledger, retry()), completed)
+        native_after = self.ledger.native(retried["id"])
+        self.assertNotEqual(native_after["lease_id"], native_before["lease_id"])
+        self.assertEqual(native_after["gate"]["RELEASE_CONFIRMED"], "1")
+        self.assertEqual(self.ledger.get(row["id"]), previous)
+        self.assertEqual(self.ledger.native(row["id"]), native_before)
+        self.assertEqual(renewals.read_text(), "2")
+        self.assertEqual((self.root / "provider.calls").read_text(), "2")
         self.assertEqual(sum(c["body"].startswith("Verify:") for c in self.comments), 1)
         self.assertEqual(self.source, before_source)
 

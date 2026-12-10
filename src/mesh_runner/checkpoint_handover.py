@@ -5,7 +5,7 @@ from pathlib import Path
 from . import local_canon, repo_access
 from .checkpoint import _IO_LOCK, manifest_digest
 from .checkpoint_admission import (
-    clone_identity, _legacy_names, prove_detachable, repository_names, required_repositories,
+    clone_identity, _legacy_names, prove_detachable, repository_names, read_required_repositories,
     _validate_legacy_config,
 )
 from .mesh import MeshError
@@ -15,7 +15,7 @@ from .workspace import InventoryError, OwnershipAdmissionRefused, MaintenanceHel
 
 def adopt_ownership(r, a, task, raw, note, source, source_rows):
     """Resolve the current forge inventory and commit any scoped local binding with the journal."""
-    grants, local_specs = local_canon.prepare_handback(r, a, task, source, source_rows)
+    grants, local_specs, legacy = local_canon.prepare_handback(r, a, task, source, source_rows)
     forge_rows = [row for row in source_rows if row['repo'] not in local_specs]
     local_names = {name: name for name in local_specs}
     def configured():
@@ -36,10 +36,44 @@ def adopt_ownership(r, a, task, raw, note, source, source_rows):
     names.update(local_names)
 
     def bind_local(fresh_task):
-        fresh_grants, fresh_specs = local_canon.prepare_handback(r, a, fresh_task, source, source_rows)
-        if grants != fresh_grants or local_specs != fresh_specs:
+        old = r.store.get(source.id) if legacy else source
+        fresh = local_canon.prepare_handback(r, a, fresh_task, old, source_rows)
+        if fresh != (grants, local_specs, legacy):
             raise OwnershipAdmissionRefused('ownership checkpoint: local canonical grant changed')
-        local_canon.bind_handback(r, a, grants, source_rows)
+        if grants:
+            local_canon.bind_handback(r, a, grants, source_rows)
+
+    def fresh_access():
+        fresh = r.mesh.me()
+        fresh = fresh.get('agent', fresh)
+        value = fresh.get('repository_access')
+        grant = repo_access.parse(value) if value is not None else None
+        if fresh.get('id') != r.agent_id or grant != expected or r.access.current != expected:
+            raise InventoryError('admission changed; refresh the current grant and retry')
+        saved = r.store.mark(r.agent.name, repo_access.STORE_TASK, repo_access.STORE_KEY)
+        if expected is None:
+            if saved and saved[0]:
+                raise InventoryError('persisted admission changed; refresh the current grant and retry')
+            _validate_legacy_config(r)
+        elif not saved or repo_access.parse(json.loads(saved[0])) != expected:
+            raise InventoryError('persisted admission changed; refresh the current grant and retry')
+        return grant
+
+    def fresh_task():
+        current = r._task(a.task_id)
+        if not r._still_ours(current, a.mode):
+            raise InventoryError('task owner/status changed; return the task to its owner before retrying')
+        if r.store.mark(r.agent.name, a.task_id, r.OWNERSHIP_LOSS) != raw:
+            raise InventoryError('ownership note changed; retry from the current source')
+        return current
+
+    if legacy and (note.get('task') != a.task_id or note.get('lane') != r.agent.name
+                   or sorted(note.get('workspaces', [])) != sorted(source.workspaces)):
+        raise InventoryError('ownership checkpoint: loss note task/owner/snapshot binding differs')
+
+    def recheck_legacy():
+        if r.pool._checkpoint_rows(source.id) != source_rows:
+            raise InventoryError('ownership checkpoint: source snapshot journal changed during adoption')
 
     adopt = None
     if any(name is None for name in names.values()):
@@ -50,36 +84,27 @@ def adopt_ownership(r, a, task, raw, note, source, source_rows):
         def validate(commit=False):
             separated = ', '.join(sorted(k for k, v in names.items() if v is None))
             try:
-                fresh = r.mesh.me()
-                fresh = fresh.get('agent', fresh)
-                value = fresh.get('repository_access')
-                grant = repo_access.parse(value) if value is not None else None
-                if (fresh.get('id') != r.agent_id or grant != expected
-                        or r.access.current != expected):
-                    raise InventoryError('admission changed; refresh the current grant and retry')
-                saved = r.store.mark(r.agent.name, repo_access.STORE_TASK, repo_access.STORE_KEY)
-                if expected is None:
-                    if saved and saved[0]:
-                        raise InventoryError('persisted admission changed; refresh the current grant and retry')
-                    _validate_legacy_config(r)
-                elif not saved or repo_access.parse(json.loads(saved[0])) != expected:
-                    raise InventoryError('persisted admission changed; refresh the current grant and retry')
-                fresh_task = r._task(a.task_id)
-                if not r._still_ours(fresh_task, a.mode):
-                    raise InventoryError('task owner/status changed; return the task to its owner before retrying')
-                if r.store.mark(r.agent.name, a.task_id, r.OWNERSHIP_LOSS) != raw:
-                    raise InventoryError('ownership note changed; retry from the current source')
-                required = required_repositories(r.mesh.vcs_links(a.task_id))
+                grant = fresh_access()
+                current = fresh_task()
+                required = read_required_repositories(r.mesh, a.task_id)
                 specs = {spec.name: spec for spec in configured()}
                 for name, target in names.items():
-                    if target is None and clone_identity(specs[name], r.pool.env) in required:
+                    if target is not None:
+                        continue
+                    project = clone_identity(specs[name], r.pool.env)
+                    if project is None:
+                        raise InventoryError(f'{name}: source clone binding unavailable; '
+                                             'recover the original canonical worktree binding before retrying')
+                    if project in required:
                         raise OwnershipAdmissionRefused(
                             f'{name}: required by a live VCS link; '
                             'an authorized owner must recover the required repository', required=required)
                 if {**resolve_forge(grant), **local_names} != names:
                     raise InventoryError('inventory binding changed; retry with the current inventory')
-                if commit and grants:
-                    bind_local(fresh_task)
+                if commit and (grants or legacy):
+                    if legacy:
+                        recheck_legacy()
+                    bind_local(current)
                 return r.access.stamp()
             except OwnershipAdmissionRefused as e:
                 raise OwnershipAdmissionRefused(
@@ -92,6 +117,14 @@ def adopt_ownership(r, a, task, raw, note, source, source_rows):
         validate()
         def adopt():
             return validate(commit=True)
+    elif legacy:
+        def adopt():
+            try:
+                fresh_access()
+                recheck_legacy()
+                bind_local(fresh_task())
+            except (MeshError, OSError, ValueError, KeyError, TypeError) as e:
+                raise InventoryError('ownership checkpoint: legacy admission proof unavailable') from e
     elif grants:
         def adopt():
             bind_local(r._task(a.task_id))

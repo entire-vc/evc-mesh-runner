@@ -281,17 +281,21 @@ def _handback_source(r, request, task, *, destination=''):
     if (not row or row['phase'] not in ('released', 'transferred') or row['source'] != binding['path']
             or sorted(i['source'] for i in rows) != sorted(old.workspaces)):
         raise ValueError('original snapshot journal differs')
+    _source_manifest(r, old, row, request['generation'])
+    return source.spec, row
+
+
+def _source_manifest(r, old, row, generation=''):
     checkpoint = Path(row['checkpoint'])
     checkpoints = r.pool._checkpoints()
-    if checkpoint.parent != checkpoints.root:
+    if checkpoint.parent != checkpoints.root or checkpoint.is_symlink():
         raise ValueError('snapshot location differs')
-    manifest = checkpoints.parse_manifest(checkpoint, expected_sha256=request['generation'])
+    manifest = checkpoints.parse_manifest(checkpoint, expected_sha256=generation)
     metadata = manifest.get('metadata')
-    if (not isinstance(metadata, dict) or metadata.get('task') != task_id
-            or metadata.get('attempt') != old.id or metadata.get('repo') != repo
+    if (not isinstance(metadata, dict) or metadata.get('task') != old.task_id
+            or metadata.get('attempt') != old.id or metadata.get('repo') != row['repo']
             or manifest.get('source') != row['source']):
         raise ValueError('saved snapshot binding differs')
-    return source.spec, row
 
 
 def _authorize_handback(r, request):
@@ -316,16 +320,44 @@ def _authorize_handback(r, request):
     return 'handback_authorized'
 
 
+def _legacy_lane_source(r, a, task, old, row, registered):
+    """Validate an ordinary lane grant for a snapshot that never had a scoped binding."""
+    repo = row['repo']
+    admitted = r.pool.repos.get(repo)
+    if (r.access.mesh or not admitted or admitted not in r.lane_repos
+            or dataclasses.replace(admitted, max_slots=registered.spec.max_slots) != registered.spec):
+        return None
+    if (a.mode not in ('work', 'review') or not r._still_ours(task, a.mode)
+            or old.state != 'completed' or not old.turns or old.pid and group_alive(old.pid, old.stamp)
+            or row['phase'] not in ('released', 'transferred')
+            or Path(row['source']).parent != r.pool.root / repo):
+        raise ValueError('legacy checkpoint owner or source differs')
+    drift, current = r._admission_drift(repo, local=True)
+    if drift or current != registered:
+        raise ValueError('registered local source changed')
+    _source_manifest(r, old, row)
+    return fingerprint(registered, r.pool.env)
+
+
 def prepare_handback(r, a, task, source, rows):
-    """Resolve only local rows with an operator grant for this handback."""
-    local_names = {s.spec.name for s in r.cfg.local_canon_repositories}
+    """Resolve scoped handbacks and verify any already-admitted legacy local rows."""
+    registered = {s.spec.name: s for s in r.cfg.local_canon_repositories}
+    historic = set()
     if source and source.agent == a.agent and source.task_id == a.task_id:
-        local_names.update(b['repo'] for b in bindings(r, source))
+        historic = {b['repo'] for b in bindings(r, source)}
+    else:
+        source = None
+    local_names = registered.keys() | historic
     local_rows = {row['repo']: row for row in rows if row['repo'] in local_names}
-    grants, specs = {}, {}
+    grants, specs, legacy = {}, {}, {}
     pending = pending_handbacks(r, a.task_id) if local_rows else {}
     for repo, row in local_rows.items():
         try:
+            if source and repo not in historic:
+                identity = _legacy_lane_source(r, a, task, source, row, registered[repo])
+                if identity is not None:
+                    legacy[repo] = identity
+                    continue
             raw = pending[_handback_key(repo)]
             grant = json.loads(raw)
             request = grant['request']
@@ -343,7 +375,7 @@ def prepare_handback(r, a, task, source, rows):
                 f'ownership checkpoint: {repo}: local canonical handback requires a fresh exact admission') from exc
         grants[repo] = grant
         specs[repo] = spec
-    return grants, specs
+    return grants, specs, legacy
 
 
 def bind_handback(r, a, grants, rows):
@@ -457,7 +489,8 @@ def _restore_waiting(r, a, request: dict):
                 or sorted((row['path'], row['pool']) for row in leased) != sorted(
                     (row['target'], r.pool._pool(row['repo'])) for row in rows)):
             return False
-        r.store.db.execute("UPDATE workspace_checkpoints SET phase='active' WHERE owner=? AND attempt=?",
+        r.store.db.execute("UPDATE workspace_checkpoints SET phase='active' WHERE owner=? AND attempt=? "
+                           "AND phase<>'detached'",
                            (r.pool.owner, a.id))
         return True
 

@@ -127,8 +127,18 @@ def ownership_version(ar, task: dict, required=None, *, read_links: bool = False
     local_grants = local_canon.pending_handbacks(ar, task['id']) if note else {}
     scope = [local_grants] if local_grants else []
     if not ar.access.mesh:
-        # Legacy admission checks the journal's names against the lane's admitted names.
-        return digest([binding, workspaces, snapshots, sorted(names & {r.name for r in ar.lane_repos}), *scope])
+        admitted = names & {r.name for r in ar.lane_repos}
+        withdrawn_specs = [r for r in ar.cfg.host_repositories if r.name in names - admitted and r.project]
+        withdrawn = {r.project for r in withdrawn_specs}
+        if withdrawn:
+            if read_links:
+                required = required_repositories(ar.mesh.vcs_links(task['id']))
+            # A remote repair can resolve an ambiguous binding without changing the configured grant.
+            retained = {clone_identity(spec, ar.pool.env) for spec in ar.lane_repos}
+            actual = {spec.name: clone_identity(spec, ar.pool.env) for spec in withdrawn_specs}
+            collisions = sorted(withdrawn & retained)
+            scope.extend((sorted(withdrawn), sorted(withdrawn & (required or set())), actual, collisions))
+        return digest([binding, workspaces, snapshots, sorted(admitted), *scope])
 
     configured = [r for r in (*ar.cfg.host_repositories, *ar.agent.repos) if r.name in names]
     sources = {r.name: r for r in configured}

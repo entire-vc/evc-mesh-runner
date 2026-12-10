@@ -10275,7 +10275,10 @@ class AgentRunner:
             if m.get("job_trigger"):
                 return self._merge_job_finished(a, wait, mr, result)
             wait["met"] = True
-            at = mr.get("merge_commit_sha") or mr.get("squash_commit_sha") or mr.get("sha") or "unknown"
+            commit = checkout_scope.merge_commit(mr)
+            if wait.get("mesh_wait_id"):
+                m[checkout_scope.MERGE_SHA] = commit
+            at = commit or mr.get("sha") or "unknown"
             return f"MR !{iid} ({project}) merged at {at}: deploy / verify as the task requires"
         if state == "closed":
             return f"MR {target} was closed without merge" + self._merge_tail(result)
@@ -11298,12 +11301,13 @@ class AgentRunner:
         fresh_paths: list[str] = []
         admission_recorded = False
         prior_workspaces = list(a.workspaces)
+        merge_sha = checkout_scope.merge_wake(self, a)
         try:
             blocked = self._auth_blocked(a, env)
             if blocked:
                 self._authentication_failed(a, blocked, current_route=True)
                 return
-            if prior_scope:
+            if prior_scope or merge_sha is not None:
                 fresh_task = task = self._task(a.task_id)  # the checkout may have changed the request scope
                 if not self._still_ours(task, a.mode):
                     self._note_ownership_loss(a, task)
@@ -11325,10 +11329,12 @@ class AgentRunner:
                 return
             ordinary = not (metadata or retry.get("retryable") or scope_recovery or text_only
                             or metadata_only(fresh_task, a.mode))
+            merge_scoped = ordinary and merge_sha is not None
             targets = None
             saved_bob = bob_checkout_scope.saved_pin(self, a)
             if ordinary or saved_bob:
-                scope = checkout_scope.read(self, fresh_task, a.mode, fresh=True, expected=saved_bob)
+                scope = (checkout_scope.read_merge(self, a, merge_sha) if merge_scoped
+                         else checkout_scope.read(self, fresh_task, a.mode, fresh=True, expected=saved_bob))
                 if saved_bob and scope.pin != saved_bob:
                     self._release_gate(a, "workspace-admission-held")
                     self._release_checkout(a)
@@ -11342,14 +11348,21 @@ class AgentRunner:
                     self._release_checkout(a)
                     return
                 targets = scope.targets(self, self.lane_repos)
+                if merge_scoped and targets is None:
+                    raise checkout_scope.MergeScopeRefused("post-merge checkout: exact repository pool unavailable")
                 if scope.pin and not saved_bob:
                     bob_checkout_scope.record(self, a, scope.pin)
+                from .revoked_lease_capture import separate_for_resume
+                separate_for_resume(self, a)
             journal = self.pool._checkpoint_rows(a.id)
-            carried_from, carried = (self._turn_cap_carry(a.task_id, a.id) if ordinary and journal and not a.turns
+            carried_from, carried = (self._turn_cap_carry(a.task_id, a.id)
+                                     if ordinary and not merge_scoped and journal and not a.turns
                                      else (frozenset(), {}))
             if targets is not None:
                 targets |= set(carried)
             attempt_repos = self._attempt_repos(a)
+            if merge_scoped:
+                checkout_scope.validate_merge_inventory(self, a, attempt_repos, journal, self.pool.rows())
             if targets is not None:
                 # Slots already verified for this attempt stay in its plan even when links change.
                 owned = {r["pool"].split("/", 1)[1] for r in self.pool.rows()
@@ -11371,7 +11384,8 @@ class AgentRunner:
             normal_held_repos = {r["pool"].split("/", 1)[1] for r in normal_rows if r["path"] in normal_held_paths}
             normal_configured_repos = {r.name for r in attempt_repos}
             local = normal_configured_repos - {r.name for r in self.lane_repos}
-            plan = repo_admission.workspace_plan(attempt_repos, targets, normal_leased_repos | normal_held_repos | local)
+            preserved = normal_leased_repos if merge_scoped else normal_leased_repos | normal_held_repos | local
+            plan = repo_admission.workspace_plan(attempt_repos, targets, preserved)
             planned_repos = {r.name for r in plan}
             needs_normal_admission = (
                 not a.workspaces
@@ -11505,6 +11519,12 @@ class AgentRunner:
                         self._release_checkout(a)
                         self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, "workspace admission held")
                         return
+        except checkout_scope.MergeScopeRefused as exc:
+            self._release_gate(a, "workspace-admission-held")
+            self._release_checkout(a)
+            self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, str(exc))
+            self._log_hold("resume", a.task8, str(exc), episode="resume workspace")
+            return
         except (WorkspaceError, MeshError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
             # Only an unfinished explicit plan rolls back here. The legacy path reconciles
             # partial leases on retry. Both still track fresh leases for the launch check.
@@ -16441,7 +16461,7 @@ class ShipDue:
 
 
 class Runner:
-    def __init__(self, cfg: RunnerConfig, lock: bool = True):
+    def __init__(self, cfg: RunnerConfig, lock: bool = True, *, startup_lock=None):
         runtime_identity.check(cfg.runtime_identity, os.environ)
         self.cfg = cfg
         native_result_config.state(cfg)
@@ -16449,7 +16469,7 @@ class Runner:
         cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = None
         if lock:
-            self._lock = launch_guard.inherited_lock(cfg)
+            self._lock = startup_lock if startup_lock is not None else launch_guard.inherited_lock(cfg)
             if self._lock is None:
                 self._lock = open(cfg.state_dir / "runner.lock", "w")
                 try:

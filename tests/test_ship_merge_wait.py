@@ -7,16 +7,23 @@ path. FakeMesh and FakeGitLab are the external boundaries; Runner, Store and the
 import datetime as dt
 import io
 import sys
+from dataclasses import replace
+from functools import partial
+from http.server import ThreadingHTTPServer
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from fakes import AGENT_ID, FakeGitLab, FakeMesh, calls, task, write_replies
+from mesh_runner import repo_access
 from mesh_runner.config import AgentConfig, RepoSpec
 from mesh_runner.mesh import MeshError
 from mesh_runner.runner import AgentRunner, Runner, ShipDue, TaskOwners
 from mesh_runner.store import iso
 from mesh_runner.wake import GitLab
+from mesh_runner.workspace import git
 from test_workspace import make_repo
+from test_ownership_pool_alias import QuietFiles
 from test_merge_wait import MergeBench, OTHER, PROJECT, SHA, TARGET, mr_row
 
 MR_URL = "https://git.example/g/app/-/merge_requests/56"
@@ -33,12 +40,32 @@ def soon(seconds=1):
 
 
 class ShipBench(MergeBench):
-    def flow(self, links=None, rows=None):
+    def flow(self, links=None, rows=None, *, scoped=False):
         """The author's work turn ended in review; nobody has answered yet."""
         t = task(1)
         mesh, gl = FakeMesh([t], max_concurrent=1), FakeGitLab()
         mesh.links = {t["id"]: [pr()] if links is None else links}
         gl.mr_rows.update({TARGET: mr_row()} if rows is None else rows)
+        if scoped:
+            published = self.root / "forge" / "g"
+            published.mkdir(parents=True)
+            origin = self.root / "origin.git"
+            (published / "app.git").symlink_to(origin, target_is_directory=True)
+            git(origin, "update-server-info")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(published.parent)))
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(server.shutdown)
+            gl.base_url = f"http://127.0.0.1:{server.server_port}"
+            mesh.links[t["id"]] = [pr(f"{gl.base_url}/{PROJECT}/-/merge_requests/56")]
+            project = repo_access.card_identity(gl.base_url, PROJECT)
+            spec = replace(self.agent.repos[0], project=project)
+            git(spec.base, "remote", "set-url", spec.remote, f"{gl.base_url}/{PROJECT}.git")
+            self.cfg.host_repositories = self.agent.repos = [spec]
+            me = mesh.me
+            mesh.me = lambda: {**me(), "repository_access": {"revision": 1, "repositories": [project._asdict()]}}
         r = self.runner(mesh, gl)
         write_replies(self.replies, {t["id"][:8]: "SLEEP:1:done"})
         r.tick()                                                   # the work turn
@@ -47,6 +74,14 @@ class ShipBench(MergeBench):
         self.settle_all(r)
         self.assertEqual(len(self.prompts()), 1)
         return r, t, mesh, gl
+
+    def publish_merge(self, t, mesh, gl, attempt):
+        """Publish the same merge in GitLab and the task's typed Mesh binding."""
+        merge = "c" * 40
+        merged_at = dt.datetime.fromisoformat(attempt.wait["since"]) + dt.timedelta(seconds=1)
+        gl.mr_rows[TARGET] = mr_row("merged", merge_commit_sha=merge, merged_at=iso(merged_at))
+        mesh.links[t["id"]][0].update(id="link-1", task_id=t["id"], provider="gitlab", external_id="56",
+                                      status="merged", metadata={"head_sha": SHA, "merged_sha": merge})
 
     def verdict(self, r, t, line=f"Verify: SHIP @{SHA}", by="agent-reviewer"):
         r.mesh.add_comment(t["id"], line, author=by, at=soon())
@@ -120,13 +155,13 @@ class ShipMergeWait(ShipBench):
         self.assertEqual(len(mesh.declared), 1)                    # one declaration per verdict
 
     def test_the_gate_runs_from_that_wait_and_the_author_starts_on_its_answer(self):
-        r, t, mesh, gl = self.flow()
+        r, t, mesh, gl = self.flow(scoped=True)
         self.say("merged ok\n", rc=0)
         self.verdict(r, t)
         a = self.started(r)
         self.assertEqual(self.runs(), [f"56 {PROJECT} {SHA}"])     # the gate ran with no author session
         self.assertEqual(self.review_prompts(), [])
-        gl.mr_rows[TARGET] = mr_row("merged", merge_commit_sha="c" * 40)
+        self.publish_merge(t, mesh, gl, a)
         r._wake_budgeted(r.store.get(a.id))                         # the ordinary observer of a waiting attempt
         a = r.store.get(a.id)
         self.assertEqual(a.state, "ready")
@@ -235,13 +270,13 @@ class HandedBack(ShipBench):
         self.assertEqual(len(mesh.declared), 1)                     # one declaration per verdict
 
     def test_the_gate_answer_starts_the_authors_work_session(self):
-        r, t, mesh, gl = self.flow()
+        r, t, mesh, gl = self.flow(scoped=True)
         self.say("merged ok\n", rc=0)
         self.hand_back(r, t)
         a = self.started(r)                                         # in the tick of the hand-back
         self.assertEqual(self.runs(), [f"56 {PROJECT} {SHA}"])      # the gate ran with no author session
         self.assertEqual(len(self.prompts()), 1)
-        gl.mr_rows[TARGET] = mr_row("merged", merge_commit_sha="c" * 40)
+        self.publish_merge(t, mesh, gl, a)
         r._wake_budgeted(r.store.get(a.id))
         self.assertEqual(r.store.get(a.id).state, "ready")
         self.settle_all(r)

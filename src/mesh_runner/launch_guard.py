@@ -27,8 +27,9 @@ import tomllib
 from pathlib import Path
 
 if __package__:
-    from . import runtime_identity
+    from . import headless_enrollment, runtime_identity
 else:  # the installed launcher is invoked by its absolute script path
+    import headless_enrollment
     import runtime_identity
 
 CAPABILITY = 1
@@ -71,7 +72,10 @@ def target_identity(release: Path) -> str:
 
 
 def configured_state(config: Path) -> tuple[Path, str]:
-    raw = config.read_bytes()
+    return configured_snapshot(config.read_bytes())
+
+
+def configured_snapshot(raw: bytes) -> tuple[Path, str]:
     runner = tomllib.loads(raw.decode())['runner']
     try:
         runtime_identity.check(runtime_identity.parse(runner.get('runtime_identity')), os.environ)
@@ -231,6 +235,19 @@ def assert_held(fd: int, path: Path):
     return info
 
 
+def verify_activation_inputs(release: Path, config: Path, binding: dict) -> None:
+    snapshot = config.read_bytes()
+    expected = Path(binding['state']), binding['config_sha256']
+    if configured_snapshot(snapshot) != expected or target_identity(release) != binding['tree']:
+        raise GuardRefused('activation-input-changed')
+    try:
+        verified = headless_enrollment.verify(snapshot, config)
+    except headless_enrollment.EnrollmentRefused as exc:
+        raise GuardRefused(str(exc)) from None
+    if verified is not None:
+        binding[headless_enrollment.VERIFIED_CONFIG] = verified
+
+
 def check_locked(release: Path, config: Path, fd: int, previous_config: Path | None = None) -> dict:  # noqa: ARG001
     """Activation preflight under the operator's existing singleton; no binding write."""
     release, config = release.resolve(strict=True), config.resolve(strict=True)
@@ -239,9 +256,8 @@ def check_locked(release: Path, config: Path, fd: int, previous_config: Path | N
     identity = target_identity(release)
     binding = {'version': 1, 'release': str(release), 'tree': identity,
                'config': str(config), 'config_sha256': config_sha, 'state': str(state)}
+    verify_activation_inputs(release, config, binding)
     validate_pending_binding(state, binding, release)
-    if configured_state(config) != (state, config_sha) or target_identity(release) != identity:
-        raise GuardRefused('activation-input-changed')
     return binding
 
 
@@ -260,10 +276,9 @@ def prepare(release: Path, config: Path, *, bind: bool = True, previous_config: 
             raise GuardRefused('singleton-file-changed')
         binding = {'version': 1, 'release': str(release), 'tree': identity,
                    'config': str(config), 'config_sha256': config_sha, 'state': str(state)}
-        validate_pending_binding(state, binding, release)
         # Both config and complete target tree are checked again under singleton.
-        if configured_state(config) != (state, config_sha) or target_identity(release) != identity:
-            raise GuardRefused('activation-input-changed')
+        verify_activation_inputs(release, config, binding)
+        validate_pending_binding(state, binding, release)
         if bind:
             publish_marker(state, binding)
         os.set_inheritable(fd, True)
@@ -276,13 +291,30 @@ def prepare(release: Path, config: Path, *, bind: bool = True, previous_config: 
         raise
 
 
-def inherited_lock(cfg):
+def inherited_lock(cfg, *, headless_only: bool = False):
     """Adopt only a held fd for this inode/config/target; never unlock/relock it."""
-    raw = os.environ.pop(HANDOFF, None)
-    if raw is None:
+    raw = os.environ.get(HANDOFF)
+    if raw is None and not (headless_only and cfg.artifact_peer_admission is not None):
         return None
     try:
-        value = json.loads(raw)
+        value = json.loads(raw) if raw is not None else {}
+        if not isinstance(value, dict):
+            raise ValueError()
+        proof = headless_enrollment.VERIFIED_CONFIG
+        opted_in = cfg.artifact_peer_admission is not None
+        if headless_only and not opted_in and proof not in value:
+            return None
+        os.environ.pop(HANDOFF, None)
+        if opted_in and proof not in value:
+            raise GuardRefused('headless-enrollment-unverified')
+        if proof in value and (
+                value[proof] != cfg.native_config_preimage
+                or value.get('config_sha256') != cfg.native_config_preimage):
+            raise GuardRefused('verified-config-mismatch')
+    except (ValueError, TypeError):
+        os.environ.pop(HANDOFF, None)
+        raise GuardRefused('inherited-singleton-invalid') from None
+    try:
         fd = value['fd']
         if type(fd) is not int or fd < 3:
             raise ValueError()

@@ -39,6 +39,25 @@ protected socket path. File permissions alone do not provide isolation against
 another unrestricted process with the same UID. Verify the confinement of the
 enrolled host and guard profile before enabling the endpoint.
 
+For each enrolled lane, set `harness = "codex"` and `binary` to the exact absolute
+path of its approved executable Seatbelt wrapper. Leave `alt` and
+`task_route_harnesses` empty. The approved wrapper embeds the reviewed profile and
+applies it before executing the native Codex binary.
+
+Place the approved wrapper pins next to the physical Runner TOML. Append
+`.headless-wrapper-pins.json` to the TOML filename. The JSON maps each enrolled
+lane name to an object with `path` and `sha256` fields. Set `sha256` to the
+independently approved lowercase SHA-256 of that wrapper's bytes. Protect the
+pin file and its parent from lane-controlled writes and replacement under the
+same host policy that protects the TOML and wrapper.
+
+Keep the signed release's usual `ProgramArguments`. With peer admission enabled,
+the release preflight (`launch_guard.py --check`) and ordinary launch verify the
+route and wrapper under the Runner singleton. The guard hands off the SHA-256 of
+the verified TOML snapshot. Before creating Runner, the CLI checks that this SHA,
+the guard's config SHA, and the SHA of the bytes parsed by `config.load` agree.
+Without peer admission configured, the pin file is optional.
+
 Runner binds a new headless work or review turn after its usual registration commits
 and before the spawn gate lets the native harness run. This process must be a live,
 unique direct child of the supervisor. At admission, Runner reads the AF_UNIX connection's
@@ -122,7 +141,7 @@ endpoint.
 Run on the Darwin Mini from the candidate source tree with Python 3.11 or newer.
 
 ```sh
-PYTHONPATH=src:tests python3.12 -m unittest -v test_artifact_peer
+PYTHONPATH=src:tests python3.12 -m unittest -v test_artifact_peer test_launch_guard
 ```
 
 The fixture runs the ordinary headless spawn, checkout issuance and registration
