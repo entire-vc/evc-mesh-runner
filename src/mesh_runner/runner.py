@@ -119,7 +119,7 @@ from . import git_index_admission
 from . import maintenance
 from . import delivery_requests, mention_replay
 from . import unsent_owner_pause
-from . import single_start
+from . import single_start, start_queue
 from . import headless_acceptance
 from . import workspace_requests
 from . import rendezvous, rendezvous_requests
@@ -1585,6 +1585,12 @@ class AgentRunner:
                 raise WorkspaceError("ownership checkpoint: writer group still alive; lease retained")
             self._suspend_workspaces(a, "ownership")
             note["checkpointed"] = True
+            if a.mode == "work" and status == "review":
+                _, previous = self._ownership_checkpoint_note(a.task_id, task)
+                pins = (previous.get("local_canon_review", {}) if previous.get("attempt") == a.id
+                        else local_canon.review_handback_pins(self, a))
+                if pins:
+                    note["local_canon_review"] = pins
         self.store.mark(self.agent.name, a.task_id, self.OWNERSHIP_LOSS, json.dumps(note))
         self.store.event(a.id, self.OWNERSHIP_LOSS, json.dumps({k: v for k, v in note.items() if k != "session_id"}))
 
@@ -3044,7 +3050,7 @@ class AgentRunner:
             shared_result_resume.hold(self, a, "shared-result native launch requires a fresh in-process permit")
             return False
         try:
-            single_start.launch(self.store, a)
+            recovery = single_start.launch(self.store, a, resume=resume)
         except single_start.Denied as exc:
             # Do not mutate an existing intent, checkout or wake on a second launch.
             self._log_hold("single start", a.task8, str(exc))
@@ -3059,8 +3065,22 @@ class AgentRunner:
         if self._neurohub_route_changed(a, env):
             self._hold_task_env(a, NEUROHUB_ROUTE_CHANGED, expect)
             return False
+        routed = self._routed_harness
+        rebind_harness = routed != a.harness and (routed == self.agent.harness or routed in self.alt_adapters)
+        launch_harness = routed if rebind_harness else a.harness
+        gate = self._gate_of(a)
+        expected_review_family = gate.get("ORIGINAL_REVIEW_CROSS_FAMILY")
+        launch_family = "google" if launch_harness == "agy" else launch_harness
+        if launch_harness == "pi":
+            # Use only the reservation checked against the live paid route above.
+            launch_family = {"neurohub/claude/api": "claude",
+                             "neurohub/gemini/api": "google"}.get(gate.get("RES_PROFILE"), "pi")
+        if expected_review_family and launch_family != expected_review_family:
+            self._hold_task_env(a, f"cross-family review route drifted: expected {expected_review_family}, "
+                                f"launch uses {launch_family}", expect)
+            return False
         if mismatch := self._prechange_env_mismatch(
-                self._gate_of(a), env, self._routed_harness, task_id=a.task_id, mode=a.mode):
+                gate, env, self._routed_harness, task_id=a.task_id, mode=a.mode):
             self._hold_task_env(a, f"prechange route drifted: {mismatch}", expect)
             return False
         if not self._launch_ready(a, env, expect):
@@ -3081,7 +3101,6 @@ class AgentRunner:
                             + json.dumps(issued) + ". Use only these physical paths; the earlier paths "
                             + json.dumps([p for p, i in zip(a.workspaces, issued) if p != i])
                             + " are aliases of them and are not available to you.\n")
-        routed = self._routed_harness
         lane_route = not getattr(self, "_card_routed", False) and routed not in neurohub.HARNESSES
         fresh_admit = self._neurohub_admits.pop(a.id, None)
         if routed in neurohub.HARNESSES:
@@ -3158,7 +3177,7 @@ class AgentRunner:
         # workspace/auth checks and before changing session or durable outbox.
         if handoff_guard is not None and not handoff_guard():
             raise RuntimeError("legacy unsent handoff evidence changed before spawn")
-        if routed != a.harness and (routed == self.agent.harness or routed in self.alt_adapters):
+        if rebind_harness:
             if resume and a.session_id:
                 if first_prompt is None:
                     raise RuntimeError(f"routed to {routed}; this resume cannot start a new session")
@@ -3506,7 +3525,7 @@ class AgentRunner:
         from . import access_recovery
         if access_recovery.held(self.store, self.agent.name, a.task_id):
             return self._deny_launch(a, intent, pending_wait, "access_hold")
-        if self.paused():                               # a pause that landed during admission/preparation
+        if single_start.pause_blocks(self, recovery):          # a pause that landed during admission/preparation
             return self._deny_launch(a, intent, pending_wait, "op_pause", hold=False)
         if probed:
             # Observe the exact snapshot BEFORE any one-time reservation (before_spawn) is consumed; the
@@ -3534,7 +3553,7 @@ class AgentRunner:
             if obs is not None and (not obs.available or (expected and obs.account_ref != expected)):
                 return self._deny_launch(a, intent, pending_wait,
                                          obs.reason if not obs.available else "snapshot_identity_mismatch")
-        if self.paused():                               # ... or during the (slow) probe: before any reservation
+        if single_start.pause_blocks(self, recovery):          # ... or during the (slow) probe: before any reservation
             return self._deny_launch(a, intent, pending_wait, "op_pause", hold=False)
         if api_attempt:
             # admission of money: the spend pool's budget, reserved before any child exists
@@ -15056,72 +15075,7 @@ class AgentRunner:
         return bool(short or loaded)
 
     def start_new(self, room: int) -> int:
-        self._pool_hold = ""                   # only what this tick measured
-        if room <= 0:
-            return room
-        if self.paused() or time.monotonic() < self._starts_paused_until or self._outage_paused():
-            self._break_review_streaks()
-            return room
-        if self.host_hold() or not self.ramp.open():
-            self._break_review_streaks()
-            return room                        # host short of memory, overloaded or ramping up: no new sessions
-        if self.pool.disk_hold():
-            self._pool_full()
-            self._break_review_streaks()
-            return room
-        reviews = 0
-        kept = False                           # the ramp kept this tick's slot for another lane's root
-        passed_over: list[str] = []
-        self._ship_declared.clear()
-        for task in self.candidates():
-            if (room <= 0 or time.monotonic() < self._starts_paused_until or self.paused()
-                    or not self.ramp.open()):
-                self._break_review_streaks()
-                break                          # a start just paused the agent, an operator token landed, or the ramp spaces starts
-            self._between()
-            tid = task.get("id") or ""
-            if tid in self._ship_declared:
-                continue                       # a pass in this loop parked it on its merge wait: the feed row is stale
-            if not self.ramp.ready(tid, 0 if task.get("human_gate") else self._ramp_weight(tid)):
-                if not kept:
-                    kept = True
-                    self._break_review_streaks()
-                continue                       # the ramp keeps the next slot for a heavier wait root
-            task.pop("_bob_checkout_pin", None)
-            if (task.get("_mode") != source_review.MODE and self._pool_full()
-                    and not self._workspace_candidate_fits(task, task.get("_mode", "work"))):
-                if self.merge_enabled and task.get("_mode", "work") == "work":
-                    self._ship_due_one(tid, task)  # a sessionless merge wait only needs a Mesh checkout
-                self._break_review_streaks()
-                continue                       # a later typed decision may need no Git slot
-            review = task.get("_mode") == "review"
-            if review and reviews >= self.cfg.review_starts_per_tick:
-                continue
-            self._start_held = False
-            self._gate_asked = False
-            ordered = "_queue_order_fairness" in task
-            if ordered:
-                task["_queue_order"] = {"fairness": task.pop("_queue_order_fairness"),
-                                        "passed_over": passed_over.copy()}
-            try:
-                started = self._start_one(task)
-                if review and (started or self._gate_asked):
-                    # the per-tick review slot is spent by a review the gate was asked about, not by
-                    # one held locally: a held review first in the list would otherwise take the only
-                    # slot every tick, and the reviews after it would never even be tried
-                    reviews += 1
-                if started:
-                    room -= 1
-                elif self._start_held:
-                    break                          # the gate holds (pool full, …): do not ask per task
-                elif ordered:
-                    passed_over.append(task["id"])
-            except Exception as e:
-                if review and self._gate_asked:
-                    reviews += 1                   # it reached the gate: the slot is spent
-                log.warning("%s: start #%s failed: %s", self.agent.name, task["id"][:8], e)
-                self._backoff_on_input(task, time.monotonic() + self.cfg.abort_backoff_minutes * 60)
-        return room
+        return start_queue.start_new(self, room)
 
     def _break_review_streaks(self) -> None:
         """A hold of the whole runner (quota pause, memory, full worktree pool) means the start gate was
@@ -15178,7 +15132,11 @@ class AgentRunner:
         if mode == "review":
             self._review_gate_refused(task, held["reason"])
 
-    def _start_one(self, task: dict, *, overflow_retry: bool = False) -> bool:
+    def _start_one(self, task: dict, *, overflow_retry: bool = False,
+                   recovery_permission: dict | None = None) -> bool:
+        recovery = recovery_permission["recovery"] if recovery_permission else None
+        if recovery and (overflow_retry or task.get("_mode") != "work"):
+            return False
         if task.get("_mode") == source_review.MODE:
             if self.hold_reason(task, source_review.MODE):
                 return False
@@ -15191,7 +15149,7 @@ class AgentRunner:
         from . import cap_rearm
         if self.hold_reason(task, mode):
             return False
-        if mode == "work" and self._ship_merge_wait(task, "work"):
+        if not recovery and mode == "work" and self._ship_merge_wait(task, "work"):
             # handed back after a reviewer's SHIP on the head: the runner declared the merge wait, the gate
             # runs without the author; the author's session starts on the gate's answer (_resume_one)
             return False
@@ -15219,10 +15177,26 @@ class AgentRunner:
                     else:
                         self._start_cap(task, cap, fp)
                         return False
+        if recovery:
+            pending = self.store.mark(self.agent.name, task["id"], CHECKOUT_PENDING)
+            if (metadata_only(task, mode) or (pending and pending[0])
+                    or not checkout_scope.recovery_scope(self, task["id"], recovery["repository"])):
+                return False
+            try:
+                self._fresh_env(task["id"])
+            except TaskEnvHeld as exc:
+                self._log_hold("start", task["id"][:8], str(exc))
+                return False
+            if (not self._still_ours(self._task(task["id"]), "work")
+                    or not single_start.pause_matches(self, recovery)
+                    or self._outage_paused()):
+                return False
         # Claim before reserve: a denial or a process crash is a spent permission,
         # including a denial before there is an attempt row to count.
         try:
-            single_start_ticket = single_start.claim(self.store, self.agent.name, task["id"])
+            single_start_ticket = single_start.claim(
+                self.store, self.agent.name, task["id"],
+                recovery_id=recovery_permission["id"] if recovery else None)
         except single_start.Denied as exc:
             self._log_hold("start", task["id"][:8], str(exc))
             return False
@@ -15261,6 +15235,8 @@ class AgentRunner:
         except single_start.Denied as exc:
             self._hold_task_env(a, str(exc), ("starting",))
             return False
+        if recovery:
+            self.store.event(a.id, "recovery_author_start", recovery_permission["id"])
         if mode == "work":
             self.store.mark(self.agent.name, task["id"], HANDBACK_WAIT, "")   # this start supersedes it
         if news:
@@ -15272,7 +15248,7 @@ class AgentRunner:
                      self._cap_wake_reasons.pop(task["id"], "") or "new input")
         self._start_marks = [("", began), ("reserve", time.monotonic())]
         try:
-            started = self._start_attempt(task, mode, a, backoff)
+            started = self._start_attempt(task, mode, a, backoff, recovery=recovery)
         except BaseException:
             cur = self.store.get(a.id)
             if not (cur and cur.pid):
@@ -15289,7 +15265,7 @@ class AgentRunner:
             log.info("%s: #%s prep started on next-action generation %s", self.agent.name, task["id"][:8], generation)
         if not started:
             self._release_gate(a, "not-started")
-            if not overflow_retry and self._overflow_feed == task["id"]:
+            if not recovery and not overflow_retry and self._overflow_feed == task["id"]:
                 self._lift_overflow_hold(task["id"])
                 log.info("%s: #%s slot table full on its profile; overflow fed now",
                          self.agent.name, task["id"][:8])
@@ -15349,7 +15325,8 @@ class AgentRunner:
         self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, "workspace admission held")
         return False
 
-    def _start_attempt(self, task: dict, mode: str, a: Attempt, backoff: float) -> bool:
+    def _start_attempt(self, task: dict, mode: str, a: Attempt, backoff: float,
+                       *, recovery: dict | None = None) -> bool:
         # Cold readiness holds must retain the requested scope across restart.
         # This is not admission: checkout, ownership and fresh scope are still
         # checked below, and recovery revalidates the request before any lease.
@@ -15373,6 +15350,9 @@ class AgentRunner:
                 return False
             text_only = self._neurohub_text_scope(a, task, env)
             planned_bob = task.pop("_bob_checkout_pin", None)
+            if recovery and (text_only or not single_start.pause_matches(self, recovery)):
+                self._finish(a, "aborted", "recovery author admission changed before checkout")
+                return False
             if not (text_only or metadata_only(task, mode)):
                 links = None
                 if self.cfg.bob_checkout_scope is not None:
@@ -15424,8 +15404,15 @@ class AgentRunner:
                 return False
             text_only = self._neurohub_text_scope(a, task, env)
             no_workspace = text_only or metadata_only(task, mode)
-            scope = (checkout_scope.Scope([]) if no_workspace else
-                     checkout_scope.read(self, task, mode, fresh=True, expected=planned_bob))
+            if recovery:
+                scope = checkout_scope.recovery_scope(self, a.task_id, recovery["repository"])
+                if no_workspace or scope is None or not single_start.pause_matches(self, recovery):
+                    self._finish(a, "aborted", "recovery author admission changed after checkout")
+                    return False
+                planned_bob = None
+            else:
+                scope = (checkout_scope.Scope([]) if no_workspace else
+                         checkout_scope.read(self, task, mode, fresh=True, expected=planned_bob))
             if planned_bob != scope.pin:
                 self._finish(a, "aborted", "Bob checkout scope changed after checkout")
                 self._task_backoff[a.task_id] = time.monotonic() + GATE_HOLD_SECONDS
@@ -15440,6 +15427,9 @@ class AgentRunner:
             snapshots = {r["repo"] for r in journal}
             inventory = self._attempt_repos(a) if journal else lane
             plan = repo_admission.workspace_plan(inventory, targets, snapshots | set(carried))
+            if recovery and (targets is None or {repo.name for repo in plan} != targets):
+                self._finish(a, "aborted", "recovery author workspace scope changed")
+                return False
             inheritable = {name: p for name, p in carried.items()
                            if name not in snapshots and self.pool.inheritable(p, carried_from)}
             self.store.mark(self.agent.name, a.task_id, RECEIPT_KEY,
@@ -15566,7 +15556,7 @@ class AgentRunner:
                     str(gate.get("RES_PRECHANGE_HARNESS") or ""),
                     mode,
                 )
-        if reason and overflow_requested(gate) and self._overflow_feed is None:
+        if reason and not recovery and overflow_requested(gate) and self._overflow_feed is None:
             self._overflow_feed = task["id"]          # _start_one feeds it again at once
             self._overflow_reason = reason
             self._log_hold("start at admit", a.task8, reason)
@@ -15583,8 +15573,11 @@ class AgentRunner:
                 self._review_gate_refused(task, reason)
             return False
         self._clear_hold_log(a.task8)                 # started: every hold episode of this task is over
+        if recovery and not single_start.pause_matches(self, recovery):
+            self._finish(a, "aborted", "recovery author admission changed before launch")
+            return False
         prompt, before_spawn, observed = self._prepare_first_start(a, task)
-        keep, why, loss = self._ownership_return_verdict(a, task)
+        keep, why, loss = ("", "", {}) if recovery else self._ownership_return_verdict(a, task)
         if why:
             self.store.event(a.id, "ownership_return", json.dumps({
                 "task": a.task_id, "lane": self.agent.name, "attempt": a.id, "turn": a.turns + 1,

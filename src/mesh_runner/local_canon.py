@@ -14,12 +14,14 @@ from pathlib import Path
 
 from . import repo_admission, workspace_requests as spool
 from .adapters.base import group_alive
+from .checkpoint import manifest_digest
 from .store import OPEN, iso
 from .workspace import OwnershipAdmissionRefused, RepoSpec, WorkspaceError, git
 
 SPOOL = 'local-canon-admission'
 PREFIX = 'local_canon:'
 HANDBACK = 'local_canon_handback:'
+REVIEW_HANDBACK = 'local_canon_review_handback:'
 FIELDS = spool.FIELDS | {'operation', 'repo', 'source', 'binding_id'}
 
 
@@ -249,6 +251,52 @@ def pending_handbacks(r, task_id):
     return r.store.task_marks(r.agent.name, task_id, HANDBACK)
 
 
+def review_handback_pins(r, a):
+    """Seal the author snapshots at review departure, while the journal is still authoritative."""
+    scoped = {b['repo']: b for b in bindings(r, a) if b['phase'] == 'active' and b.get('handback_from')}
+    pins = {}
+    if not scoped:
+        return pins
+    for row in r.pool._checkpoint_rows(a.id):
+        repo = row['repo']
+        binding = scoped.get(repo)
+        if not binding or row['phase'] != 'released' or row['source'] != binding['path']:
+            continue
+        checkpoint = Path(row['checkpoint'])
+        try:
+            digest = manifest_digest(checkpoint)
+            _source_manifest(r, a, row, digest)
+        except (ValueError, OSError, WorkspaceError):
+            continue                    # The ordinary manual recovery path still has the journal.
+        pins[repo] = dict(request_id=str(uuid.uuid4()), binding_id=binding['binding_id'],
+                          source=binding['source'], checkpoint=row['checkpoint'], generation=digest)
+    return pins
+
+
+def _review_handback_key(request):
+    return REVIEW_HANDBACK + request['attempt'] + ':' + request['repo']
+
+
+def _review_handback(r, a, task, source, row):
+    _, note = r._ownership_checkpoint_note(a.task_id, task)
+    repo = row['repo']
+    pin = note.get('local_canon_review', {})[repo]
+    if (source.mode != 'work' or note.get('observed_status') != 'review'
+            or note.get('attempt') != source.id or pin['checkpoint'] != row['checkpoint']):
+        raise ValueError('review checkpoint differs')
+    request = {k: pin[k] for k in ('request_id', 'binding_id', 'source', 'generation')}
+    if str(uuid.UUID(request['request_id'])) != request['request_id'] or len(request['generation']) != 64:
+        raise ValueError('invalid review checkpoint pin')
+    request.update(agent=a.agent, task=a.task_id, attempt=source.id, repo=repo)
+    saved = r.store.mark(a.agent, a.task_id, _review_handback_key(request))
+    if saved:
+        consumed = json.loads(saved[0])
+        if consumed['request'] != request or consumed['target'] != a.id:
+            raise ValueError('review checkpoint already consumed')
+        return consumed
+    return {'request': request, 'review': True}
+
+
 def _handback_source(r, request, task, *, destination=''):
     """Prove the old writer, original grant, registered clone and exact saved snapshot."""
     task_id, repo = request['task'], request['repo']
@@ -358,13 +406,18 @@ def prepare_handback(r, a, task, source, rows):
                 if identity is not None:
                     legacy[repo] = identity
                     continue
-            raw = pending[_handback_key(repo)]
-            grant = json.loads(raw)
+            grant = json.loads(pending.get(_handback_key(repo), '{}'))
+            if grant and (not grant.get('target') or grant['request']['attempt'] == source.id):
+                request = grant['request']
+                validate(request, a.agent)
+                if (request['operation'] != 'handback'
+                        or not grant.get('target') and request['expires'] <= int(time.time())):
+                    raise ValueError('manual grant is stale')
+            else:
+                grant = _review_handback(r, a, task, source, row)
             request = grant['request']
-            validate(request, a.agent)
-            if (request['operation'] != 'handback' or request['repo'] != repo
-                    or request['attempt'] != source.id or request['task'] != a.task_id
-                    or a.mode != 'work' or not grant.get('target') and request['expires'] <= int(time.time())
+            if (request['repo'] != repo or request['attempt'] != source.id
+                    or request['task'] != a.task_id or a.mode != 'work'
                     or grant.get('target', a.id) != a.id):
                 raise ValueError('grant is stale')
             spec, current = _handback_source(r, request, task, destination=a.id)
@@ -395,8 +448,13 @@ def bind_handback(r, a, grants, rows):
                        binding_id=request['request_id'], source=request['source'], generation=spool.generation(a),
                        path=row['source'], handback_from=request['binding_id'],
                        handback_pin=[row['checkpoint'], request['generation']])
+        receipt = json.dumps({**grant, 'target': a.id})
+        if grant.get('review'):
+            if not r.store.add_mark(a.agent, a.task_id, _review_handback_key(request), receipt):
+                raise OwnershipAdmissionRefused('ownership checkpoint: review checkpoint already consumed')
+        else:
+            r.store.mark(a.agent, a.task_id, _handback_key(repo), receipt)
         r.store.mark(a.agent, a.task_id, key(a, repo), json.dumps(binding))
-        r.store.mark(a.agent, a.task_id, _handback_key(repo), json.dumps({**grant, 'target': a.id}))
 
 
 def _commit(r, a, request: dict, marks: dict, paths: list[str], validate=None, **changes) -> bool:

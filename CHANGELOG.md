@@ -1,3 +1,16 @@
+## 0.2.208 — 2026-12-10
+
+- **Return scoped local-canon work to its author after review.** After the first
+  handback, the runner pins each review checkpoint to the active binding and gives
+  the returning author attempt a fresh one-shot admission for that exact snapshot.
+
+## 0.2.207 — 2026-12-10
+
+- Check that the routed harness matches the admitted family before launching a cross-family review.
+- **One fresh author start during a scoped recovery pause.** An operator can bind a single-start
+  permission to the exact lane, task, operation token and GitLab repository. The runner checks
+  the ordinary admission path and records consumption before reserve.
+
 ## 0.2.206 — 2026-12-09
 
 - Preserve pre-admission local checkpoints on work and review starts when the

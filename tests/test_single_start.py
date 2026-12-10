@@ -8,10 +8,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
+from unittest import mock
 from uuid import uuid4
 
-from fakes import FakeMesh, calls, task, wait_card, write_replies
-from mesh_runner import single_start
+from fakes import FakeGitLab, FakeMesh, calls, task, wait_card, write_replies
+from mesh_runner import op_pause, single_start
 from mesh_runner.store import Store
 from test_runner import Bench
 
@@ -306,6 +307,162 @@ class RunnerFence(Bench):
         r.tick()
         self.settle_all(r)
         self.assertEqual(len(calls(self.calls)), 1)
+
+
+class RecoveryFence(Bench):
+    def recovery(self, *, admit_denied=False, pause_at_admit=False):
+        self.target = task(1)
+        self.mesh = FakeMesh([self.target, *(task(n) for n in range(2, 6))], max_concurrent=1)
+        self.gl = FakeGitLab()
+        clone_identity = mock.patch("mesh_runner.checkpoint_admission.clone_identity",
+                                    return_value=("gitlab", "git.example", "g/app"))
+        self.clone_identity = clone_identity.start()
+        self.addCleanup(clone_identity.stop)
+        self.tid = self.target["id"]
+        self.mesh.links = {self.tid: [{"link_type": "pr", "status": "open",
+                                     "url": "https://git.example/g/app/-/merge_requests/7"}]}
+        self.phases = self.root / "phases"
+        r = self.runner(self.mesh, self.gl)
+        self.recovery_pause = op_pause.take(self.cfg.state_dir, "builder", "recovery-fixture")
+        extra_pause = self.recovery_pause.with_name("maintenance")
+        gate = (
+            "import json,os,pathlib,sqlite3,sys\n"
+            "phase=os.environ['MESH_RUNNER_PHASE']\n"
+            "tid=os.environ['MESH_RUNNER_TASK']\n"
+            "if phase=='reserve':\n"
+            f" with sqlite3.connect({str(self.root / 'state' / 'r.sqlite')!r}) as db:\n"
+            "  record=db.execute('SELECT value FROM marks WHERE agent=? AND task_id=? AND key=?', "
+            f"({single_start.OWNER!r}, tid, {single_start.KEY!r})).fetchone()\n"
+            "  assert json.loads(record[0])['state']=='claimed'\n"
+            "if phase in ('reserve','admit'):\n"
+            f" pathlib.Path({str(self.phases)!r}).open('a').write(phase+' '+tid+'\\n')\n"
+            f"if {admit_denied!r} and phase=='admit':\n print('writer unavailable'); sys.exit(75)\n"
+            f"if {pause_at_admit!r} and phase=='admit':\n pathlib.Path({str(extra_pause)!r}).touch()\n"
+            "print('RES=fixture')\n"
+        )
+        self.agent.start_gate_command = [sys.executable, "-c", gate]
+        self.recovery_pause.write_text('{"reason":"unproven prompt delivery"}')
+        archived = r.store.create("builder", self.tid, "claude")
+        r.store.update(archived, state="completed", session_id="archived-session",
+                       wait={"delivery_resolution_attempt": archived.id})
+        self.archive = "operator_resolved_intent:" + archived.id
+        r.store.mark("builder", self.tid, self.archive, '{"intent":{"status":"unknown"}}')
+        self.archived = r.store.get(archived.id)
+        self.archived_mark = r.store.mark("builder", self.tid, self.archive)
+        self.archived_events = r.store.events(archived.id)
+        arm(r.store, tid=self.tid, role="author", pause_token="recovery-fixture", repository="g/app")
+        return r
+
+    def assert_preserved(self, r):
+        self.assertEqual(op_pause.tokens(self.cfg.state_dir, "builder"), ["builder/recovery-fixture"])
+        self.assertEqual(self.recovery_pause.read_text(), '{"reason":"unproven prompt delivery"}')
+        self.assertEqual(r.store.get(self.archived.id), self.archived)
+        self.assertEqual(r.store.mark("builder", self.tid, self.archive), self.archived_mark)
+        self.assertEqual(r.store.events(self.archived.id), self.archived_events)
+        for n in range(2, 6):
+            self.assertEqual(r.store.on_task(task(n)["id"]), [])
+
+    def assert_one_attempt(self, r):
+        attempts = [a for a in r.store.on_task(self.tid) if a.id != self.archived.id]
+        self.assertEqual([(a.agent, a.mode) for a in attempts], [("builder", "work")])
+        self.assertEqual(self.phases.read_text().splitlines(), [
+            f"reserve {self.tid}", f"admit {self.tid}"])
+        self.assert_preserved(r)
+        self.assertEqual(single_start.read(r.store, self.tid)["attempt"], attempts[0].id)
+        return attempts[0]
+
+    def test_new_author_start_through_tick_and_restart(self):
+        r = self.recovery()
+        write_replies(self.replies, {self.tid[:8]: wait_card(task(2)["id"])})
+        with mock.patch.object(self.mesh, "checkout", wraps=self.mesh.checkout) as checkout:
+            r.tick()
+            self.assert_one_attempt(r)
+            self.settle_all(r)
+            restarted = self.runner(self.mesh, self.gl)
+            restarted.tick()
+            attempt = self.assert_one_attempt(restarted)
+            checkout.assert_called_once()
+            self.assertEqual(checkout.call_args.args[:2], (self.tid, attempt.id))
+            self.assertEqual([(c["task"], c["resume"]) for c in calls(self.calls)], [(self.tid[:8], False)])
+
+    def test_admit_denial_spends_permission_across_ticks_and_restart(self):
+        r = self.recovery(admit_denied=True)
+        with mock.patch.object(self.mesh, "checkout", wraps=self.mesh.checkout) as checkout:
+            r.tick()
+            r.tick()
+            restarted = self.runner(self.mesh, self.gl)
+            restarted.tick()
+            self.assertEqual(self.assert_one_attempt(restarted).state, "aborted")
+            checkout.assert_called_once()
+            self.assertEqual(calls(self.calls), [])
+
+    def assert_no_recovery(self, r):
+        with mock.patch.object(self.mesh, "checkout", wraps=self.mesh.checkout) as checkout:
+            r.tick()
+            checkout.assert_not_called()
+        self.assertFalse(self.phases.exists())
+        self.assertEqual(single_start.read(r.store, self.tid)["state"], "armed")
+        self.assertEqual(calls(self.calls), [])
+
+    def test_review_and_different_assignee_stay_held(self):
+        r = self.recovery()
+        with mock.patch.dict(self.target, status_id="s-rev"):
+            self.assert_no_recovery(r)
+        with mock.patch.dict(self.target, assignee_id="another"):
+            self.assert_no_recovery(r)
+        self.assert_preserved(r)
+
+    def test_wrong_token_and_extra_pause_stay_held(self):
+        r = self.recovery()
+        wrong = self.recovery_pause.with_name("another-recovery")
+        self.recovery_pause.rename(wrong)
+        self.assert_no_recovery(r)
+        wrong.rename(self.recovery_pause)
+        extra = op_pause.take(self.cfg.state_dir, op_pause.ALL, "maintenance")
+        self.assert_no_recovery(r)
+        self.assertTrue(extra.exists())
+        extra.unlink()
+        self.agent.paused = True
+        self.assert_no_recovery(r)
+        self.assert_preserved(r)
+
+    def test_open_attempt_on_card_stays_held(self):
+        r = self.recovery()
+        other = r.store.create("another", self.tid, "claude", mode="review")
+        self.assert_no_recovery(r)
+        self.assertEqual(r.store.get(other.id), other)
+        self.assert_preserved(r)
+
+    def test_pause_arriving_at_admit_prevents_launch_and_spends_permission(self):
+        r = self.recovery(pause_at_admit=True)
+        r.tick()
+        extra = self.recovery_pause.with_name("maintenance")
+        self.assertTrue(extra.exists())
+        self.assertEqual(calls(self.calls), [])
+        extra.unlink()
+        r.tick()
+        self.assert_one_attempt(r)
+        self.assertEqual(calls(self.calls), [])
+
+    def test_missing_link_and_wrong_clone_stay_held(self):
+        r = self.recovery()
+        with mock.patch.dict(self.mesh.links, {self.tid: []}):
+            self.assert_no_recovery(r)
+        self.clone_identity.return_value = ("gitlab", "git.example", "g/other")
+        self.assert_no_recovery(r)
+        self.assert_preserved(r)
+
+    def test_identity_refusal_stays_held(self):
+        r = self.recovery()
+        self.agent.inline_env["FIXTURE_IDENTITY"] = "wrong"
+
+        def verify(_pin, env):
+            if env.get("FIXTURE_IDENTITY") == "wrong":
+                raise ValueError("identity mismatch")
+
+        with mock.patch("mesh_runner.runtime_identity.check", side_effect=verify):
+            self.assert_no_recovery(r)
+        self.assert_preserved(r)
 
 
 if __name__ == "__main__":
