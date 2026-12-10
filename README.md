@@ -1204,8 +1204,8 @@ An operator can restrict one task on one lane to a single fresh start with
 `mesh-runner single-start --config /absolute/runner.toml --agent NAME --task TASK_UUID`.
 Without extra options this reads the durable fence. Add `--request-id REQUEST_UUID
 --authorization HTTPS_DECISION_LINK --reason "one new useful intent"` to preview a restriction;
-add `--apply` to arm it in the existing runner database. This is a restriction, never a grant:
-normal assignment, reserve/admit, writer, role and provider checks still apply. Arming refuses
+add `--apply` to arm it in the existing runner database. By default this restricts an ordinary
+start. Normal assignment, reserve/admit, writer, role and provider checks still apply. Arming refuses
 any open attempt on the task, including UNKNOWN; resolve that attempt without replay first.
 
 The permission is spent before the first reserve, even if admission fails or the runner crashes,
@@ -1217,6 +1217,15 @@ A separately authorized new intent needs a new request ID, `--previous OLD_REQUE
 no open attempt; the previous record remains in the audit history. Do not clear the fence or
 rewrite attempt state to retry. Keep an existing operator pause until this command and its
 enforcement are installed and preflight has confirmed the exact restriction.
+
+A separate decision can authorize one fresh author start during a recovery pause. Include
+`--role author --pause-token TOKEN --repository GROUP/PROJECT` when previewing and applying
+the decision. `TOKEN` is the basename of the lane's exact operation token in `pause.d/NAME/`.
+It must be the sole pause, including config, legacy and host-wide pauses. The task must be
+assigned to the lane in a work status and have a live typed GitLab MR link to the named
+repository, which the lane must be admitted to lease from the matching host clone. The
+token and any archived attempt stay in place. The fence is spent before reserve and allows
+only the matching fresh launch, even if admission is refused.
 
 ## Service processes
 

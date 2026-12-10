@@ -127,7 +127,7 @@ def adopt_ownership(r, a, task, raw, note, source, source_rows):
                 raise InventoryError('ownership checkpoint: legacy admission proof unavailable') from e
     elif grants:
         def adopt():
-            bind_local(r._task(a.task_id))
+            bind_local(fresh_task())
     r.pool.repos.update(local_specs)  # Pool metadata only. Adoption consumes the scoped grant.
     return r.pool.adopt_checkpoints(note['attempt'], a.id, repo_names=names, validate=adopt)
 

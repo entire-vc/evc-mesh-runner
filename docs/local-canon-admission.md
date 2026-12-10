@@ -97,6 +97,17 @@ their usual admission checks. Repeat the command with the same
 request ID to read its receipt without renewing the deadline or creating
 another binding.
 
+After the first handback, subsequent returns from review can proceed automatically.
+When the author leaves for review, the runner records the active binding and the
+SHA-256 of the checkpoint manifest. When Mesh returns the task to the same author
+lane in a work status, the runner consumes a new one-shot admission for that exact
+snapshot in the same transaction that adopts its journal and creates the next
+binding. This leaves the original manual grant and its receipt intact. The review
+lane uses its own working copies. A revoked binding, a changed source or snapshot,
+an active source writer or a maintenance hold prevents automatic adoption.
+Use the operator request above for the first handback and for older checkpoints
+without the recorded review transition.
+
 An ownership snapshot captured before scoped admission can return through the
 ordinary work or review start when the lane still admits the same registered
 local clone through its legacy configuration. The runner verifies the current

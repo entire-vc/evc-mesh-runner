@@ -199,6 +199,28 @@ def read(runner, task: dict | None, mode: str, *, fresh: bool = False,
     return Scope(links, pin)
 
 
+def recovery_scope(runner, task_id: str, repository: str) -> Scope | None:
+    """Prove the live card, lane grant and host pool agree on one GitLab repository."""
+    if not runner.gitlab or not _refresh_access(runner):
+        return None
+    try:
+        links, complete = runner.mesh.vcs_links_for_checkout(task_id)
+        wanted = repo_access.card_identity(runner.gitlab.base_url, repository)
+        if not complete or checkpoint_admission.required_repositories(links) != {wanted}:
+            return None
+        scope = Scope(links)
+        targets = scope.targets(runner, runner.lane_repos)
+        if not targets:
+            return None
+        spec = runner.pool.repos[next(iter(targets))]
+        if (checkpoint_admission.clone_identity(spec, runner.pool.env) != wanted
+                or runner.pool.full(spec.name)):
+            return None
+        return scope
+    except (MeshError, OSError, ValueError, InventoryError):
+        return None
+
+
 def candidate_fits(runner, task: dict, mode: str) -> bool:
     """Make an advisory selection under pressure. The start rechecks after Mesh checkout."""
     if runner.pool.disk_hold():

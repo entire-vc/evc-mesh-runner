@@ -646,6 +646,155 @@ class LocalCanonAdmission(RealConfigFixture):
         self.assertTrue(local_canon.pending_handbacks(r, old.task_id))
         return r, old, head
 
+    def test_scoped_local_canon_returns_twice_from_separate_review_lane(self):
+        from mesh_runner import local_canon
+        from mesh_runner.runner import AgentRunner
+        from mesh_runner.workspace import git
+        from fakes import AgentView
+
+        r, old, _ = self.authorize_local_handback()
+        self.settle_all(r)
+        owner = r.store.open_for_task(old.agent, old.task_id)
+        reviewer_id = 'agent-reviewer'
+        profile = self.root / 'review-profile'
+        profile.mkdir()
+        reviewer_agent = replace(self.agent, name='reviewer', profile_dir=profile)
+        reviewer = AgentRunner(self.cfg, reviewer_agent, r.store,
+                               mesh=AgentView(r.mesh, reviewer_id, 'reviewer'), adapter=self.adapter)
+        self._runners.append(reviewer)
+        reviewer.refresh_me()
+
+        used_grant, = local_canon.pending_handbacks(r, old.task_id).values()
+        digests = {json.loads(used_grant)['request']['generation']}
+        for round_number in (1, 2):
+            binding, = local_canon.bindings(r, owner)
+            path = Path(binding['path'])
+            (path / 'README').write_text(f'author review round {round_number}\n')
+            git(path, 'commit', '-qam', f'author revision {round_number}')
+            head = git(path, 'rev-parse', 'HEAD')
+            card = r.mesh.tasks[owner.task_id]
+            r.mesh.set_category(owner.task_id, 'review')
+            r.tick()
+            self.assertEqual(r.store.get(owner.id).state, 'completed')
+            self.assertEqual(r.pool.leased_to(owner.id), [])
+            row = next(row for row in r.pool._checkpoint_rows(owner.id) if row['repo'] == 'extra')
+            digest = manifest_digest(Path(row['checkpoint']))
+            self.assertNotIn(digest, digests)
+            digests.add(digest)
+
+            card['assignee_id'] = reviewer_id
+            self.assertTrue(reviewer._start_one(dict(card, _mode='review')))
+            review = r.store.open_for_task('reviewer', owner.task_id)
+            self.assertEqual(review.mode, 'review')
+            self.assertEqual(local_canon.bindings(reviewer, review), [])
+            self.assertEqual({Path(p).parent.name for p in review.workspaces}, {'app'})
+            self.assertTrue(set(review.workspaces).isdisjoint(owner.workspaces))
+            self.assertEqual(reviewer.procs[review.id].wait(timeout=10), 0)
+            self.assertEqual(review.turns, 1)
+            card['assignee_id'] = AGENT_ID
+            r.mesh.set_category(owner.task_id, 'in_progress')
+            reviewer.tick()
+            self.assertEqual(r.store.get(review.id).state, 'completed')
+
+            self.settle_all(r)
+            returned = r.store.open_for_task(owner.agent, owner.task_id)
+            self.assertIsNotNone(returned, [(a.state, a.note) for a in r.store.on_task(owner.task_id)])
+            self.assertEqual((returned.mode, returned.turns), ('work', 1))
+            local_canon.validate_paths(r, returned)
+            new_binding, = local_canon.bindings(r, returned)
+            self.assertNotEqual(new_binding['binding_id'], binding['binding_id'])
+            self.assertEqual(new_binding['handback_from'], binding['binding_id'])
+            self.assertEqual(git(Path(new_binding['path']), 'rev-parse', 'HEAD'), head)
+            self.assertEqual([repo.name for repo in r.lane_repos], ['app'])
+            receipt_key = f'{local_canon.REVIEW_HANDBACK}{owner.id}:extra'
+            receipt = json.loads(r.store.mark(owner.agent, owner.task_id, receipt_key)[0])
+            self.assertEqual((receipt['request']['generation'], receipt['target']), (digest, returned.id))
+            self.assertEqual(list(local_canon.pending_handbacks(r, old.task_id).values()), [used_grant])
+            owner = returned
+
+    def test_scoped_review_handback_requires_the_sealed_source_and_one_destination(self):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import InventoryError, OwnershipAdmissionRefused
+
+        r, old, _ = self.authorize_local_handback()
+        self.settle_all(r)
+        owner = r.store.open_for_task(old.agent, old.task_id)
+        card = r.mesh.tasks[owner.task_id]
+        card['assignee_id'] = 'agent-reviewer'
+        r.mesh.set_category(owner.task_id, 'review')
+        r.tick()
+        owner = r.store.get(owner.id)
+        self.assertEqual(owner.state, 'completed')
+        card['assignee_id'] = AGENT_ID
+        r.mesh.set_category(owner.task_id, 'in_progress')
+        work = r.store.create(owner.agent, owner.task_id, owner.harness)
+        rows = r.pool._checkpoint_rows(owner.id)
+        row = next(row for row in rows if row['repo'] == 'extra')
+        manifest = Path(row['checkpoint']) / 'manifest.json'
+        original = manifest.read_bytes()
+        binding_key = local_canon.key(owner, 'extra')
+        binding = r.store.mark(owner.agent, owner.task_id, binding_key)[0]
+        receipt_key = f'{local_canon.REVIEW_HANDBACK}{owner.id}:extra'
+        slots = r.pool.rows()
+
+        def assert_preserved():
+            self.assertEqual(r.pool._checkpoint_rows(owner.id), rows)
+            self.assertEqual(r.pool._checkpoint_rows(work.id), [])
+            self.assertEqual(r.pool.rows(), slots)
+            self.assertEqual(local_canon.bindings(r, work), [])
+            self.assertIsNone(r.store.mark(owner.agent, owner.task_id, receipt_key))
+
+        for change in ({'agent': 'foreign-lane'}, {'task_id': str(uuid.uuid4())}, {'mode': 'review'}):
+            with self.subTest(change=change), self.assertRaises(OwnershipAdmissionRefused):
+                local_canon.prepare_handback(r, replace(work, **change), card, owner, rows)
+            assert_preserved()
+
+        # A fresh Mesh read inside adoption must still report a work return to this author.
+        with patch.object(r, '_task', return_value={**card, 'assignee_id': 'foreign-owner'}):
+            with self.assertRaisesRegex(InventoryError, 'task owner/status changed'):
+                r._ownership_checkpoints(work, card)
+        assert_preserved()
+
+        manifest.write_bytes(original + b'\n')
+        with self.assertRaises(OwnershipAdmissionRefused):
+            r._ownership_checkpoints(work, card)
+        assert_preserved()
+        manifest.write_bytes(original)
+
+        r.store.mark(owner.agent, owner.task_id, binding_key, json.dumps({**json.loads(binding), 'phase': 'revoked'}))
+        with self.assertRaises(OwnershipAdmissionRefused):
+            r._ownership_checkpoints(work, card)
+        assert_preserved()
+        r.store.mark(owner.agent, owner.task_id, binding_key, binding)
+
+        r.store.update(owner, pid=12345, stamp='writer')
+        with patch('mesh_runner.local_canon.group_alive', return_value=True) as alive:
+            with self.assertRaises(OwnershipAdmissionRefused):
+                r._ownership_checkpoints(work, card)
+            alive.assert_called_once_with(12345, 'writer')
+        assert_preserved()
+        r.store.update(owner, pid=0, stamp='')
+
+        journal = r._ownership_checkpoints(work, card)
+        self.assertEqual({row['repo'] for row in journal}, {'app', 'extra'})
+        consumed = r.store.mark(owner.agent, owner.task_id, receipt_key)
+        pins = local_canon.handback_pins(r, work)
+        self.assertEqual(pins, {'extra': (row['checkpoint'], manifest_digest(manifest.parent))})
+        manifest.write_bytes(original + b'\n')
+        with self.assertRaisesRegex(WorkspaceError, 'manifest digest differs'):
+            r.pool.restore(work.id, pins=pins)
+        self.assertEqual(r.pool.rows(), slots)
+        manifest.write_bytes(original)
+        self.assertEqual(r._ownership_checkpoints(work, card), journal)
+        self.assertEqual(r.store.mark(owner.agent, owner.task_id, receipt_key), consumed)
+        r.store.update(r.store.get(work.id), state='aborted')
+        duplicate = r.store.create(owner.agent, owner.task_id, owner.harness)
+        with self.assertRaises(OwnershipAdmissionRefused):
+            r._ownership_checkpoints(duplicate, card)
+        self.assertEqual(r.pool._checkpoint_rows(duplicate.id), [])
+        self.assertEqual(r.pool.rows(), slots)
+        self.assertEqual(r.store.mark(owner.agent, owner.task_id, receipt_key), consumed)
+
     def park_local_handback(self):
         from mesh_runner import local_canon
         r, old, head = self.authorize_local_handback()
