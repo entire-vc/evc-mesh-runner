@@ -195,6 +195,141 @@ class LaunchGuard(unittest.TestCase):
         self.assertEqual(self.invoke(other, '--check').returncode, 0)
         self.assertEqual((self.state / guard.MARKER).read_bytes(), old)
 
+    def headless_config(self):
+        # Darwin's Unix sockets need short physical paths.
+        sockets = tempfile.TemporaryDirectory(prefix='guard-peer-', dir='/tmp')
+        self.addCleanup(sockets.cleanup)
+        endpoint = Path(sockets.name).resolve() / 'query'
+        wrapper = self.root.resolve() / 'review-wrapper'
+        wrapper.write_bytes(b'#!/bin/sh\nexec /usr/bin/sandbox-exec -p "(version 1)(deny default)" /usr/bin/true "$@"\n')
+        wrapper.chmod(0o700)
+        base = self.config.read_text().replace('http://invalid.local', 'http://[::1]:1')
+        self.config.write_text(base + f'''
+[runner.artifact_peer_admission]
+socket = {json.dumps(str(endpoint))}
+[runner.artifact_peer_admission.broker_sockets]
+review = {json.dumps(str(endpoint.with_name('broker')))}
+[[agents]]
+name = "review"
+harness = "codex"
+launch_mode = "headless"
+profile_dir = {json.dumps(str(self.root / 'profile'))}
+binary = {json.dumps(str(wrapper))}
+key_env = "FIXTURE_MESH_KEY"
+paused = true
+''')
+        # Observe the real parser and constructor in the exec child. Atomic swaps on
+        # the parser's call and return place the race without timing or production hooks.
+        (self.release / 'src/sitecustomize.py').write_text('''
+import json
+import os
+from pathlib import Path
+import sys
+
+if "_MESH_RUNNER_GUARDED_LOCK" in os.environ:
+    config = Path(sys.argv[sys.argv.index("--config") + 1])
+    trace = Path(os.environ["FIXTURE_TRACE"])
+    if os.environ.get("FIXTURE_DROP_RECEIPT"):
+        handoff = json.loads(os.environ["_MESH_RUNNER_GUARDED_LOCK"])
+        handoff.pop("verified_config_sha256", None)
+        os.environ["_MESH_RUNNER_GUARDED_LOCK"] = json.dumps(handoff)
+
+    def observe(frame, event, result):
+        module = frame.f_globals.get("__name__")
+        name = frame.f_code.co_name
+        if module == "mesh_runner.config" and name == "load":
+            if event == "call" and config.with_suffix(".changed").is_file():
+                os.replace(config.with_suffix(".changed"), config)
+            if event == "return" and result is not None:
+                trace.write_text(result.native_config_preimage + "\\n")
+                if config.with_suffix(".original").is_file():
+                    os.replace(config.with_suffix(".original"), config)
+        if module == "mesh_runner.runner" and name == "__init__" and event == "call":
+            if type(frame.f_locals["self"]).__name__ == "Runner":
+                with trace.open("a") as out:
+                    out.write("Runner\\n")
+
+    sys.setprofile(observe)
+''')
+        trace = self.root / 'trace'
+        env = dict(os.environ, FIXTURE_MESH_KEY='fixture', FIXTURE_TRACE=str(trace))
+        pins = self.config.with_suffix('.toml.headless-wrapper-pins.json')
+        pins.write_text(json.dumps({'review': {'path': str(wrapper), 'sha256': guard.digest(wrapper.read_bytes())}}))
+        return env, endpoint, trace, wrapper, pins
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'real Darwin peer query listener')
+    def test_headless_guard_runs_with_verified_config_and_opens_query(self):
+        env, endpoint, trace, _, _ = self.headless_config()
+        checked = subprocess.run(self.command(None, '--check'), env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertFalse((self.state / guard.MARKER).exists())
+        p = subprocess.Popen(self.command(), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.children.append(p)
+        until = time.monotonic() + 8
+        while p.poll() is None and not endpoint.is_socket() and time.monotonic() < until:
+            time.sleep(0.02)
+        if p.poll() is not None:
+            self.fail(p.stderr.read().decode())
+        self.assertTrue(endpoint.is_socket())
+        binding = json.loads((self.state / guard.MARKER).read_text())
+        parsed, constructed = trace.read_text().splitlines()
+        self.assertEqual(constructed, 'Runner')
+        self.assertEqual(parsed, guard.digest(self.config.read_bytes()))
+        self.assertEqual(parsed, binding['config_sha256'])
+        self.assertEqual(parsed, binding['verified_config_sha256'])
+
+    def test_headless_config_swap_is_refused_before_runner(self):
+        env, endpoint, trace, _, _ = self.headless_config()
+        original = self.config.read_bytes()
+        changed = original + b'\n# substituted before parse\n'
+        for restore in (False, True):
+            with self.subTest(restore=restore):
+                self.config.write_bytes(original)
+                self.config.with_suffix('.changed').write_bytes(changed)
+                if restore:
+                    self.config.with_suffix('.original').write_bytes(original)
+                self.assert_headless_refused(env, endpoint, 'verified-config-mismatch')
+                self.assertEqual(trace.read_text().splitlines(), [guard.digest(changed)])
+                self.assertEqual(self.config.read_bytes(), original if restore else changed)
+
+    def assert_headless_refused(self, env, endpoint, reason):
+        p = subprocess.Popen(self.command(), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.children.append(p)
+        until = time.monotonic() + 8
+        while p.poll() is None and not endpoint.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        if endpoint.exists():
+            self.fail(f'peer query opened for {reason}')
+        self.assertEqual(p.poll(), 2)
+        self.assertIn(reason, p.stderr.read().decode())
+        self.assertFalse((self.state / 'runner.sqlite').exists())
+
+    def test_headless_guard_requires_pins_and_refuses_changed_wrapper(self):
+        env, endpoint, trace, wrapper, pins = self.headless_config()
+        pinned = pins.read_bytes()
+        pins.unlink()
+        self.assert_headless_refused(env, endpoint, 'headless-enrollment-unverified')
+        pins.write_bytes(pinned)
+        wrapper.write_bytes(wrapper.read_bytes() + b'\n# changed\n')
+        self.assert_headless_refused(env, endpoint, 'headless-wrapper-mismatch')
+        self.assertFalse(trace.exists())
+        self.assertFalse((self.state / guard.MARKER).exists())
+        self.assertFalse((self.state / 'runner.sqlite').exists())
+        self.assertFalse(endpoint.exists())
+
+    def test_headless_guard_refuses_alternative_route(self):
+        env, endpoint, trace, _, _ = self.headless_config()
+        with self.config.open('a') as out:
+            out.write('task_route_harnesses = ["claude"]\n')
+        self.assert_headless_refused(env, endpoint, 'headless-route-mismatch')
+        self.assertFalse(trace.exists())
+
+    def test_headless_cli_requires_guard_receipt(self):
+        env, endpoint, trace, _, _ = self.headless_config()
+        self.assert_headless_refused(dict(env, FIXTURE_DROP_RECEIPT='1'), endpoint,
+                                     'headless-enrollment-unverified')
+        self.assertEqual(trace.read_text().splitlines(), [guard.digest(self.config.read_bytes())])
+
     def rejected_handoff(self, value, fd, config=None):
         env = dict(os.environ, PYTHONPATH=str(self.release / 'src'))
         env[guard.HANDOFF] = json.dumps(value)

@@ -26,6 +26,7 @@ MODE = "ops-prechange"
 MAX_BYTES = 512 * 1024
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
+LAUNCHED_RETRY_KEYS = ("config_refusal", "interrupted_native")
 
 
 class Refused(ValueError):
@@ -264,25 +265,31 @@ class Ledger:
             return
         previous = self.get(unit["retry_of"])
         native = self.native(previous["id"])
-        original = {k: v for k, v in previous["unit"].items() if k not in {"retry_of", "config_refusal"}}
-        current = {k: v for k, v in unit.items() if k not in {"retry_of", "config_refusal"}}
+        retry_keys = {"retry_of", *LAUNCHED_RETRY_KEYS}
+        original = {k: v for k, v in previous["unit"].items() if k not in retry_keys}
+        current = {k: v for k, v in unit.items() if k not in retry_keys}
         if (original != current or previous["state"] != "refused"
                 or any(previous[k] is not None for k in ("session_id", "verdict", "comment_id"))
                 or native["phase"] != "end-done" or not native["released"]
                 or native["gate"].get("RELEASE_CONFIRMED") != "1"):
             raise Refused("retry-requires-released-unlaunched-request")
-        if "config_refusal" in unit:
-            if unit["config_refusal"] != self.config_refusal_evidence(previous):
-                raise Refused("retry-config-evidence-changed")
+        evidence_keys = [key for key in LAUNCHED_RETRY_KEYS if key in unit]
+        if len(evidence_keys) > 1:
+            raise Refused("retry-only-one-recovery-kind")
+        if evidence_keys:
+            key = evidence_keys[0]
+            if unit[key] != self.launched_refusal_evidence(previous, key):
+                raise Refused(self.retry_evidence_error(key, "changed"))
         elif native["pid"] is not None or native["runtime"] is not None:
             raise Refused("retry-requires-released-unlaunched-request")
 
-    def config_refusal_evidence(self, previous):
-        """Recognize only a settled Codex transport error before any JSON event.
+    @staticmethod
+    def retry_evidence_error(key, reason):
+        prefix = "retry-config-evidence" if key == "config_refusal" else "retry-native-evidence"
+        return f"{prefix}-{reason}"
 
-        The explicit recovery retains the old receipt and hashes both private
-        logs into the new immutable request. Other launched refusals stay closed.
-        """
+    def launched_refusal_evidence(self, previous, key):
+        """Bind both private logs of a stopped, released Codex request to its retry."""
         from .adapters.base import group_alive
         with self.worker_lock(previous["id"]):
             native = self.native(previous["id"])
@@ -294,37 +301,50 @@ class Ledger:
                     or native["runtime"].get("profile_id") != previous["assignment"]["profile_id"]
                     or native["phase"] != "end-done" or not native["released"]
                     or native["gate"].get("RELEASE_CONFIRMED") != "1"):
-                raise Refused("retry-requires-settled-codex-config-refusal")
+                reason = "config-refusal" if key == "config_refusal" else "interruption"
+                raise Refused(f"retry-requires-settled-codex-{reason}")
             log = self.path.parent / "logs" / ("ops-prechange-" + previous["id"] + ".jsonl")
             values = []
             for path in (log, log.with_suffix(".stderr")):
                 try:
                     if path.resolve() != path:
-                        raise Refused("retry-config-evidence-unsafe")
+                        raise Refused(self.retry_evidence_error(key, "unsafe"))
                     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                     try:
                         info = os.fstat(fd)
                         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                                 or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 2048):
-                            raise Refused("retry-config-evidence-unsafe")
+                            raise Refused(self.retry_evidence_error(key, "unsafe"))
                         value = os.read(fd, 2049)
                         after = os.fstat(fd)
                         if (len(value) != info.st_size or after.st_size != info.st_size
                                 or after.st_mtime_ns != info.st_mtime_ns or after.st_ctime_ns != info.st_ctime_ns):
-                            raise Refused("retry-config-evidence-changed")
+                            raise Refused(self.retry_evidence_error(key, "changed"))
                         values.append(value)
                     finally:
                         os.close(fd)
                 except OSError:
-                    raise Refused("retry-config-evidence-unavailable") from None
+                    raise Refused(self.retry_evidence_error(key, "unavailable")) from None
             output, error = values
-            # Full output match, not a substring: provider/network errors, extra
-            # diagnostics and any JSON event cannot authorize a second launch.
-            if output or not re.fullmatch(
-                    rb'Error(?: loading config\.toml)?: invalid transport\s+'
-                    rb'in `mcp_servers\.(?:"[A-Za-z0-9_-]+"|[A-Za-z0-9_-]+)`\s*', error):
-                raise Refused("retry-config-refusal-not-proven")
-            return {"classification": "codex-config-transport-v1", "pid": native["pid"],
+            if key == "interrupted_native":
+                gate = native["gate"]
+                if (gate.get("RES_BACKEND") != "local" or gate.get("RES_CONSUMED") != "1"
+                        or gate.get("RES_GENERATION") != native["lease_id"]
+                        or gate.get("RES_PROFILE") != previous["assignment"]["profile_id"]
+                        or gate.get("ACCOUNT_CAPACITY_READY") != "1" or not gate.get("RES_ID")):
+                    raise Refused("retry-native-admission-unproven")
+                if error or not re.fullmatch(
+                        rb'\{"type":"thread\.started","thread_id":"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}'
+                        rb'-[0-9a-f]{12}"\}\n\{"type":"turn\.started"\}\n', output):
+                    raise Refused("retry-native-interruption-not-proven")
+                classification = "codex-startup-only-v1"
+            else:
+                if output or not re.fullmatch(
+                        rb'Error(?: loading config\.toml)?: invalid transport\s+'
+                        rb'in `mcp_servers\.(?:"[A-Za-z0-9_-]+"|[A-Za-z0-9_-]+)`\s*', error):
+                    raise Refused("retry-config-refusal-not-proven")
+                classification = "codex-config-transport-v1"
+            return {"classification": classification, "pid": native["pid"],
                     "runtime_sha256": digest(native["runtime"]),
                     "stdout_sha256": hashlib.sha256(output).hexdigest(),
                     "stderr_sha256": hashlib.sha256(error).hexdigest()}
@@ -510,7 +530,7 @@ def check(cfg, mesh, row):
 
 
 def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, retry_request=None,
-             retry_config_refusal=False):
+             retry_config_refusal=False, retry_interrupted_native=False):
     available(cfg, caller)
     me = actor(mesh)
     task = unwrap(mesh.task(uuid(task_id)), "task")
@@ -523,8 +543,13 @@ def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, 
     unit = {"version": 1, "type": MODE, "source": baseline, "subject": pins, "criteria": criteria}
     if retry_request is not None:
         unit["retry_of"] = retry_request
+        if retry_config_refusal and retry_interrupted_native:
+            raise Refused("retry-only-one-recovery-kind")
         if retry_config_refusal:
-            unit["config_refusal"] = ledger.config_refusal_evidence(ledger.get(retry_request))
+            unit["config_refusal"] = ledger.launched_refusal_evidence(ledger.get(retry_request), "config_refusal")
+        if retry_interrupted_native:
+            unit["interrupted_native"] = ledger.launched_refusal_evidence(
+                ledger.get(retry_request), "interrupted_native")
         ledger.validate_retry(unit)
     if prior := ledger.existing(unit):
         return prior
@@ -560,8 +585,10 @@ def command(argv=None):
     retry = p.add_mutually_exclusive_group()
     retry.add_argument("--retry-request", help="explicit new request after a released refusal before native launch")
     retry.add_argument("--retry-config-refusal", help="explicit new request after a proven, released Codex transport config refusal")
+    retry.add_argument("--retry-interrupted-native", help="explicit new request after a released Codex turn with only startup events")
     args = p.parse_args(argv)
-    if (args.retry_request or args.retry_config_refusal) and args.action != "dispatch":
+    retry_request = args.retry_request or args.retry_config_refusal or args.retry_interrupted_native
+    if retry_request and args.action != "dispatch":
         p.error("retry flags require dispatch")
     ledger = None
     try:
@@ -593,8 +620,8 @@ def command(argv=None):
                 files[name] = sha
             row = dispatch(cfg, caller, mesh, ledger, args.task, args.repository,
                            args.commit, files, args.criteria,
-                           retry_request=args.retry_request or args.retry_config_refusal,
-                           retry_config_refusal=bool(args.retry_config_refusal))
+                           retry_request=retry_request, retry_config_refusal=bool(args.retry_config_refusal),
+                           retry_interrupted_native=bool(args.retry_interrupted_native))
             from .ops_prechange_worker import run
             row = run(cfg, Path(args.config).expanduser().resolve(), ledger, row)
         receipt = dict(row)

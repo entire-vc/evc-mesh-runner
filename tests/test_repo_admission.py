@@ -1,5 +1,6 @@
 """Scoped additive repo admission: new repo attached, existing state preserved, fail closed."""
 import copy
+import datetime as dt
 import io
 import json
 import os
@@ -8,11 +9,12 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import PropertyMock, patch
 
-from mesh_runner import config as config_mod
+from mesh_runner import checkout_scope, config as config_mod
 from mesh_runner import repo_admission as admission
 from mesh_runner import repo_access
 from mesh_runner import workspace_requests as requests
-from mesh_runner.store import iso
+from mesh_runner.checkpoint import manifest_digest
+from mesh_runner.store import iso, now
 from mesh_runner.workspace import RepoSpec, WorkspaceError
 from fakes import AGENT_ID, FakeGitLab, FakeMesh, calls, task, wait_time, write_replies
 from test_runner import Bench, make_repo
@@ -379,8 +381,8 @@ class LocalCanonAdmission(RealConfigFixture):
         self.write_local_config()
         self.reload()
 
-    def write_local_config(self, **changes):
-        self.write_toml()
+    def write_local_config(self, *, legacy_lane=False, **changes):
+        self.write_toml(extra=legacy_lane)
         text = self.toml.read_text().replace(
             f'FAKE_CALLS = "{self.calls}"\n',
             f'FAKE_CALLS = "{self.calls}"\nFAKE_OUTCOMES = "{self.root / "outcomes.jsonl"}"\n')
@@ -448,6 +450,81 @@ class LocalCanonAdmission(RealConfigFixture):
         receipt = requests._read(requests.directory(self.cfg.state_dir, a.agent, local_canon.SPOOL)
                                  / (result['request']['request_id'] + '.receipt.json'))
         return result['request'], receipt
+
+    def return_legacy_owner(self, mode):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import git
+
+        card = task(51, cat='review' if mode == 'review' else 'in_progress')
+        mesh = FakeMesh([card])
+        self.write_toml(extra=True)
+        self.reload()
+        r = self.runner(mesh)
+        old = r.store.create(self.agent.name, card['id'], self.agent.harness, mode=mode)
+        path = r.pool.lease(old.id, 'extra')
+        (path / 'README').write_text('legacy local work\n')
+        if mode == 'review':
+            git(path, 'commit', '-qam', 'review fixture')
+        head = git(path, 'rev-parse', 'HEAD')
+        r.store.update(old, turns=1, workspaces=[str(path)])
+        old = r.store.get(old.id)
+        r._note_ownership_loss(old, {**card, 'assignee_id': 'agent-lead'})
+        r.store.update(old, state='completed')
+        self.assertEqual(local_canon.bindings(r, old), [])
+        self.write_local_config(legacy_lane=True)
+        self.reload()
+        r = self.runner(mesh)
+        r.refresh_me()
+        new = r.store.create(self.agent.name, card['id'], self.agent.harness, mode=mode)
+        return r, card, old, new, head
+
+    def assert_legacy_owner_restores(self, mode):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import git
+
+        r, card, old, new, head = self.return_legacy_owner(mode)
+        row, = r._ownership_checkpoints(new, card)
+        self.assertEqual(row['repo'], 'extra')
+        self.assertEqual(r.pool._checkpoint_rows(old.id)[0]['phase'], 'transferred')
+        self.assertEqual(local_canon.bindings(r, new), [])
+        paths, _ = r.pool.restore(new.id, expected_repos={'extra'})
+        path = Path(paths[0])
+        self.assertEqual(git(path, 'rev-parse', 'HEAD'), head)
+        self.assertEqual((path / 'README').read_text(), 'legacy local work\n')
+
+    def test_legacy_local_canon_work_uses_current_lane_admission(self):
+        self.assert_legacy_owner_restores('work')
+
+    def test_legacy_local_canon_review_uses_current_lane_admission(self):
+        self.assert_legacy_owner_restores('review')
+
+    def test_legacy_local_canon_checks_fresh_acl_before_adoption(self):
+        from mesh_runner.workspace import InventoryError
+
+        r, card, old, new, _ = self.return_legacy_owner('work')
+        me = r.mesh.me()
+        r.mesh.me = lambda: {**me, 'repository_access': {'revision': 1, 'repositories': []}}
+        with self.assertRaisesRegex(InventoryError, 'admission changed'):
+            r._ownership_checkpoints(new, card)
+        self.assertEqual(r.pool._checkpoint_rows(old.id)[0]['phase'], 'released')
+        self.assertEqual(r.pool._checkpoint_rows(new.id), [])
+        self.assertEqual(r.pool.leased_to(new.id), [])
+
+    def test_scoped_local_canon_keeps_exact_handback_with_lane_admission(self):
+        from mesh_runner import local_canon
+        from mesh_runner.workspace import OwnershipAdmissionRefused
+
+        r, card, old, new, _ = self.return_legacy_owner('review')
+        row, = r.pool._checkpoint_rows(old.id)
+        source = local_canon.configured_source(self.cfg, 'extra')
+        r.store.mark(old.agent, old.task_id, local_canon.key(old, 'extra'), json.dumps(dict(
+            phase='active', agent=old.agent, task=old.task_id, attempt=old.id, repo='extra',
+            binding_id=str(uuid.uuid4()), source=local_canon.fingerprint(source),
+            generation='original-generation', path=row['source'])))
+        with self.assertRaisesRegex(OwnershipAdmissionRefused, 'requires a fresh exact admission'):
+            r._ownership_checkpoints(new, card)
+        self.assertEqual(r.pool._checkpoint_rows(old.id)[0]['phase'], 'released')
+        self.assertEqual(r.pool._checkpoint_rows(new.id), [])
 
     def completed_local_owner(self):
         from functools import partial
@@ -1696,6 +1773,186 @@ if phase == 'admit':
         self.assertEqual((Path(source) / "README").read_text(), "edit before wait\n")
         self.assertEqual({row["repo"] for row in r.pool._checkpoint_rows(attempt.id)}, {"extra"})
         self.assertFalse(any(row["pool"].endswith("/app") for row in r.pool.rows()))
+
+    def merge_ready(self, r, mesh, card, attempt=None):
+        target = "g/extra!7"
+        head, merged = "a" * 40, "b" * 40
+        if attempt is None:
+            attempt = r.store.create(r.agent.name, card["id"], r.agent.harness)
+        if attempt.wait.get("kind") == "time":
+            # The earlier timer has expired by the time the attempt declares this new wait.
+            mesh.tasks[card["id"]]["start_after"] = None
+        self.assertTrue(r._acquire(attempt))
+        native = mesh.wait_for(card["id"], {"on": "merge", "after_sha": head, "project_path": "g/extra",
+                                           "mr_iid": 7, "session_id": attempt.id})["wait"]
+        r.store.update(attempt, checkout={}, state="waiting", wait={
+            "kind": "merge", "target": target, "merge": {"sha": head},
+            "since": native["created_at"], "mesh_wait_id": native["id"],
+        })
+        mesh.links[card["id"]] = [{**self.link("extra"), "status": "merged", "provider": "gitlab",
+                                   "external_id": "7", "task_id": card["id"], "id": str(uuid.uuid4()),
+                                   "metadata": {"implementation_sha": head, "merged_sha": merged}}]
+        r.gitlab.mr_rows[target] = {
+            "state": "merged", "sha": head, "merge_commit_sha": merged,
+            "merged_at": iso(now() + dt.timedelta(seconds=1)),
+        }
+        r._wake_budgeted(attempt)
+        ready = r.store.get(attempt.id)
+        self.assertEqual(ready.state, "ready")
+        self.assertEqual(mesh.resolved[-1][1:3], (native["id"], "met"))
+        return ready
+
+    def test_native_merge_resumes_without_unrelated_pool(self):
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        attempt = self.merge_ready(r, mesh, card)
+        mesh.links[card["id"]].append({**self.link("app"), "status": "closed"})
+        other, app_path = self.occupy_app(r)
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(attempt.id))
+        self.assertEqual(resumed.workspaces, r.pool.leased_to(attempt.id))
+        self.assertEqual(len(resumed.workspaces), 1)
+        self.assertIn("/extra/", resumed.workspaces[0])
+        self.assertEqual(r.pool.leased_to(other), [str(app_path)])
+        self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
+
+    def test_native_merge_resumes_ready_attempt_from_before_upgrade(self):
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        attempt = self.merge_ready(r, mesh, card)
+        wait = copy.deepcopy(attempt.wait)
+        del wait["merge"][checkout_scope.MERGE_SHA]
+        r.store.update(attempt, wait=wait)
+        self.occupy_app(r)
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(attempt.id))
+        self.assertEqual([Path(path).parent.name for path in resumed.workspaces], ["extra"])
+
+    def test_native_merge_revalidates_current_binding_forge_and_access(self):
+        cases = [
+            ("foreign link", {"url": self.link("app")["url"], "status": "closed"}, {}, "binding missing"),
+            ("closed link", {"status": "closed"}, {}, "binding differs"),
+            ("Mesh SHA", {"metadata": {"implementation_sha": "a" * 40, "merged_sha": "c" * 40}}, {},
+             "binding differs"),
+            ("GitLab head", {}, {"sha": "c" * 40}, "GitLab head, merge commit or time differs"),
+            ("changed merge", {"metadata": {"implementation_sha": "a" * 40, "merged_sha": "c" * 40}},
+             {"merge_commit_sha": "c" * 40}, "GitLab head, merge commit or time differs"),
+            ("historical merge", {}, {"merged_at": "2020-01-01T00:00:00Z"}, "GitLab head, merge commit or time differs"),
+        ]
+        cards = [task(i) for i in range(1, len(cases) + 1)]
+        r, mesh = self.setup_runner(*cards)
+        for card, (case, link_update, mr_update, reason) in zip(cards, cases):
+            with self.subTest(case=case):
+                attempt = self.merge_ready(r, mesh, card)
+                mesh.links[card["id"]][0].update(link_update)
+                r.gitlab.mr_rows["g/extra!7"].update(mr_update)
+                r.resume_ready(1)
+                self.assertEqual(r.store.get(attempt.id).state, "ready")
+                self.assertIn(reason, r._resume_hold_reason.get(attempt.id, ""))
+                self.assertEqual(r.pool.leased_to(attempt.id), [])
+                self.assertNotIn(card["id"], mesh.checkouts)
+        self.assertEqual(r.pool.rows(), [])
+
+    def test_native_merge_rechecks_permissions_after_checkout(self):
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        attempt = self.merge_ready(r, mesh, card)
+        checkout = mesh.checkout
+
+        def checkout_then_revoke(*args, **kwargs):
+            receipt = checkout(*args, **kwargs)
+            self.grants, self.revision = [self.app], 2
+            return receipt
+
+        mesh.checkout = checkout_then_revoke
+
+        r.resume_ready(1)
+
+        self.assertEqual(r.store.get(attempt.id).state, "ready")
+        self.assertIn("repository preflight:", r._resume_hold_reason.get(attempt.id, ""))
+        self.assertEqual(r.pool.rows(), [])
+        self.assertNotIn(card["id"], mesh.checkouts)
+
+    def test_native_merge_leaves_another_checkout_in_place(self):
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        attempt = self.merge_ready(r, mesh, card)
+        mesh.checkout(card["id"], "competing-session", "competing-request")
+
+        r.resume_ready(1)
+
+        self.assertEqual(r.store.get(attempt.id).state, "ready")
+        self.assertEqual(r._resume_hold_reason.get(attempt.id), "checkout refused")
+        self.assertEqual(r.pool.rows(), [])
+        self.assertEqual(mesh.checkouts[card["id"]]["session"], "competing-session")
+
+    def test_native_merge_keeps_existing_lease_in_addition_to_exact_repo(self):
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        attempt = r.store.create(r.agent.name, card["id"], r.agent.harness)
+        app_path = r.pool.lease(attempt.id, self.app.name)
+        note = app_path / "README"
+        note.write_text("edit held through merge\n")
+        r.store.update(attempt, workspaces=[str(app_path)])
+        self.merge_ready(r, mesh, card, attempt)
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(attempt.id))
+        self.assertEqual({Path(path).parent.name for path in resumed.workspaces}, {"app", "extra"})
+        self.assertIn(str(app_path), resumed.workspaces)
+        self.assertEqual(note.read_text(), "edit held through merge\n")
+
+    def test_native_merge_restores_own_checkpoint_without_unrelated_pool(self):
+        r, mesh, card, attempt, source = self.suspend_extra()
+        row, = r.pool._checkpoint_rows(attempt.id)
+        saved = Path(row["checkpoint"])
+        digest = manifest_digest(saved)
+        self.merge_ready(r, mesh, card, attempt)
+        self.occupy_app(r)
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(attempt.id) or resumed.note)
+        self.assertEqual(resumed.workspaces, [source])
+        self.assertEqual(resumed.session_id, attempt.session_id)
+        self.assertEqual((Path(source) / "README").read_text(), "edit before wait\n")
+        self.assertEqual(manifest_digest(saved), digest)
+        self.assertEqual({row["phase"] for row in r.pool._checkpoint_rows(attempt.id)}, {"active"})
+
+    def test_native_merge_refuses_a_foreign_checkpoint_for_the_same_worktree(self):
+        r, mesh, card, attempt, source = self.suspend_extra()
+        row, = r.pool._checkpoint_rows(attempt.id)
+        saved = Path(row["checkpoint"])
+        digest = manifest_digest(saved)
+        checkpoints = r.pool._checkpoints()
+        metadata = {**checkpoints.read(saved)["metadata"], "attempt": str(uuid.uuid4())}
+        foreign = checkpoints.create(uuid.uuid4().hex, Path(source), metadata)
+        r.store.db.execute("UPDATE workspace_checkpoints SET checkpoint=? WHERE attempt=?",
+                           (str(foreign), attempt.id))
+        self.merge_ready(r, mesh, card, attempt)
+
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "ready", resumed.note)
+        self.assertIn("checkpoint identity differs", r._resume_hold_reason.get(attempt.id, ""))
+        self.assertEqual(r.pool.leased_to(attempt.id), [])
+        self.assertEqual((Path(source) / "README").read_text(), "x\n")
+        self.assertEqual(manifest_digest(saved), digest)
+        self.assertNotIn(card["id"], mesh.checkouts)
 
     def test_resume_holds_expanded_scope_then_keeps_its_snapshot(self):
         r, mesh, card, attempt, source = self.suspend_extra()

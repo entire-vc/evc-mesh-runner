@@ -833,6 +833,13 @@ def main(argv: list[str] | None = None) -> int:
         if len(dict(args.checkpoint_pin)) != len(args.checkpoint_pin):
             p.error('duplicate checkpoint pin ID')
     cfg = config_mod.load(args.config)
+    startup_lock = None
+    if args.command in ("run", "once"):
+        try:
+            startup_lock = launch_guard.inherited_lock(cfg, headless_only=True)
+        except launch_guard.GuardRefused as exc:
+            print(exc, file=sys.stderr)
+            return 2
     if args.command == "pool" and args.apply and not (args.evict or args.prune_ignored or args.prune_checkpoints or args.compact_checkpoints):
         p.error("--apply needs --evict, --prune-ignored, --prune-checkpoints or --compact-checkpoints")
     if args.archive and args.command != "free-slot":
@@ -885,7 +892,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     else:
         try:
-            runner = Runner(cfg)
+            runner = Runner(cfg) if startup_lock is None else Runner(cfg, startup_lock=startup_lock)
         except AlreadyRunning as e:
             print(e, file=sys.stderr)
             return 2

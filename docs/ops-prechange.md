@@ -71,8 +71,22 @@ the recognized complete `invalid transport` config-loader error. Missing, unsafe
 changed or ambiguous evidence refuses recovery. The new request retains `retry_of`
 and `config_refusal` hashes; the original request, lease and logs are never changed.
 Selection and all owner, stage, scope, capacity and account gates run again.
-These flags are mutually exclusive. Neither recovery can resume a model session
-or bypass an already delivered verdict.
+
+If a Codex turn started and the native account gate then refused execution, use
+the identical dispatch with `--retry-interrupted-native REQUEST_SHA256` once
+the original process group has stopped and its lease is released. The failed
+request must still have its consumed local reservation bound to that lease and
+its selected subscription profile. It must have no saved session, verdict or
+comment. The private JSONL must contain exactly a complete `thread.started`
+record with its thread UUID and a complete `turn.started` record. Stderr must
+be empty. Extra events, including partial output or terminal events, prevent
+this recovery.
+
+The retry records `retry_of` and `interrupted_native` evidence hashes, selects an
+independent reviewer again and runs all admission checks under a fresh lease.
+Repeating it uses the same retry request. The original receipt, lease and logs
+are kept for diagnosis. Recovery flags are mutually exclusive. Each admitted
+retry starts its own model session.
 
 ## Admission and execution boundaries
 

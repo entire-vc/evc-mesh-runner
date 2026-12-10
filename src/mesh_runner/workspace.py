@@ -1520,10 +1520,12 @@ class WorkspacePool:
                            **({} if self.checkpoint_exclude_names is None
                               else {'exclude_names': self.checkpoint_exclude_names}))
 
-    def _checkpoint_rows(self, attempt_id: str) -> list[dict]:
+    def _checkpoint_rows(self, attempt_id: str, *, include_archived: bool = False) -> list[dict]:
         self._checkpoints()
+        # A same-attempt separation archives its source without adding it to future restores.
+        active = "" if include_archived else " AND NOT (phase='detached' AND COALESCE(target,'')=attempt)"
         return [dict(r) for r in self.store.db.execute(
-            "SELECT * FROM workspace_checkpoints WHERE owner=? AND attempt=? ORDER BY repo",
+            "SELECT * FROM workspace_checkpoints WHERE owner=? AND attempt=?" + active + " ORDER BY repo",
             (self.owner, attempt_id))]
 
     def checkpoints_hold_work(self, attempt_id: str) -> bool:
@@ -1811,7 +1813,7 @@ class WorkspacePool:
         """Publish restored paths, journal and binding updates together."""
         def activate():
             self.store.db.execute("UPDATE workspace_checkpoints SET phase='active' "
-                                  "WHERE owner=? AND attempt=?", (self.owner, a.id))
+                                  "WHERE owner=? AND attempt=? AND phase<>'detached'", (self.owner, a.id))
             return True
 
         return self.store.update_with_marks(a, marks, expect=expect, validate=activate,

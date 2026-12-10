@@ -99,6 +99,13 @@ def repository_names(rows, configured, admitted, checkpoints, registered, env=No
     return bindings
 
 
+def read_required_repositories(mesh, task_id):
+    links, complete = mesh.vcs_links_for_checkout(task_id)
+    if not complete:
+        raise InventoryError('VCS scope incomplete; restore the full typed VCS link response before retrying')
+    return required_repositories(links)
+
+
 def required_repositories(links):
     """Live typed VCS links are requirements, including links on another forge."""
     result = set()
@@ -166,11 +173,14 @@ def _legacy_names(runner, rows):
                 'recover an unambiguous canonical inventory binding')
         source = Path(row['source'])
         try:
-            if (source.parent != pool.root / name or source.is_symlink()
-                    or _git_common_dir(spec.base, pool.env) != _git_common_dir(source, pool.env)):
-                raise InventoryError(f'ownership checkpoint: {name}: source clone binding differs')
+            same_clone = (source.parent == pool.root / name and not source.is_symlink()
+                          and _git_common_dir(spec.base, pool.env) == _git_common_dir(source, pool.env))
         except WorkspaceError as e:
-            raise InventoryError(f'ownership checkpoint: {name}: source clone binding unavailable') from e
+            raise InventoryError(f'ownership checkpoint: {name}: source clone binding unavailable; '
+                                 'recover the original canonical worktree binding before retrying') from e
+        if not same_clone:
+            raise InventoryError(f'ownership checkpoint: {name}: source clone binding differs; '
+                                 'recover the original canonical worktree binding before retrying')
         names[name] = None
     return names
 

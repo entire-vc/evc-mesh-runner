@@ -97,6 +97,12 @@ their usual admission checks. Repeat the command with the same
 request ID to read its receipt without renewing the deadline or creating
 another binding.
 
+An ownership snapshot captured before scoped admission can return through the
+ordinary work or review start when the lane still admits the same registered
+local clone through its legacy configuration. The runner verifies the current
+grant, registered source and original snapshot before transferring the journal.
+An explicit Mesh repository ACL takes precedence over that lane configuration.
+
 ## Revoke the binding
 
 Use the binding ID from the successful admission receipt, a fresh request ID and

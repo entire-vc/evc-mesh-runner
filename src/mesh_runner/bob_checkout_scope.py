@@ -10,8 +10,7 @@ import re
 import stat
 import uuid
 
-from . import lane_writer_lock, local_canon, repo_access
-from .mesh import MeshError
+from . import lane_writer_lock, local_canon
 from .workspace import WorkspaceError
 
 POOL = 'riker-workspace'
@@ -125,24 +124,6 @@ def pin(runner, task: dict, mode: str, links: list[dict]) -> str | None:
         return hashlib.sha256(json.dumps([str(path), row, author], sort_keys=True).encode()).hexdigest()
     except (OSError, ValueError, RecursionError, lane_writer_lock.Refused, WorkspaceError):
         return None
-
-
-def refresh_access(runner) -> bool:
-    """Require a current authenticated response for this lane and workspace."""
-    try:
-        response = runner.mesh.me()
-        me = response.get("agent", response) if isinstance(response, dict) else None
-        if (not isinstance(me, dict) or me.get("id") != runner.agent_id
-                or not me.get("workspace_id") or me["workspace_id"] != runner.me.get("workspace_id")):
-            return False
-        raw = me.get(repo_access.FIELD)
-        observed = repo_access.parse(raw) if raw is not None else None
-        if runner.access.observe(me):
-            runner._apply_access()
-        # A stale or incomplete response cannot authorize the optimized path.
-        return observed == runner.access.current
-    except (MeshError, OSError, ValueError):
-        return False
 
 
 def saved_pin(runner, attempt) -> str | None:

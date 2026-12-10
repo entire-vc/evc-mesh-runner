@@ -3,9 +3,10 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 
-from mesh_runner import repo_access
-from mesh_runner.checkpoint import fingerprint
+from mesh_runner import prestart_hold, repo_access, runner as rmod
+from mesh_runner.checkpoint import fingerprint, manifest_digest
 from mesh_runner.workspace import CheckpointSuspendError, InventoryError, RepoSpec, git
 import test_ownership_pool_alias as aliases
 from test_runner import Bench
@@ -77,6 +78,9 @@ fetch_url_overrides.origin = {q(remote)}
         self.assertEqual(returned.state, 'waiting')
         path, = [Path(p) for p in returned.workspaces]
         self.assertEqual(path.parent.name, 'app')
+        app = next(row for row in r.pool._checkpoint_rows(previous.id) if row['repo'] == 'app')
+        manifest = r.pool._checkpoints().read(Path(app['checkpoint']))
+        self.assertEqual(git(path, 'rev-parse', 'HEAD'), manifest['fingerprint']['head'])
         self.assertEqual((path / 'README').read_text(), self.expected_tree)
         self.assertEqual(self.snapshots(r, previous), before)
         self.assertEqual({row['repo']: row['phase'] for row in r.pool._checkpoint_rows(previous.id)},
@@ -98,6 +102,85 @@ fetch_url_overrides.origin = {q(remote)}
                                      'url': 'https://git.example/group/side/-/merge_requests/1'}]}
         self.assert_hold(r, task, previous, 'required by a live VCS link')
 
+    def test_incomplete_vcs_links_keep_ownership(self):
+        r, task, previous = self.revoke()
+        r.mesh.vcs_links_for_checkout = lambda _task_id: ([], False)
+        self.assert_hold(r, task, previous, 'side:.*VCS.*incomplete')
+
+    def test_return_wakes_when_withdrawn_snapshot_stops_being_required(self):
+        r, task, previous = self.revoke()
+        task_id = task['id']
+        link = {'link_type': 'mr', 'status': 'open',
+                'url': 'https://git.example/group/side/-/merge_requests/1'}
+        r.mesh.links = {task_id: [link]}
+        before = self.snapshots(r, previous)
+        clock = [1000.0]
+        with patch.object(rmod.time, 'monotonic', side_effect=lambda: clock[0]):
+            r.tick()
+            self.assertEqual([(a.state, a.turns) for a in r.store.on_task(task_id) if a.id != previous.id],
+                             [('aborted', 0)])
+            self.assertEqual(self.snapshots(r, previous), before)
+            r.mesh.links[task_id] = [{**link, 'status': 'closed'}]
+            clock[0] += rmod.GATE_HOLD_SECONDS + 1
+            r.tick()
+        self.settle_all(r)
+        self.assertCountEqual([(a.state, a.turns) for a in r.store.on_task(task_id) if a.id != previous.id],
+                              [('aborted', 0), ('waiting', 1)])
+        self.assertEqual(self.snapshots(r, previous), before)
+
+    def test_return_wakes_when_legacy_remote_binding_is_repaired(self):
+        r, task, previous = self.revoke()
+        task_id = task['id']
+        app = self.agent.repos[0].base
+        remote = git(app, 'remote', 'get-url', 'origin')
+        git(app, 'remote', 'set-url', 'origin', git(self.side.base, 'remote', 'get-url', 'origin'))
+        rows = r.pool._checkpoint_rows(previous.id)
+        app_row = next(row for row in rows if row['repo'] == 'app')
+        expected = r.pool._checkpoints().read(Path(app_row['checkpoint']))['fingerprint']
+        before = self.snapshots(r, previous)
+
+        clock = [1000.0]
+        with patch.object(rmod.time, 'monotonic', side_effect=lambda: clock[0]):
+            r.tick()
+            self.assertEqual([(a.state, a.turns) for a in r.store.on_task(task_id) if a.id != previous.id],
+                             [('aborted', 0)])
+            self.assertEqual(r.pool._checkpoint_rows(previous.id), rows)
+            git(app, 'remote', 'set-url', 'origin', remote)
+            clock[0] += rmod.GATE_HOLD_SECONDS + 1
+            r.tick()
+
+        self.settle_all(r)
+        attempts = [a for a in r.store.on_task(task_id) if a.id != previous.id]
+        self.assertCountEqual([(a.state, a.turns) for a in attempts], [('aborted', 0), ('waiting', 1)])
+        returned = next(a for a in attempts if a.state == 'waiting')
+        path, = map(Path, returned.workspaces)
+        self.assertEqual(path.parent.name, 'app')
+        self.assertEqual(fingerprint(path), expected)
+        self.assertEqual(self.snapshots(r, previous), before)
+        self.assertEqual({row['repo']: row['phase'] for row in r.pool._checkpoint_rows(previous.id)},
+                         {'app': 'transferred', 'side': 'detached'})
+        self.assertNotIn('side', r.pool.repos)
+
+    def test_return_wakes_a_persisted_legacy_admission_refusal(self):
+        r, task, previous = self.revoke()
+        _, note = r._ownership_checkpoint_note(task['id'], task)
+        snapshots = [
+            [row[k] for k in ('repo', 'source', 'checkpoint', 'phase', 'target')]
+            + [manifest_digest(Path(row['checkpoint']))]
+            for row in r.pool._checkpoint_rows(previous.id)
+        ]
+        binding = [note[k] for k in ('attempt', 'task', 'lane')] + [sorted(note['workspaces'])]
+        # Installed releases without legacy separation used this version for the refusal.
+        old_version = prestart_hold.digest([binding, sorted(previous.workspaces), snapshots, ['app']])
+        r.prestart._save(task['id'], 'work', {
+            'reason': 'ownership checkpoint: repository no longer admitted',
+            'kind': 'ownership', 'check_links': False, 'version': old_version,
+        })
+        returned = self.give_back(r, task)
+        self.assertEqual(returned.state, 'waiting')
+        self.assertEqual({row['repo']: row['phase'] for row in r.pool._checkpoint_rows(previous.id)},
+                         {'app': 'transferred', 'side': 'detached'})
+
     def test_dirty_snapshot_keeps_ownership(self):
         r, task, previous = self.revoke(dirty=True)
         self.assert_hold(r, task, previous, 'snapshot cleanliness unproven')
@@ -113,6 +196,14 @@ fetch_url_overrides.origin = {q(remote)}
         row = next(row for row in r.pool._checkpoint_rows(previous.id) if row['repo'] == 'side')
         (Path(row['checkpoint']) / 'manifest.json').unlink()
         self.assert_hold(r, task, previous, 'side:.*snapshot')
+
+    def test_missing_source_worktree_keeps_ownership(self):
+        r, task, previous = self.revoke()
+        row = next(row for row in r.pool._checkpoint_rows(previous.id) if row['repo'] == 'side')
+        before = self.snapshots(r, previous)
+        Path(row['source']).rename(self.root / 'removed-side-worktree')
+        self.assert_hold(r, task, previous, 'side: source clone binding unavailable; recover the original')
+        self.assertEqual(self.snapshots(r, previous), before)
 
     def test_ambiguous_retained_identity_keeps_ownership(self):
         r, task, previous = self.revoke()
