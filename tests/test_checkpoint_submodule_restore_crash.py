@@ -85,6 +85,25 @@ class SubmoduleRestoreCrashAndExcludes(unittest.TestCase):
         p = Path(git(target, 'rev-parse', '--git-path', RESTORE_MARKER))
         return p if p.is_absolute() else target / p
 
+    def test_clean_pooled_submodule_with_same_refs_takes_checkpoint_with_staged_changes(self):
+        source = self._setup_submodule()
+        target = self._fresh_target()
+        git(target, *FILE_PROTOCOL, 'submodule', 'update', '-q', '--init')
+        sub = self._dirty_submodule(source)
+        git(sub, 'add', 'alpha.txt')
+        cps = Checkpoints(self.root / 'cps')
+        cp = cps.create('same-refs', source, {'base_sha': git(source, 'rev-parse', 'origin/main')})
+        manifest = cps.read(cp)
+
+        cps.restore(cp, target)
+        cps.restore(cp, target)
+
+        self.assertEqual(fingerprint(target, submodule_plan(target), tuple(manifest['excludes']),
+                                     tuple(manifest.get('ignored', []))), manifest['fingerprint'])
+        parked, = target.parent.glob('.runner-stale-submodules-target/*.worktree')
+        self.assertEqual(git(parked, 'status', '--porcelain'), '')
+        self.assertEqual((parked / 'alpha.txt').read_text(), 'head alpha.txt\n')
+
     def test_retry_after_partial_submodule_replay_without_marker_succeeds(self):
         source = self._setup_submodule()
         self._dirty_submodule(source)

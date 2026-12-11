@@ -241,11 +241,11 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> None
     if configured_snapshot(snapshot) != expected or target_identity(release) != binding['tree']:
         raise GuardRefused('activation-input-changed')
     try:
-        verified = headless_enrollment.verify(snapshot, config)
+        verified = headless_enrollment.verify_enrollment(snapshot, config)
     except headless_enrollment.EnrollmentRefused as exc:
         raise GuardRefused(str(exc)) from None
     if verified is not None:
-        binding[headless_enrollment.VERIFIED_CONFIG] = verified
+        binding[headless_enrollment.VERIFIED_CONFIG], binding[headless_enrollment.VERIFIED_ROUTES] = verified
 
 
 def check_locked(release: Path, config: Path, fd: int, previous_config: Path | None = None) -> dict:  # noqa: ARG001
@@ -332,6 +332,11 @@ def inherited_lock(cfg, *, headless_only: bool = False):
             raise ValueError()
         # The same open description must actually own the existing singleton.
         assert_held(fd, path)
+        if opted_in:
+            routes = value[headless_enrollment.VERIFIED_ROUTES]
+            if not isinstance(routes, dict) or routes.keys() != cfg.artifact_peer_admission.broker_sockets.keys():
+                raise ValueError()
+            cfg.headless_route_pins = routes
         os.set_inheritable(fd, False)
         return os.fdopen(fd, 'r+')
     except (OSError, ValueError, KeyError, TypeError, GuardRefused):

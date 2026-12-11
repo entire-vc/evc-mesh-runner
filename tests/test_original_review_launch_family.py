@@ -22,7 +22,7 @@ class ReviewLaunchFamilyTest(unittest.TestCase):
                                        turn_end_command="")
         runner._writer_lock = None
         runner._neurohub_admits = {}
-        runner.alt_adapters = {"claude": object(), "agy": object(), "pi": object()}
+        runner.alt_adapters = {"claude": object(), "agy": object(), "pi": object(), "zcode": object()}
         runner.mesh = SimpleNamespace(comments=lambda task_id: [])
         runner.store = Store(state_dir / "runner.sqlite")
         self.addCleanup(runner.store.db.close)
@@ -74,6 +74,16 @@ class ReviewLaunchFamilyTest(unittest.TestCase):
         self.launch("google", "agy")
         self.assertEqual(self.holds, [])
         self.assertEqual(self.ready, [self.attempt.id])
+
+    def test_native_zcode_matches_the_admitted_glm_family(self):
+        self.launch("glm", "zcode")
+        self.assertEqual(self.holds, [])
+        self.assertEqual(self.ready, [self.attempt.id])
+
+    def test_native_glm_admission_holds_after_rerouting_to_codex(self):
+        self.launch("glm", "codex")
+        self.assertEqual(self.holds, ["cross-family review route drifted: expected glm, launch uses codex"])
+        self.assertEqual(self.ready, [])
 
     def test_google_admission_holds_after_rerouting_to_either_author_family(self):
         for author_family in ("codex", "claude"):

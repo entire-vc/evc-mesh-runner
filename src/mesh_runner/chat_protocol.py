@@ -226,7 +226,7 @@ class ChatClient:
     # -- claim ---------------------------------------------------------------------
     def claim(self, agents: list[str], timeout: int = 30, max_turns: int = 1) -> dict | None:
         """Long-poll. ``None`` on 204/empty; otherwise ``{"turns": [...], "commands": [...]}``."""
-        query = {"agents": ",".join(agents), "timeout": int(timeout), "max": int(max_turns)}
+        query = {"agents": ",".join(agents), "timeout": int(timeout), "max": int(max_turns), "acp_read_only": 1}
         if self._injected:
             return self._call("GET", "/claim", query=query, long=timeout + CLAIM_READ_SLACK) or None
         # One kept-alive connection for the claim loop: a new TCP/TLS flow every ~3 s through the

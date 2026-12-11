@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mesh_runner.checkpoint import DEFAULT_EXCLUDE_NAMES, Checkpoints, _gitdir, fingerprint, submodule_plan
+from mesh_runner.checkpoint import DEFAULT_EXCLUDE_NAMES, Checkpoints, _copy_file, _gitdir, fingerprint, submodule_plan
 from mesh_runner.config import ConfigError, _exclude_names
 from mesh_runner.store import Store
 from mesh_runner.workspace import RESTORE_MARKER, RepoSpec, RestoreRefused, WorkspacePool, WorkspaceError, git
@@ -1239,18 +1239,99 @@ class Checkpoint(unittest.TestCase):
         self.assertEqual(os.path.realpath(git(parked, 'rev-parse', '--absolute-git-dir')), os.path.realpath(parked_gd))
         self.assertEqual(git(parked, 'status', '--porcelain'), '')
 
+    def test_set_aside_retries_cross_device_worktree_rename(self):
+        self._assert_cross_device_set_aside('worktree')
+
+    def test_set_aside_retries_cross_device_gitdir_rename(self):
+        self._assert_cross_device_set_aside('gitdir')
+
+    def _assert_cross_device_set_aside(self, half):
+        checkpoints, cp, plan, expected = self._suspended_uninitialised_submodule()
+        target = self._stale_target('never')
+        sub, gd = target / 'never', _modules(target) / 'never'
+        with open(gd / 'info' / 'exclude', 'a') as out:
+            out.write('cache/\n')
+        (sub / 'cache').mkdir()
+        (sub / 'cache' / 'data').write_text('ignored content')
+        (sub / 'cache' / 'link').symlink_to('data')
+        stale_head = git(sub, 'rev-parse', 'HEAD')
+        real = os.rename
+        crossings = []
+        def rename(src, dst):
+            if ((half == 'worktree' and src == sub and dst.parent == _worktree_park(target))
+                    or (half == 'gitdir' and src == gd and dst.parent.name == 'runner-stale-submodules')):
+                crossings.append(src)
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+            return real(src, dst)
+        with patch('mesh_runner.checkpoint.os.rename', rename):
+            checkpoints.restore(cp, target)
+            checkpoints.restore(cp, target)
+        self.assertEqual(crossings, [sub if half == 'worktree' else gd])
+        self.assertEqual(fingerprint(target, plan), expected)
+        self.assertFalse(os.path.lexists(gd))
+        parked, = _worktree_park(target).glob('*-never.worktree')
+        parked_gd, = (gd.parent.parent / 'runner-stale-submodules').glob('*-never')
+        self.assertEqual(git(parked, 'rev-parse', 'HEAD'), stale_head)
+        self.assertEqual(git(parked, 'status', '--porcelain'), '')
+        self.assertEqual((parked / 'cache' / 'data').read_text(), 'ignored content')
+        self.assertEqual(os.readlink(parked / 'cache' / 'link'), 'data')
+        self.assertEqual(Path(git(parked, 'rev-parse', '--absolute-git-dir')).resolve(), parked_gd.resolve())
+
+    def test_failed_cross_device_copy_preserves_pair_for_retry(self):
+        checkpoints, cp, plan, expected = self._suspended_uninitialised_submodule()
+        target = self._stale_target('never')
+        sub, gd = target / 'never', _modules(target) / 'never'
+        old_head = git(sub, 'rev-parse', 'HEAD')
+        real = os.rename
+        copy_failures = []
+
+        def rename(src, dst):
+            if src == gd:
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+            return real(src, dst)
+
+        def failed_copy(src, dst):
+            if Path(src).is_relative_to(gd):
+                copy_failures.append(src)
+                Path(dst).write_bytes(b'incomplete copy')
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return _copy_file(src, dst)
+
+        with patch('mesh_runner.checkpoint.os.rename', rename), patch('mesh_runner.checkpoint._copy_file', failed_copy):
+            with self.assertRaisesRegex(RestoreRefused, 'cannot set aside stale submodule'):
+                checkpoints.restore(cp, target)
+        self.assertTrue(copy_failures)
+        self.assertEqual(git(sub, 'rev-parse', 'HEAD'), old_head)
+        self.assertTrue((sub / 'README').is_file())
+        self.assertEqual(list((gd.parent.parent / 'runner-stale-submodules').iterdir()), [])
+        self.assertEqual(list(_worktree_park(target).iterdir()), [])
+
+        checkpoints.restore(cp, target)
+        self.assertEqual(fingerprint(target, plan), expected)
+
+    def test_stale_gitdir_without_worktree_retains_staged_index(self):
+        checkpoints, cp, plan, expected = self._suspended_uninitialised_submodule()
+        target = self._stale_target('never')
+        sub, gd = target / 'never', _modules(target) / 'never'
+        (sub / 'README').write_text('staged content')
+        git(sub, 'add', 'README')
+        shutil.rmtree(sub)
+        with self.assertRaisesRegex(RestoreRefused, 'gitdir differs.*staged or unreadable index'):
+            checkpoints.restore(cp, target)
+        self.assertEqual(_gitdir(gd, 'show', ':README'), 'staged content')
+
     def test_set_aside_failure_puts_the_worktree_back(self):
         checkpoints, cp, plan, expected = self._suspended_uninitialised_submodule()
         target = self._stale_target('never')
         real = os.rename
         def fail_for_gitdir(src, dst):
             if str(src).endswith(os.path.join('modules', 'never')):
-                raise OSError(18, 'Invalid cross-device link')
+                raise OSError(errno.EACCES, 'Permission denied')
             return real(src, dst)
         with patch('mesh_runner.checkpoint.os.rename', fail_for_gitdir):
             # this card's target slot, not the lane: counted and held as a refused restore
             with self.assertRaisesRegex(RestoreRefused, 'cannot set aside stale submodule never '
-                                                        r'\(Invalid cross-device link\); lease retained'):
+                                                        r'\(Permission denied\); lease retained'):
                 checkpoints.restore(cp, target)
         self.assertTrue((target / 'never' / 'README').is_file())
         self.assertTrue(os.path.lexists(_modules(target) / 'never'))

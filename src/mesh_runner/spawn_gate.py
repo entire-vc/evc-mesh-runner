@@ -6,6 +6,7 @@ startup, persists that boundary, then waits for the ordinary native child.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mesh_runner.adapters.base import proc_stamp
-from mesh_runner import launch_probe, rendezvous
+from mesh_runner import headless_enrollment, launch_probe, rendezvous
 from mesh_runner.interactive import read_delivery, write_delivery
 
 
@@ -45,6 +46,20 @@ def main(argv: list[str]) -> int:
     env = dict(os.environ)
     env.pop('_MESH_RUNNER_PROMPT_INTENT', None)
     env.pop('_MESH_RUNNER_PROMPT_SHA256', None)
+    wrapper = env.pop(headless_enrollment.WRAPPER_HANDOFF, None)
+    with ExitStack() as stack:
+        if wrapper is not None:
+            try:
+                native = stack.enter_context(headless_enrollment.snapshot_argv(native, wrapper, directory))
+            except headless_enrollment.EnrollmentRefused as exc:
+                reason = str(exc)
+                phase('launch-probe-denied', launch_status='denied', launch_reason=reason)
+                status(launch_denied=reason)
+                return 1
+        return launch(native, env, prompt, phase, status, status_fd)
+
+
+def launch(native, env, prompt, phase, status, status_fd):
     helper = env.pop('_MESH_RUNNER_LAUNCH_PROBE', None)
     expect = env.pop('_MESH_RUNNER_LAUNCH_EXPECT', '')
     rv_spec = env.pop('_MESH_RUNNER_RENDEZVOUS', None)

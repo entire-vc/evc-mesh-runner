@@ -80,6 +80,16 @@ class CheckoutReplay(Bench):
         self.assertIsNotNone(self.r._pending_checkout(a))
         self.assertTrue(self.r._acquire(a))
 
+    def test_recovery_keeps_an_ambiguous_request_without_replaying(self):
+        a = self.attempt()
+        self.mesh.lose = 1
+        self.assertFalse(self.r._acquire(a, fresh_once=True))
+        pending = self.r._pending_checkout(a)
+        self.assertEqual(pending, self.mesh.posts[0])
+        self.assertFalse(self.r._acquire(a, fresh_once=True))
+        self.assertEqual(self.mesh.posts, [pending])
+        self.assertTrue(self.mesh.leases[self.t["id"]]["live"])
+
     def test_success_clears_the_pending_id(self):
         a = self.attempt()
         self.assertTrue(self.r._acquire(a))

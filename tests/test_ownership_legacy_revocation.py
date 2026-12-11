@@ -46,15 +46,21 @@ project_path = "group/side"
 fetch_url_overrides.origin = {q(remote)}
 ''')
 
-    def revoke(self, *, dirty=False):
+    def revoke(self, *, dirty=False, advance_base=False):
         side = self.root / 'side'
         side.mkdir()
-        self.agent.repos.append(RepoSpec('side', make_repo(side)))
+        base = make_repo(side)
+        self.agent.repos.append(RepoSpec('side', base))
         r, task, previous, *_ = self.departed(dirty=True)
-        if dirty:
+        if dirty or advance_base:
             previous = self.give_back(r, task)
-            path = next(Path(p) for p in previous.workspaces if Path(p).parent.name == 'side')
-            (path / 'README').write_text('local edit\n')
+            if dirty:
+                path = next(Path(p) for p in previous.workspaces if Path(p).parent.name == 'side')
+                (path / 'README').write_text('local edit\n')
+            if advance_base:
+                (base / 'README').write_text('new upstream revision\n')
+                git(base, 'commit', '-qam', 'advance main')
+                git(base, 'push', '-q', 'origin', 'HEAD:main')
             r.mesh.tasks[task['id']]['assignee_id'] = 'agent-lead'
             r.tick()
         side_spec = next(spec for spec in self.agent.repos if spec.name == 'side')
@@ -86,6 +92,73 @@ fetch_url_overrides.origin = {q(remote)}
         self.assertEqual({row['repo']: row['phase'] for row in r.pool._checkpoint_rows(previous.id)},
                          {'app': 'transferred', 'side': 'detached'})
         self.assertNotIn('side', r.pool.repos)
+
+    def test_return_detaches_clean_slim_snapshot_behind_base(self):
+        r, task, previous = self.revoke(advance_base=True)
+        rows = r.pool._checkpoint_rows(previous.id)
+        side = next(row for row in rows if row['repo'] == 'side')
+        manifest = r.pool._checkpoints().read(Path(side['checkpoint']))
+        base = manifest['base_sha']
+        self.assertNotEqual(manifest['fingerprint']['head'], base)
+        git(self.side.base, 'merge-base', '--is-ancestor', manifest['fingerprint']['head'], base)
+        self.assertEqual(manifest['bundle'], {'mode': 'none', 'base': base, 'has_head': False})
+        self.assertEqual(manifest['stored_bytes'], 0)
+        self.assertEqual(manifest['delta'], {'files': [], 'deleted': [], 'dirs': []})
+        before = self.snapshots(r, previous)
+
+        returned = self.give_back(r, task)
+        self.assertEqual(returned.state, 'waiting')
+        self.assertEqual([Path(p).parent.name for p in returned.workspaces], ['app'])
+        self.assertEqual(self.snapshots(r, previous), before)
+        self.assertEqual({row['repo']: row['phase'] for row in r.pool._checkpoint_rows(previous.id)},
+                         {'app': 'transferred', 'side': 'detached'})
+        self.assertNotIn('side', r.pool.repos)
+
+    def test_slim_bundle_claim_cannot_detach_an_unrelated_head(self):
+        r, task, previous = self.revoke(advance_base=True)
+        side = next(row for row in r.pool._checkpoint_rows(previous.id) if row['repo'] == 'side')
+        path = Path(side['checkpoint']) / 'manifest.json'
+        manifest = json.loads(path.read_text())
+        original_head = manifest['fingerprint']['head']
+        tree = git(self.side.base, 'rev-parse', f'{original_head}^{{tree}}')
+        # A separate root with the same tree passes byte preflight but fails the graph proof.
+        manifest['fingerprint']['head'] = git(self.side.base, 'commit-tree', tree, '-m', 'unrelated root')
+        path.write_text(json.dumps(manifest))
+        r.pool._checkpoints().preflight(path.parent)
+
+        before = self.snapshots(r, previous)
+        self.assert_hold(r, task, previous, 'side: snapshot cleanliness unproven')
+        self.assertEqual(self.snapshots(r, previous), before)
+
+    def test_return_detaches_released_empty_slim_snapshot_without_source(self):
+        r, task, previous = self.revoke(advance_base=True)
+        side = next(row for row in r.pool._checkpoint_rows(previous.id) if row['repo'] == 'side')
+        source = Path(side['source'])
+        manifest = r.pool._checkpoints().read(Path(side['checkpoint']))
+        self.assertEqual(side['phase'], 'released')
+        self.assertIs(manifest['bundle']['has_head'], False)
+        self.assertEqual(manifest['delta'], {'files': [], 'deleted': [], 'dirs': []})
+        git(self.side.base, 'worktree', 'unlock', str(source))
+        git(self.side.base, 'worktree', 'remove', str(source))
+        self.assertFalse(source.exists())
+        self.assertNotIn('side', {spec.name for spec in r.lane_repos})
+        before = self.snapshots(r, previous)
+
+        later = r.store.create(self.agent.name, task['id'], self.agent.harness)
+        rows = r._ownership_checkpoints(later, task)
+        self.assertEqual([row['repo'] for row in rows], ['app'])
+        self.assertEqual({row['repo']: row['phase'] for row in r.pool._checkpoint_rows(previous.id)},
+                         {'app': 'transferred', 'side': 'detached'})
+        # A restart after the handover commit must be able to replay the stored transition.
+        r = self.runner(r.mesh)
+        r.refresh_me()
+        self.assertEqual(r._ownership_checkpoints(later, task), rows)
+        paths, _ = r.pool.restore(later.id, expected_repos={'app'})
+        path, = map(Path, paths)
+        self.assertEqual(path.parent.name, 'app')
+        self.assertEqual((path / 'README').read_text(), self.expected_tree)
+        self.assertEqual(self.snapshots(r, previous), before)
+        self.assertFalse(source.exists())
 
     def assert_hold(self, r, task, previous, why):
         before = r.pool._checkpoint_rows(previous.id)
@@ -197,9 +270,12 @@ fetch_url_overrides.origin = {q(remote)}
         (Path(row['checkpoint']) / 'manifest.json').unlink()
         self.assert_hold(r, task, previous, 'side:.*snapshot')
 
-    def test_missing_source_worktree_keeps_ownership(self):
-        r, task, previous = self.revoke()
+    def test_missing_source_worktree_keeps_dirty_slim_snapshot(self):
+        r, task, previous = self.revoke(dirty=True, advance_base=True)
         row = next(row for row in r.pool._checkpoint_rows(previous.id) if row['repo'] == 'side')
+        manifest = r.pool._checkpoints().read(Path(row['checkpoint']))
+        self.assertIs(manifest['bundle']['has_head'], False)
+        self.assertTrue(manifest['delta']['files'])
         before = self.snapshots(r, previous)
         Path(row['source']).rename(self.root / 'removed-side-worktree')
         self.assert_hold(r, task, previous, 'side: source clone binding unavailable; recover the original')

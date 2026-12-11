@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from mesh_runner.headless_enrollment import WRAPPER_HANDOFF
+
 
 @dataclass
 class TurnResult:
@@ -75,6 +77,7 @@ class Launch:
     on_created: Callable[[subprocess.Popen], None] | None = None
     gate_path: Path | None = None
     rendezvous: dict | None = None
+    wrapper_pin: tuple[int, dict[str, str]] | None = None
 
 
 # Native loader failures differ by host (Darwin has distinct Mach-O errors).
@@ -105,6 +108,20 @@ class Adapter:
     def __init__(self, binary: str, extra_args: list[str] | None = None):
         self.binary = binary
         self.extra_args = list(extra_args or [])
+
+    @property
+    def wrapper_prefix(self) -> list[str]:
+        return [self.binary]
+
+    def headless_wrapper_pin(self, harness, routes, argv, interactive) -> tuple[int, dict] | None:
+        if routes is None:
+            return None
+        pin = routes.get(harness)
+        prefix = self.wrapper_prefix
+        if (interactive or pin is None or self.name != harness
+                or self.binary != pin["path"] or argv[:len(prefix)] != prefix):
+            raise LaunchProbeDenied("headless-route-mismatch")
+        return len(prefix) - 1, pin
 
     # -- to implement ----------------------------------------------------------------
     def start_argv(self, session_id: str, cwd: Path, add_dirs: list[Path]) -> list[str]:
@@ -223,6 +240,8 @@ class Adapter:
     def spawn(self, launch: Launch, log_path: Path) -> subprocess.Popen:
         if launch.rendezvous is not None and launch.gate_path is None:
             raise ValueError('rendezvous-requires-supervisor')
+        if launch.wrapper_pin is not None and launch.gate_path is None:
+            raise ValueError('wrapper-pin-requires-supervisor')
         rendezvous_spec = None
         if launch.rendezvous is not None:
             from mesh_runner.rendezvous import validate
@@ -241,6 +260,9 @@ class Adapter:
         parent_lock = threading.Lock()
         env = dict(launch.env)
         env.pop('_MESH_RUNNER_RENDEZVOUS', None)
+        env.pop(WRAPPER_HANDOFF, None)
+        if launch.wrapper_pin is not None:
+            env[WRAPPER_HANDOFF] = json.dumps(launch.wrapper_pin)
 
         def cancel_rendezvous():
             nonlocal parent_write

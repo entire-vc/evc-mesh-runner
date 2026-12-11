@@ -65,20 +65,16 @@ def merge_wake(runner, attempt) -> str | None:
     return None
 
 
-def read_merge(runner, attempt, commit: str) -> Scope:
-    """Revalidate the native wait's exact GitLab merge and the current typed Mesh binding."""
-    wait = attempt.wait
-    target = str(wait.get("target") or "")
-    project, _, iid = target.rpartition("!")
+def _merge_target(wait: dict, commit: str) -> tuple[str, str, str]:
+    project, _, iid = str(wait.get("target") or "").rpartition("!")
     head = wait["merge"].get("sha")
-    if (not runner.gitlab or not _SHA.fullmatch(commit) or not isinstance(head, str) or not _SHA.fullmatch(head)
+    if (not _SHA.fullmatch(commit) or not isinstance(head, str) or not _SHA.fullmatch(head)
             or not repo_requirements.SAFE_PATH.fullmatch(project) or not iid.isdecimal()):
         raise MergeScopeRefused("post-merge checkout: exact GitLab merge proof unavailable")
-    try:
-        mr = runner.gitlab.get_mr(f"gitlab:{target}")
-        links, complete = runner.mesh.vcs_links_for_checkout(attempt.task_id)
-    except (MeshError, OSError, ValueError) as exc:
-        raise MergeScopeRefused("post-merge checkout: GitLab or Mesh evidence unreadable") from exc
+    return project, iid, head
+
+
+def _check_gitlab_merge(wait: dict, mr: dict, head: str, commit: str) -> None:
     if not isinstance(mr, dict):
         raise MergeScopeRefused("post-merge checkout: GitLab response lacks an MR")
     since = parse_time(str(wait.get("since") or ""))
@@ -86,26 +82,120 @@ def read_merge(runner, attempt, commit: str) -> Scope:
     if (mr.get("state") != "merged" or mr.get("sha") != head or merge_commit(mr) != commit
             or not since or not merged or merged < since):
         raise MergeScopeRefused("post-merge checkout: GitLab head, merge commit or time differs from the wait")
+
+
+def _merge_url_matches(url: object, origin: str, path: str) -> bool:
+    try:
+        parsed = urlsplit(str(url or ""))
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and parsed.netloc == origin and parsed.path.rstrip("/") == path
+
+
+def _merge_binding(link: dict, task_id: str, iid: str, origin: str, path: str) -> dict:
+    if not isinstance(link, dict):
+        raise MergeScopeRefused("post-merge checkout: invalid Mesh MR binding")
+    metadata = link.get("metadata")
+    if metadata is None:
+        metadata = {}
+    if (not isinstance(link.get("id"), str) or not link["id"] or link.get("task_id") != task_id
+            or link.get("provider") != "gitlab" or str(link.get("external_id")) != iid
+            or link.get("link_type") not in repo_requirements.MR_TYPES
+            or not _merge_url_matches(link.get("url"), origin, path) or not isinstance(metadata, dict)
+            or metadata.get("role") == "review" or metadata.get("relation") == "relates_to"):
+        raise MergeScopeRefused("post-merge checkout: Mesh MR binding differs from the confirmed merge")
+    return metadata
+
+
+def _merge_links(runner, task_id: str, origin: str, path: str) -> list[dict]:
+    links, complete = runner.mesh.vcs_links_for_checkout(task_id)
+    if not complete:
+        raise MergeScopeRefused("post-merge checkout: exact Mesh MR binding missing or ambiguous")
+    return [link for link in links if _merge_url_matches(link.get("url"), origin, path)]
+
+
+def record_merge(runner, attempt, wait: dict, mr: dict, commit: str) -> bool:
+    """Keep the wait armed until the Mesh binding records the confirmed merge."""
+    merge = wait["merge"]
+    try:
+        _sync_merge(runner, attempt, wait, mr, commit)
+    except (MergeScopeRefused, MeshError, OSError, ValueError) as exc:
+        if isinstance(exc, MergeScopeRefused):
+            reason = str(exc)
+        elif isinstance(exc, MeshError):
+            reason = f"Mesh HTTP {exc.status}"
+        else:
+            reason = type(exc).__name__
+        if merge.get("link_sync_error") != reason:
+            log.warning("%s: #%s MR %s merge sync held: %s",
+                        runner.agent.name, attempt.task8, wait["target"], reason)
+        merge["link_sync_error"] = reason
+        return False
+    merge.pop("link_sync_error", None)
+    merge[MERGE_SHA] = commit
+    return True
+
+
+def _sync_merge(runner, attempt, wait: dict, mr: dict, commit: str) -> None:
+    """Record exact delivery evidence before resolving a native merge wait."""
+    project, iid, head = _merge_target(wait, commit)
+    _check_gitlab_merge(wait, mr, head, commit)
     origin = urlsplit(runner.gitlab.base_url).netloc
     path = f"/{project}/-/merge_requests/{iid}"
-    candidates = []
-    for link in links:
-        if link.get("link_type") not in repo_requirements.MR_TYPES:
-            continue
-        try:
-            url = urlsplit(str(link.get("url") or ""))
-        except ValueError:
-            continue
-        if (url.scheme in ("http", "https") and url.netloc == origin and url.path.rstrip("/") == path):
-            candidates.append(link)
-    if not complete or len(candidates) != 1:
+    links = _merge_links(runner, attempt.task_id, origin, path)
+    if not links:
+        # A wait can name another card's MR. Require a delivery reference in
+        # GitLab itself before creating a binding that checkout will trust.
+        url = mr.get("web_url")
+        card = re.escape(attempt.task8)
+        named = (re.search(rf"(?:^|/){card}$", str(mr.get("source_branch") or ""), re.IGNORECASE)
+                 or re.search(rf"#{card}(?![0-9a-f])", str(mr.get("title") or ""), re.IGNORECASE))
+        if not named or not _merge_url_matches(url, origin, path):
+            raise MergeScopeRefused("post-merge checkout: missing Mesh MR link and no GitLab delivery reference")
+        links = [runner.mesh.add_merged_gitlab_link(attempt.task_id, iid, url)]
+    if len(links) != 1:
+        raise MergeScopeRefused("post-merge checkout: exact Mesh MR binding missing or ambiguous")
+    link, = links
+    metadata = _merge_binding(link, attempt.task_id, iid, origin, path)
+    if metadata.get("merged_sha") not in (None, "", commit):
+        raise MergeScopeRefused("post-merge checkout: Mesh MR binding differs from the confirmed merge")
+    link_id = link["id"]
+    if link.get("status") != "merged" or metadata.get("head_sha") != head:
+        link = runner.mesh.sync_vcs_link(attempt.task_id, link_id)
+        metadata = _merge_binding(link, attempt.task_id, iid, origin, path)
+        if (link["id"] != link_id or link.get("status") != "merged" or metadata.get("head_sha") != head
+                or metadata.get("merged_sha") not in (None, "", commit)):
+            raise MergeScopeRefused("post-merge checkout: Mesh did not confirm the GitLab head and merge status")
+    patch = {"implementation_sha": head, "merged_sha": commit}
+    if any(metadata.get(key) != value for key, value in patch.items()):
+        link = runner.mesh.patch_vcs_delivery(attempt.task_id, link_id, patch)
+        metadata = _merge_binding(link, attempt.task_id, iid, origin, path)
+        if (link["id"] != link_id or link.get("status") != "merged" or metadata.get("head_sha") != head
+                or any(metadata.get(key) != value for key, value in patch.items())):
+            raise MergeScopeRefused("post-merge checkout: Mesh did not record the confirmed merge SHAs")
+
+
+def read_merge(runner, attempt, commit: str) -> Scope:
+    """Revalidate the native wait's exact GitLab merge and the current typed Mesh binding."""
+    wait = attempt.wait
+    project, iid, head = _merge_target(wait, commit)
+    if not runner.gitlab:
+        raise MergeScopeRefused("post-merge checkout: exact GitLab merge proof unavailable")
+    try:
+        mr = runner.gitlab.get_mr(f"gitlab:{project}!{iid}")
+        origin = urlsplit(runner.gitlab.base_url).netloc
+        path = f"/{project}/-/merge_requests/{iid}"
+        links = _merge_links(runner, attempt.task_id, origin, path)
+    except (MeshError, OSError, ValueError) as exc:
+        raise MergeScopeRefused("post-merge checkout: GitLab or Mesh evidence unreadable") from exc
+    _check_gitlab_merge(wait, mr, head, commit)
+    candidates = [link for link in links if link.get("link_type") in repo_requirements.MR_TYPES]
+    if len(candidates) != 1:
         raise MergeScopeRefused("post-merge checkout: exact Mesh MR binding missing or ambiguous")
     link, = candidates
-    metadata = link.get("metadata") or {}
-    if (not link.get("id") or link.get("task_id") != attempt.task_id or link.get("provider") != "gitlab"
-            or str(link.get("external_id")) != iid or link.get("status") != "merged"
-            or not isinstance(metadata, dict) or metadata.get("merged_sha") != commit
-            or (metadata.get("implementation_sha") or metadata.get("head_sha")) != head):
+    metadata = _merge_binding(link, attempt.task_id, iid, origin, path)
+    if (link.get("status") != "merged" or metadata.get("merged_sha") != commit
+            or metadata.get("head_sha", metadata.get("implementation_sha")) != head):
         raise MergeScopeRefused("post-merge checkout: Mesh MR binding differs from the confirmed merge")
     if not _refresh_access(runner):
         raise MergeScopeRefused("post-merge checkout: current repository permissions unavailable")

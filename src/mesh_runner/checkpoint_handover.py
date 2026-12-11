@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from . import local_canon, repo_access
+from . import checkpoint_archive, local_canon, repo_access
 from .checkpoint import _IO_LOCK, manifest_digest
 from .checkpoint_admission import (
     clone_identity, _legacy_names, prove_detachable, repository_names, read_required_repositories,
@@ -129,16 +129,18 @@ def adopt_ownership(r, a, task, raw, note, source, source_rows):
         def adopt():
             bind_local(fresh_task())
     r.pool.repos.update(local_specs)  # Pool metadata only. Adoption consumes the scoped grant.
-    return r.pool.adopt_checkpoints(note['attempt'], a.id, repo_names=names, validate=adopt)
+    return r.pool.adopt_checkpoints(note['attempt'], a.id, repo_names=names, validate=adopt,
+                                    detached_inventory=r.cfg.host_repositories)
 
 
-def adopt_reduced(pool, previous_id, attempt_id, names, validate):
+def adopt_reduced(pool, previous_id, attempt_id, names, validate, detached_inventory, *, archive=None):
     # Compaction/cleanup share this lock. The selected bytes stay fixed through journal commit.
     with _IO_LOCK:
-        return _adopt_reduced_locked(pool, previous_id, attempt_id, names, validate)
+        canonical = {spec.name: spec for spec in detached_inventory}
+        return _adopt_reduced_locked(pool, previous_id, attempt_id, names, validate, canonical, archive)
 
 
-def _adopt_reduced_locked(pool, previous_id, attempt_id, names, validate):
+def _adopt_reduced_locked(pool, previous_id, attempt_id, names, validate, canonical, archive):
     if validate is None:
         raise InventoryError('ownership checkpoint: fresh admission validation required')
     checkpoints = pool._checkpoints()
@@ -167,6 +169,8 @@ def _adopt_reduced_locked(pool, previous_id, attempt_id, names, validate):
             raise InventoryError('ownership checkpoint: ' + ', '.join(sorted(names)) +
                                  ': incomplete source snapshot inventory; '
                                  'recover the original journal before retrying')
+        if archive and any(name is not None for name in names.values()):
+            raise InventoryError('ownership checkpoint: archive must seal the entire source generation')
         rows, sources = [], []
         for row in original:
             repo = row['repo']
@@ -184,20 +188,26 @@ def _adopt_reduced_locked(pool, previous_id, attempt_id, names, validate):
                 if row['phase'] not in ('released', 'transferred', 'detached'):
                     raise InventoryError('source snapshot not released')
                 checkpoints.preflight(path)
-                if names[repo] is None:
-                    prove_detachable(manifest)
+                archived = None
+                if archive:
+                    archived = checkpoint_archive.entry(checkpoints.root, row, current.task_id, previous_id,
+                                                        canonical.get(repo), archive[1], pool.env)
+                elif names[repo] is None:
+                    prove_detachable(manifest, canonical=canonical.get(repo), env=pool.env)
                 else:
                     if row['phase'] == 'detached' or names[repo] not in pool.repos:
                         raise InventoryError('detached snapshot cannot regain admission through a retry')
                     rows.append({**row, 'repo': names[repo]})
                 if manifest_digest(path) != digest:
                     raise InventoryError('snapshot changed during validation')
-                sources.append([repo, str(path), row['source'], digest])
+                sources.append([repo, str(path), row['source'], digest] if archived is None else archived)
             except OwnershipAdmissionRefused as e:
                 raise OwnershipAdmissionRefused(f'ownership checkpoint: {repo}: {e}') from e
             except (WorkspaceError, OSError, ValueError, KeyError, TypeError) as e:
                 raise InventoryError(f'ownership checkpoint: {repo}: {e}; '
                                      'recover the bound original snapshot before retrying') from e
+        if archive and checkpoint_archive.digest(sources) != archive[0]:
+            raise InventoryError('ownership checkpoint: archive generation digest differs')
         if len({r['repo'] for r in rows}) != len(rows):
             raise InventoryError('ownership checkpoint: ambiguous retained repositories')
         key = f'ownership_handover:{previous_id}'
@@ -244,6 +254,8 @@ def _adopt_reduced_locked(pool, previous_id, attempt_id, names, validate):
                  pool.owner, previous_id, row['repo']))
         receipt = {'version': 1, 'owner': pool.owner, 'task': current.task_id, 'previous': previous_id,
                    'target': attempt_id, 'names': names, 'sources': sources, 'access': access}
+        if archive:
+            receipt['archive_sha256'] = archive[0]
         pool.store.mark(pool.owner, current.task_id, key, json.dumps(receipt, sort_keys=True))
         if not saved:
             pool.store.event(attempt_id, 'ownership_checkpoint_separated', json.dumps(receipt, sort_keys=True))

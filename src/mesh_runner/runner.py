@@ -64,13 +64,11 @@ from .runner_messages import (
     mention_request,
     GATE_PUBLIC_REASONS,
     TASK_WRITER_REFUSAL,
-    writer_hold,
     _writer_reason,
     CAPACITY_CLASS_REASONS,
     POOL_HOLD_REF,
     pool_hold_ref,
     _is_capacity_hold_reason,
-    _quota_only_gate_refusal,
     gate_hold_reason,
 )
 from . import runtime_identity
@@ -119,7 +117,8 @@ from . import git_index_admission
 from . import maintenance
 from . import delivery_requests, mention_replay
 from . import unsent_owner_pause
-from . import single_start, start_queue
+from . import neurohub_recovery, single_start, start_gate, start_queue
+from .start_gate import GATE_HOLD, GATE_HOLD_TASK, GATE_HOLD_SECONDS, TASK_HOLD_SECONDS, OVERFLOW_KEY
 from . import headless_acceptance
 from . import workspace_requests
 from . import rendezvous, rendezvous_requests
@@ -133,6 +132,8 @@ from . import delivery_recovery
 from . import launch_guard
 from . import watchdog
 from .adapters.base import Adapter, Launch, LaunchExecError, LaunchProbeDenied, TurnResult, group_alive, interrupt_group, pid_reused, proc_stamp, read_events
+from .adapters.acp import ACPAdapter
+from .acp_bridge import MESH_KEY_ENV as ACP_MESH_KEY_ENV
 from .adapters.claude import ClaudeAdapter
 from .adapters.codex import CodexAdapter
 from .adapters.agy import AgyAdapter
@@ -361,12 +362,9 @@ ENV_REASON_VAR = "MESH_RUNNER_ENV_REASON"
 PROVIDER_REFUSAL_ROUTE = "provider_refusal_route"
 REFUSAL_COUNTERPART = {"claude": "codex", "codex": "claude"}
 CHAT_CHECK_SECONDS = 60
-GATE_HOLD = 75                      # start gate exit code: hold starts of this agent (EX_TEMPFAIL)
-GATE_HOLD_TASK = 76                 # start gate exit code: hold this task only; try the agent's next
 TASK_ENV_HOLD = "TASK_ENV_HOLD=neurohub_pilot_not_admitted"
 NEUROHUB_ENV_HOLD = "NeuroHub pilot route held"
 NEUROHUB_ROUTE_CHANGED = f"{NEUROHUB_ENV_HOLD}: the admitted route changed"
-GATE_HOLD_SECONDS = 120
 OWN_PROFILE_DAYS = 3       # a lane's status lists auth holds of the logins it launched this recently
 PAUSE_DENIAL = ": op_pause"      # note suffix of a launch refused because a pause landed mid-tick
 HOLD_RELOG_SECONDS = 1800
@@ -376,7 +374,6 @@ ROUTE_HOLD_ALERT_SECONDS = 1800
 _EVENTS_LOCK = threading.Lock()
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,63}")   # a name, never a flag
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-TASK_HOLD_SECONDS = 600                # a hold of one task (gate exit 76): re-asked when the task changes
 # A review start refused because the card's official route is not verified yet: the router writes that
 # route without touching the card's ``updated_at``, so a task hold would sit its full 10 minutes after the
 # route is ready (2026-11-16: 32 of 116 review handoffs, ~1.9 h in total). Re-asked at the gate cadence.
@@ -412,6 +409,8 @@ MENTION_MAX_FAILS = 5
 
 
 def make_adapter(agent: AgentConfig) -> Adapter:
+    if agent.harness == "acp":
+        return ACPAdapter(agent)
     if agent.harness == "codex":
         return CodexAdapter(agent.binary or "codex", agent.args, agent.codex_profile)
     if agent.harness == "kimi":
@@ -574,18 +573,15 @@ class _GitLabReads:
 
 
 def _requires_release_confirmation(gate: dict) -> bool:
-    """True only for an admitted reservation (``RES_ID`` + ``RES_ADMITTED == '1'``).
-    A non-admitted intent was never consumed on the server, so its end hook runs once
-    best-effort and must not enter or loop in ``gate_release_pending``."""
+    """Keep pointers to admitted reservations and scoped recovery routes until end confirms them."""
     return (isinstance(gate, dict) and bool(gate.get("RES_ID"))
-            and str(gate.get("RES_ADMITTED") or "") == "1")
+            and (gate.get("RES_ADMITTED") == "1" or bool(gate.get("RECOVERY_BINDING"))))
 
 
 # The start gate's admit says the server's slot table refused this card's profile and that it
 # recorded an overflow: the card's next reserve takes the next profile of its chain. That next
 # reserve is due now, not after the hold and the rest of the tick (a long tick held such a card
 # for over five minutes while the next profile had free slots). One more feed per call, never a loop.
-OVERFLOW_KEY = "TASK_ROUTE_OVERFLOW"
 # The end of a start attempt whose admit hit a full slot table and was fed again at once on an
 # overflow route. Deliberately free of the capacity hold's public wording: a card that starts on
 # its overflow route was never held, and the event log must not count it as held.
@@ -1692,6 +1688,13 @@ class AgentRunner:
         return frozenset([capped.id, *(b.id for b in later)]), paths
 
     def _workspace_candidate_fits(self, task: dict, mode: str) -> bool:
+        try:
+            permission = single_start.read(self.store, task["id"])
+            if permission and permission.get("neurohub") and mode == "work":
+                neurohub_recovery.workspace_scope(self, permission["neurohub"])
+                return True
+        except (MeshError, OSError, ValueError, WorkspaceError):
+            return False
         return checkout_scope.candidate_fits(self, task, mode)
 
     def _ownership_return_verdict(self, a: Attempt, task: dict) -> tuple[str, str, dict]:
@@ -2210,7 +2213,7 @@ class AgentRunner:
             return str(data["session_id"]), str(data["request_id"])
         return None
 
-    def _acquire(self, a: Attempt) -> bool:
+    def _acquire(self, a: Attempt, *, fresh_once: bool = False) -> bool:
         """Take the Mesh checkout idempotently across a lost response.
 
         Mesh treats a repeat POST with the same holder, session_id and request_id on a live checkout
@@ -2221,8 +2224,10 @@ class AgentRunner:
         forgets it; a refused replay (the lease was released or expired) is retried once with
         fresh ids."""
         pending = self._pending_checkout(a)
+        if fresh_once and (pending or self._read_pending(a.task_id) is not None):
+            return False
         flushed = False
-        for _ in range(3):
+        for _ in range(1 if fresh_once else 3):
             replay = pending is not None
             session_id, request_id = pending or (a.id, str(uuid.uuid4()))
             self.store.mark(self.agent.name, a.task_id, CHECKOUT_PENDING,
@@ -2232,10 +2237,11 @@ class AgentRunner:
             except MeshError as e:
                 self.store.event(a.id, "checkout_refused", str(e))
                 if e.status == 0 or e.status == 408 or e.status >= 500:
-                    log.warning("%s: checkout #%s answer lost (%s); the next acquire replays request %s",
-                                self.agent.name, a.task8, e, request_id[:8])
+                    log.warning("%s: checkout #%s answer lost (%s); kept request %s%s",
+                                self.agent.name, a.task8, e, request_id[:8],
+                                " for reconciliation" if fresh_once else " for replay")
                     return False                  # may exist on the server: keep the ids
-                held = self._read_pending(a.task_id) if e.status == 409 and not flushed else None
+                held = self._read_pending(a.task_id) if e.status == 409 and not flushed and not fresh_once else None
                 if held is not None:
                     # Mesh still holds the lease whose release never got through: release it with
                     # the kept token, then ask again in this same tick.
@@ -2803,6 +2809,12 @@ class AgentRunner:
         """Check the paid reservation and preserve existing Kimi attempt ownership."""
         gate = self._gate_of(a)
         account = neurohub.account_ref(self._routed_harness, env)
+        if scope := neurohub_recovery.bound_scope(self.store, a):
+            if (self._routed_harness != neurohub_recovery.HARNESS or not account
+                    or env.get(neurohub.WORK_VAR) != "1" or env.get(neurohub.PILOT_VAR) != "1"
+                    or env.get("MESH_RUNNER_TASK") != a.task_id or env.get("MESH_RUNNER_LANE") != a.agent
+                    or not neurohub_recovery.reserve_confirmed(scope, gate)):
+                return True
         if (account == neurohub.KIMI_ACCOUNT or a.harness == "pi") and (a.turns or a.session_id):
             previous = turn_usage.pi_launch_account(self.store, a)
             if account != previous and neurohub.KIMI_ACCOUNT in (account, previous):
@@ -3068,9 +3080,13 @@ class AgentRunner:
         routed = self._routed_harness
         rebind_harness = routed != a.harness and (routed == self.agent.harness or routed in self.alt_adapters)
         launch_harness = routed if rebind_harness else a.harness
+        if (neurohub_recovery.bound_scope(self.store, a)
+                and launch_harness != neurohub_recovery.HARNESS):
+            self._hold_task_env(a, NEUROHUB_ROUTE_CHANGED, expect)
+            return False
         gate = self._gate_of(a)
         expected_review_family = gate.get("ORIGINAL_REVIEW_CROSS_FAMILY")
-        launch_family = "google" if launch_harness == "agy" else launch_harness
+        launch_family = {"agy": "google", "zcode": "glm"}.get(launch_harness, launch_harness)
         if launch_harness == "pi":
             # Use only the reservation checked against the live paid route above.
             launch_family = {"neurohub/claude/api": "claude",
@@ -3154,11 +3170,14 @@ class AgentRunner:
             self._hold_task_env(a, runtime_identity.RESUME_NOTE, expect)
             return False
         if self.cfg.runtime_identity is not None and resume and a.session_id:
-            # A pinned runtime cannot silently replace a session or carry transcripts
-            # from an account sibling. Only local native-file inventory is inspected.
+            # A pinned runtime can resume only a session it can verify locally.
+            session_adapter = self.adapter_for(a.harness)
             try:
-                present = self.adapter_for(a.harness).session_verified(
-                    a.session_id, self.agent.profile_dir, env)
+                if isinstance(session_adapter, ACPAdapter):
+                    present = bool(a.log_path) and session_adapter.session_receipt_verified(
+                        Path(a.log_path), a.session_id, a.turns)
+                else:
+                    present = session_adapter.session_verified(a.session_id, self.agent.profile_dir, env)
             except OSError:
                 present = False
             if routed != a.harness or not present or self._context_overheated(a):
@@ -3192,7 +3211,11 @@ class AgentRunner:
                 self.store.update(a, harness=routed)
             a = self.store.get(a.id) or a
         adapter = self.adapter_for(a.harness)
-        if resume and a.session_id and first_prompt is not None and (over := self._context_overheated(a)):
+        container_acp = isinstance(adapter, ACPAdapter)
+        if container_acp and (len(workspaces) != 1 or (a.turns and (not resume or not a.session_id))):
+            self._hold_task_env(a, "ACP requires one workspace and continuity of an accepted session", expect)
+            return False
+        if not container_acp and resume and a.session_id and first_prompt is not None and (over := self._context_overheated(a)):
             # The session's context grew past the limit in one call; resuming it would
             # resend all of it on every call. The task continues in a new session, in this very turn, with
             # the card's context of a fresh start and the event that woke it.
@@ -3205,7 +3228,8 @@ class AgentRunner:
             a = self.store.get(a.id) or a
             resume, prompt_text = False, (first_prompt() + "\n\n[runner] The event that resumed this card, "
                                           "now continued in this fresh session:\n" + prompt_text)
-        guard_file = self._path_guard_launch(a) if resume and a.session_id else ""
+        # ACP always sees the same isolated checkout path in Docker, even if the host slot moves.
+        guard_file = self._path_guard_launch(a) if resume and a.session_id and not container_acp else ""
         if guard_file is None:
             if metadata:
                 return False
@@ -3238,6 +3262,8 @@ class AgentRunner:
         def build_argv() -> list[str]:
             argv = (adapter.resume_argv if resume else adapter.start_argv)(
                 sid, self.agent.profile_dir, workspaces)
+            if container_acp:
+                return adapter.bind_turn(argv, log_path.parent, log_path, a, self.cfg.mesh_url)
             if env.get(neurohub.WORK_VAR) == '1' and a.mode != 'work':
                 argv = adapter.with_read_only(argv)
             return self._with_override_marks(adapter, argv, a.task_id, a.harness)
@@ -3312,6 +3338,8 @@ class AgentRunner:
                     self.life.to_ready(a, pid=0, stamp="", note=reason)
                     self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, reason)
                     return False
+        if not metadata:
+            prompt_text = prompts.ensure_turn_rule(prompt_text, a.harness)
         # Session preparation may have consumed free space.
         # Check again before the durable authorization callback or writer creation.
         if disk_reason := self.pool.disk_hold():
@@ -3451,6 +3479,10 @@ class AgentRunner:
                 producer.register(a, issued)
 
         launch_env = self._writer_launch_env(a, env, expect)
+        if container_acp:
+            if launch_env.get("MESH_RUNNER_TASK") != a.task_id or not self.agent.key:
+                return self._deny_launch(a, intent, pending_wait, "acp_writer_changed")
+            launch_env[ACP_MESH_KEY_ENV] = self.agent.key
         if routed in neurohub.HARNESSES and (launch_env.get("MESH_RUNNER_TASK") != a.task_id
                 or launch_env.get("MESH_RUNNER_LANE") != self.agent.name
                 or launch_env.get("MESH_RUNNER_CHECKOUT_GENERATION") != str(a.checkout.get("generation"))):
@@ -3586,15 +3618,20 @@ class AgentRunner:
                 self._api_unspent(a, api_attempt)
                 return self._deny_launch(a, intent, pending_wait, "exact owner admission differs",
                                          before_spawn if reserved else None)
-            if delivery_hold := delivery_resolution.pending_reason(self.store, a.task_id, own_launch=a.id):
+            recovery_scope = neurohub_recovery.bound_scope(self.store, a)
+            if delivery_hold := delivery_resolution.pending_reason(
+                    self.store, a.task_id, own_launch=a.id,
+                    preserved=recovery_scope["previous_attempt"] if recovery_scope else ""):
                 self._api_unspent(a, api_attempt)
                 return self._deny_launch(a, intent, pending_wait, delivery_hold,
                                          before_spawn if reserved else None)
+            wrapper_pin = adapter.headless_wrapper_pin(
+                a.harness, self.cfg.headless_route_pins.get(self.agent.name), argv, interactive_driver)
             proc = adapter.spawn(Launch(argv, self.agent.profile_dir,
                                        launch_env, prompt_text,
                                        registered, None if interactive_driver else interactive.delivery_path(
                                            interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id),
-                                       rendezvous=rendezvous_spec), log_path)
+                                       rendezvous=rendezvous_spec, wrapper_pin=wrapper_pin), log_path)
         except LaunchProbeDenied as exc:
             self.procs.pop(a.id, None)
             self._api_unspent(a, api_attempt)
@@ -4106,6 +4143,9 @@ class AgentRunner:
                 break                                    # newest first: the rest predate this turn
             if row.get("agent_id") != self.agent_id:
                 continue
+            if a.harness == "acp" and (row.get("task_id"), row.get("session_id"), row.get("turn_id")) != (
+                    a.task_id, a.id, str(a.turns)):
+                continue
             if prompt_wait and (
                     row.get("kind") != "wait" or not row.get("id") or not row.get("wait_id")
                     or row.get("task_id") not in (None, "", a.task_id)
@@ -4379,6 +4419,9 @@ class AgentRunner:
             self._close_no_outcome_window(a)
             self._settle_outcome(a, task, result, comments, mesh_wait)
             return
+        if result.is_error and neurohub_recovery.bound_scope(self.store, a):
+            self._finish(a, "failed", "NeuroHub recovery provider turn refused")
+            return
         if auth_profile is not None:
             self._end_limit_streak(a)                  # not a limit: a later one starts a new streak
             self._authentication_failed(a, auth_profile)
@@ -4398,6 +4441,19 @@ class AgentRunner:
                 self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, runtime_identity.RESUME_NOTE)
                 self._log_hold('native resume', a.task8, runtime_identity.RESUME_NOTE)
             return
+        if (a.harness == "acp" and result.finished and result.session_id and not changed_session
+                and result.provider_status == "telemetry_failed"):
+            # An ACP command can already be durable on Mesh when telemetry export
+            # fails. Older CLIs reported this as a terminal error.
+            comments = self._comments(a.task_id)
+            read = self._read_outcome(a, result, comments)
+            if read.deferred:
+                self._defer_outcome_read(a)
+                return
+            if read.outcome is not None:
+                self._close_no_outcome_window(a)
+                self._settle_outcome(a, task, result, comments, read)
+                return
         stream_never_began = (not result.finished and not result.is_error and not result.final_text
                               and not result.session_id and bool(stderr.strip()))
         outage_turn = (result.provider_status in ("rate_limit", "unavailable", "session_missing")
@@ -5417,7 +5473,8 @@ class AgentRunner:
         before the route (``current_route`` false) never re-routes: the next spawn
         re-checks the lane's current environment.
         """
-        if not self.agent.on_auth_command or not auth.held(self.store, profile):
+        if (not self.agent.on_auth_command or neurohub_recovery.fallback_held(self.store, a)
+                or not auth.held(self.store, profile)):
             return False
         if a.harness == "codex":
             return False                       # the fallback IS codex: repair the login, then clear-auth-hold
@@ -5488,6 +5545,8 @@ class AgentRunner:
         and reset time go to the command, so the account returns at ``resetsAt``, not by a guess."""
         if self._limit_router is None and not self.agent.on_limit_command:
             return None
+        if neurohub_recovery.fallback_held(self.store, a):
+            return False
         env = dict(os.environ, MESH_RUNNER_AGENT=self.agent.name, MESH_RUNNER_TASK=a.task_id, MESH_RUNNER_MODE=a.mode)
         evidence = ()
         if a.harness in neurohub.HARNESSES:
@@ -7223,11 +7282,22 @@ class AgentRunner:
         return "completed"
 
     @staticmethod
-    def _neurohub_unsent(adapter: Adapter, events: list[dict], result: TurnResult, journal: dict) -> str:
+    def _neurohub_unsent(adapter: Adapter, events: list[dict], result: TurnResult, journal: dict,
+                         *, recovery: bool = False) -> str:
         if (journal.get("phase") != "native-exited" or type(journal.get("returncode")) is not int
                 or journal["returncode"] <= 0 or not result.finished or adapter.stream_opened(events)
                 or any(e.get("type") == "mesh_runner.prompt_ack" for e in events)):
             return ""
+        if recovery and result.provider_status == "error":
+            diagnostics = [e for e in events if e.get("type") == "diagnostic" and e.get("stage") == "transport"]
+            if len(diagnostics) == 1:
+                refusal = diagnostics[0]
+                code = refusal.get("code")
+                if (isinstance(code, str) and code.startswith("neurohub_payment_")
+                        and refusal.get("status") == "error" and refusal.get("sent") is False
+                        and all(type(refusal.get(key)) is int and refusal[key] == 0
+                                for key in ("calls", "receipts"))):
+                    return "unsent"
         return {
             "auth": NEUROHUB_AUTH_UNSENT,
             "quota": HEADLESS_QUOTA_UNBOUND,
@@ -7249,10 +7319,14 @@ class AgentRunner:
             return "headless-exec-unconfirmed", ""
         path = Path(intent["log_path"])
         adapter = self.adapter_for(a.harness)
-        result = adapter.parse(path)
         events = read_events(path)
+        if isinstance(adapter, ACPAdapter):
+            return adapter.delivery_verdict(events, intent, journal)
+        result = adapter.parse(path)
         if a.harness in neurohub.HARNESSES:
-            disposition = self._neurohub_unsent(adapter, events, result, journal)
+            recovery = (result.provider_status == "error"
+                        and bool(neurohub_recovery.bound_scope(self.store, a)))
+            disposition = self._neurohub_unsent(adapter, events, result, journal, recovery=recovery)
             if disposition == NEUROHUB_SESSION_MISSING and not intent.get("resume"):
                 return HEADLESS_START_UNSENT, ""
             if disposition:
@@ -7300,26 +7374,7 @@ class AgentRunner:
         # native terminal result acknowledges this input, including an error result;
         # delivery is not task success. Without a terminal, an exact native input
         # acceptance receipt is required. Ambiguous terminal evidence never ACKs.
-        if a.harness == "claude":
-            # One process, one input: a background task finishing in the same session adds its own `result`
-            # (num_turns 0) before or after the turn's. Several terminals all bound to this session carry at
-            # least the evidence of one; a terminal of any other session is ambiguous and never ACKs.
-            terminals = [e for e in events if e.get("type") == "result"]
-            if any(t.get("session_id") != result.session_id for t in terminals):
-                return "headless-native-terminal-mismatch", ""
-            if not terminals and not accepted:
-                return "headless-native-terminal-mismatch", ""
-        elif a.harness in ("kimi", "zcode", "agy"):
-            # print modes write no acceptance receipt: only a finished, session-bound stream acknowledges
-            if not result.finished:
-                return "headless-native-terminal-mismatch", ""
-        else:
-            sessions = [e.get("thread_id") for e in events if e.get("type") == "thread.started"]
-            terminals = [e for e in events if e.get("type") in ("turn.completed", "turn.failed")]
-            if sessions != [result.session_id] or len(terminals) > 1 or (not terminals and not accepted):
-                return "headless-native-terminal-mismatch", ""
-        return "completed", ("headless.native-accepted" if accepted and not result.finished
-                             else "headless.bound-terminal")
+        return headless_acceptance.stream_verdict(a.harness, events, result.session_id, result.finished, accepted)
 
     def _prompt_wait_outcome(self, a: Attempt) -> OutcomeRead | None:
         """Read a wait accepted by Mesh during this launch, with its active receipt.
@@ -7400,6 +7455,12 @@ class AgentRunner:
                     and resolution != "completed"):
                 # Losing the original log or journal cannot establish that the paid request was unsent.
                 resolution = NEUROHUB_DELIVERY_UNKNOWN
+            if (resolution in ("unsent", HEADLESS_START_UNSENT, HEADLESS_QUOTA_UNBOUND, NEUROHUB_AUTH_UNSENT,
+                               NEUROHUB_BACKOFF_UNSENT, NEUROHUB_SESSION_MISSING)
+                    and neurohub_recovery.bound_scope(self.store, a)):
+                self.store.event(a.id, "neurohub_recovery_refused", resolution)
+                self._finish(a, "aborted", "NeuroHub recovery was refused before delivery")
+                return False
             if resolution == HEADLESS_START_UNSENT:
                 if self._end_after_start_refusals(a, intent):
                     return False
@@ -7846,6 +7907,8 @@ class AgentRunner:
 
     def _settle_attempt(self, a: Attempt) -> None:
         """Settle one active attempt if its turn is over (the body of ``settle_finished``)."""
+        if neurohub_recovery.preserve_unknown(self, a):
+            return
         if self._settle_rendezvous(a):
             return
         if a.state == "unknown" and delivery_resolution.operator_cleanup_pending(a):
@@ -10293,10 +10356,10 @@ class AgentRunner:
         if state == "merged":
             if m.get("job_trigger"):
                 return self._merge_job_finished(a, wait, mr, result)
-            wait["met"] = True
             commit = checkout_scope.merge_commit(mr)
-            if wait.get("mesh_wait_id"):
-                m[checkout_scope.MERGE_SHA] = commit
+            if wait.get("mesh_wait_id") and not checkout_scope.record_merge(self, a, wait, mr, commit):
+                return ""
+            wait["met"] = True
             at = commit or mr.get("sha") or "unknown"
             return f"MR !{iid} ({project}) merged at {at}: deploy / verify as the task requires"
         if state == "closed":
@@ -13901,6 +13964,9 @@ class AgentRunner:
                    MESH_RUNNER_TASK=task_id, MESH_RUNNER_MODE=mode, MESH_RUNNER_PHASE=phase,
                    MESH_RUNNER_HARNESS=attempt.harness if attempt else self.agent.harness,
                    MESH_RUNNER_ATTEMPT=attempt.id if attempt else "")
+        if attempt is not None and phase in ("reserve", "admit", "paid-recheck"):
+            if scope := neurohub_recovery.bound_scope(self.store, attempt):
+                env[neurohub_recovery.ENV] = neurohub_recovery.encode(scope)
         if getattr(self.agent, 'gate_owner_admission', None) and self.cfg.config_path:
             env["MESH_RUNNER_GATE_OWNER_CHECK"] = json.dumps([
                 sys.executable, str(Path(gate_owner.__file__).resolve())])
@@ -14043,130 +14109,7 @@ class AgentRunner:
 
     def _gate(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = None,
               gate: dict | None = None, *, require_capacity: bool = False) -> tuple[str, dict]:
-        """One phase of the operator's start gate: `reserve` (before a session starts or
-        resumes), `admit` (the Mesh checkout is held: the writer is known), `renew`
-        (heartbeat of a running turn), `transport` (chat-only, no reservation). ('', merged outputs) = go; (reason, gate) = hold."""
-        gate = dict(gate or {})
-        gate.pop(OVERFLOW_KEY, None)               # only this run's own output may ask for overflow
-        if phase == "admit" and attempt is not None:
-            self._neurohub_admits.pop(attempt.id, None)
-        if phase != "transport":
-            self._gate_task_only = False
-            self._gate_pool_held = ""
-            self._gate_quota_refusal = None
-        from . import access_recovery
-        if phase in ("reserve", "admit") and (delivery_hold := delivery_resolution.pending_reason(
-                self.store, task_id, own_launch=attempt.id if attempt is not None else "")):
-            self._gate_task_only = True
-            return delivery_hold, gate
-        if phase in ("reserve", "admit") and access_recovery.held(self.store, self.agent.name, task_id):
-            self._gate_task_only = True
-            return access_recovery.REASON, gate
-        quota_required = phase in ("reserve", "admit") and (require_capacity or self._quota_admission_required(attempt))
-        prechange_status, prechange_reason = (
-            self._prechange_task_status(task_id, mode)
-            if phase in ("reserve", "admit")
-            else ("no", "")
-        )
-        prechange_required = prechange_status == "yes"
-        if not self.agent.start_gate_command:
-            if prechange_status == "unknown":
-                self._gate_task_only = True
-                return prechange_reason or "prechange task state unavailable", gate
-            if prechange_required:
-                self._gate_task_only = True
-                return "prechange task requires a capable start gate", gate
-            return ("account capacity admission requires a capable start gate", gate) if quota_required else ("", gate)
-        # A new working rule selects its task profile during reserve. Observing the
-        # lane's base account first could deny a different, fully admitted route.
-        probe_after_route = phase == "reserve" and self._neurohub_work_rule_eligible(task_id, mode)
-        if phase in ("reserve", "admit") and self.agent.launch_probe_command and not probe_after_route:
-            obs = self._capture_launch(task_id, attempt)
-            if quota_required and obs is not None and not obs.available:
-                # bounded local cadence (the caller's resume/start hold); never a task WAIT or lane park
-                return self._launch_hold_reason(obs), gate
-        if phase == "reserve":
-            self._route_event()
-        if phase == "reserve" and self._agent_gate_hold:
-            reason, until, source = self._agent_gate_hold
-            if source in self._gate_hold and time.monotonic() < until:
-                self._note_route_hold(reason)
-                return reason, gate
-        hook_env = self._hook_env(task_id, mode, phase, attempt, gate)
-        if quota_required:
-            hook_env["MESH_RUNNER_REQUIRE_ACCOUNT_CAPACITY"] = "1"
-        implementation = self._gate_implementation() if phase in ("reserve", "admit") else None
-        # A controller publication during the hook must remain visible as new evidence.
-        quota_snapshot = self.prestart.quota_snapshot() if phase == "admit" else None
-        rc, out, err = self._run_hook(self.agent.start_gate_command,
-                                      hook_env, timeout=15 if phase == "transport" else 120)
-        post_route_obs = (self._capture_launch(task_id, attempt)
-                          if probe_after_route and self.agent.launch_probe_command else None)
-        if phase in ("reserve", "admit"):
-            self._gate_implementations.pop(task_id, None)
-            if rc != 0 and implementation is not None:
-                self._gate_implementations[task_id] = implementation
-        if rc == 0:
-            fresh = self._kv(out)
-            gate.update(fresh)
-            if quota_required and post_route_obs is not None and not post_route_obs.available:
-                return self._launch_hold_reason(post_route_obs), gate
-            if quota_required and fresh.get("ACCOUNT_CAPACITY_READY") != "1":
-                return "account capacity admission was not confirmed by the start gate", gate
-            if prechange_status == "unknown" and not self._is_prechange_gate(gate):
-                self._gate_task_only = True
-                return prechange_reason or "prechange task state unavailable", gate
-            if prechange_required or self._is_prechange_gate(gate):
-                if not (str(gate.get("RES_PRECHANGE_PROFILE") or "").strip()
-                        and str(gate.get("RES_PRECHANGE_HARNESS") or "").strip()
-                        and str(gate.get("RES_PRECHANGE_DIGEST") or "").strip()):
-                    self._gate_task_only = True
-                    return "prechange task admission was not confirmed by the start gate", gate
-                if phase == "admit" and fresh.get("RES_PRECHANGE_ADMITTED") != "1":
-                    self._gate_task_only = True
-                    return "prechange task admit was not confirmed by the start gate", gate
-            if phase == "admit":
-                self._clear_agent_gate_hold()
-                self._clear_pool_gate_hold_for_admit(task_id, gate)
-                if (attempt is not None and fresh.get("RES_CONSUMED") == "1"
-                        and fresh.get("RES_ADMITTED") == "1" and fresh.get("RES_GENERATION")):
-                    if receipt := self._neurohub_reservation(attempt, gate):
-                        self._neurohub_admits[attempt.id] = receipt
-            if phase in ("reserve", "admit"):
-                self._route_hold_seen = None
-            return "", gate
-        if phase != "transport":
-            self._gate_task_only = rc == GATE_HOLD_TASK
-        if rc in (GATE_HOLD, GATE_HOLD_TASK):
-            if rc == GATE_HOLD_TASK and phase in ("reserve", "admit"):
-                access_recovery.remember(self, task_id, mode, self._kv(out).get("ACCESS_HOLD", ""))
-            reason = gate_hold_reason(out)
-            gate.update(self._kv(out))
-            if phase in ("reserve", "admit"):
-                self._note_route_hold(reason)
-            if writer_hold(reason) and phase != "transport":
-                # another lane still writes this card: hold the card, never the lane's other starts
-                self._gate_task_only = True
-                return reason, gate
-            if rc == GATE_HOLD and phase in ("reserve", "admit"):
-                pool_ref = pool_hold_ref(out, gate)
-                if pool_ref:
-                    self.prestart.record_pool_hold(pool_ref, reason, task_id, phase, out, gate, quota_snapshot)
-                elif not quota_required or (phase == "admit" and not _quota_only_gate_refusal(out)):
-                    key = ("agent", reason)
-                    failures = min(self._gate_failures.get(key, 0) + 1, 4)
-                    self._gate_failures = {
-                        **{k: v for k, v in self._gate_failures.items() if k[0] != "agent"},
-                        key: failures,
-                    }
-                    until = time.monotonic() + min(GATE_HOLD_SECONDS * 2 ** (failures - 1), TASK_HOLD_SECONDS)
-                    self._agent_gate_hold = (reason, until, task_id)
-                    self._gate_hold[task_id] = (reason, until)
-                    self._hold_route = self._routed_harness
-            return reason, gate
-        log.warning("%s: start gate %s #%s rc=%s: %s", self.agent.name, phase, task_id[:8], rc,
-                    (err or out).strip()[:200])
-        return f"start gate failed ({phase}, rc {rc})", gate
+        return start_gate.run(self, phase, task_id, mode, attempt, gate, require_capacity=require_capacity)
 
     def _note_route_hold(self, reason: str, at: dt.datetime | None = None) -> bool:
         """One operator alert when the runtime route has held this lane with the same reason for
@@ -14266,9 +14209,8 @@ class AgentRunner:
         """Release what the gate holds for this task, once. An admitted reservation
         (``RES_ADMITTED=1``) is first written to ``gate_release_pending`` and only then taken off
         the ``gate`` mark, so a crash while the end hook runs leaves it recorded; the pending entry
-        goes once the hook confirms the release (``RELEASE_CONFIRMED=1``). Non-admitted intents
-        (``RES_ADMITTED != "1"``) run the end hook once best-effort without arming
-        ``gate_release_pending``."""
+        goes once the hook confirms the release (``RELEASE_CONFIRMED=1``). A scoped recovery
+        route also needs confirmation. Other non-admitted intents run the end hook once."""
         gate = self._gate_of(a)
         if not gate:
             if outcome == "turn-end":
@@ -14685,7 +14627,8 @@ class AgentRunner:
         return reason
 
     def _hold_reason(self, task: dict, mode: str, reconcile: bool = False) -> str:
-        if delivery_hold := delivery_resolution.pending_reason(self.store, task["id"]):
+        if delivery_hold := delivery_resolution.pending_reason(
+                self.store, task["id"], lane=self.agent.name if mode == "work" else ""):
             return delivery_hold
         if reason := single_start.hold(self.store, self.agent.name, task["id"], resume=mode != "work"):
             return reason
@@ -15149,6 +15092,16 @@ class AgentRunner:
         from . import cap_rearm
         if self.hold_reason(task, mode):
             return False
+        try:
+            permission = single_start.read(self.store, task["id"])
+        except single_start.Denied as exc:
+            self._log_hold("start", task["id"][:8], str(exc))
+            return False
+        paid = permission.get("neurohub") if permission else None
+        if paid and (mode != "work" or overflow_retry or metadata_only(task, mode)
+                     or self.store.mark_holders(task["id"], "gate")
+                     or self._read_pending(task["id"]) is not None):
+            return False
         if not recovery and mode == "work" and self._ship_merge_wait(task, "work"):
             # handed back after a reviewer's SHIP on the head: the runner declared the merge wait, the gate
             # runs without the author; the author's session starts on the gate's answer (_resume_one)
@@ -15196,16 +15149,33 @@ class AgentRunner:
         try:
             single_start_ticket = single_start.claim(
                 self.store, self.agent.name, task["id"],
-                recovery_id=recovery_permission["id"] if recovery else None)
+                recovery_id=recovery_permission["id"] if recovery else None,
+                neurohub_id=paid["intent_id"] if paid else None)
         except single_start.Denied as exc:
             self._log_hold("start", task["id"][:8], str(exc))
             return False
         self._gate_task_only = False
         self._gate_asked = True
         began = time.monotonic()
-        reason, gate = self._gate("reserve", task["id"], mode)
+        a = None
+        if paid:
+            try:
+                a = self.store.create(self.agent.name, task["id"], self.agent.harness, task.get("title", ""),
+                                      mode=mode, cap_rearm=rearm["id"] if rearm else None,
+                                      queue_order=queue_trace)
+                single_start.bind(self.store, a, single_start_ticket)
+            except sqlite3.IntegrityError:
+                return False
+            except single_start.Denied as exc:
+                self.life.to_aborted(a, note=str(exc))
+                return False
+            self.store.event(a.id, "neurohub_recovery_start", paid["intent_id"])
+        reason, gate = (self._gate("reserve", task["id"], mode, a) if paid
+                        else self._gate("reserve", task["id"], mode))
         if reason:
-            self._turn_end(task["id"], mode, None, gate, "held")
+            self._turn_end(task["id"], mode, a, gate, "held")
+            if paid:
+                self.life.to_aborted(a, note=f"held: {reason}")
             # a hold of this one task (a human gate on it) must not stop the agent's other starts;
             # it stands until the task changes (an answer lifts the gate) or 10 min pass
             self._record_gate_hold(task, reason, gate)
@@ -15214,27 +15184,32 @@ class AgentRunner:
                 self._review_gate_refused(task, reason)
             return False
         if held := self._matching_pool_hold(task["id"], gate, env_checked=False):
-            self._turn_end(task["id"], mode, None, gate, "held")
+            self._turn_end(task["id"], mode, a, gate, "held")
+            if paid:
+                self.life.to_aborted(a, note=f"held: {held['reason']}")
             self._hold_matching_pool(task, mode, held, gate)
             if refusal := held.get("quota_refusal"):
                 self.prestart.save_quota(task["id"], mode, refusal)
             return False
         self._clear_hold_log(task["id"][:8], "start")
-        try:
-            a = self.store.create(self.agent.name, task["id"], self.agent.harness, task.get("title", ""),
-                                  mode=mode, cap_rearm=rearm["id"] if rearm else None,
-                                  queue_order=queue_trace)
-        except sqlite3.IntegrityError:
-            self._turn_end(task["id"], mode, None, gate, "not-started")
-            return False
-        if overflow_retry:
-            self._overflow_attempt = a.id
-        self._remember_gate(a, gate)
-        try:
-            single_start.bind(self.store, a, single_start_ticket)
-        except single_start.Denied as exc:
-            self._hold_task_env(a, str(exc), ("starting",))
-            return False
+        if a is None:
+            try:
+                a = self.store.create(self.agent.name, task["id"], self.agent.harness, task.get("title", ""),
+                                      mode=mode, cap_rearm=rearm["id"] if rearm else None,
+                                      queue_order=queue_trace)
+            except sqlite3.IntegrityError:
+                self._turn_end(task["id"], mode, None, gate, "not-started")
+                return False
+            if overflow_retry:
+                self._overflow_attempt = a.id
+            self._remember_gate(a, gate)
+            try:
+                single_start.bind(self.store, a, single_start_ticket)
+            except single_start.Denied as exc:
+                self._hold_task_env(a, str(exc), ("starting",))
+                return False
+        else:
+            self.store.mark(self.agent.name, task["id"], "gate", json.dumps(gate))
         if recovery:
             self.store.event(a.id, "recovery_author_start", recovery_permission["id"])
         if mode == "work":
@@ -15265,7 +15240,9 @@ class AgentRunner:
             log.info("%s: #%s prep started on next-action generation %s", self.agent.name, task["id"][:8], generation)
         if not started:
             self._release_gate(a, "not-started")
-            if not recovery and not overflow_retry and self._overflow_feed == task["id"]:
+            if paid and (cur := self.store.get(a.id)) and cur.state in {"starting", "ready"} and not cur.pid:
+                self._finish(cur, "aborted", "NeuroHub recovery start refused")
+            if not (paid or recovery or overflow_retry) and self._overflow_feed == task["id"]:
                 self._lift_overflow_hold(task["id"])
                 log.info("%s: #%s slot table full on its profile; overflow fed now",
                          self.agent.name, task["id"][:8])
@@ -15330,12 +15307,16 @@ class AgentRunner:
         # Cold readiness holds must retain the requested scope across restart.
         # This is not admission: checkout, ownership and fresh scope are still
         # checked below, and recovery revalidates the request before any lease.
+        paid = neurohub_recovery.bound_scope(self.store, a)
         self.store.mark(self.agent.name, a.task_id, RECEIPT_KEY,
                         json.dumps({"attempt": a.id, "scope":
                                     "metadata-only" if metadata_only(task, mode) else "workspace"}))
         try:
             env = self._fresh_env(a.task_id)
             self._start_mark("env")
+            if paid and (self._neurohub_route_changed(a, env)
+                         or neurohub_recovery.HARNESS not in {self.agent.harness, *self.alt_adapters}):
+                raise single_start.Denied(NEUROHUB_ROUTE_CHANGED)
             if mismatch := self._prechange_env_mismatch(
                     self._gate_of(a), env, self._routed_harness, task_id=a.task_id, mode=a.mode):
                 self._hold_task_env(a, f"prechange route drifted: {mismatch}", ("starting",))
@@ -15355,7 +15336,10 @@ class AgentRunner:
                 return False
             if not (text_only or metadata_only(task, mode)):
                 links = None
-                if self.cfg.bob_checkout_scope is not None:
+                if paid:
+                    scope, _ = neurohub_recovery.workspace_scope(self, paid)
+                    links = scope.links
+                elif self.cfg.bob_checkout_scope is not None:
                     scope = checkout_scope.read(self, task, mode)
                     links = scope.links
                     if planned_bob and scope.pin != planned_bob:
@@ -15366,7 +15350,7 @@ class AgentRunner:
                 if self._repo_preflight_refused(a, task, backoff, links=links):
                     return False               # before any Mesh checkout, lease or model turn
             self._start_mark("preflight")
-            acquired = self._acquire(a)
+            acquired = self._acquire(a, fresh_once=True) if paid else self._acquire(a)
             self._start_mark("checkout")
             if not acquired:
                 self.life.to_aborted(a, note="checkout refused")
@@ -15377,6 +15361,8 @@ class AgentRunner:
             # tasks that have never run (and therefore have no progress to park).
             blocked = self._auth_blocked(a, env)
             if blocked:
+                if paid:
+                    raise single_start.Denied("NeuroHub recovery profile authentication held")
                 # A profile hold is durable even without a fallback policy. Keep
                 # one ready attempt so a restart or the next feed tick cannot
                 # create another aborted start against the same held profile.
@@ -15404,7 +15390,12 @@ class AgentRunner:
                 return False
             text_only = self._neurohub_text_scope(a, task, env)
             no_workspace = text_only or metadata_only(task, mode)
-            if recovery:
+            if paid:
+                scope, targets = neurohub_recovery.workspace_scope(self, paid)
+                if no_workspace or not neurohub_recovery.writer_digest(paid, a, self._gate_of(a).get("RES_ID")):
+                    raise single_start.Denied("NeuroHub recovery checkout did not match the fresh writer")
+                planned_bob = None
+            elif recovery:
                 scope = checkout_scope.recovery_scope(self, a.task_id, recovery["repository"])
                 if no_workspace or scope is None or not single_start.pause_matches(self, recovery):
                     self._finish(a, "aborted", "recovery author admission changed after checkout")
@@ -15420,15 +15411,22 @@ class AgentRunner:
             if not no_workspace and self._repo_preflight_refused(a, task, backoff, links=scope.links, checked_out=True):
                 return False
             lane = [] if no_workspace else self.lane_repos
-            targets = scope.targets(self, lane)
-            journal = [] if no_workspace else self._ownership_checkpoints(a, task)
+            if not paid:
+                targets = scope.targets(self, lane)
             # a turn-cap continuation goes on in the card's own working copies (``_turn_cap_carry``)
-            carried_from, carried = (frozenset(), {}) if no_workspace else self._turn_cap_carry(a.task_id, a.id)
+            carried_from, carried = (frozenset(), {}) if no_workspace or paid else self._turn_cap_carry(a.task_id, a.id)
+            if recovery and recovery.get("archive"):
+                if carried:
+                    raise InventoryError("recovery archive: separate turn-cap work is still carried")
+                from .checkpoint_archive import adopt
+                journal = adopt(self, a, recovery, targets)
+            else:
+                journal = [] if no_workspace or paid else self._ownership_checkpoints(a, task)
             snapshots = {r["repo"] for r in journal}
             inventory = self._attempt_repos(a) if journal else lane
             plan = repo_admission.workspace_plan(inventory, targets, snapshots | set(carried))
-            if recovery and (targets is None or {repo.name for repo in plan} != targets):
-                self._finish(a, "aborted", "recovery author workspace scope changed")
+            if (paid or recovery) and (targets is None or {repo.name for repo in plan} != targets):
+                self._finish(a, "aborted", "recovery workspace scope changed")
                 return False
             inheritable = {name: p for name, p in carried.items()
                            if name not in snapshots and self.pool.inheritable(p, carried_from)}
@@ -15444,7 +15442,7 @@ class AgentRunner:
                 return False
             had_workspaces = bool(self.pool.leased_to(a.id))
             self._start_mark("task")           # auth, the card read again, its checkpoints and carried slots
-            previous = {} if no_workspace else {**self._previous_workspaces(a), **carried}
+            previous = {} if no_workspace or paid else {**self._previous_workspaces(a), **carried}
             if scope.pin:
                 bob_checkout_scope.record(self, a, scope.pin)
             paths = []
@@ -15481,6 +15479,9 @@ class AgentRunner:
                                                                      "inherited": inherited}))
                 log.info("%s: #%s turn-cap continuation goes on in its own held worktree(s): %s",
                          self.agent.name, a.task8, ", ".join(inherited))
+        except single_start.Denied as exc:
+            self._finish(a, "aborted", str(exc))
+            return False
         except MeshError:
             self._finish(a, "aborted", "task unreadable after checkout; no turn started")
             self._task_backoff[a.task_id] = backoff
@@ -15556,7 +15557,7 @@ class AgentRunner:
                     str(gate.get("RES_PRECHANGE_HARNESS") or ""),
                     mode,
                 )
-        if reason and not recovery and overflow_requested(gate) and self._overflow_feed is None:
+        if reason and not (paid or recovery) and overflow_requested(gate) and self._overflow_feed is None:
             self._overflow_feed = task["id"]          # _start_one feeds it again at once
             self._overflow_reason = reason
             self._log_hold("start at admit", a.task8, reason)
@@ -15577,7 +15578,7 @@ class AgentRunner:
             self._finish(a, "aborted", "recovery author admission changed before launch")
             return False
         prompt, before_spawn, observed = self._prepare_first_start(a, task)
-        keep, why, loss = ("", "", {}) if recovery else self._ownership_return_verdict(a, task)
+        keep, why, loss = ("", "", {}) if paid or recovery else self._ownership_return_verdict(a, task)
         if why:
             self.store.event(a.id, "ownership_return", json.dumps({
                 "task": a.task_id, "lane": self.agent.name, "attempt": a.id, "turn": a.turns + 1,

@@ -252,11 +252,13 @@ def make_plan(ar, client: ChatClient, chat_workspace: str = "none"):
         adapter = pinned(ar.adapter_for(harness), profile)
         if not isinstance(adapter, InteractiveAdapter):
             raise ChatRefused("headless_forbidden", "chats run in interactive sessions only")
+        acp_read_only = turn.get("acp_read_only") is True
+        workspace = "read" if acp_read_only else chat_workspace
         thread = turn["thread_id"]
         key = window_key(thread)
         sid, resume = session_for(adapter, ar, thread, env)
-        had_slot = chat_workspace == "write" and ar.pool.leased_path(key) is not None
-        slot = lease_slot(ar, thread) if chat_workspace == "write" else None
+        had_slot = workspace == "write" and ar.pool.leased_path(key) is not None
+        slot = lease_slot(ar, thread) if workspace == "write" else None
         # a write chat runs IN its slot, so its write tools reach the slot and nothing else of the agent's
         # (the profile directory stays out of reach; the card sessions' profile-cwd + add-dir model is not used)
         cwd = slot or ar.agent.profile_dir
@@ -268,9 +270,11 @@ def make_plan(ar, client: ChatClient, chat_workspace: str = "none"):
         # lane: no repository and nothing denied here: the chat runs with the tools the lane's own arguments
         # allow, as its card turns do (the operator's choice: who may chat with the agent may use its tools)
         try:
-            if chat_workspace != "lane":
+            if workspace != "lane":
                 argv = adapter.with_read_only(argv) if slot is None else adapter.with_slot_confined(argv)
         except NotImplementedError as e:
+            if acp_read_only:
+                raise ChatRefused("acp_read_only_unsupported", f"{harness} cannot run an ACP turn read-only") from e
             if slot is not None:
                 if not had_slot:                            # leased just now; a held one may have a live window
                     return_slot(ar, thread)

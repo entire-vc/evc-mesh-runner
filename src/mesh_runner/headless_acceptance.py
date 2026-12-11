@@ -39,6 +39,29 @@ def accepted(directory: Path, key: str, intent: dict) -> bool:
                       "session_id": intent['session_id'], "hook_event_name": "UserPromptSubmit"}
 
 
+def stream_verdict(harness: str, events: list[dict], session_id: str, finished: bool,
+                   accepted: bool) -> tuple[str, str]:
+    mismatch = "headless-native-terminal-mismatch", ""
+    if harness == "claude":
+        # A background task can add its own result before or after this turn.
+        # Every terminal in this process must belong to the same session.
+        terminals = [event for event in events if event.get("type") == "result"]
+        if any(event.get("session_id") != session_id for event in terminals):
+            return mismatch
+        if not terminals and not accepted:
+            return mismatch
+    elif harness in ("kimi", "zcode", "agy"):
+        # Print modes acknowledge delivery with a finished, session-bound stream.
+        if not finished:
+            return mismatch
+    else:
+        sessions = [event.get("thread_id") for event in events if event.get("type") == "thread.started"]
+        terminals = [event for event in events if event.get("type") in ("turn.completed", "turn.failed")]
+        if sessions != [session_id] or len(terminals) > 1 or (not terminals and not accepted):
+            return mismatch
+    return "completed", "headless.native-accepted" if accepted and not finished else "headless.bound-terminal"
+
+
 def main(argv: list[str]) -> int:
     try:
         directory, key, token, digest, sid = Path(argv[1]), argv[2], argv[3], argv[4], argv[5]

@@ -3,7 +3,7 @@
 import json
 import logging
 
-from . import delivery_recovery, interactive, op_resolve
+from . import delivery_recovery, interactive, lifecycle, op_resolve
 from .store import OPEN, Attempt, Store, iso
 
 log = logging.getLogger(__name__)
@@ -29,10 +29,18 @@ def operator_cleanup_pending(attempt: Attempt) -> bool:
                           attempt.wait.get("codex_resolution_attempt"))  # before the shared hold
 
 
-def pending_reason(store: Store, task_id: str, *, own_launch: str = "") -> str:
+def pending_reason(store: Store, task_id: str, *, own_launch: str = "", preserved: str = "", lane: str = "") -> str:
     for attempt in store.delivery_candidates(task_id):
         if attempt.id == own_launch and attempt.state in ("starting", "running"):
             continue
+        if attempt.state == lifecycle.ARCHIVED_UNKNOWN:
+            if lane:
+                from .neurohub_recovery import armed_previous
+
+                preserved = armed_previous(store, task_id, lane)
+            if attempt.id == preserved:
+                continue
+            return "Codex delivery pending" if attempt.harness == "codex" else "Prompt delivery pending"
         intent = attempt.wait.get("interactive_prompt_intent")
         held = isinstance(intent, dict) and (
             needs_terminal_resolution(attempt, intent)

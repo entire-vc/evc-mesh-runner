@@ -17,7 +17,7 @@ from unittest.mock import patch
 from fakes import AGENT_ID, FakeGitLab, FakeMesh, calls, task, write_replies
 from mesh_runner import repo_access
 from mesh_runner.config import AgentConfig, RepoSpec
-from mesh_runner.mesh import MeshError
+from mesh_runner.mesh import MeshClient, MeshError
 from mesh_runner.runner import AgentRunner, Runner, ShipDue, TaskOwners
 from mesh_runner.store import iso
 from mesh_runner.wake import GitLab
@@ -39,11 +39,47 @@ def soon(seconds=1):
     return dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=seconds)
 
 
+class MergeLinkMesh(FakeMesh):
+    """Use the real client routes with a fake Mesh API and provider evidence."""
+
+    add_merged_gitlab_link = MeshClient.add_merged_gitlab_link
+    sync_vcs_link = MeshClient.sync_vcs_link
+    patch_vcs_delivery = MeshClient.patch_vcs_delivery
+
+    def __init__(self, tasks, gitlab):
+        super().__init__(tasks, max_concurrent=1)
+        self.gitlab = gitlab
+        self.link_writes = []
+        self.link_patch_error = None
+
+    def _fenced(self, method, tid, path, body):
+        prefix = f"/tasks/{tid}/vcs-links"
+        self.link_writes.append((method, path, body))
+        links = self.links[tid]
+        if method == "POST" and path == prefix:
+            link = {**body, "id": "link-1", "task_id": tid, "metadata": {}}
+            links.append(link)
+            return dict(link)
+        link, = [link for link in links if path.startswith(f"{prefix}/{link['id']}/")]
+        if method == "POST" and path == f"{prefix}/{link['id']}/sync":
+            row = self.gitlab.get_mr(TARGET)
+            link["status"] = row["state"]
+            link.setdefault("metadata", {})["head_sha"] = row["sha"]
+            return {"link": dict(link)}
+        if method == "PATCH" and path == f"{prefix}/{link['id']}/metadata":
+            if self.link_patch_error:
+                raise self.link_patch_error
+            link["metadata"].update(body)
+            return dict(link)
+        raise AssertionError((method, path))
+
+
 class ShipBench(MergeBench):
     def flow(self, links=None, rows=None, *, scoped=False):
         """The author's work turn ended in review; nobody has answered yet."""
         t = task(1)
-        mesh, gl = FakeMesh([t], max_concurrent=1), FakeGitLab()
+        gl = FakeGitLab()
+        mesh = MergeLinkMesh([t], gl)
         mesh.links = {t["id"]: [pr()] if links is None else links}
         gl.mr_rows.update({TARGET: mr_row()} if rows is None else rows)
         if scoped:
@@ -172,6 +208,68 @@ class ShipMergeWait(ShipBench):
         self.assertEqual(len(review), 1, self.prompts())           # the author's first session, on the answer
         self.assertIn(f"MR !56 ({PROJECT}) merged at {'c' * 40}", review[0])
         self.assertEqual(len(self.runs()), 1)
+
+    def test_confirmed_merge_backfills_delivery_shas_before_waking(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        self.say("merged ok\n", rc=0)
+        self.verdict(r, t)
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        link = mesh.links[t["id"]][0]
+        link["metadata"].update(implementation_sha=OTHER, merged_sha=None, unrelated="preserved")
+
+        r._wake_budgeted(r.store.get(a.id))
+
+        self.assertEqual(link["metadata"], {"head_sha": SHA, "implementation_sha": SHA, "merged_sha": "c" * 40,
+                                             "unrelated": "preserved"})
+        self.assertEqual(r.store.get(a.id).state, "ready")
+        self.settle_all(r)
+        self.assertEqual(len(self.review_prompts()), 1)
+
+    def test_merge_backfill_retries_after_a_partial_sync(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        self.verdict(r, t)
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        link = mesh.links[t["id"]][0]
+        link.update(status="open", metadata={"head_sha": OTHER, "implementation_sha": OTHER})
+        mesh.link_patch_error = MeshError(503, "unavailable")
+
+        r._wake_budgeted(r.store.get(a.id))
+
+        self.assertEqual(r.store.get(a.id).state, "waiting")
+        self.assertFalse(getattr(mesh, "resolved", []))
+        self.assertEqual((link["status"], link["metadata"]["head_sha"]), ("merged", SHA))
+        mesh.link_patch_error = None
+        r._wake_budgeted(r.store.get(a.id))
+
+        self.assertEqual(r.store.get(a.id).state, "ready")
+        self.assertEqual([method for method, _, _ in mesh.link_writes], ["POST", "PATCH", "PATCH"])
+        self.assertEqual(link["metadata"], {"head_sha": SHA, "implementation_sha": SHA, "merged_sha": "c" * 40})
+
+    def test_link_missing_on_merge_requires_a_card_reference_and_the_pinned_head(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        self.verdict(r, t)
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        url = mesh.links[t["id"]].pop()["url"]
+        gl.mr_rows[TARGET].update(web_url=url, source_branch="dev/independent")
+
+        r._wake_budgeted(r.store.get(a.id))
+        self.assertEqual(r.store.get(a.id).state, "waiting")
+        self.assertFalse(mesh.link_writes)
+        gl.mr_rows[TARGET].update(source_branch=f"dev/{t['id'][:8]}", sha=OTHER)
+        r._wake_budgeted(r.store.get(a.id))
+        self.assertEqual(r.store.get(a.id).state, "waiting")
+        self.assertFalse(mesh.link_writes)
+
+        gl.mr_rows[TARGET]["sha"] = SHA
+        r._wake_budgeted(r.store.get(a.id))
+
+        link, = mesh.links[t["id"]]
+        self.assertEqual((link["url"], link["status"]), (url, "merged"))
+        self.assertEqual(link["metadata"], {"head_sha": SHA, "implementation_sha": SHA, "merged_sha": "c" * 40})
+        self.assertEqual(r.store.get(a.id).state, "ready")
 
     def test_the_gate_starts_in_the_tick_of_the_verdict(self):
         # 17.11 live: the declaration and the first gate run were one tick apart (20 s of 77 s SHIP -> gate)

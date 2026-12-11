@@ -12,6 +12,7 @@ from unittest import mock
 from test_runner import Bench
 from fakes import FakeGitLab, FakeMesh, calls, task, write_replies, FUTURE_AT, wait_time
 import mesh_runner.runner as mod
+import mesh_runner.start_gate as start_gate
 import mesh_runner.store as store_clock
 
 
@@ -127,6 +128,7 @@ class SiblingEvidenceRetry(Bench):
         try:
             with mock.patch.object(mod, 'now', clock.now), \
                  mock.patch.object(store_clock, 'now', clock.now), \
+                 mock.patch.object(start_gate, 'time', clock), \
                  mock.patch.object(mod, 'time', clock):
                 r = boot()
                 signature = r._review_state_sig(t)

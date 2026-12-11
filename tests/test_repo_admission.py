@@ -1972,7 +1972,8 @@ if phase == 'admit':
         })
         mesh.links[card["id"]] = [{**self.link("extra"), "status": "merged", "provider": "gitlab",
                                    "external_id": "7", "task_id": card["id"], "id": str(uuid.uuid4()),
-                                   "metadata": {"implementation_sha": head, "merged_sha": merged}}]
+                                   "metadata": {"head_sha": head, "implementation_sha": head,
+                                                "merged_sha": merged}}]
         r.gitlab.mr_rows[target] = {
             "state": "merged", "sha": head, "merge_commit_sha": merged,
             "merged_at": iso(now() + dt.timedelta(seconds=1)),
@@ -2001,12 +2002,27 @@ if phase == 'admit':
         self.assertEqual(r.pool.leased_to(other), [str(app_path)])
         self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
 
+    def test_native_merge_resumes_when_implementation_sha_lags_the_mr_head(self):
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        attempt = self.merge_ready(r, mesh, card)
+        mesh.links[card["id"]][0]["metadata"].update(head_sha="a" * 40, implementation_sha="c" * 40)
+        self.occupy_app(r)
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(attempt.id))
+        self.assertEqual([Path(path).parent.name for path in resumed.workspaces], ["extra"])
+
     def test_native_merge_resumes_ready_attempt_from_before_upgrade(self):
         card = task(1)
         r, mesh = self.setup_runner(card)
         attempt = self.merge_ready(r, mesh, card)
         wait = copy.deepcopy(attempt.wait)
         del wait["merge"][checkout_scope.MERGE_SHA]
+        del mesh.links[card["id"]][0]["metadata"]["head_sha"]
         r.store.update(attempt, wait=wait)
         self.occupy_app(r)
         write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
@@ -2023,6 +2039,10 @@ if phase == 'admit':
             ("closed link", {"status": "closed"}, {}, "binding differs"),
             ("Mesh SHA", {"metadata": {"implementation_sha": "a" * 40, "merged_sha": "c" * 40}}, {},
              "binding differs"),
+            ("stale Mesh head", {"metadata": {"head_sha": "c" * 40, "implementation_sha": "a" * 40,
+                                               "merged_sha": "b" * 40}}, {}, "binding differs"),
+            ("unavailable Mesh head", {"metadata": {"head_sha": "", "implementation_sha": "a" * 40,
+                                                     "merged_sha": "b" * 40}}, {}, "binding differs"),
             ("GitLab head", {}, {"sha": "c" * 40}, "GitLab head, merge commit or time differs"),
             ("changed merge", {"metadata": {"implementation_sha": "a" * 40, "merged_sha": "c" * 40}},
              {"merge_commit_sha": "c" * 40}, "GitLab head, merge commit or time differs"),

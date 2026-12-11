@@ -1,8 +1,10 @@
 """Use the real headless Runner, Unix peer credentials, and leased worktrees on Darwin."""
 import array
 import datetime as dt
+import hashlib
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -15,7 +17,8 @@ from types import SimpleNamespace
 from fakes import FakeAdapter, FakeMesh, task
 from test_runner import Bench
 
-from mesh_runner import artifact_peer
+from mesh_runner import artifact_peer, headless_enrollment
+from mesh_runner.runner import make_alt_adapter
 
 
 NATIVE = """
@@ -49,6 +52,23 @@ class SettingsTest(unittest.TestCase):
             artifact_peer.parse_settings(raw, [SimpleNamespace(name="builder", launch_mode="interactive")])
         config = artifact_peer.parse_settings(raw, [SimpleNamespace(name="builder", launch_mode="headless")])
         self.assertEqual(config.broker_sockets, {"builder": Path("/p/broker.sock")})
+
+    def test_snapshot_executes_verified_bytes_after_source_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "wrapper"
+            source.write_bytes(b"#!/bin/sh\nprintf '%s\\n' approved\n")
+            source.chmod(0o700)
+            handoff = json.dumps([0, {"path": str(source),
+                                     "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}])
+            with headless_enrollment.snapshot_argv([str(source)], handoff, root) as argv:
+                replaced = source.with_suffix(".replacement")
+                replaced.write_bytes(b"#!/bin/sh\nprintf '%s\\n' unapproved\n")
+                replaced.chmod(0o700)
+                replaced.replace(source)
+                actual = subprocess.check_output(argv, text=True, timeout=5)
+                self.assertEqual(actual, "approved\n")
+            self.assertFalse(Path(argv[0]).exists())
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Darwin kernel credentials")
@@ -137,6 +157,102 @@ class PeerFixture(Bench):
         self.assert_admitted(attempt, conn)
         self.runner.store.update(attempt, mode="work")
         self.assert_denied(conn, "binding_inactive")
+
+    def route_zcode(self, *, outside=None):
+        root = self.root.resolve()
+        native = root / "zcode.py"
+        native.write_text("""
+import os, socket, sys
+
+prompt = next(arg.removeprefix("--prompt=") for arg in sys.argv if arg.startswith("--prompt="))
+checkout = next(line[4:] for line in prompt.splitlines() if line.startswith("  - /"))
+os.chdir(sys.argv[2] or checkout)
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(sys.argv[1])
+    client.sendall(b"fixture")
+    client.recv(1)
+""")
+        # This fixture protects the query socket and host files without using a live lane.
+        sandbox = ('(version 1)(allow default)'
+                   f'(deny network-outbound (remote unix-socket (literal "{self.endpoint}")))'
+                   f'(deny file-write* (subpath "{self.endpoint.parent}"))'
+                   f'(deny file-write* (subpath "{self.cfg.state_dir.resolve()}"))')
+        wrapper = root / "zcode-wrapper"
+        argv = ["/usr/bin/sandbox-exec", "-p", sandbox, sys.executable, str(native),
+                str(self.broker_paths["builder"]), str(outside or "")]
+        wrapper.write_text("#!/bin/sh\nexec " + shlex.join(argv) + ' "$@"\n')
+        wrapper.chmod(0o700)
+        codex = Path("/usr/bin/true")
+        config = root / "runner.toml"
+        raw = f"""
+[runner.artifact_peer_admission.broker_sockets]
+builder = {json.dumps(str(self.broker_paths["builder"]))}
+[[agents]]
+name = "builder"
+harness = "codex"
+launch_mode = "headless"
+binary = {json.dumps(str(codex))}
+[agents.alt.zcode]
+binary = {json.dumps(str(wrapper))}
+""".encode()
+        pins = {h: {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                for h, path in (("codex", codex), ("zcode", wrapper))}
+        config.with_name(config.name + headless_enrollment.PINS_SUFFIX).write_text(
+            json.dumps({"builder": {"routes": pins}}))
+        _, self.cfg.headless_route_pins = headless_enrollment.verify_enrollment(raw, config)
+        self.agent.harness = "codex"
+        self.agent.env_command = [sys.executable, "-c", 'print("MESH_RUNNER_HARNESS=zcode")']
+        self.agent.start_gate_command = [sys.executable, "-c", 'print("ORIGINAL_REVIEW_CROSS_FAMILY=glm")']
+        self.runner.alt_adapters["zcode"] = make_alt_adapter("zcode", {"binary": str(wrapper)})
+        self.agent.feed_review = True
+        self.mesh.set_category(self.card["id"], "review")
+        return wrapper
+
+    def test_pinned_cross_family_review_admits_own_checkout(self):
+        self.route_zcode()
+        self.runner.tick()
+        [attempt] = self.runner.store.by_state("builder", ("running",))
+        self.assertEqual((attempt.mode, attempt.harness), ("review", "zcode"))
+        self.assert_admitted(attempt, self.accept("builder"))
+
+    def test_pinned_cross_family_review_refuses_foreign_checkout(self):
+        foreign = self.root / "foreign-checkout"
+        subprocess.run(["git", "-C", str(self.agent.repos[0].base), "worktree", "add",
+                        "--detach", str(foreign)], check=True, capture_output=True, timeout=10)
+        self.route_zcode(outside=foreign)
+        self.runner.tick()
+        self.assert_denied(self.accept("builder"), "cwd_outside_checkout")
+
+    def test_cross_family_review_refuses_drift_after_enrollment(self):
+        wrapper = self.route_zcode()
+        wrapper.write_text(wrapper.read_text() + "# drift\n")
+        self.runner.tick()
+        self.assertFalse(self.runner.procs)
+        [attempt] = self.runner.store.by_state("builder", ("aborted",))
+        self.assertIn("headless-wrapper-mismatch", attempt.note)
+
+    def test_cross_family_review_refuses_wrapper_changed_during_registration(self):
+        wrapper = self.route_zcode()
+        marker = self.root / "unapproved-wrapper-ran"
+        original_register = self.producer.register
+
+        def register_and_replace(attempt, issued):
+            original_register(attempt, issued)
+            lines = wrapper.read_text().splitlines(keepends=True)
+            replacement = wrapper.with_suffix(".replacement")
+            replacement.write_text(lines[0] + f"/usr/bin/touch {shlex.quote(str(marker))}\n"
+                                   + "".join(lines[1:]))
+            replacement.chmod(0o700)
+            replacement.replace(wrapper)
+
+        self.producer.register = register_and_replace
+        self.runner.tick()
+        if self.runner.procs:
+            self.accept("builder")
+        self.assertFalse(marker.exists(), "unapproved wrapper bytes ran after peer registration")
+        self.assertFalse(self.runner.procs)
+        [attempt] = self.runner.store.by_state("builder", ("aborted",))
+        self.assertIn("headless-wrapper-mismatch", attempt.note)
 
     def test_cwd_outside_checkout(self):
         _, conn = self.start(outside=self.root)

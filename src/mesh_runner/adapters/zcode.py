@@ -29,7 +29,7 @@ from urllib.parse import quote
 
 from .base import Adapter, TurnResult, read_events
 
-_SHELL = 'prompt=$(cat); exec "$0" "$@" "--prompt=$prompt"'
+_SHELL = 'prompt=$(/bin/cat); exec "$0" "$@" "--prompt=$prompt"'
 ERROR_RE = re.compile(r"^Error: (.*)$", re.M)
 # Z.ai business codes of the plan's rate and quota windows (1308: 5-hour, 1310: weekly/monthly)
 LIMIT_CODES = {"1302", "1303", "1304", "1305", "1308", "1310"}
@@ -58,8 +58,12 @@ class ZCodeAdapter(Adapter):
         super().__init__(binary, extra_args)
         self.shell = shell
 
+    @property
+    def wrapper_prefix(self) -> list[str]:
+        return [self.shell, "-c", _SHELL, self.binary]
+
     def _argv(self, cwd: Path, session: str = "") -> list[str]:
-        argv = [self.shell, "-c", _SHELL, self.binary, "--output-format", "stream-json",
+        argv = [*self.wrapper_prefix, "--output-format", "stream-json",
                 "--mode", "yolo", "--cwd", str(cwd)]
         if session:
             argv += ["--resume", session]

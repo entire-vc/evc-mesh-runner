@@ -99,8 +99,8 @@ def delivery_note(task: dict) -> str:
     for kind, evidence in DELIVERY_EVIDENCE.items():
         if f"kind:{kind}" in labels:
             return (f"\nDelivery (kind:{kind}): this card is closed by its evidence: {evidence}. "
-                    "No MR, CI or deploy is invented for it. Put the evidence in the closing comment and move the "
-                    "card to done (to review when its acceptor is someone else).\n")
+                    "No MR, CI or deploy is invented for it. Put the evidence in `finish_task to=done` "
+                    "(or `finish_task to=review` for someone else's acceptance).\n")
     return ""
 
 
@@ -171,9 +171,25 @@ is sent again with every later call.
 """
 
 
+KIMI_TURN_RULE = (
+    "\n[runner] End every turn by calling exactly one Mesh turn command for this card: "
+    "`finish_task`, `wait_for`, `hand_off`, `ask_agent`, `ask_human` or `continue_next`. "
+    "Text, `add_comment` and `move_task` do not end the turn.\n"
+)
+
+
 def harness_rules(harness: str) -> str:
     """Rules for one harness's sessions; '' for a harness that needs none (its prompt is unchanged)."""
+    if harness == "kimi":
+        return KIMI_TURN_RULE
     return AGY_LARGE_FILE_RULE if harness == "agy" else ""
+
+
+def ensure_turn_rule(text: str, harness: str) -> str:
+    """Cover stored wakes and corrections without repeating the rule on a replay."""
+    if harness == "kimi" and KIMI_TURN_RULE.strip() not in text:
+        return text + KIMI_TURN_RULE
+    return text
 
 
 def start_prompt(task: dict, agent_name: str, workspaces: list[str], comments: list[dict],
@@ -236,8 +252,8 @@ def where_you_stopped_block(reason: str, closing: dict | None, outcome_line: str
 
 REVIEW_PROTOCOL = """This task is in REVIEW and assigned to you. Decide it in this turn:
   - accept: everything the task asks for is done and proven (merged, deployed, evidence on the task)
-    → move it to done with a short comment naming the evidence;
-  - return: something is missing → move it back to todo for its author with a comment saying what;
+    → call `finish_task to=done` with the evidence;
+  - return: call `hand_off` to the author and say what is missing;
   - a human must decide → the Mesh turn command `ask_human to=<human> question=<question>`.
 Leaving it in review without one of these is wrong: it comes back to you only when someone writes on it.
 If the decision itself needs time (CI, a deploy), end with the usual turn command: wait_for … or continue_next.
@@ -290,18 +306,19 @@ You are {harness_note(agent_name, harness)}. Review checkouts (read or test; do 
 """.strip() + "\n"
 
 
-def wake_prompt(task: dict, event: str, detail: str = "") -> str:
+def wake_prompt(task: dict, event: str, detail: str = "", *, harness: str = "") -> str:
     """``detail``: the result the runner already read for this event (Ф1), shown so the session
     does not fetch the merge request, the pipeline or the failed job's log again."""
     result = (f"\nThe runner already read the result:\n{detail}\n"
               if detail else "")
+    reminder = KIMI_TURN_RULE if harness == "kimi" else ""
     return f"""[runner] Resumed on task #{task['id'][:8]} — {task.get('title', '')}
 What changed: {event}
 {result}
 New comments follow when available. Read older ones only for a concrete gap.
 Continue from where you stopped and end with one Mesh turn command.
 
-{DECISION_WAIT_GUIDANCE}{delivery_note(task)}"""
+{DECISION_WAIT_GUIDANCE}{delivery_note(task)}{reminder}"""
 
 
 def wake_event(text: str) -> str:

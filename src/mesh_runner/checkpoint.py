@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import hashlib
 from functools import lru_cache
 import json
@@ -615,6 +616,18 @@ def _repo_unique_work(gd: Path, known_tags: dict | None = None) -> str:
     return ''
 
 
+def _submodule_pointer_matches(pointer: Path, gd: Path) -> bool:
+    if pointer.is_symlink() or not pointer.is_file():
+        return False
+    try:
+        text = pointer.read_text(errors='surrogateescape').strip()
+    except OSError:
+        return False
+    return (text.startswith('gitdir: ') and '\n' not in text
+            and os.path.realpath(pointer.parent / text[len('gitdir: '):])
+            == os.path.realpath(gd))
+
+
 def _stale_submodule_work(target: Path, entry: dict, gd: Path, known_tags: dict | None = None) -> str:
     """Why a submodule left in a pooled slot may NOT be set aside; empty when it is disposable.
 
@@ -630,6 +643,12 @@ def _stale_submodule_work(target: Path, entry: dict, gd: Path, known_tags: dict 
     why = _repo_unique_work(gd, known_tags)
     if why:
         return why
+    # An index can be the sole copy of staged changes even after the slot was emptied.
+    if os.path.lexists(gd / 'index'):
+        staged = _run(['git', '--git-dir', str(gd), '--work-tree', str(gd), 'diff', '--cached',
+                       '--quiet', '--no-ext-diff', 'HEAD', '--'], capture_output=True)
+        if staged.returncode:
+            return 'staged or unreadable index in the gitdir'
     wt = target / entry['path']
     if not os.path.lexists(wt):
         return ''
@@ -641,9 +660,7 @@ def _stale_submodule_work(target: Path, entry: dict, gd: Path, known_tags: dict 
     if pointer.is_symlink():
         return 'worktree .git is a symlink'
     if pointer.is_file():
-        text = pointer.read_text(errors='surrogateescape')
-        if (not text.startswith('gitdir: ') or '\n' in text.strip()
-                or os.path.realpath(wt / text[len('gitdir: '):].strip()) != os.path.realpath(gd)):
+        if not _submodule_pointer_matches(pointer, gd):
             return 'worktree points at another gitdir'
     elif pointer.is_dir():
         if any(os.path.lexists(pointer / lock) for lock in ('index.lock', 'HEAD.lock')):
@@ -936,6 +953,42 @@ def _rmtree(path, ignore_errors: bool = False) -> None:
     except OSError:
         pass
     shutil.rmtree(path, ignore_errors=ignore_errors)
+
+
+def _move_submodule_dir(source: Path, dest: Path) -> None:
+    """Rename normally. On EXDEV, publish a complete copy before retiring the source locally."""
+    try:
+        os.rename(source, dest)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+
+    def copy_and_sync(src, dst):
+        _copy_file(src, dst)
+        _sync(Path(dst))
+
+    # Keep copies private while incomplete. Retire the source with a local rename so an error
+    # or interruption cannot leave a half-deleted worktree or gitdir at its original path.
+    staging = Path(tempfile.mkdtemp(prefix='.runner-submodule-copy-', dir=dest.parent))
+    try:
+        copy = staging / 'tree'
+        shutil.copytree(source, copy, symlinks=True, copy_function=copy_and_sync)
+        for directory, _, _ in os.walk(copy, topdown=False):
+            _sync(Path(directory))
+        retired = Path(tempfile.mkdtemp(prefix='.runner-submodule-retired-', dir=source.parent))
+        try:
+            os.rename(copy, dest)
+            try:
+                _sync(dest.parent)
+                os.rename(source, retired / 'tree')
+            except OSError:
+                _rmtree(dest, ignore_errors=True)
+                raise
+        finally:
+            _rmtree(retired, ignore_errors=True)
+    finally:
+        _rmtree(staging, ignore_errors=True)
 
 
 def _clear_tree(root: Path) -> None:
@@ -1836,51 +1889,45 @@ class Checkpoints:
 
     def _check_target_submodules(self, checkpoint: Path, target: Path, data: dict,
                                  *, completed: bool = False) -> list:
-        """Validate the submodule gitdirs already present in the target.
-
-        A gitdir equal to the checkpointed one is kept (and must hold the same work, or a provably
-        partial replay of this checkpoint when no completed restore marker exists). One that
-        differs is a leftover of an earlier lease of this pooled slot: it is returned for
-        `_set_aside_stale_submodules` when it provably holds nothing the remote lacks, otherwise
-        the restore is refused. Nothing is changed here."""
+        """Find stale submodules without touching the target or guessing about local work."""
         modules = _modules_dir(target)
         stale = []
-        for entry in data.get('submodules', []):
+        for i, entry in enumerate(data.get('submodules', [])):
             gd = modules / entry['name']
-            if os.path.lexists(gd):
-                if any(c.is_symlink() for c in (modules, *[gd.parents[k] for k in range(len(Path(entry['name']).parts) - 1)], gd)):
-                    raise RestoreRefused(f"checkpoint: symlinked submodule gitdir in target unsupported: {entry['path']}")
-                have = _submodule_state(target, {**entry, 'populated': False}, modules)
-                want = data['fingerprint']['submodules'][entry['path']]
-                if any(have.get(k) != want.get(k) for k in ('gitdir', 'head', 'branch', 'refs')):
-                    if any(os.path.lexists(gd / lock) for lock in ('index.lock', 'HEAD.lock')):
-                        raise RestoreRefused(f"checkpoint: active git writer in target submodule {entry['path']}; lease retained")
-                    part = checkpoint / 'submodules' / str(data['submodules'].index(entry)) / 'commits.bundle'
-                    why = _stale_submodule_work(target, entry, gd,
-                                                _bundle_tags(part) if entry.get('gitdir') and part.is_file() else None)
-                    if why:
-                        # this card's target slot, not the lane: the start path holds this card only
-                        raise RestoreRefused(f"checkpoint: submodule gitdir differs in target ({why}): {entry['path']}; lease retained")
-                    stale.append(entry)
+            if any(p.is_symlink() for p in (gd, *gd.parents[:len(Path(entry['name']).parts)])):
+                raise RestoreRefused(f"checkpoint: symlinked submodule gitdir in target unsupported: {entry['path']}")
+            if not os.path.lexists(gd):
+                continue
+            if any(os.path.lexists(gd / lock) for lock in ('index.lock', 'HEAD.lock')):
+                raise RestoreRefused(f"checkpoint: active git writer in target submodule {entry['path']}; lease retained")
+
+            try:
+                have = _gitdir_state(gd)
+            except WorkspaceError:
+                raise RestoreRefused(f"checkpoint: unreadable submodule gitdir in target: {entry['path']}; lease retained") from None
+            want = data['fingerprint']['submodules'][entry['path']]
+            same_refs = all(have[k] == want.get(k) for k in ('gitdir', 'head', 'branch', 'refs'))
+            if same_refs:
+                try:
+                    self._require_same_submodule_work(checkpoint, target, entry, data, gd, completed=completed)
+                except RestoreRefused:
+                    if completed:
+                        raise
+                else:
                     continue
-                if any(os.path.lexists(gd / lock) for lock in ('index.lock', 'HEAD.lock')):
-                    raise RestoreRefused(f"checkpoint: active git writer in target submodule {entry['path']}; lease retained")
-                self._require_same_submodule_work(checkpoint, target, entry, data, gd, completed=completed)
+
+            part = checkpoint / 'submodules' / str(i) / 'commits.bundle'
+            why = _stale_submodule_work(target, entry, gd,
+                                        _bundle_tags(part) if entry['gitdir'] and part.is_file() else None)
+            if why:
+                mismatch = 'work in target differs from checkpoint' if same_refs else 'gitdir differs in target'
+                raise RestoreRefused(f"checkpoint: submodule {mismatch} ({why}): {entry['path']}; lease retained")
+            stale.append(entry)
         return stale
 
     def _set_aside_stale_submodules(self, target: Path, stale: list) -> None:
-        """Move each stale gitdir next to (not inside) the modules directory, and its worktree
-        into `.runner-stale-submodules-<slot>` beside the real slot directory.
-
-        Each half stays on its own volume: a pooled slot may live on another volume than the
-        git directory it shares with the base clone, and a rename never crosses volumes. So
-        both moves are atomic renames and nothing is copied or deleted. The worktree goes
-        whole, so tracked, untracked and ignored files all survive; replay then clears and
-        fills an empty path. A move that still fails puts the worktree back and refuses this
-        card's restore (`RestoreRefused`) with the lease retained. The parked pair stays
-        usable: the worktree `.git` pointer and the gitdir `core.worktree` are rewritten to
-        the new locations (a standalone clone needs neither). The runner never purges a
-        parked pair."""
+        """Park the gitdir beside modules and the worktree beside the real slot. Preserve
+        the whole pair, including ignored files, and reconnect it at its parked location."""
         modules = _modules_dir(target)
         todo = []
         for entry in stale:
@@ -1907,14 +1954,18 @@ class Checkpoints:
                 n += 1
             try:
                 if has_wt:
-                    os.rename(wt, moved_wt)
+                    _move_submodule_dir(wt, moved_wt)
                 if os.path.lexists(gd):
-                    os.rename(gd, dest)
+                    _move_submodule_dir(gd, dest)
             except OSError as e:
+                reason = e.strerror or 'filesystem move failed'
                 if has_wt and os.path.lexists(moved_wt) and not os.path.lexists(wt):
-                    os.rename(moved_wt, wt)         # put the worktree back; nothing was lost
+                    try:
+                        _move_submodule_dir(moved_wt, wt)
+                    except OSError:
+                        reason += '; worktree retained in set-aside directory'
                 raise RestoreRefused(f"checkpoint: cannot set aside stale submodule {entry['path']} "
-                                     f"({e.strerror}); lease retained") from None
+                                     f"({reason}); lease retained") from None
             if has_wt and os.path.lexists(dest):
                 self._reconnect_parked(dest, moved_wt)
             for parent in gd.parents:       # prune now-empty intermediate directories, never above modules
@@ -1973,6 +2024,9 @@ class Checkpoints:
         if current.is_file() and (not saved.is_file() or _submodule_index(gd, current) != _submodule_index(gd, saved)):
             raise RestoreRefused(f"checkpoint: submodule work in target differs from checkpoint: {entry['path']}; lease retained")
         if present:
+            pointer = wt / '.git'
+            if os.path.lexists(pointer) and not _submodule_pointer_matches(pointer, gd):
+                raise RestoreRefused(f"checkpoint: submodule work in target differs from checkpoint: {entry['path']}; lease retained")
             have = _submodule_state(target, entry, _modules_dir(target))
             want = data['fingerprint']['submodules'][entry['path']]
             prefix = entry['path'] + '/'
@@ -1989,17 +2043,7 @@ class Checkpoints:
     @staticmethod
     def _is_partial_submodule_replay(checkpoint: Path, target: Path, entry: dict, data: dict,
                                      gd: Path, now: dict, want_tree: dict) -> bool:
-        """True only when every entry present in `wt` is consistent with an interrupted replay of
-        this checkpoint (no foreign files, no user edits, valid `.git` pointer if present)."""
-        wt = target / entry['path']
-        pointer = wt / '.git'
-        if os.path.lexists(pointer):
-            if pointer.is_symlink() or not pointer.is_file():
-                return False
-            text = pointer.read_text(errors='surrogateescape')
-            if (not text.startswith('gitdir: ') or '\n' in text.strip()
-                    or os.path.realpath(wt / text[len('gitdir: '):].strip()) != os.path.realpath(gd)):
-                return False
+        """Check that the files present are consistent with an interrupted replay of this checkpoint."""
         prefix = entry['path'] + '/'
         delta = data.get('delta')
         if isinstance(delta, dict):
@@ -2122,7 +2166,7 @@ class Checkpoints:
                     shutil.copy2(src / 'index', gd_stage / 'index')
                     _sync(gd_stage / 'index')
                 _sync(gd_stage)
-                os.rename(gd_stage, gd)
+                _move_submodule_dir(gd_stage, gd)
                 _sync(gd.parent)
             except BaseException:
                 _rmtree(gd_stage, ignore_errors=True)
@@ -2640,6 +2684,10 @@ class Checkpoints:
         with _IO_LOCK:
             self._verify(checkpoint, in_place)
 
+    def verify_pinned(self, checkpoint: Path, expected_sha256: str) -> None:
+        with _IO_LOCK:
+            self._verify(checkpoint, expected_sha256=expected_sha256)
+
     def preflight(self, checkpoint: Path) -> None:
         """The stored bytes are still those the capture proved, mostly without a replay: the tree matches
         its recorded inventory and every git index the replay copies into the target is the one captured
@@ -2675,14 +2723,15 @@ class Checkpoints:
                 # does not show a changed entry, so it is proven as before, by a replay into scratch.
                 self._verify(checkpoint)
 
-    def _verify(self, checkpoint: Path, in_place: bool = False) -> None:
+    def _verify(self, checkpoint: Path, in_place: bool = False, *, expected_sha256: str = '') -> None:
         """Prove the snapshot restores to its fingerprint by replaying it into scratch: a checkout of the
         whole tree, removed after. `in_place` (the capture's own check, while its source still holds the
         recorded tree) first tries `_prove_in_place`, which lays no tree out, and replays only what that
         cannot decide. On every path a slim bundle's pack is indexed onto the durable store first: the
         replay's fetch reads no pack whose tips that store already holds."""
         _mark('verify-setup')
-        data = self.read(checkpoint)
+        data = (self.parse_manifest(checkpoint, expected_sha256=expected_sha256)
+                if expected_sha256 else self.read(checkpoint))
         bundle = data.get('bundle')
         if bundle and bundle.get('mode') != 'none':
             objects = _durable_objects(data)
@@ -2709,7 +2758,7 @@ class Checkpoints:
                 if objects is None:
                     raise WorkspaceError('checkpoint: bundle base unavailable')
                 _alternate(target / '.git' / 'objects', objects)
-            self._replay(checkpoint, target, prove=False)
+            self._replay(checkpoint, target, prove=False, data=data)
 
     def is_old_format(self, checkpoint: Path) -> bool:
         """True for a snapshot that predates the slim form (full tree, full bundle), or the cache-exclusion

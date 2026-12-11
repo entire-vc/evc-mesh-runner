@@ -475,6 +475,12 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "single-start":
         from .single_start import command
         return command(args_in[1:])
+    if args_in and args_in[0] == "neurohub-recovery-preflight":
+        from .neurohub_recovery import command
+        return command(args_in[1:])
+    if args_in and args_in[0] == "neurohub-recovery-arm":
+        from .neurohub_recovery import command
+        return command(args_in[1:], arm=True)
     if args_in and args_in[0] == "manifest-review":
         from .manifest_review import command
         return command(args_in[1:])

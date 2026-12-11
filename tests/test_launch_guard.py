@@ -478,7 +478,10 @@ if "_MESH_RUNNER_GUARDED_LOCK" in os.environ:
 
     @unittest.skipUnless(sys.platform == 'darwin', 'real Darwin peer query listener')
     def test_headless_guard_runs_with_verified_config_and_opens_query(self):
-        env, endpoint, trace, _, _ = self.headless_config()
+        env, endpoint, trace, _, pins = self.headless_config()
+        self.assert_verified_peer_query(env, endpoint, trace, {'codex': json.loads(pins.read_text())['review']})
+
+    def assert_verified_peer_query(self, env, endpoint, trace, routes):
         checked = subprocess.run(self.command(None, '--check'), env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertFalse((self.state / guard.MARKER).exists())
@@ -496,6 +499,53 @@ if "_MESH_RUNNER_GUARDED_LOCK" in os.environ:
         self.assertEqual(parsed, guard.digest(self.config.read_bytes()))
         self.assertEqual(parsed, binding['config_sha256'])
         self.assertEqual(parsed, binding['verified_config_sha256'])
+        self.assertEqual(binding['verified_headless_routes'], {'review': routes})
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'real Darwin peer query listener')
+    def test_routed_headless_guard_hands_off_verified_routes_and_opens_query(self):
+        env, endpoint, trace, _, pins = self.routed_headless_config(alternate=True)
+        self.assert_verified_peer_query(env, endpoint, trace, json.loads(pins.read_text())['review']['routes'])
+
+    def routed_headless_config(self, *, alternate):
+        env, endpoint, trace, wrapper, pins = self.headless_config()
+        data = self.config.read_text()
+        old_pin = json.loads(pins.read_text())['review']
+        zcode = wrapper.with_name('zcode-wrapper')
+        shutil.copy2(wrapper, zcode)
+        zcode_pin = {'path': str(zcode), 'sha256': guard.digest(zcode.read_bytes())}
+        routes = {'zcode': zcode_pin}
+        if alternate:
+            routes['codex'] = old_pin
+            data += f'\n[agents.alt.zcode]\nbinary = {json.dumps(str(zcode))}\n'
+        else:
+            data = data.replace('harness = "codex"', 'harness = "zcode"')
+            data = data.replace(str(wrapper), str(zcode))
+        self.config.write_text(data)
+        pins.write_text(json.dumps({'review': {'routes': routes}}))
+        return env, endpoint, trace, zcode, pins
+
+    def assert_routed_headless_check(self, *, alternate):
+        env, _, _, _, _ = self.routed_headless_config(alternate=alternate)
+        checked = subprocess.run(self.command(None, '--check'), env=env, capture_output=True,
+                                 text=True, timeout=15)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_headless_guard_accepts_pinned_zcode_primary(self):
+        self.assert_routed_headless_check(alternate=False)
+
+    def test_headless_guard_accepts_pinned_zcode_alternate(self):
+        self.assert_routed_headless_check(alternate=True)
+
+    def test_headless_guard_refuses_unpinned_alternate(self):
+        env, endpoint, _, _, _ = self.routed_headless_config(alternate=True)
+        with self.config.open('a') as out:
+            out.write('\n[agents.alt.claude]\nbinary = "/usr/bin/true"\n')
+        self.assert_headless_refused(env, endpoint, 'headless-route-mismatch')
+
+    def test_headless_guard_refuses_changed_alternate_wrapper(self):
+        env, endpoint, _, zcode, _ = self.routed_headless_config(alternate=True)
+        zcode.write_bytes(zcode.read_bytes() + b'\n# changed\n')
+        self.assert_headless_refused(env, endpoint, 'headless-wrapper-mismatch')
 
     def test_headless_config_swap_is_refused_before_runner(self):
         env, endpoint, trace, _, _ = self.headless_config()
