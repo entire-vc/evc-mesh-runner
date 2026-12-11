@@ -666,6 +666,18 @@ class MeshClient:
                     and (total is None or type(total) is int and total == len(links)))
         return links, complete
 
+    def add_merged_gitlab_link(self, task_id: str, iid: str, url: str) -> dict:
+        return self._fenced("POST", task_id, f"/tasks/{task_id}/vcs-links", {
+            "provider": "gitlab", "link_type": "pr", "external_id": iid, "url": url, "status": "merged",
+        }) or {}
+
+    def sync_vcs_link(self, task_id: str, link_id: str) -> dict:
+        response = self._fenced("POST", task_id, f"/tasks/{task_id}/vcs-links/{link_id}/sync", None)
+        return (response.get("link") or {}) if isinstance(response, dict) else {}
+
+    def patch_vcs_delivery(self, task_id: str, link_id: str, patch: dict) -> dict:
+        return self._fenced("PATCH", task_id, f"/tasks/{task_id}/vcs-links/{link_id}/metadata", patch) or {}
+
     def put_runtime_state(self, task_id: str, state: dict) -> None:
         self.request("PUT", f"/tasks/{task_id}/runtime-state", state)
 

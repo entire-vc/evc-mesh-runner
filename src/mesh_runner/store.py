@@ -122,12 +122,14 @@ _JSON = {"workspaces", "checkout", "wait", "queue_order"}
 
 
 class Store:
-    def __init__(self, path: str | Path, *, initialize: bool = True):
+    def __init__(self, path: str | Path, *, initialize: bool = True, readonly: bool = False):
         """Open a registry; offline tooling may opt out of all schema changes.
 
         With initialize=False the file must already exist. The caller owns the
         supervisor lock and is responsible for validating the schema before use.
         """
+        if readonly and initialize:
+            raise ValueError("read-only stores cannot initialize the registry")
         if initialize:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = Path(path)
@@ -137,7 +139,8 @@ class Store:
         # and while the other thread's statement is open this connection holds a read snapshot, so
         # its next write fails at once with "database is locked": SQLite does not call the busy
         # handler for a connection that already reads. Another thread opens its own Store.
-        location = str(path) if initialize else Path(path).absolute().as_uri() + '?mode=rw'
+        mode = "ro" if readonly else "rw"
+        location = str(path) if initialize else Path(path).absolute().as_uri() + f"?mode={mode}"
         self.db = sqlite3.connect(location, uri=not initialize,
                                   isolation_level=None, timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -375,9 +378,10 @@ class Store:
 
     def terminal_with_intent(self, agent: str) -> list[Attempt]:
         """Ended attempts that still carry a prompt-delivery intent (candidates for proven retirement)."""
-        q = (f"SELECT * FROM attempts WHERE agent=? AND state NOT IN ({','.join('?' * len(OPEN))}) "
+        excluded = (*OPEN, lifecycle.ARCHIVED_UNKNOWN)
+        q = (f"SELECT * FROM attempts WHERE agent=? AND state NOT IN ({','.join('?' * len(excluded))}) "
              "AND wait LIKE '%interactive_prompt_intent%'")
-        return [self._row(r) for r in self.db.execute(q, (agent, *OPEN))]
+        return [self._row(r) for r in self.db.execute(q, (agent, *excluded))]
 
     def waiting_on_task(self, task8: str) -> list[Attempt]:
         """Waiting attempts of any agent on the task whose id starts with ``task8``."""
@@ -402,7 +406,7 @@ class Store:
     def delivery_candidates(self, task_id: str) -> list[Attempt]:
         rows = self.db.execute("SELECT * FROM attempts WHERE task_id=? "
                                "AND state NOT IN ('ready','waiting') AND "
-                               "(json_type(wait,'$.interactive_prompt_intent')='object' OR "
+                               "(state='archived-unknown' OR json_type(wait,'$.interactive_prompt_intent')='object' OR "
                                "(state='unknown' AND (json_extract(wait,'$.delivery_resolution_attempt')=id OR "
                                "json_extract(wait,'$.codex_resolution_attempt')=id)))",
                                (task_id,))

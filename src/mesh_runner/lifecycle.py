@@ -30,9 +30,10 @@ from __future__ import annotations
 
 STARTING, RUNNING, WAITING, READY, UNKNOWN = "starting", "running", "waiting", "ready", "unknown"
 COMPLETED, FAILED, ABORTED, ABORTED_NOTIFIED = "completed", "failed", "aborted", "aborted-notified"
+ARCHIVED_UNKNOWN = "archived-unknown"
 
 LIVE = (STARTING, RUNNING, WAITING, READY, UNKNOWN)
-ENDED = (COMPLETED, FAILED, ABORTED, ABORTED_NOTIFIED)
+ENDED = (COMPLETED, FAILED, ABORTED, ABORTED_NOTIFIED, ARCHIVED_UNKNOWN)
 STATES = LIVE + ENDED
 
 # from -> the states it may change to. A state may always be written again unchanged (a refresh of the row).
@@ -51,7 +52,8 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     # gone, given up, or a resume delivery left unknown
     READY: frozenset({RUNNING, STARTING, WAITING, UNKNOWN, COMPLETED, FAILED, ABORTED}),
     # unknown delivery: reconciled to ready (retry) or to a turn that did begin, or ended
-    UNKNOWN: frozenset({READY, RUNNING, WAITING, COMPLETED, FAILED, ABORTED}),
+    UNKNOWN: frozenset({READY, RUNNING, WAITING, COMPLETED, FAILED, ABORTED, ARCHIVED_UNKNOWN}),
+    ARCHIVED_UNKNOWN: frozenset(),
     # ended. The one move after an end is the bookkeeping mark that its abort notice was posted.
     ABORTED: frozenset({ABORTED_NOTIFIED}),
     ABORTED_NOTIFIED: frozenset(),
@@ -132,6 +134,10 @@ class AttemptStateMachine:
         """The outcome of a spawn or a delivery cannot be established, or a registration is unresolvable:
         the attempt keeps occupying its slot until it is reconciled or resolved by the owner."""
         return self.to(a, UNKNOWN, marks, **changes)
+
+    def to_archived_unknown(self, a, marks: dict[str, str] | None = None, **changes) -> bool:
+        """Retire the stopped writer's slot while preserving unresolved delivery evidence."""
+        return self.to(a, ARCHIVED_UNKNOWN, marks, **changes)
 
     def to_completed(self, a, marks: dict[str, str] | None = None, **changes) -> bool:
         """End: the task left the agent's working statuses."""

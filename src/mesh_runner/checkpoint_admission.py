@@ -1,6 +1,8 @@
 """Resolve ownership snapshots into the currently granted host inventory before adoption."""
 import hashlib
+import os
 import re
+import stat
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -126,23 +128,51 @@ def required_repositories(links):
     return result
 
 
-def prove_detachable(manifest):
+def _slim_ancestor(manifest, head, base, canonical, env):
+    bundle = manifest.get('bundle')
+    stored = manifest.get('stored_bytes')
+    if (canonical is None or not canonical.project
+            or not isinstance(base, str) or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', base)
+            or not isinstance(head, str) or len(head) != len(base) or not re.fullmatch(r'[0-9a-f]+', head)
+            or not isinstance(bundle, dict) or bundle.get('mode') != 'none'
+            or bundle.get('base') != base or bundle.get('has_head') is not False
+            or type(stored) is not int or stored != 0
+            or manifest.get('delta') != {'files': [], 'deleted': [], 'dirs': []}
+            or manifest.get('submodules')):
+        return False
+    if clone_identity(canonical, env) != canonical.project:
+        return False
+    # Read only the operator clone's local commit graph, without replacement commits,
+    # grafted parents, or a fetch for missing objects.
+    proof_env = dict(os.environ if env is None else env, GIT_GRAFT_FILE=os.devnull,
+                     GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='')
+    try:
+        git(canonical.base, '--no-replace-objects', 'merge-base', '--is-ancestor', head, base,
+            env=proof_env, recover_locks=False, timeout=5)
+    except WorkspaceError:
+        return False
+    return True
+
+
+def prove_detachable(manifest, *, canonical=None, env=None):
     """No fresh lease is allowed to hide work in the separated snapshot.
 
-    Require equality to the captured base, rather than asking a revoked clone about ancestry.
+    A slim snapshot without payload may lag behind the captured base if the canonical
+    host clone proves the captured head is its ancestor.
     Full and slim snapshots use the same captured Git fingerprint; preflight verifies stored bytes.
     Excluded/ignored payload and populated submodules cannot prove this narrower contract.
     """
     fp = manifest['fingerprint']
     empty = hashlib.sha256(b'').hexdigest()
     head = fp.get('head')
+    base = manifest.get('base_sha')
     if (not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40,64}', head)
-            or head != manifest.get('base_sha')
             or any(fp.get(k) != empty for k in ('status', 'staged', 'unstaged'))
             or manifest.get('excludes') or manifest.get('ignored')
             or fp.get('submodules')
             or any(s.get('populated') is not False for s in manifest.get('submodules', []))
-            or any(len(v) > 2 and v[0] == 'dir' and v[2] == 'repo' for v in fp['tree'].values())):
+            or any(len(v) > 2 and v[0] == 'dir' and v[2] == 'repo' for v in fp['tree'].values())
+            or (head != base and not _slim_ancestor(manifest, head, base, canonical, env))):
         raise OwnershipAdmissionRefused(
             'snapshot cleanliness unproven; recover its work under an authorized repository grant before retrying')
     delta = manifest.get('delta')
@@ -150,6 +180,30 @@ def prove_detachable(manifest):
                              or any(delta.get(k) != [] for k in ('files', 'deleted', 'dirs'))):
         raise OwnershipAdmissionRefused(
             'snapshot contains work; recover it under an authorized repository grant before retrying')
+
+
+def _legacy_source_bound(pool, row, spec):
+    source = Path(row['source'])
+    if source.parent != pool.root / row['repo']:
+        return False
+    try:
+        mode = source.lstat().st_mode
+    except FileNotFoundError:
+        # A detached row is a retry of the same handover. Adoption validates its
+        # receipt, manifest bindings and stored bytes before updating the journal.
+        if row.get('phase') not in ('released', 'detached'):
+            raise
+        checkpoints = pool._checkpoints()
+        path = Path(row['checkpoint'])
+        if path.parent != checkpoints.root or path.is_symlink():
+            return False
+        manifest = checkpoints.read(path)
+        if _slim_ancestor(manifest, manifest['fingerprint'].get('head'),
+                          manifest.get('base_sha'), spec, pool.env):
+            return True
+        raise
+    return (not stat.S_ISLNK(mode)
+            and _git_common_dir(spec.base, pool.env) == _git_common_dir(source, pool.env))
 
 
 def _legacy_names(runner, rows):
@@ -171,14 +225,12 @@ def _legacy_names(runner, rows):
             raise OwnershipAdmissionRefused(
                 f'ownership checkpoint: {name}: repository no longer admitted; '
                 'recover an unambiguous canonical inventory binding')
-        source = Path(row['source'])
         try:
-            same_clone = (source.parent == pool.root / name and not source.is_symlink()
-                          and _git_common_dir(spec.base, pool.env) == _git_common_dir(source, pool.env))
-        except WorkspaceError as e:
+            bound = _legacy_source_bound(pool, row, spec)
+        except (OSError, WorkspaceError) as e:
             raise InventoryError(f'ownership checkpoint: {name}: source clone binding unavailable; '
                                  'recover the original canonical worktree binding before retrying') from e
-        if not same_clone:
+        if not bound:
             raise InventoryError(f'ownership checkpoint: {name}: source clone binding differs; '
                                  'recover the original canonical worktree binding before retrying')
         names[name] = None

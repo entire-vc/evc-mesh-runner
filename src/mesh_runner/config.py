@@ -71,6 +71,7 @@ from pathlib import Path
 
 from . import artifact_peer, asks, catalog_launch, effort_policy
 from . import runtime_identity
+from . import acp_bridge
 from . import api_mode as _api_mode
 from . import pricing as _pricing
 from .adapters.neurohub import HARNESSES as NEUROHUB_HARNESSES
@@ -369,6 +370,7 @@ class AgentConfig:
     # this one, so a normal turn (``_apply_env`` rewrites ``env``) is not config drift.
     declared_env: dict[str, str] | None = field(default=None, repr=False)
     writer_lock: Path | None = None  # optional shared, pre-provisioned supervisor exclusion anchor
+    acp: acp_bridge.Config | None = None
 
     def __post_init__(self) -> None:
         if self.declared_env is None:
@@ -776,6 +778,8 @@ class RunnerConfig:
     runtime_identity: runtime_identity.RuntimeIdentity | None = None
     workspace_pool_root: Path | None = None
     artifact_peer_admission: artifact_peer.Settings | None = None
+    headless_route_pins: dict[str, dict[str, dict[str, str]]] = field(
+        default_factory=dict, init=False, compare=False, repr=False)   # from the guarded singleton handoff
     bob_checkout_scope: Path | None = None
 
     @property
@@ -784,7 +788,7 @@ class RunnerConfig:
 
 
 LAUNCH_MODES = ("interactive", "headless")
-HARNESSES = ("claude", "codex", "kimi", "zcode", "agy", *NEUROHUB_HARNESSES)
+HARNESSES = ("claude", "codex", "kimi", "zcode", "agy", "acp", *NEUROHUB_HARNESSES)
 
 
 def _probe_version(value, name: str) -> int:
@@ -1210,9 +1214,24 @@ def load(path: str | Path) -> RunnerConfig:
         harness = a.get("harness", "claude")
         if harness not in HARNESSES:
             raise ConfigError(f"agent {a.get('name')}: harness must be one of {', '.join(HARNESSES)}")
+        acp = None
+        if harness == "acp" or "acp" in a:
+            if harness != "acp" or not isinstance(a.get("acp"), dict):
+                raise ConfigError("ACP requires harness = 'acp' with an explicit [agents.acp] table")
+            try:
+                acp = acp_bridge.Config(**a["acp"])
+                acp_bridge.mesh_mcp_url(r["mesh_url"])
+                acp_bridge.require_lane(acp, a.get("binary"), a.get("launch_mode"), a.get("args"),
+                                        a.get("chat"), a.get("alt"), a.get("api_optin"))
+            except TypeError as exc:
+                raise ConfigError("ACP container configuration has missing or unknown fields") from exc
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
         for alt, spec in (a.get("alt") or {}).items():
             if alt not in HARNESSES:
                 raise ConfigError(f"agent {a.get('name')}: alt harness must be one of {', '.join(HARNESSES)}")
+            if alt == "acp":
+                raise ConfigError("ACP requires a dedicated headless lane")
             if isinstance(spec, dict) and "admission_commands" in spec:
                 _argv_list(spec["admission_commands"], f"alt.{alt}.admission_commands", a.get("name"))
             if isinstance(spec, dict) and "mcp_allow" in spec:
@@ -1249,6 +1268,7 @@ def load(path: str | Path) -> RunnerConfig:
             args=list(a.get("args") or []),
             codex_profile=a.get("codex_profile", ""),
             binary=a.get("binary", ""),
+            acp=acp,
             writer_lock=writer_lock,
             max_parallel=int(a.get("max_parallel", 0)),
             workspace_wait_release_minutes=(float(a["workspace_wait_release_minutes"])

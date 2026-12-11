@@ -28,7 +28,8 @@ run under that service UID. The supervisor must own its normal exclusive lock.
 The operator enrolls only lanes for which the OS confines lane-controlled execution.
 When the UID is shared, the OS policy must prevent lane-controlled code from writing,
 renaming, unlinking or replacing either socket or its ancestors, the Runner registry
-(including WAL and SHM), the lease and worktree-pool authority, and host launch
+(including WAL and SHM), the Runner delivery directory under the state directory
+(`interactive/<lane>`), the lease and worktree-pool authority, and host launch
 configuration, executable code and imports for both processes. Keep checkout slot
 directories and their parents outside the lane's rename authority, and keep the
 contents within the existing worktree grant. The policy must also prevent access to
@@ -39,24 +40,53 @@ protected socket path. File permissions alone do not provide isolation against
 another unrestricted process with the same UID. Verify the confinement of the
 enrolled host and guard profile before enabling the endpoint.
 
-For each enrolled lane, set `harness = "codex"` and `binary` to the exact absolute
-path of its approved executable Seatbelt wrapper. Leave `alt` and
-`task_route_harnesses` empty. The approved wrapper embeds the reviewed profile and
-applies it before executing the native Codex binary.
-
 Place the approved wrapper pins next to the physical Runner TOML. Append
-`.headless-wrapper-pins.json` to the TOML filename. The JSON maps each enrolled
-lane name to an object with `path` and `sha256` fields. Set `sha256` to the
-independently approved lowercase SHA-256 of that wrapper's bytes. Protect the
-pin file and its parent from lane-controlled writes and replacement under the
-same host policy that protects the TOML and wrapper.
+`.headless-wrapper-pins.json` to the TOML filename. The JSON maps each enrolled lane name
+to its pins. Protect the pin file and its parent under the same host policy that protects
+the TOML and wrapper. Each `path` is the exact absolute physical path of an executable
+Seatbelt wrapper. Each `sha256` is the independently approved lowercase SHA-256 of
+that wrapper's bytes. The wrapper applies the reviewed profile before starting the
+native CLI. Use absolute paths for the wrapper's interpreters, confinement profile and
+native entrypoint, and protect them under the same host policy as the wrapper.
+
+Fixed Codex enrollment uses the original lane entry `{"path": "...", "sha256": "..."}`.
+Set `harness = "codex"`, point `binary` at that wrapper, and leave `alt` and
+`task_route_harnesses` empty.
+
+For a GLM/Zcode review route, use a lane entry of the following form. Replace both
+digest placeholders with the approved 64-digit values.
+
+```json
+{
+  "Builder": {
+    "routes": {
+      "codex": {"path": "/opt/example/codex-guard", "sha256": "<codex wrapper digest>"},
+      "zcode": {"path": "/opt/example/zcode-guard", "sha256": "<zcode wrapper digest>"}
+    }
+  }
+}
+```
+
+In the enrolled `[[agents]]` stanza, set `harness = "codex"`, `launch_mode = "headless"`,
+and `binary = "/opt/example/codex-guard"`. Set `binary = "/opt/example/zcode-guard"`
+in its `[agents.alt.zcode]` table. For a fixed Zcode route use `harness = "zcode"`,
+the Zcode wrapper as `binary`, and only the `zcode` pin inside `routes`.
+The enrolled stanza's primary and alternate harnesses must exactly equal the pin set.
+Codex and Zcode are supported by this format. Task route labels can select only
+configured and pinned alternatives. A selector admission for the GLM family still
+requires the final launch to use Zcode.
 
 Keep the signed release's usual `ProgramArguments`. With peer admission enabled,
 the release preflight (`launch_guard.py --check`) and ordinary launch verify the
 route and wrapper under the Runner singleton. The guard hands off the SHA-256 of
 the verified TOML snapshot. Before creating Runner, the CLI checks that this SHA,
 the guard's config SHA, and the SHA of the bytes parsed by `config.load` agree.
-Without peer admission configured, the pin file is optional.
+Runner keeps those verified pins for its lifetime and checks the wrapper argument
+when preparing the turn. After registration, the spawn gate checks the wrapper
+bytes against the pin and executes a private copy of that same buffer from the
+protected delivery directory. The wrapper's own path during execution points to
+that copy. Restart through the guard to load a different approved pin set. The pin
+file is optional when peer admission is disabled.
 
 Runner binds a new headless work or review turn after its usual registration commits
 and before the spawn gate lets the native harness run. This process must be a live,
@@ -150,16 +180,30 @@ provides a time-bounded lease. It uses no credentials and leaves the installed
 Runner alone. It verifies successful same-lane admission in work and review modes,
 as well as denial for missing or ambiguous binding, a lane mismatch, an ended
 attempt, a changed mode, a changed or expired lease, and cwd outside the issued root.
-It also checks that a Darwin sandbox can deny a same-UID write to a fixture host
+The routed fixture launches the Zcode adapter with a pinned Seatbelt wrapper after
+a GLM family admit. It checks refusal from a second Git worktree and after wrapper
+replacement during registration. A separate test replaces the wrapper after snapshot
+creation and verifies that the approved bytes still execute.
+The suite also checks that a Darwin sandbox can deny a same-UID write to a fixture host
 directory and a connection to the protected query socket. The operator checks
 the live guard's policy when enrolling the host.
 
-For rollout use the usual archived release SHA and `ops/install.py --source` after
-review and the release gate. Save the current configuration and installed commit
-(`ops/install.py --status`) before installing. Verify the SHA after the change,
-then verify the enabled broker route against the enrolled lane. To roll back,
-disable the broker's v1 route while keeping it fail closed, remove the opt-in table
-and restore the previous lane launch mode. Activate the saved version with
-`ops/install.py --activate <previous-version>` after the lane is idle. If a crashed supervisor left
-a socket, remove that exact stale path only after proving the old supervisor and
-its listener have stopped. The registry needs no migration for this toggle.
+On a signed catalog installation, record the installed release receipt, running
+and on-disk configuration digests, protected broker policy, and any existing pins
+before changing the host. Select the signed archive by version, source commit and
+archive SHA-256. Use the host installer to stage that archive, plan against the
+same selection, and apply detached with the staged receipt and the current and
+target tree, configuration and process pins from the plan. Check the target
+configuration and wrapper pins with `launch_guard.py --target-release <release>
+--config <config> --check` while the singleton is free. Keep the broker route
+fail closed until the expected guarded process is running. Verify its refreshed
+release receipt, Runner ticks and health endpoint, then verify an own-lane read
+and a denial from a foreign checkout through the broker.
+
+For rollback, disable the broker's v1 route while keeping it fail closed, restore
+the previous config and pins, and use the signed install receipt's rollback
+command. When the disk configuration has changed since that receipt, take the
+installer's rollback check and pass the new approved raw and loaded pins. Verify
+the previous release, Runner ticks and health endpoint. If a crashed supervisor
+left a socket, remove that exact stale path only after proving the old supervisor
+and its listener have stopped. The registry needs no migration for this toggle.

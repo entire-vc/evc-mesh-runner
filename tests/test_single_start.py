@@ -14,7 +14,9 @@ from uuid import uuid4
 from fakes import FakeGitLab, FakeMesh, calls, task, wait_card, write_replies
 from mesh_runner import op_pause, single_start
 from mesh_runner.store import Store
+from mesh_runner.workspace import InventoryError, RepoSpec, git
 from test_runner import Bench
+from test_workspace import make_repo
 
 AUTH = "https://control.test/tasks/permission?comment=approved"
 TASK = "00000000-0000-0000-0000-000000000001"
@@ -384,6 +386,66 @@ class RecoveryFence(Bench):
             checkout.assert_called_once()
             self.assertEqual(checkout.call_args.args[:2], (self.tid, attempt.id))
             self.assertEqual([(c["task"], c["resume"]) for c in calls(self.calls)], [(self.tid[:8], False)])
+
+    def test_scoped_start_seals_dirty_original_generation(self):
+        from mesh_runner import checkpoint_archive
+        from mesh_runner.checkpoint import manifest_digest
+
+        r = self.recovery()
+        self.clone_identity.side_effect = lambda spec, *_: (
+            ("gitlab", "git.example", "g/app") if spec.name == "app" else None)
+        directory = self.root / "old-project"
+        directory.mkdir()
+        old = RepoSpec("old", make_repo(directory))
+        r.pool.repos[old.name] = old
+        r.cfg.host_repositories = [old]
+        previous = r.store.create(r.agent.name, self.tid, "claude")
+        source = r.pool.lease(previous.id, old.name)
+        git(source, "switch", "-c", "saved-local")
+        (source / "README").write_text("staged change")
+        git(source, "add", "README")
+        (source / "README").write_text("working change")
+        r.store.update(previous, state="completed", turns=1, workspaces=[str(source)])
+        r.pool.suspend(previous.id, {"task": self.tid}, writer_stopped=True)
+        r.store.mark(r.agent.name, self.tid, r.OWNERSHIP_LOSS, json.dumps({
+            "attempt": previous.id, "task": self.tid, "lane": r.agent.name,
+            "checkpointed": True, "workspaces": [str(source)],
+        }))
+        before, = r.pool._checkpoint_rows(previous.id)
+        path = Path(before["checkpoint"])
+        original_digest = manifest_digest(path)
+        plan = checkpoint_archive.plan(r.store, r.pool.root, r.agent.name, self.tid, previous.id,
+                                       (self.agent.repos[0], old), "https://git.example", "g/app", replay=True)
+        self.assertEqual(plan["repositories"], ["g/app"])
+        self.assertEqual(r.pool._checkpoint_rows(previous.id), [before])
+        self.assertTrue(plan["snapshots"][0][4]["local"])
+        ref = f"refs/runner-checkpoint-bases/{path.name}"
+        base = git(old.base, "rev-parse", ref)
+        git(old.base, "update-ref", "-d", ref)
+        with self.assertRaisesRegex(InventoryError, "archive checkpoint base ref differs"):
+            checkpoint_archive.plan(r.store, r.pool.root, r.agent.name, self.tid, previous.id,
+                                    (self.agent.repos[0], old), "https://git.example", "g/app")
+        git(old.base, "update-ref", ref, base)
+        fence = single_start.read(r.store, self.tid)
+        single_start.request(r.store, r.agent.name, self.tid, str(uuid4()), AUTH,
+                             reason="seal complete generation", previous=fence["id"], apply=True,
+                             role="author", pause_token="recovery-fixture", repository="g/app",
+                             checkpoint_generation=previous.id, checkpoint_digest=plan["sha256"])
+        write_replies(self.replies, {self.tid[:8]: wait_card(task(2)["id"])})
+        r.tick()
+        attempt = r.store.get(single_start.read(r.store, self.tid)["attempt"])
+        self.assertEqual([Path(p).parent.name for p in attempt.workspaces], ["app"])
+        self.settle_all(r)
+        self.assertEqual(len(calls(self.calls)), 1)
+        self.assertEqual(r.pool._checkpoint_rows(previous.id), [{**before, "phase": "detached"}])
+        self.assertEqual(manifest_digest(path), original_digest)
+        receipt, _ = r.store.mark(r.agent.name, self.tid, f"ownership_handover:{previous.id}")
+        self.assertEqual(json.loads(receipt)["archive_sha256"], plan["sha256"])
+        consumed, _ = r.store.mark(r.agent.name, self.tid, r.OWNERSHIP_LOSS)
+        self.assertEqual(consumed, "")
+        after = checkpoint_archive.plan(r.store, r.pool.root, r.agent.name, self.tid, previous.id,
+                                        (self.agent.repos[0], old), "https://git.example", "g/app", replay=True)
+        self.assertEqual(after, plan)
 
     def test_admit_denial_spends_permission_across_ticks_and_restart(self):
         r = self.recovery(admit_denied=True)

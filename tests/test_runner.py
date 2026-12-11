@@ -433,6 +433,27 @@ class Loop(Bench):
         self.assertEqual([x["resume"] for x in c][:2], [False, True])
         self.assertEqual(c[0]["sid"], c[1]["sid"])
 
+    def test_kimi_resume_with_stored_wake_text_includes_the_turn_reminder(self):
+        t = task(1)
+        mesh = FakeMesh([t], max_concurrent=1)
+        self.agent.harness = "kimi"
+        write_replies(self.replies, {t["id"][:8]: ask_agent("lead", "ready?"),
+                                     t["id"][:8] + ":resume": wait_time(why="soak window")})
+        r = self.runner(mesh)
+        r.tick()
+        self.settle_all(r)
+        a, = r.store.by_state("builder", ("waiting",))
+        r.store.update(a, state="ready", wake_text=f"[runner] Task #{t['id'][:8]}: the stored wake reason.")
+        r.tick()
+        self.settle_all(r)
+        first, resumed = calls(self.calls)
+        self.assertTrue(resumed["resume"])
+        self.assertEqual(resumed["sid"], first["sid"])
+        self.assertIn("the stored wake reason.", resumed["prompt"])
+        reminder = "Text, `add_comment` and `move_task` do not end the turn."
+        self.assertEqual(first["prompt"].count(reminder), 1)
+        self.assertEqual(resumed["prompt"].count(reminder), 1)
+
     def test_task_moved_to_review_completes_and_returns_worktree(self):
         t = task(1)
         mesh = FakeMesh([t], max_concurrent=1)

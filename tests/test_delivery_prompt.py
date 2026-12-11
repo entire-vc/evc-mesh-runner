@@ -19,7 +19,7 @@ class DeliveryByKind(unittest.TestCase):
         self.assertIn("Delivery (kind:research)", text)
         self.assertIn("a report with its sources and a conclusion", text)
         self.assertIn("No MR, CI or deploy is invented", text)
-        self.assertIn("(to review when its acceptor is someone else)", text)
+        self.assertIn("`finish_task to=review`", text)
 
     def test_content_and_ops_name_their_own_evidence(self):
         self.assertIn("a link to the artifact and the criteria it meets", start(card("kind:content")))

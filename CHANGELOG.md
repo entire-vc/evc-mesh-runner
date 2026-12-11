@@ -1,3 +1,48 @@
+## 0.2.217 — 2026-12-11
+
+- Synchronize GitLab merge evidence to the task link before resuming a native merge wait. Post-merge checkout uses the provider head when present, so an earlier implementation SHA cannot block a confirmed revised MR.
+
+## 0.2.216 — 2026-12-11
+
+- Resume tasks after a repository is removed from a lane when its released checkpoint is empty and the canonical clone can verify its history, even if the old worktree is gone.
+
+## 0.2.215 — 2026-12-11
+
+- **Container ACP transport.** The Runner can launch an explicitly configured headless Docker ACP turn, journal scrubbed updates and bind the result to the original session and turn. Host write modes are rejected during configuration.
+
+## 0.2.214 — 2026-12-11
+
+- **Preserve ownership checkpoints during scoped author recovery.** An explicitly
+  authorized restart can keep the full checkpoint generation for repositories outside
+  its new scope after a read-only replay verifies that the saved state can be restored.
+
+## 0.2.213 — 2026-12-11
+
+- **One-time NeuroHub recovery.** An operator can preflight an exact DeepSeek work intent against preserved Runner history. A separately armed start must keep the same profile and fresh checkout binding through payment admission.
+- **Kimi gets an explicit reminder to end each task turn with a Mesh turn command.** The reminder covers start, review and resume prompts. Delivery and default review instructions name the commands that record the outcome.
+
+## 0.2.212 — 2026-12-11
+
+- **ACP chat turns run read-only.** The Runner advertises read-only support when claiming turns.
+  ACP turns start and resume without a worktree lease. Unsupported adapters refuse the turn before
+  delivering its prompt.
+- **Recover checkpoints when a stale submodule crosses a filesystem boundary.** Restore
+  preserves the parked worktree and gitdir, including ignored files, and can set aside a clean
+  pooled submodule even when its refs match the checkpoint. Local staged work still blocks
+  restore, including when only its gitdir remains.
+
+## 0.2.211 — 2026-12-10
+
+- **Pinned GLM/Zcode review routes can use Darwin artifact peer admission.** The guarded
+  supervisor verifies all configured routes for an enrolled lane. After registration,
+  the spawn gate executes a protected copy of the verified wrapper bytes. Existing fixed
+  Codex pins remain valid. See
+  [peer admission v1](docs/artifact-peer-admission-v1.md).
+
+## 0.2.210 — 2026-12-10
+
+- **Allow a clean ownership checkpoint to lag behind its captured base.** A withdrawn repository can be detached when its slim snapshot contains no changes and the canonical host clone proves that its head is an ancestor of the captured base.
+
 ## 0.2.209 — 2026-12-10
 
 - **Recover native PRE-CHANGE requests refused before reserve.** On the fleet host, `ops-prechange release` can confirm a no-route refusal using the original gate log and reservation journals alongside completed server-side turns by other lanes. The owner can retry the same immutable request with `--retry-request`.

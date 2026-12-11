@@ -122,6 +122,41 @@ class TurnContract(unittest.TestCase):
         self.assertLessEqual(len(wake.encode("utf-8")), 750)
         self.assertIn("pipeline 42: success", wake)
 
+    def test_kimi_turn_reminder_in_start_review_and_wake_prompts(self):
+        card = task(1)
+        ops = {**card, "labels": ["kind:ops"]}
+        renderers = {
+            "start": lambda h: prompts.start_prompt(card, "Lane", ["/w"], [], harness=h),
+            "ops": lambda h: prompts.start_prompt(ops, "Lane", ["/w"], [], harness=h),
+            "review": lambda h: prompts.review_prompt(card, "Lane", ["/w"], [], harness=h),
+            "custom review": lambda h: prompts.review_prompt(
+                card, "Lane", ["/w"], [], protocol="Post the pinned verdict.", harness=h),
+            "wake": lambda h: prompts.wake_prompt(ops, "pipeline complete", "success", harness=h),
+        }
+        for name, render in renderers.items():
+            with self.subTest(prompt=name):
+                reminders = [line for line in render("kimi").splitlines()
+                             if "exactly one Mesh turn command" in line and "`add_comment`" in line]
+                self.assertEqual(len(reminders), 1)
+                reminder = reminders[0]
+                for command in TOOLS:
+                    self.assertIn(f"`{command}`", reminder)
+                self.assertIn("Text, `add_comment` and `move_task` do not end the turn.", reminder)
+                for harness in ("", "agy", "claude", "codex", "zcode"):
+                    self.assertNotIn(reminder, render(harness))
+
+    def test_review_and_ops_delivery_name_the_turn_commands(self):
+        card = task(1)
+        review = prompts.review_prompt(card, "Lane", ["/w"], [], harness="kimi")
+        self.assertIn("`finish_task to=done`", review)
+        self.assertIn("`hand_off`", review)
+        self.assertNotIn("move it back to todo", review)
+        ops = {**card, "labels": ["kind:ops"]}
+        for text in (prompts.start_prompt(ops, "Lane", ["/w"], [], harness="kimi"),
+                     prompts.no_outcome_prompt(ops)):
+            self.assertIn("Put the evidence in `finish_task", text)
+            self.assertNotIn("move the card to done", " ".join(text.split()))
+
     def test_result_command_is_off_until_api_and_mcp_are_available(self):
         for enabled in (False, True):
             texts = (contract(named_result=enabled),

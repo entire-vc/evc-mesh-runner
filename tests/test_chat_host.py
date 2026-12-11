@@ -2,12 +2,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from fake_chat_mesh import FakeChatMesh
 from mesh_runner import config
-from mesh_runner.chat_delivery import window_key
+from mesh_runner.chat_delivery import DriverDelivery, window_key
 from mesh_runner.chat_host import ChatHost, ChatRefused, make_plan, session_id_for
 from mesh_runner.chat_protocol import ChatClient
+from mesh_runner.chat_turn import ChatTurnRunner
 from mesh_runner.interactive import write_meta
 
 
@@ -191,6 +193,53 @@ class Plan(unittest.TestCase):
         pool = FakePool(self.state)
         make_plan(self.write_runner(pool), self.client, "read")(self.turn)
         self.assertEqual(pool.leases, [])
+
+    def test_acp_start_and_resume_are_read_only_without_a_worktree(self):
+        self.turn["acp_read_only"] = True
+        for workspace in ("write", "lane"):
+            with self.subTest(workspace=workspace):
+                pool = Mock(spec=FakePool, wraps=FakePool(self.state))
+                ar = self.write_runner(pool)
+                thread = f"thread-{workspace}"
+                turn = {**self.turn, "thread_id": thread}
+                plan = make_plan(ar, self.client, workspace)
+
+                argv, cwd, *_ = plan(turn)
+                self.assertEqual(argv[argv.index("--mode") + 1], "start")
+                self.assertEqual(argv[argv.index("--session-id") + 1], session_id_for(thread))
+                self.assertEqual(argv[-4:], ["--disallowedTools", "Edit", "Write", "Bash"])
+                self.assertEqual(cwd, self.state)
+
+                write_meta(ar.adapter_for(None).dir, window_key(thread), {"session_id": "sess-9"})
+                argv, cwd, *_ = plan(turn)
+                self.assertEqual(argv[argv.index("--mode") + 1], "resume")
+                self.assertEqual(argv[argv.index("--resume") + 1], "sess-9")
+                self.assertEqual(argv[-4:], ["--disallowedTools", "Edit", "Write", "Bash"])
+                self.assertEqual(cwd, self.state)
+                self.assertEqual(pool.mock_calls, [])
+
+    def test_acp_unsupported_adapter_fails_after_start_without_launching_driver(self):
+        pool = Mock(spec=FakePool, wraps=FakePool(self.state))
+        ar = self.write_runner(pool)
+        ar.adapter_for(None).with_read_only = Mock(side_effect=NotImplementedError)
+        delivery = DriverDelivery("claude", make_plan(ar, self.client, "lane"), self.state / "logs")
+        self.mesh.queue_turn()
+        turn = self.client.claim(["agent-1"])["turns"][0]
+        turn["acp_read_only"] = True
+
+        with patch("mesh_runner.chat_delivery.subprocess.Popen") as popen:
+            outcome = ChatTurnRunner(self.client, delivery).run(turn)
+
+        tid = turn["turn_id"]
+        self.assertEqual((outcome.state, outcome.detail), ("failed", "acp_read_only_unsupported"))
+        self.assertEqual(self.mesh.requests[-2:],
+                         [("POST", f"/turns/{tid}/start"), ("POST", f"/turns/{tid}/events")])
+        stored = self.mesh.turns[tid]
+        self.assertEqual(stored["state"], "failed")
+        self.assertEqual([(event["type"], event["code"], event["retryable"]) for event in stored["events"]],
+                         [("error", "acp_read_only_unsupported", False)])
+        popen.assert_not_called()
+        self.assertEqual(pool.mock_calls, [])
 
 
 class Confinement(unittest.TestCase):

@@ -2,6 +2,7 @@
 import http.client
 import json
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 from mesh_runner import chat_protocol as cp
 
@@ -52,14 +53,22 @@ class ClaimKeepAliveTests(unittest.TestCase):
         self.assertEqual(headers["X-Agent-Key"], "key")
 
     def test_turns_are_returned(self):
-        FakeConn.script = [FakeResp(200, json.dumps({"turns": [{"id": "t"}]}).encode())]
-        self.assertEqual(self.client.claim(["a"], timeout=3)["turns"][0]["id"], "t")
+        turn = {"id": "t", "acp_read_only": True}
+        FakeConn.script = [FakeResp(200, json.dumps({"turns": [turn]}).encode())]
+        self.assertEqual(self.client.claim(["a"], timeout=3)["turns"], [turn])
+        method, path, _ = FakeConn.made[0].requests[0]
+        self.assertEqual(method, "GET")
+        self.assertEqual(parse_qs(urlsplit(path).query),
+                         {"agents": ["a"], "timeout": ["3"], "max": ["1"], "acp_read_only": ["1"]})
 
     def test_silent_poll_is_repeated_once_on_a_fresh_connection(self):
         FakeConn.script = [TimeoutError("The read operation timed out"), FakeResp(204)]
         self.assertIsNone(self.client.claim(["a"], timeout=3))
         self.assertEqual(len(FakeConn.made), 2)
         self.assertTrue(FakeConn.made[0].closed)
+        for conn in FakeConn.made:
+            _, path, _ = conn.requests[0]
+            self.assertEqual(parse_qs(urlsplit(path).query).get("acp_read_only"), ["1"])
 
     def test_two_silent_polls_are_a_transport_error(self):
         FakeConn.script = [TimeoutError("t1"), http.client.RemoteDisconnected("t2")]

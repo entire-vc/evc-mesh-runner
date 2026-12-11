@@ -1574,7 +1574,7 @@ class WorkspacePool:
 
     def adopt_checkpoints(self, previous_id: str, attempt_id: str, *,
                           repo_names: dict[str, str | None] | None = None,
-                          validate=None) -> list[dict]:
+                          validate=None, detached_inventory=()) -> list[dict]:
         """Carry immutable snapshots to a new attempt of the same task after ownership returns.
 
         The old attempt must have finished with every lease durably suspended. Copy journal rows,
@@ -1584,7 +1584,7 @@ class WorkspacePool:
         """
         if repo_names and any(name is None for name in repo_names.values()):
             from .checkpoint_handover import adopt_reduced
-            return adopt_reduced(self, previous_id, attempt_id, repo_names, validate)
+            return adopt_reduced(self, previous_id, attempt_id, repo_names, validate, detached_inventory)
         self._maintenance_guard(previous_id)
         self._maintenance_guard(attempt_id)
         previous, current = self.store.get(previous_id), self.store.get(attempt_id)

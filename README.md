@@ -673,6 +673,28 @@ card waiting for the recipient's answer.
 not ordinary options: the native-result adoption protocol checks them in the file itself
 ([native-result config](docs/native-result-config.md)).
 
+### Container ACP lane
+
+`harness = "acp"` requires `launch_mode = "headless"`, `api_optin = true` and an absolute
+`binary` path to the installed `evc-cli`. Set `[agents.acp]` to `backend = "docker"` and
+`mode_id = "build"`. Set `sidecar_image` and `workspace_image` to the local images' full
+`sha256:` IDs. The lane requires one leased Git worktree and starts from its committed tree
+in the workspace container. Edits made there stay in the container. ACP rejects host write
+mode, interactive chat, an alternate harness and extra native arguments during configuration.
+
+Set `provider` (`openai` or `neurohub`), HTTPS `endpoint`, `model` and `secret_env` (the name of
+the provider credential variable), plus `max_turn_usd`, `max_task_usd`, `max_wall_minutes`,
+`input_usd_per_mtok` and `output_usd_per_mtok`. Optional `tokenledger_url` and
+`tokenledger_token_env` configure sidecar export. The Runner journals scrubbed tool and plan
+updates as they arrive, and `evc-cli` writes the turn's `.trace.jsonl` and `.eval.json` artifacts
+beside its Runner log. On an uncertain native result, the Runner holds the turn for
+reconciliation. It uses the same session and next turn number after a confirmed result.
+
+The lane supplies `wait_for` and `continue_next` through the HTTPS Mesh MCP endpoint under
+`[runner].mesh_url`. The workspace reaches the endpoint through `evc-sidecar`, which holds the
+agent key and binds each command to the current checked-out task, Runner attempt and turn. The
+sidecar accepts one successful command per turn.
+
 ### Retired options
 
 These `[runner]` keys are no longer options. The loader does not read them; retained runtime
@@ -1226,6 +1248,20 @@ assigned to the lane in a work status and have a live typed GitLab MR link to th
 repository, which the lane must be admitted to lease from the matching host clone. The
 token and any archived attempt stay in place. The fence is spent before reserve and allows
 only the matching fresh launch, even if admission is refused.
+
+When the fresh author scope is disjoint from a completed ownership checkpoint, first
+run `single-start --checkpoint-plan --checkpoint-generation SOURCE_ATTEMPT --repository GROUP/PROJECT`
+with the same config, agent and task. The read-only plan verifies every saved checkout
+by replaying it in scratch and returns the generation SHA-256. It includes the manifest,
+bundle and original clone ref pins for each saved repository. Review the repository scope
+and proof before authorizing a replacement.
+
+Pass `--checkpoint-generation SOURCE_ATTEMPT --checkpoint-digest SHA256` with the
+authorized scoped replacement. The runner rechecks the digest and admission before
+sealing every original checkpoint as detached in one handover transaction. The saved
+trees and refs stay outside the checkout and remain available for recovery. A changed
+generation, a live checkout of the original generation, or an overlapping repository
+refuses the start.
 
 ## Service processes
 
