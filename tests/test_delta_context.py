@@ -21,7 +21,7 @@ class DeltaContext(unittest.TestCase):
                 base = len(fn(TASK, "Lane", ["/w"], [], harness=h))
                 self.assertIn(f"running on the {h} harness", text)
                 self.assertNotIn("all comments", text)
-                self.assertIn("not the whole thread", text)
+                self.assertIn("Comment delta", text)
                 self.assertIn("+24 older comments not shown", text)
                 self.assertIn("list_comments(task_id, full=true", text)
                 self.assertLess(len(text), base + 6 * 800)

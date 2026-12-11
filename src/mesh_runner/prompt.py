@@ -189,14 +189,10 @@ def start_prompt(task: dict, agent_name: str, workspaces: list[str], comments: l
 [runner] Task #{short} — {task.get('title', '')}
 Mesh task id: {task['id']} · priority {task.get('priority', '')}
 {stopped}
-You are {harness_note(agent_name, harness)}. This session belongs to this one task. Your writable checkouts for it:
+You are {harness_note(agent_name, harness)}. Work only in this task's leased checkouts:
 {where}
-Work only in these checkouts; other clones of the same repositories belong to other sessions.
-The task is already checked out for you — do not check it out or release it yourself.
 {harness_rules(harness)}
-{description_block(task)}The comments below are the delta, not the whole thread: older history is not required by default;
-read it only for a concrete gap ({FETCH_HINT}).
-Latest comments:
+{description_block(task)}Comment delta ({FETCH_HINT}):
 {_comments_block(comments)}
 {evidence}
 {contract(merge, named_result=named_result, shared_result=shared_result, shared_readback=shared_readback)}{delivery_note(task)}""".strip() + "\n"
@@ -284,13 +280,10 @@ def review_prompt(task: dict, agent_name: str, workspaces: list[str], comments: 
 [runner] Review #{short} — {task.get('title', '')}
 Mesh task id: {task['id']}
 
-You are {harness_note(agent_name, harness)}. Checkouts you may use to verify it (read or test, do not push to others' branches):
+You are {harness_note(agent_name, harness)}. Review checkouts (read or test; do not push to others' branches):
 {where}
-The task is already checked out for you — do not check it out or release it yourself.
 {harness_rules(harness)}
-{description_block(task)}The comments below are the delta, not the whole thread; read older ones only for a concrete gap
-({FETCH_HINT}).
-Latest comments:
+{description_block(task)}Comment delta ({FETCH_HINT}):
 {_comments_block(comments, skip=frozenset(c.get("id") for c in news_comments or [] if c.get("id")))}
 {since}
 {rules.strip()}
@@ -300,15 +293,13 @@ Latest comments:
 def wake_prompt(task: dict, event: str, detail: str = "") -> str:
     """``detail``: the result the runner already read for this event (Ф1), shown so the session
     does not fetch the merge request, the pipeline or the failed job's log again."""
-    result = (f"\nThe runner already read the result; use it instead of fetching it again:\n{detail}\n"
+    result = (f"\nThe runner already read the result:\n{detail}\n"
               if detail else "")
     return f"""[runner] Resumed on task #{task['id'][:8]} — {task.get('title', '')}
 What changed: {event}
 {result}
-The new comments by others are listed below when there are any; read older ones only for a concrete gap
-({FETCH_HINT}). Continue from where you stopped, and end the turn with one Mesh
-turn command (wait_for, continue_next, ask_agent, ask_human, finish_task or hand_off). A line of text is not
-an outcome.
+New comments follow when available. Read older ones only for a concrete gap.
+Continue from where you stopped and end with one Mesh turn command.
 
 {DECISION_WAIT_GUIDANCE}{delivery_note(task)}"""
 

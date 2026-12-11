@@ -498,6 +498,38 @@ class LocalCanonAdmission(RealConfigFixture):
     def test_legacy_local_canon_review_uses_current_lane_admission(self):
         self.assert_legacy_owner_restores('review')
 
+    def test_runner_upgrade_rechecks_cached_legacy_local_handback(self):
+        from mesh_runner import prestart_hold
+        from mesh_runner.workspace import OwnershipAdmissionRefused, git
+
+        r, card, old, new, head = self.return_legacy_owner('work')
+        refusal = OwnershipAdmissionRefused(
+            'ownership checkpoint: extra: local canonical handback requires a fresh exact admission',
+            required=set(),
+        )
+        r.prestart.save_ownership(card, 'work', refusal)
+        key = 'prestart:work'
+        mark = r.store.mark(old.agent, old.task_id, key)[0]
+        self.assertEqual(r.prestart.reason(card, 'work', reconcile=True), str(refusal))
+
+        with patch.object(prestart_hold, '__version__', '0.0.0', create=True):
+            self.assertEqual(r.prestart.reason(card, 'work', reconcile=False), '')
+        self.assertEqual(r.store.mark(old.agent, old.task_id, key)[0], mark)
+
+        legacy = json.loads(mark)
+        legacy.pop('runner_release', None)
+        r.store.mark(old.agent, old.task_id, key, json.dumps(legacy))
+        self.assertEqual(r.prestart.reason(card, 'work', reconcile=True), '')
+        self.assertFalse(r.store.mark(old.agent, old.task_id, key)[0])
+
+        row, = r._ownership_checkpoints(new, card)
+        self.assertEqual(row['repo'], 'extra')
+        self.assertEqual(r.pool._checkpoint_rows(old.id)[0]['phase'], 'transferred')
+        paths, _ = r.pool.restore(new.id, expected_repos={'extra'})
+        path = Path(paths[0])
+        self.assertEqual(git(path, 'rev-parse', 'HEAD'), head)
+        self.assertEqual((path / 'README').read_text(), 'legacy local work\n')
+
     def test_legacy_local_canon_checks_fresh_acl_before_adoption(self):
         from mesh_runner.workspace import InventoryError
 

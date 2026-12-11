@@ -33,6 +33,14 @@ class Refused(ValueError):
     """A stable, value-free refusal, safe for the operator receipt."""
 
 
+def reserve_refusal_settled(native):
+    return (native["phase"] == "reserve-refused" and not native["released"]
+            and native["pid"] is None and native["runtime"] is None
+            and set(native["gate"]) == {"RESERVE_REFUSAL_PROOF"}
+            and isinstance(native["gate"]["RESERVE_REFUSAL_PROOF"], str)
+            and HEX64.fullmatch(native["gate"]["RESERVE_REFUSAL_PROOF"]) is not None)
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -270,8 +278,9 @@ class Ledger:
         current = {k: v for k, v in unit.items() if k not in retry_keys}
         if (original != current or previous["state"] != "refused"
                 or any(previous[k] is not None for k in ("session_id", "verdict", "comment_id"))
-                or native["phase"] != "end-done" or not native["released"]
-                or native["gate"].get("RELEASE_CONFIRMED") != "1"):
+                or not (reserve_refusal_settled(native) or (
+                    native["phase"] == "end-done" and native["released"]
+                    and native["gate"].get("RELEASE_CONFIRMED") == "1"))):
             raise Refused("retry-requires-released-unlaunched-request")
         evidence_keys = [key for key in LAUNCHED_RETRY_KEYS if key in unit]
         if len(evidence_keys) > 1:
@@ -361,12 +370,11 @@ class Ledger:
                 previous = self.get(row["id"])
                 if previous["state"] == "completed" and previous["unit"]["subject"] == unit["subject"]:
                     raise Refused("subject-already-reviewed")
-                unsettled = self.db.execute("SELECT phase,gate,released FROM native_leases WHERE request_id=?",
-                                            (row["id"],)).fetchone()
+                lease = self.db.execute("SELECT 1 FROM native_leases WHERE request_id=?", (row["id"],)).fetchone()
+                native = self.native(row["id"]) if lease else None
                 if (previous["state"] not in {"completed", "refused"}
-                        or (unsettled and not unsettled["released"]
-                            and (unsettled["phase"] != "claimed"
-                                 or json.loads(unsettled["gate"]).get("RES_ID")))):
+                        or (native and not native["released"] and not reserve_refusal_settled(native)
+                            and (native["phase"] != "claimed" or native["gate"].get("RES_ID")))):
                     raise Refused("source-request-already-active")
             self.db.execute("INSERT INTO requests(id,source,unit,assignment,state,created) "
                             "VALUES (?,?,?,?,'assigned',?)", (digest(unit), canonical(unit["source"]),
@@ -417,6 +425,8 @@ class Ledger:
                 raise Refused("native-gate-changed")
             if native["released"]:
                 raise Refused("native-lease-released")
+            if reserve_refusal_settled(native):
+                raise Refused("native-lease-settled")
             if phase != "end" and row["state"] != "launch-intent":
                 raise Refused("native-request-not-launchable")
             prior = native["phase"]
@@ -445,6 +455,19 @@ class Ledger:
                             (phase + ("-done" if ok else "-uncertain"), canonical(gate),
                              int(released), request_id))
         return self.native(request_id)
+
+    def record_reserve_refusal(self, request_id, proof):
+        """Record an observed pre-reserve refusal without claiming a release occurred."""
+        with self.transaction():
+            row, native = self.get(request_id), self.native(request_id)
+            if (row["state"] != "refused" or row["error"] != "native-execution-refused"
+                    or any(row[k] is not None for k in ("session_id", "verdict", "comment_id"))
+                    or native["phase"] != "reserve-uncertain" or native["released"] or native["gate"]
+                    or native["pid"] is not None or native["runtime"] is not None
+                    or not HEX64.fullmatch(proof)):
+                raise Refused("native-reservation-pointer-unknown")
+            self.db.execute("UPDATE native_leases SET phase='reserve-refused',gate=? WHERE request_id=?",
+                            (canonical({"RESERVE_REFUSAL_PROOF": proof}), request_id))
 
     def spawned(self, request_id, pid):
         with self.transaction():
@@ -583,7 +606,7 @@ def command(argv=None):
     p.add_argument("--criteria")
     p.add_argument("--request")
     retry = p.add_mutually_exclusive_group()
-    retry.add_argument("--retry-request", help="explicit new request after a released refusal before native launch")
+    retry.add_argument("--retry-request", help="explicit new request after a settled refusal before native launch")
     retry.add_argument("--retry-config-refusal", help="explicit new request after a proven, released Codex transport config refusal")
     retry.add_argument("--retry-interrupted-native", help="explicit new request after a released Codex turn with only startup events")
     args = p.parse_args(argv)

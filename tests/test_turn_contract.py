@@ -104,9 +104,23 @@ class TurnContract(unittest.TestCase):
         self.assertIn("a new question says what changed", " ".join(DECISION_WAIT_GUIDANCE.split()))
         self.assertTrue(CONTRACT.endswith(DECISION_WAIT_GUIDANCE))
 
-    def test_it_is_no_longer_than_the_marker_contract_it_replaces(self):
-        self.assertLessEqual(len(CONTRACT), 4513)            # 0.2.3's contract(False)
-        self.assertLessEqual(len(contract(True)), 4749)
+    def test_compact_contract_and_turn_prompt_utf8_budgets(self):
+        card = {
+            "id": task(1)["id"],
+            "title": "Сократить промпт Runner",
+            "priority": "medium",
+            "description": "Убрать повторяющиеся правила. Критерий: сохранить обязательные команды.",
+        }
+        rendered = prompts.start_prompt(card, "Lane", ["/work/evc-mesh-runner"], [], merge=True, harness="codex")
+        review = prompts.review_prompt(card, "Reviewer", ["/work/evc-mesh-runner"], [], harness="codex")
+        wake = prompts.wake_prompt(card, "pipeline complete", "pipeline 42: success")
+        # Before compaction: 4109 bytes for the template and 5536 for the start prompt with merge.
+        self.assertLessEqual(len(outcome_mod._CONTRACT_TEMPLATE.encode("utf-8")), 3000)
+        self.assertLessEqual(len(contract(True).encode("utf-8")), 3350)
+        self.assertLessEqual(len(rendered.encode("utf-8")), 4200)
+        self.assertLessEqual(len(review.encode("utf-8")), 1450)
+        self.assertLessEqual(len(wake.encode("utf-8")), 750)
+        self.assertIn("pipeline 42: success", wake)
 
     def test_result_command_is_off_until_api_and_mcp_are_available(self):
         for enabled in (False, True):
@@ -134,6 +148,9 @@ class TurnContract(unittest.TestCase):
                 self.assertEqual("separate native readback consent" in text, enabled)
                 self.assertNotIn("wait_for on=readback", text)
         self.assertNotIn("separate native readback consent", contract(shared_readback=True))
+        shared_only = contract(shared_result=True)
+        self.assertIn("wait_for on=shared_result", shared_only)
+        self.assertNotIn("separate native readback consent", shared_only)
 
     def test_the_corrections_ask_for_the_command_first(self):
         t = task(1)
@@ -143,7 +160,7 @@ class TurnContract(unittest.TestCase):
         self.assertIn("ask_human to=owner", asked)
         self.assertIn("text is not an outcome", asked)
         self.assertIn("supersedes=", prompts.ask_not_raised_prompt(t, "owner", "answered on 10.11"))
-        self.assertIn("one Mesh\nturn command", prompts.wake_prompt(t, "resumed"))
+        self.assertIn("one Mesh turn command", " ".join(prompts.wake_prompt(t, "resumed").split()))
 
 
 if __name__ == "__main__":

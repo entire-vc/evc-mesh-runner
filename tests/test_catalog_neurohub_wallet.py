@@ -8,8 +8,13 @@ from mesh_runner.catalog import PoolObserver, iso
 
 
 NOW = 1800000000
-POOLS = {"qwen/neurohub/budget": ("alibaba", "qwen/neurohub"),
-         "deepseek/neurohub/budget": ("deepseek", "deepseek/neurohub")}
+POOLS = {
+    "qwen/neurohub/budget": ("alibaba", "qwen/neurohub"),
+    "deepseek/neurohub/budget": ("deepseek", "deepseek/neurohub"),
+    "neurohub/claude/budget": ("anthropic", "neurohub/claude"),
+    "neurohub/gemini/budget": ("google", "neurohub/gemini"),
+    "neurohub/kimi/budget": ("moonshot", "neurohub/kimi"),
+}
 
 
 class NeuroHubWalletTest(unittest.TestCase):
@@ -51,7 +56,8 @@ class NeuroHubWalletTest(unittest.TestCase):
     def test_missing_error_stale_and_incomplete_readings_are_unknown(self):
         changes = [{"status": s} for s in ("unknown", "auth_error", "network_error")]
         changes += [{"observed_at": iso(NOW - 301)}, {"observed_at": None},
-                    {"observed_at": iso(NOW + 31)}, {"error_kind": "incomplete"}]
+                    {"observed_at": iso(NOW + 31)}, {"error_kind": "incomplete"},
+                    {"status": "unknown", "error_kind": "billing_reserve_unverified"}]
         # Invalid numbers must fail closed even when a ratio is supplied.
         changes += [{"remaining": v} for v in (None, -1, True, "100", float("inf"), float("nan"))]
         changes += [{"used_fraction": v} for v in (-0.1, "0", True, float("inf"), float("nan"))]

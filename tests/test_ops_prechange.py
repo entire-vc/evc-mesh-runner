@@ -4,18 +4,22 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from mesh_runner import ops_prechange as review
 from mesh_runner import ops_prechange_gate as admission
+from mesh_runner import ops_prechange_worker as worker
 
 
 OWNER = "11111111-1111-4111-8111-111111111111"
@@ -636,6 +640,139 @@ class ConfigRefusalRecoveryTests(HTTPRepository):
         self.ledger.db.execute("UPDATE requests SET session_id=? WHERE id=?", (SESSION, previous["id"]))
         with self.assertRaisesRegex(review.Refused, "settled-codex"):
             self.retry(self.ledger.get(previous["id"]))
+
+
+class ReserveRefusalRecoveryTests(HTTPRepository):
+    def setUp(self):
+        super().setUp()
+        logs = self.root / ".mesh-runner"
+        journals = self.root / ".mesh-writer-leases"
+        logs.mkdir()
+        journals.mkdir()
+        self.log = logs / "gate.log"
+        self.log.touch(mode=0o600)
+        self.journals = [journals / name for name in ("reservations.sqlite", "server-reservations.sqlite")]
+        for path in self.journals:
+            path.touch(mode=0o600)
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TABLE reservations(task_id TEXT, state TEXT, created REAL, updated REAL, "
+                           "writer_generation TEXT, lane TEXT)")
+                past = time.time() - 60
+                db.execute("INSERT INTO reservations VALUES (?, 'released', ?, ?, NULL, 'reviewer')", (TASK, past, past))
+        # External host boundary: scope gate logs and reservation journals to the fixture.
+        scope = patch.dict(os.environ, HOME=str(self.root))
+        scope.start()
+        self.addCleanup(scope.stop)
+        path = self.root / "mesh-runner-gate.py"
+        path.write_text("# configured account gate fixture\n")
+        self.reviewer.start_gate_command = self.reviewer.turn_end_command = [sys.executable, str(path)]
+        self.first = self.dispatch()
+        rid = self.first["id"]
+        self.ledger.claim(rid)
+        self.ledger.gate_intent(rid, "reserve", hashlib.sha256(path.read_bytes()).hexdigest())
+        self.ledger.gate_receipt(rid, "reserve", {}, False)
+        self.ledger.fail(rid, "native-execution-refused")
+
+    def no_route(self):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.first["created"]))
+        prefix = f"{stamp} [reviewer] #{TASK[:8]} reserve: runtime.route_execution: #{TASK[:8]}"
+        self.log.write_text(f"{prefix} passthrough no_selection:no_available_route\n"
+                            f"{prefix} hold fresh_capacity_required:no_selection:no_available_route\n")
+
+    def release(self):
+        return worker.collect(self.cfg, self.root / "config.toml", self.ledger, self.first, release_only=True)
+
+    def retry(self, criteria="Check disabled behavior."):
+        return review.dispatch(self.cfg, self.owner, self.mesh, self.ledger, TASK, self.repo,
+                               self.commit, self.files, criteria, retry_request=self.first["id"])
+
+    def test_release_records_no_reservation_and_enables_exact_retry(self):
+        self.no_route()
+        rid = self.first["id"]
+        original = self.ledger.get(rid)
+        self.assertEqual(self.release(), original)
+        settled = self.ledger.native(rid)
+        self.assertEqual(settled["phase"], "reserve-refused")
+        self.assertRegex(settled["gate"]["RESERVE_REFUSAL_PROOF"], r"^[0-9a-f]{64}$")
+        self.assertFalse(settled["released"])
+        self.assertEqual(self.release(), original)
+        self.assertEqual(self.ledger.native(rid), settled)
+        with self.assertRaisesRegex(review.Refused, "retry-requires"):
+            self.retry("Changed criteria.")
+        second = self.retry()
+        self.assertEqual(second["unit"], dict(original["unit"], retry_of=rid))
+        self.assertEqual(self.retry(), second)
+        self.assertEqual(self.dispatch(), original)
+        self.ledger.claim(second["id"])
+        self.assertNotEqual(self.ledger.native(second["id"])["lease_id"], settled["lease_id"])
+
+    def test_pointerless_ambiguity_stays_closed_with_or_without_route_message(self):
+        rid = self.first["id"]
+        before = self.ledger.native(rid)
+        for path in (None, *self.journals):
+            with self.subTest(path=path):
+                if path is not None:
+                    self.no_route()
+                    with sqlite3.connect(path) as db:
+                        db.execute("INSERT INTO reservations VALUES (?, 'released', ?, ?, NULL, 'reviewer')",
+                                   (TASK, self.first["created"], self.first["created"]))
+                with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+                    self.release()
+                with self.assertRaisesRegex(review.Refused, "retry-requires"):
+                    self.retry()
+                self.assertEqual(self.ledger.native(rid), before)
+                if path is not None:
+                    with sqlite3.connect(path) as db:
+                        db.execute("DELETE FROM reservations WHERE created>=?", (self.first["created"],))
+
+    def test_release_refuses_recently_touched_older_reservation(self):
+        self.no_route()
+        for path in self.journals:
+            with self.subTest(path=path), sqlite3.connect(path) as db:
+                db.execute("UPDATE reservations SET updated=?", (self.first["created"],))
+                db.commit()
+                with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+                    self.release()
+                db.execute("UPDATE reservations SET updated=created")
+
+    def test_release_ignores_only_settled_server_reservations_from_other_lanes(self):
+        self.no_route()
+        rid = self.first["id"]
+        before = self.ledger.native(rid)
+        now = self.first["created"]
+        with sqlite3.connect(self.journals[1]) as db:
+            db.execute("INSERT INTO reservations VALUES (?, 'released', ?, ?, ?, 'owner')",
+                       (TASK, now, now, "42"))
+            db.commit()
+            for lane, state, generation in (
+                ("reviewer", "released", "42"),
+                (None, "released", "42"),
+                ("", "released", "42"),
+                ("owner", "intent", "42"),
+                ("owner", "released", before["lease_id"]),
+            ):
+                with self.subTest(lane=lane, state=state, generation=generation):
+                    db.execute("UPDATE reservations SET lane=?, state=?, writer_generation=? WHERE created=?",
+                               (lane, state, generation, now))
+                    db.commit()
+                    with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+                        self.release()
+                    self.assertEqual(self.ledger.native(rid), before)
+            db.execute("UPDATE reservations SET lane='owner', state='released', writer_generation='42' "
+                       "WHERE created=?", (now,))
+            db.commit()
+            self.release()
+        self.assertEqual(self.ledger.native(rid)["phase"], "reserve-refused")
+        self.assertEqual(self.retry()["unit"]["retry_of"], rid)
+
+    def test_release_refuses_mismatched_or_duplicate_gate_history(self):
+        self.no_route()
+        original = self.log.read_text()
+        for content in (original + original, original.replace("[reviewer]", "[other-lane]")):
+            self.log.write_text(content)
+            with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+                self.release()
+
 
 
 class DispatchTests(HTTPRepository):

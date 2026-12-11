@@ -67,8 +67,13 @@ QUOTA_FIELDS = ("provider", "account_ref", "pool_id", "catalog_pool", "unit", "w
                 "used_fraction", "remaining", "reset_at", "observed_at", "source", "confidence",
                 "max_age", "error_kind")
 NEUROHUB_SOURCE = "neurohub_admin_receipt"
-NEUROHUB_WALLETS = {"qwen/neurohub/budget": ("alibaba", "qwen/neurohub"),
-                    "deepseek/neurohub/budget": ("deepseek", "deepseek/neurohub")}
+NEUROHUB_WALLETS = {
+    "qwen/neurohub/budget": ("alibaba", "qwen/neurohub"),
+    "deepseek/neurohub/budget": ("deepseek", "deepseek/neurohub"),
+    "neurohub/claude/budget": ("anthropic", "neurohub/claude"),
+    "neurohub/gemini/budget": ("google", "neurohub/gemini"),
+    "neurohub/kimi/budget": ("moonshot", "neurohub/kimi"),
+}
 
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
 _CRED = re.compile(r"cred:[a-zA-Z0-9][a-zA-Z0-9._/-]{0,194}")

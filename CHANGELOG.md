@@ -1,3 +1,14 @@
+## 0.2.209 — 2026-12-10
+
+- **Recover native PRE-CHANGE requests refused before reserve.** On the fleet host, `ops-prechange release` can confirm a no-route refusal using the original gate log and reservation journals alongside completed server-side turns by other lanes. The owner can retry the same immutable request with `--retry-request`.
+- Recognize Claude NeuroHub wallet quota observations with the existing account identity and freshness checks.
+- Recognize Gemini and Kimi NeuroHub wallet quota observations with the existing account identity and freshness checks.
+- Recheck cached ownership refusals after a Runner release changes so updated admission policy can resume held tasks automatically.
+- **Accept an enrolled UID 0 for supervisor startup provenance.** The observer
+  still requires a host admission and a kernel peer UID distinct from the service UID.
+- Record guarded supervisor startup provenance and expose one opt-in local read-only operation to an enrolled host operator. The supervisor checks its live process, signed-plan pins, and the bytes it loaded at startup.
+- Shorten task start, review, and resume prompts while retaining Mesh turn commands, wait validation hints, and task-specific context.
+
 ## 0.2.208 — 2026-12-10
 
 - **Return scoped local-canon work to its author after review.** After the first

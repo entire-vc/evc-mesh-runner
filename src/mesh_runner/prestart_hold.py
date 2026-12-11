@@ -9,7 +9,7 @@ from datetime import datetime
 from functools import cache
 from pathlib import Path
 
-from . import chat_diag, local_canon
+from . import __version__, chat_diag, local_canon
 from .catalog import EVIDENCE_MAX_AGE, read_json
 from .checkpoint import manifest_digest
 from .checkpoint_admission import clone_identity, required_repositories
@@ -185,7 +185,7 @@ class Holds:
     def save_ownership(self, task: dict, mode: str, refusal: OwnershipAdmissionRefused) -> None:
         self._save(task["id"], mode, {
             "reason": str(refusal), "kind": "ownership", "check_links": refusal.required is not None,
-            "version": ownership_version(self.ar, task, refusal.required),
+            "runner_release": __version__, "version": ownership_version(self.ar, task, refusal.required),
         })
 
     def _workspace(self) -> str:
@@ -255,6 +255,9 @@ class Holds:
         return True
 
     def _ownership_changed(self, task: dict, mode: str, held: dict, reconcile: bool) -> bool:
+        # A release can change admission policy even when the checkpoint evidence is identical.
+        if held.get("runner_release") != __version__:
+            return True
         if metadata_only(task, mode):
             return True
         read_links = held["check_links"]

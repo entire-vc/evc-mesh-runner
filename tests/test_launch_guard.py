@@ -1,9 +1,13 @@
 """Real SQLite, exec and inherited singleton tests; no internal mocks."""
 import fcntl
+import hashlib
+import importlib.util
 import json
 import os
+import py_compile
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from mesh_runner import launch_guard as guard
+from mesh_runner import supervisor_provenance as provenance
 from mesh_runner.store import Store
 
 SOURCE = Path(guard.__file__).resolve().parents[2]
@@ -55,6 +60,22 @@ class LaunchGuard(unittest.TestCase):
         store.update(a, state=status, wait={'interactive_prompt_intent': {'token': 'fixture'}} if intent else {})
         store.db.close()
 
+    def test_operator_protocol_accepts_only_approved_peer_and_empty_input(self):
+        def exchange(peer_uid, request):
+            server, client = socket.socketpair()
+            with server, client:
+                client.sendall(request)
+                client.shutdown(socket.SHUT_WR)
+                return provenance.operator_reply(
+                    server, 2300, lambda observer: {'observer_uid': observer},
+                    identify_peer=lambda _: (1234, peer_uid))
+
+        self.assertEqual(exchange(2300, b''), {'observer_uid': 2300})
+        self.assertEqual(exchange(2301, b''),
+                         {'version': 1, 'ok': False, 'error': 'peer_denied'})
+        self.assertEqual(exchange(2300, b'unexpected'),
+                         {'version': 1, 'ok': False, 'error': 'invalid_request'})
+
     def test_real_exec_once_then_pending_same_target_restart(self):
         first = self.invoke(None, '--once')
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -65,6 +86,204 @@ class LaunchGuard(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(binding, (self.state / guard.MARKER).read_bytes())
         self.assertTrue(guard.pending(self.state))  # restart did not fake success
+
+    def start_operator_fixture(self, tweak=None, *, python_optimize=None, operator_uid=None):
+        def artifact(path):
+            path = path.resolve()
+            return {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+
+        self.state.mkdir(mode=0o700)
+        source = self.release.resolve() / 'src/mesh_runner'
+        module = source / 'source_authority.py'
+        original = module.read_bytes()
+        endpoint_dir = self.root.resolve() / 'p'
+        endpoint_dir.mkdir(mode=0o710)
+        endpoint_dir.chmod(0o710)
+        endpoint = endpoint_dir / 'observe.sock'
+        approved = self.root.resolve() / 'synthetic-operator'
+        approved.touch()
+        if operator_uid is None:
+            operator_uid = os.geteuid() + 1
+        module.write_text("raise RuntimeError('fixture cached code ran')\n")
+        py_compile.compile(str(module), importlib.util.cache_from_source(str(module)), doraise=True,
+                           invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+        # Replace only the OS identity result for the synthetic positive. With
+        # the marker removed, the server sees the actual same-UID kernel peer.
+        module.write_bytes(original + f"""
+from pathlib import Path as _FixturePath
+from . import rendezvous as _fixture_rendezvous
+_real_peer_identity = _fixture_rendezvous.peer_identity
+
+def _synthetic_peer_identity(conn):
+    pid, uid = _real_peer_identity(conn)
+    if _FixturePath({str(approved)!r}).is_file():
+        return pid, {operator_uid}
+    return pid, uid
+
+_fixture_rendezvous.peer_identity = _synthetic_peer_identity
+""".encode())
+        pin = self.state / provenance.PLAN
+        interpreter = artifact(Path(sys.executable))
+        child_env = {'PATH': os.defpath, 'HOME': str(self.root)}
+        if python_optimize is not None:
+            child_env['PYTHONOPTIMIZE'] = python_optimize
+        argv0 = subprocess.check_output(
+            [interpreter['path'], '-B', '-c', 'import sys; print(sys.orig_argv[0])'],
+            cwd=self.release, env=child_env, text=True, timeout=5).strip()
+        startup_argv = [argv0, '-m', 'mesh_runner.cli', 'run',
+                        '--config', str(self.config.resolve()), '--log-level', 'INFO']
+        launch_parameters = {name: child_env.get(name) for name in provenance._LAUNCH_ENV}
+        launch_parameters['PYTHONPATH'] = str(source.parent)
+        plan = {'version': 2, 'release': str(self.release.resolve()),
+                'tree': guard.target_identity(self.release), 'install_plan_sha256': 'a' * 64,
+                'interpreter': interpreter, 'git': artifact(Path(shutil.which('git'))),
+                'runtime': {'service_uid': os.geteuid(), 'cwd': str(self.release.resolve()),
+                            'argv_sha256': guard.digest(provenance.encode(startup_argv)),
+                            'process_executable_sha256': artifact(Path(argv0))['sha256'],
+                            'python_optimize': 0,
+                            'launch_env_sha256': guard.digest(provenance.encode(launch_parameters))},
+                'operator': {'uid': operator_uid, 'gid': os.getegid(), 'directory': str(endpoint_dir)}}
+        if tweak:
+            tweak(plan)
+        self.write_private(pin, plan)
+        child = subprocess.Popen([interpreter['path'], *self.command()[1:]], cwd=self.release,
+                                 env=child_env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.children.append(child)
+        deadline = time.monotonic() + 10
+        while not endpoint.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(.02)
+        if not endpoint.exists():
+            child.terminate()
+            _, errors = child.communicate(timeout=10)
+            receipt_exists = (self.state / provenance.RECEIPT).is_file()
+            self.fail(f'operator socket missing (receipt={receipt_exists}, '
+                      f'path_bytes={len(os.fsencode(endpoint))}, '
+                      f'parent_mode={endpoint_dir.stat().st_mode & 0o777:o}): '
+                      f'{errors.decode(errors="replace")}')
+        return child, endpoint, approved, plan, source
+
+    @staticmethod
+    def write_private(path, value):
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+
+    @staticmethod
+    def read_operator(endpoint, data=b''):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(4)
+            conn.connect(str(endpoint))
+            if data:
+                conn.sendall(data)
+            conn.shutdown(socket.SHUT_WR)
+            with conn.makefile('rb') as reply:
+                return json.loads(reply.readline())
+
+    def test_supervisor_startup_provenance_matches_imports_and_rejects_drift(self):
+        child, endpoint, approved, plan, source = self.start_operator_fixture()
+        receipt = self.state / provenance.RECEIPT
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        reply = self.read_operator(endpoint)
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['operation'], provenance.OPERATION)
+        self.assertEqual(reply['observation']['observer_uid'], plan['operator']['uid'])
+        good = reply['startup']
+        self.assertEqual(good['process']['pid'], child.pid)
+        self.assertEqual(good['python_optimize'], 0)
+        self.assertIs(good['source_preparation_enabled'], False)
+        self.assertEqual(good['modules'], {
+            name: {'path': str(source / (name + '.py')),
+                   'sha256': hashlib.sha256((source / (name + '.py')).read_bytes()).hexdigest()}
+            for name in provenance.MODULES})
+        self.assertNotIn(str(self.config.resolve()), json.dumps(reply))
+        self.assertEqual(self.read_operator(endpoint, b'unexpected')['error'], 'invalid_request')
+        approved.unlink()
+        self.assertEqual(self.read_operator(endpoint)['error'], 'peer_denied')
+        approved.touch()
+
+        for field, value in {'process': {'pid': child.pid, 'start': 'v2:1.000000'},
+                             'source_preparation_enabled': True, 'argv_sha256': None,
+                             'tree': 'b' * 64,
+                             'modules': {**good['modules'], 'runner': good['modules']['config']}}.items():
+            with self.subTest(field=field):
+                self.write_private(receipt, {**good, field: value})
+                self.assertEqual(self.read_operator(endpoint)['error'], 'receipt_mismatch')
+        self.write_private(receipt, good)
+        pin = self.state / provenance.PLAN
+        self.write_private(pin, {**plan, 'git': {**plan['git'], 'sha256': 'b' * 64}})
+        self.assertEqual(self.read_operator(endpoint)['error'], 'activation_mismatch')
+        self.write_private(pin, plan)
+        with (source / 'source_git.py').open('a') as stream:
+            stream.write('\n# changed after import\n')
+        self.assertEqual(self.read_operator(endpoint)['error'], 'release_mismatch')
+        child.terminate()
+        child.wait(timeout=10)
+        self.assertFalse(endpoint.exists())
+
+    @unittest.skipIf(0 in (os.getuid(), os.geteuid()), 'requires a non-root service UID')
+    def test_operator_admits_enrolled_root_and_refuses_service_uid(self):
+        _, endpoint, approved, plan, _ = self.start_operator_fixture(operator_uid=0)
+        reply = self.read_operator(endpoint)
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['observation']['observer_uid'], 0)
+        self.assertEqual(reply['observation']['service_uid'], plan['runtime']['service_uid'])
+        approved.unlink()
+        self.assertEqual(self.read_operator(endpoint),
+                         {'version': 1, 'ok': False, 'error': 'peer_denied'})
+
+    def test_provenance_route_off_by_default(self):
+        child = subprocess.Popen(self.command(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.children.append(child)
+        status = self.state / 'status.json'
+        deadline = time.monotonic() + 8
+        while not status.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue(status.is_file())
+        self.assertEqual(list(self.root.rglob('observe.sock')), [])
+        self.assertFalse((self.state / provenance.RECEIPT).exists())
+
+    def check_operator_binding(self, field, value, code):
+        def tweak(plan):
+            plan['runtime'][field] = value
+
+        _, endpoint, _, _, _ = self.start_operator_fixture(tweak)
+        self.assertEqual(self.read_operator(endpoint), {'version': 1, 'ok': False, 'error': code})
+
+    def test_operator_refuses_wrong_service_uid(self):
+        self.check_operator_binding('service_uid', os.geteuid() + 2, 'uid_mismatch')
+
+    def test_operator_refuses_wrong_process_executable(self):
+        self.check_operator_binding('process_executable_sha256', 'b' * 64, 'interpreter_mismatch')
+
+    def test_operator_refuses_wrong_argv(self):
+        self.check_operator_binding('argv_sha256', 'b' * 64, 'argv_mismatch')
+
+    def test_operator_refuses_wrong_cwd(self):
+        self.check_operator_binding('cwd', str(self.root.resolve()), 'cwd_mismatch')
+
+    def test_operator_refuses_wrong_launch_environment(self):
+        self.check_operator_binding('launch_env_sha256', 'b' * 64, 'env_mismatch')
+
+    def test_operator_refuses_wrong_effective_python_optimization(self):
+        _, endpoint, _, _, _ = self.start_operator_fixture(python_optimize='1')
+        self.assertEqual(self.read_operator(endpoint),
+                         {'version': 1, 'ok': False, 'error': 'python_optimization_mismatch'})
+
+    def test_operator_reports_matching_effective_python_optimization(self):
+        def tweak(plan):
+            plan['runtime']['python_optimize'] = 3
+
+        _, endpoint, _, _, _ = self.start_operator_fixture(tweak, python_optimize='3')
+        reply = self.read_operator(endpoint)
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['startup']['python_optimize'], 3)
+
+    def test_operator_refuses_enabled_source_preparation(self):
+        with self.config.open('a') as stream:
+            stream.write('source_preparation_enabled=true\n')
+        _, endpoint, _, _, _ = self.start_operator_fixture()
+        self.assertEqual(self.read_operator(endpoint),
+                         {'version': 1, 'ok': False, 'error': 'startup_flag_mismatch'})
 
     def test_existing_cli_launch_actually_uses_guard(self):
         env = dict(os.environ, PYTHONPATH=str(self.release / 'src'))
