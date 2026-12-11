@@ -675,10 +675,9 @@ MANUAL_WAIT_GUIDANCE = (
 
 
 DECISION_WAIT_GUIDANCE = """\
-Asking another agent the same open question again with ask_agent (same agent, same words) reuses its open
-request; an unchanged question is no reason for another turn. New comments still wake you; only the addressee's answer
-resolves it. An answered question is refused (`already_answered`): read its answer; a new question
-says what changed. A known external scheduled event may still use wait_for on=time while a question is open.
+Same agent and wording reuse an open ask_agent request. Comments can wake you; only the addressee's answer
+resolves it. Don't repeat an unchanged question. For `already_answered`, read the answer; a new question
+says what changed. A published external event can still use wait_for on=time while a question is open.
 """
 
 
@@ -686,44 +685,36 @@ says what changed. A known external scheduled event may still use wait_for on=ti
 # (internal/mcp/turn_outcomes.go): their names, parameters and values are copied from there. There is no text
 # fallback: the runner reads no marker line, so a refused command is reported, not replaced.
 _CONTRACT_TEMPLATE = """\
-End every turn on this task by calling exactly ONE Mesh turn command (Mesh MCP tool, task_id = this card).
-It records the outcome, writes the comment and keeps or releases your checkout; a refusal writes nothing,
-so fix what it names and call again.
+End each turn with exactly ONE Mesh MCP command, using this card's task_id. Text is not an outcome.
+Refusal writes nothing: fix the cause and retry. If you cannot, post one comment quoting the command and error.
+
+Commands and arguments (see the MCP schemas for details)
   wait_for on=card target_task_id=<card> [target_condition=shipped|deployed|accepted|artifact_published]
-      — another card must close (or reach that state); artifact_published criterion=<named result>: one part
-      it posts, not its closure
+      — artifact_published criterion=<named result> waits for that result, not its closure
 @@RESULT_WAIT@@@@SHARED_RESULT_WAIT@@  wait_for on=mr project_path=<group>/<project> mr_iid=<iid> until=merged|green|changed [provider=github]
-      — a merge request is merged, gets a new successful head pipeline, or a new head pipeline result
   wait_for on=pipeline project_path=<group>/<project> pipeline_id=<id> until=finished|green|changed
-      — a CI pipeline; a GitHub Actions run: provider=github project_path=<owner>/<repo> pipeline_id=<run id>
-  wait_for on=registered registration=queue  — a fresh ready unit after this card's queue-request source
+      — for Actions use provider=github project_path=<owner>/<repo> pipeline_id=<run id>
+  wait_for on=registered registration=queue  — fresh ready unit after this card's queue request
   wait_for on=time until_at=<RFC3339 with Z or offset> event_ref=<stable reference>
-      source=<https-url|comment:<uuid>|artifact:<uuid>> why=<what happens then>
-      — only a specific external event whose time that source publishes
-@@MERGE_WAIT@@  ask_agent to=<agent> question=<question>  — only another agent can answer
-  ask_human to=<username> question=<one question, with your recommended default>  — a person must decide;
-      Mesh posts it, arms the human gate and refuses a question that was already answered
-  continue_next note=<what you did, what is next>  — you did a piece of work (an edit, a commit, a check run,
-      a result posted) and continue right away. Reading the task and writing a plan is not a piece of work:
+      source=<https-url|comment:<uuid>|artifact:<uuid>> why=<event>  — source publishes its time
+@@MERGE_WAIT@@  ask_agent to=<agent> question=<question>  — agent decision or answer
+  ask_human to=<username> question=<one question with recommended default>  — human decision gate
+  continue_next note=<progress and next step>  — requires a piece of work.
+      Reading the task and writing a plan is not a piece of work:
       keep working in the same turn.
   finish_task result_kind=change|defect|research|content|ops evidence=<proof of each criterion> to=done|review
-      — the task is finished; `to` is required. to=done: an independent verdict on the current head and the
-      criteria met; to=review: a live result awaits acceptance
-  hand_off to=<agent> why=<what they must do, what is done>  — another agent does the next part
-After observing a CI result, pass the baseline you saw, copied from GitLab, never inferred from prose:
-until=merged takes after_sha=<full head sha> after_status=opened (not an approval pin: only the merge completes
-it, a close wakes you once); until=green|changed takes after_sha, after_pipeline_id and after_status=<status>.
-green needs success, pending does not satisfy it. After you run an authorized manual job, wait for its result
-with until=green on that pipeline. until=changed on a final baseline (manual, failed, canceled, success) is sent
-back: act first (merge wrapper, start the job, push, retry), then wait on the new state.
-required_jobs=[<job>,<job>] reads an mr/pipeline wait from those GitLab jobs only, so manual siblings may stay.
-Waits sleep until their event: CI waits never wake because time passes. No relative intervals, polls or
-invented 6h/24h retries; a missing observer is an integration blocker. Internal retry/backoff never writes a
-task's start_after. Provider quotas, account resets and Retry-After are account routing, never a task wait.
-Your session is kept: when the condition is met you are resumed in this same conversation.
-Text is not an outcome: a line in a comment or in your final message ends nothing, whatever it says.
-When Mesh refused or errored for a reason you cannot fix, post ONE comment quoting the command and its
-error; the turn then ends without an outcome and the runner hands the card on.
+      — to=done: an independent verdict on the current head and the criteria met
+      — to=review: a live result awaits acceptance
+  hand_off to=<agent> why=<completed work and what remains>
+
+Copy baselines from the VCS provider. until=merged uses after_sha=<full head sha> after_status=opened
+(not an approval pin: merge completes it; close wakes once). until=green|changed uses after_sha,
+after_pipeline_id and after_status=<status>. Green requires success. After starting an authorized manual job, wait for its result
+with until=green on that pipeline. A final baseline (manual, failed, canceled, success) refuses until=changed:
+act, then use the new baseline. required_jobs=[<job>,<job>] scopes GitLab MR/pipeline waits to those jobs.
+Waits resume this session on events. No relative timers, polls or quota waits. Missing observer = integration
+blocker. Provider quotas and Retry-After use account routing. Internal retry/backoff never writes task start_after.
+
 """ + DECISION_WAIT_GUIDANCE
 
 

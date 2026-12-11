@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -30,21 +29,15 @@ from . import source_authority, source_inventory, source_operation, source_trans
 from . import workspace_requests as spool
 from .adapters.base import precise_stamp
 from .source_git import MetadataGit
+from .supervisor_provenance import MODULES, encode
 
 
-MODULES = ("source_requests", "source_git", "source_checkout", "source_inventory",
-           "source_operation", "source_transform", "workspace", "workspace_requests",
-           "store", "runner", "config", "source_authority", "adapters/base")
 _FIELDS = {"version", "agent", "task", "attempt", "recorded_path", "request_sha256",
            "operation", "created", "expires", "admission", "runtime"}
 _OPERATIONS = {"codex-request-source-inventory-v1", "codex-request-patch-derive-v1",
                "codex-request-patch-plan-v1", "codex-request-patch-apply-v1"}
 _APPLY = "codex-request-patch-apply-v1"
 _SPOOL = "source-preparation-requests"
-
-
-def encode(value) -> bytes:
-    return json.dumps(value, sort_keys=True, allow_nan=False).encode("ascii")
 
 
 def _require(condition):

@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-from mesh_runner import prestart_hold, repo_access, runner as rmod
+from mesh_runner import __version__, prestart_hold, repo_access, runner as rmod
 from mesh_runner.checkpoint import fingerprint, manifest_digest
 from mesh_runner.workspace import CheckpointSuspendError, InventoryError, RepoSpec, git
 import test_ownership_pool_alias as aliases
@@ -174,7 +174,7 @@ fetch_url_overrides.origin = {q(remote)}
         old_version = prestart_hold.digest([binding, sorted(previous.workspaces), snapshots, ['app']])
         r.prestart._save(task['id'], 'work', {
             'reason': 'ownership checkpoint: repository no longer admitted',
-            'kind': 'ownership', 'check_links': False, 'version': old_version,
+            'kind': 'ownership', 'check_links': False, 'runner_release': __version__, 'version': old_version,
         })
         returned = self.give_back(r, task)
         self.assertEqual(returned.state, 'waiting')

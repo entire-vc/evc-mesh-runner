@@ -54,12 +54,24 @@ Changing criteria cannot obtain a second verdict for an already reviewed subject
 
 If an environment failure prevented native launch, first repair its cause. Repeat
 the original dispatch with `--retry-request REQUEST_SHA256` to explicitly request a
-new attempt. This is accepted only when the old request is refused, has no native
-PID, runtime binding, session or result, and has a confirmed `end-done` release.
+new attempt. The old request must be refused and have no native PID, runtime
+binding, session or result. Its receipt must show a confirmed `end-done` release
+or a proven `reserve-refused` phase.
 Source context, subject pins and criteria must still match. The new immutable
 request records `retry_of`, runs selection again and uses its own native lease.
-Repeating that retry observes the same new request. The old receipt is retained;
-uncertain, prepared or launched processes cannot use this recovery route.
+Repeating that retry observes the same new request. The old receipt is retained.
+
+For a fleet gate `no_selection:no_available_route` hold, the owner can run
+`ops-prechange release` on the refused request on the original host. The command
+correlates the configured gate digest, the gate log and both reservation
+journals. If they establish a refusal before reserve, the receipt shows
+`native.phase=reserve-refused`, `native.released=0` and a
+`RESERVE_REFUSAL_PROOF` digest. The owner can then use `--retry-request` when the
+ordinary selector and admission have capacity. Missing or conflicting evidence
+returns `native-reservation-pointer-unknown` and keeps the original request
+blocked. A settled server reservation from another identified lane does not
+prevent recovery unless it matches the native lease. Retain the original gate
+log and reservation journals until recovery.
 
 A separate explicit recovery is available for Codex refusing to load its MCP
 transport configuration before emitting any JSON event. After repairing that

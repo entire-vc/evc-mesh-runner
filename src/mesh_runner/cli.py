@@ -26,6 +26,10 @@ import signal
 import sys
 import threading
 
+from . import supervisor_provenance
+
+_startup_provenance = supervisor_provenance.arm(sys.argv[1:]) if __name__ == "__main__" else None
+
 from . import config as config_mod
 from . import maintenance
 from . import repo_admission
@@ -914,7 +918,18 @@ def main(argv: list[str] | None = None) -> int:
         # set from a helper thread: Event.set() inside a handler can deadlock on the
         # Event's own lock if the signal lands while the main thread waits on it
         signal.signal(sig, lambda *_: threading.Thread(target=stop.set, daemon=True).start())
-    runner.run_forever(stop)
+    provenance_thread = None
+    try:
+        if _startup_provenance is not None:
+            try:
+                provenance_thread = supervisor_provenance.start_operator(_startup_provenance, runner, stop)
+            except (OSError, RuntimeError, supervisor_provenance.Refused):
+                logging.getLogger("mesh_runner").warning("Supervisor provenance unavailable")
+        runner.run_forever(stop)
+    finally:
+        if provenance_thread is not None:
+            stop.set()
+            provenance_thread.join(timeout=2)
     return 0
 
 

@@ -16,7 +16,8 @@ import tomllib
 from .adapters.base import Launch, group_alive
 from .config import read_env_file
 from . import hostmem
-from .ops_prechange import Refused, actor, available, canonical, check, client, digest, result_body, uuid
+from .ops_prechange import (Refused, actor, available, canonical, check, client, digest,
+                            reserve_refusal_settled, result_body, uuid)
 from .runner import ENV_PASSTHROUGH, make_adapter, make_alt_adapter
 
 MAX_SECONDS = 1800
@@ -58,7 +59,8 @@ def host_admission(cfg, agent, ledger, row):
     pending = ledger.db.execute("SELECT r.id,r.assignment,n.phase,n.released FROM requests r "
                                 "JOIN native_leases n ON n.request_id=r.id WHERE r.id!=?", (row["id"],))
     active += sum(not released and phase != "claimed" and json.loads(assignment)["lane"] == agent.name
-                  for _, assignment, phase, released in pending)
+                  and not (phase == "reserve-refused" and reserve_refusal_settled(ledger.native(request)))
+                  for request, assignment, phase, released in pending)
     if cap < 1 or active >= cap:
         raise Refused("native-lane-capacity-held")
 
@@ -291,9 +293,13 @@ def _collect(cfg, config_path, ledger, row, release_only):
     if ((native["pid"] and group_alive(native["pid"]))
             or (not native["pid"] and (native["runtime"] or not release_only))):
         raise Refused("native-process-not-settled")
+    if release_only and reserve_refusal_settled(native):
+        return row
     if not native["released"]:
         if not native["gate"].get("RES_ID"):
-            raise Refused("native-reservation-pointer-unknown")
+            from .ops_prechange_gate import pre_reserve_refusal_proof
+            ledger.record_reserve_refusal(row["id"], pre_reserve_refusal_proof(cfg, row, native))
+            return row
         gate(config_path, ledger, row, "end")
     if release_only:
         ledger.fail(row["id"], "native-released-by-owner")

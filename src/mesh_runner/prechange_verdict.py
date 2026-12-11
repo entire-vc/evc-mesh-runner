@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import prechange_authorization, turn_usage
 
+# The route writer still uses this fallback when RUNTIME_ROUTE_HOME is unset.
 DEFAULT_RUNTIME_HOME = Path("~/.fiddler/runtime-catalog")
 PRECHANGE_FILE = "prechange-routes.json"
 
@@ -27,6 +28,7 @@ UNREVIEWED_DELIVERY_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _UNREVIEWED_NONE = frozenset({"", "none", "no", "нет", "-", "—", "–", "n/a"})
+# Automation comments, including router messages that still use the [fiddler] prefix.
 _ROUTER_OWN = ("[fiddler]", "🤖 auto:", "[runner")
 _UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
