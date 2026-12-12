@@ -44,14 +44,21 @@ class ChatLane:
         """The harness the lane was last routed to; only a fallback, a turn names the one its env routed it to."""
         return getattr(self.owner, "_routed_harness", "") or self.owner.agent.harness
 
-    def read_env(self) -> dict:
-        """The lane's session environment as its env file, env command and inline values give it now (slow:
-        the env command may route the lane to another account)."""
-        return self.owner._read_env()
+    def read_env(self, *, for_chat: bool = False) -> dict:
+        """Read the session environment, asking for an interactive route for API Chat."""
+        return self.owner._read_chat_env() if for_chat else self.owner._read_env()
 
-    def route_env(self, raw: dict) -> tuple[dict, str, object]:
-        """``(session env, harness, profile)`` a read env routes the lane to; pure."""
-        return self.owner._route_env(raw)
+    def route_env(self, raw: dict, *, for_chat: bool = False) -> tuple[dict, str, object]:
+        """Resolve the route; API Chat rejects unknown harnesses."""
+        from .runner import HARNESS_VAR
+
+        env, harness, profile = self.owner._route_env(raw)
+        requested = raw.get(HARNESS_VAR)
+        # Card routing falls back to the primary harness for an unknown route. Chat must
+        # never pair an interactive adapter with an environment built for another harness.
+        if for_chat and requested and requested != harness:
+            return {}, "", None
+        return env, harness, profile
 
     def adapter_for(self, harness: str):
         return self.owner.adapter_for(harness)

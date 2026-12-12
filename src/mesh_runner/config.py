@@ -1219,7 +1219,9 @@ def load(path: str | Path) -> RunnerConfig:
             if harness != "acp" or not isinstance(a.get("acp"), dict):
                 raise ConfigError("ACP requires harness = 'acp' with an explicit [agents.acp] table")
             try:
-                acp = acp_bridge.Config(**a["acp"])
+                acp = acp_bridge.lane_config(a["acp"], Path(path).absolute().parent)
+                if acp.mesh_checkout_fence and r.get("checkout_fence", True) is not True:
+                    raise ValueError("ACP mesh_checkout_fence requires [runner] checkout_fence")
                 acp_bridge.mesh_mcp_url(r["mesh_url"])
                 acp_bridge.require_lane(acp, a.get("binary"), a.get("launch_mode"), a.get("args"),
                                         a.get("chat"), a.get("alt"), a.get("api_optin"))

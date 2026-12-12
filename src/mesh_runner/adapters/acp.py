@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from ..acp_bridge import mesh_mcp_url, require_lane
+from ..acp_bridge import GitLabPublishTarget, is_mr_head, mesh_mcp_url, require_lane
 from .base import Adapter, TurnResult, read_events
 
 _SESSION_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
@@ -28,14 +28,36 @@ class ACPAdapter(Adapter):
     def resume_argv(self, session_id: str, cwd: Path, add_dirs: list[Path]) -> list[str]:
         return self.start_argv(session_id, cwd, add_dirs)
 
-    def bind_turn(self, argv: list[str], state_dir: Path, log_path: Path, attempt, mesh_url: str) -> list[str]:
+    def bind_turn(self, argv: list[str], state_dir: Path, log_path: Path, attempt, mesh_url: str,
+                  *, fence_path: Path | None = None,
+                  gitlab_target: GitLabPublishTarget | None = None) -> list[str]:
         if not _SESSION_ID.fullmatch(attempt.id) or not _SESSION_ID.fullmatch(attempt.task_id):
             raise ValueError("ACP requires the Runner attempt and task UUIDs")
+        fence = []
+        if self.config.mesh_checkout_fence:
+            if fence_path is None or not fence_path.is_absolute() or fence_path.name != f"{attempt.task_id}.json":
+                raise ValueError("ACP requires the current Runner checkout fence path")
+            fence = ["--acp-checkout-fence-file", str(fence_path)]
+        if self.config.gitlab_publish and gitlab_target is None:
+            raise ValueError("ACP GitLab publication requires an authorized leased repository")
+        gitlab = gitlab_target.argv() if self.config.gitlab_publish else []
         return [*argv, "--acp-state-dir", str(state_dir.resolve()), "--acp-turn", str(attempt.turns + 1),
                 "--acp-mesh-url", mesh_mcp_url(mesh_url), "--acp-mesh-task", attempt.task_id,
-                "--acp-mesh-attempt", attempt.id,
+                "--acp-mesh-attempt", attempt.id, *fence, *gitlab,
                 "--trace-out", str(log_path.with_suffix(".trace.jsonl")),
                 "--envelope-out", str(log_path.with_suffix(".eval.json"))]
+
+    def route_resume_argv(self, argv: list[str], attempt, routing_head: tuple[str, str] | None) -> list[str]:
+        verdict = attempt.wait.get("acp_routing_verdict")
+        if (attempt.turns <= 0 or not routing_head or not is_mr_head(routing_head[1]) or not isinstance(verdict, dict)
+                or verdict.get("turn") != attempt.turns + 1
+                or routing_head != (verdict.get("target"), verdict.get("sha"))):
+            return argv
+        if self.config.routing_verifier_job and verdict.get("job") == self.config.routing_verifier_job:
+            return [*argv, "--routing-verdict", "verifier_failed"]
+        if verdict.get("reviewer") in self.config.routing_reviewer_ids:
+            return [*argv, "--routing-verdict", "review_failed"]
+        return argv
 
     def delivery_verdict(self, events: list[dict], intent: dict, journal: dict) -> tuple[str, str]:
         terminal = self.result_event(events)

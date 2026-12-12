@@ -493,6 +493,9 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "recheck-delivery":
         from .delivery_requests import command
         return command(args_in[1:])
+    if args_in and args_in[0] == "archive-terminal-delivery":
+        from .terminal_delivery_archive import command
+        return command(args_in[1:])
     if args_in and args_in[0] == "reviewer-merge":
         return _reviewer_merge(args_in[1:])
     if args_in and args_in[0] == "service":

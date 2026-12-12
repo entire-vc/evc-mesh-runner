@@ -68,6 +68,12 @@ class Process:
     parent_unique: int
     version: int
 
+    @property
+    def launch_identity(self) -> tuple[int, int, int, int, int]:
+        # XNU preserves p_uniqueid across exec and assigns a new one on fork.
+        # p_idversion can change on exec and is still used for live peer checks.
+        return self.pid, self.ppid, self.uid, self.unique, self.parent_unique
+
 
 class Darwin:
     def __init__(self):
@@ -261,7 +267,8 @@ class Producer:
             peer.detach()  # The receive loop owns the descriptor.
         uid, pid, version = audit[1], audit[5], audit[7]
         chain = self._ancestry(pid, uid, version)
-        matches = [launch for launch in self._snapshot() if launch.process in chain]
+        identities = {process.launch_identity for process in chain}
+        matches = [launch for launch in self._snapshot() if launch.process.launch_identity in identities]
         if not matches:
             raise Denied("binding_missing")
         if len(matches) != 1:

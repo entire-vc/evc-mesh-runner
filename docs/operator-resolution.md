@@ -49,6 +49,26 @@ token. The terminal state and its original note remain in the attempt history.
 The card, still assigned and in a working status, starts in a new attempt. The pending prompt is not
 replayed.
 
+## Archiving an unsent Pi delivery on an aborted attempt
+
+The Runner host operator can request archival of one intent after the source task is done. Use
+`mesh-runner archive-terminal-delivery --config <runner.toml> --agent <lane> --attempt <uuid>
+--request-id <new-uuid> --approval-task <ops-task-uuid> --approval-author <owner-uuid>` to inspect
+the current preimage. Use the actual Runner owner's Mesh author ID. The command prints digests
+and the exact approval line for the owner to publish on the operations task.
+
+Once that owner has published the line, repeat with
+`--approval-comment <comment-uuid> --expected-sha256 <approved-digest>` to publish the five-minute
+request. Run the command on a release with this option installed. Only the owning tick consumes
+the request. It checks the Mesh comment and the closed source task, native process exit and the
+provider-unavailable verdict on the original intent log. State, attempt bindings, history, wait
+and evidence must match the approved preimage. The CAS archives the complete preimage and adds
+one event while preserving the original outcome and other wait entries.
+
+Use the same config, lane, attempt and request ID with `--receipt` to read the result. If the
+request expires before application, a new request ID needs its own approval line. After a successful
+receipt, check the installed Runner's pending classifications and the preserved attempt history.
+
 ## When a token applies
 
 - The file must be a regular file with a reason on its first line.

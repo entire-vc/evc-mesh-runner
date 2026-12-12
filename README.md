@@ -679,10 +679,10 @@ not ordinary options: the native-result adoption protocol checks them in the fil
 `binary` path to the installed `evc-cli`. Set `[agents.acp]` to `backend = "docker"` and
 `mode_id = "build"`. Set `sidecar_image` and `workspace_image` to the local images' full
 `sha256:` IDs. The lane requires one leased Git worktree and starts from its committed tree
-in the workspace container. Edits made there stay in the container. ACP rejects host write
-mode, interactive chat, an alternate harness and extra native arguments during configuration.
+in the workspace container. Container edits can return to the host through the fenced checkpoint
+bridge. ACP rejects host write mode, interactive chat, an alternate harness and extra native arguments during configuration.
 
-Set `provider` (`openai` or `neurohub`), HTTPS `endpoint`, `model` and `secret_env` (the name of
+Set `provider` (`openai`, `neurohub` or `anthropic`), HTTPS `endpoint`, `model` and `secret_env` (the name of
 the provider credential variable), plus `max_turn_usd`, `max_task_usd`, `max_wall_minutes`,
 `input_usd_per_mtok` and `output_usd_per_mtok`. Optional `tokenledger_url` and
 `tokenledger_token_env` configure sidecar export. The Runner journals scrubbed tool and plan
@@ -690,10 +690,34 @@ updates as they arrive, and `evc-cli` writes the turn's `.trace.jsonl` and `.eva
 beside its Runner log. On an uncertain native result, the Runner holds the turn for
 reconciliation. It uses the same session and next turn number after a confirmed result.
 
-The lane supplies `wait_for` and `continue_next` through the HTTPS Mesh MCP endpoint under
-`[runner].mesh_url`. The workspace reaches the endpoint through `evc-sidecar`, which holds the
-agent key and binds each command to the current checked-out task, Runner attempt and turn. The
-sidecar accepts one successful command per turn.
+Optional `skill_file` names a `SKILL.md` mounted at `/etc/evc/SKILL.md` in read-only mode.
+Optional `routing_policy_file` names a version 2 policy with one base route and at most one
+escalation route. Both paths can be relative to `runner.toml`. Set `routing_verifier_job` to the
+exact verifier job name to enable escalation on a named-job wait for the task's linked GitLab MR.
+The Runner requires a script failure observed on the current head. Set `routing_reviewer_ids`
+to the Mesh agent UUIDs of the designated reviewers to allow escalation after a fresh
+`Verify: DO-NOT-SHIP @<full SHA>` on the first line of a review comment. The reviewed SHA must
+be both the MR wait baseline and the current head of the linked, open GitLab MR. A newer
+allowlisted SHIP for that head clears the rejection. A timeout ends the attempt.
+The policy is pinned to each session. Start a new ACP session to use a different policy.
+
+Optional `submodule_paths` lists repository-relative paths to approved submodules. Initialize
+these submodules in the leased host worktree before starting the lane. The workspace snapshot
+contains the committed files from each submodule at the superproject's pinned revision.
+
+The workspace reaches Mesh through `evc-sidecar`, which holds the agent key and binds writes to
+the current task, attempt and turn. Set `mesh_checkout_fence = true` after the Mesh REST
+enforcement is installed. Each turn can record one terminal command, such as `wait_for` or
+`continue_next`, after the host saves the bounded Git checkpoint. The fenced Mesh tool
+`upload_artifact` takes inline scrubbed text for the current card.
+
+Optional `gitlab_publish = true` requires `mesh_checkout_fence = true` and fenced Mesh VCS links.
+The Runner pins publication to the GitLab project and branch from the lane's authorized repository
+inventory. The leased checkout needs the corresponding SSH remote and the host needs Git SSH
+access and an authenticated `glab` account matching the lane's `gitlab_username`. After editing
+and testing, the workspace can call `mesh_publish_gitlab_mr` with an empty argument object. The
+host promotes the checkpoint and publishes it to a branch reserved for that task and attempt.
+The sidecar records the draft MR link on the current card before the terminal command.
 
 ### Retired options
 

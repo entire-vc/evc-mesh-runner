@@ -99,7 +99,10 @@ def snapshot(state: Path, agent: str, attempt: str) -> dict:
 
 
 def validate(r: dict, agent: str) -> None:
-    if set(r) != FIELDS:
+    if "archive" in r:
+        from .terminal_delivery_archive import validate_scope
+        validate_scope(r["archive"])
+    if set(r) - {"archive"} != FIELDS:
         raise ValueError('request-schema-mismatch')
     spool_io.validate({k: r[k] for k in spool_io.FIELDS}, agent)
     if type(r['turn']) is not int or r['turn'] < 1:
@@ -112,6 +115,8 @@ def validate(r: dict, agent: str) -> None:
 def submit(state: Path, observed: dict, request_id: str, ttl: int) -> dict:
     moment = int(time.time())
     r = {k: observed[k] for k in ('agent', 'task', 'attempt', 'generation', 'token', 'turn', 'evidence_sha256')}
+    if "archive" in observed:
+        r["archive"] = observed["archive"]
     r.update(version=1, request_id=request_id, created=moment, expires=moment + ttl)
     validate(r, r['agent'])
     root = spool_io.directory(state, r['agent'], SPOOL)
@@ -119,7 +124,8 @@ def submit(state: Path, observed: dict, request_id: str, ttl: int) -> dict:
     if path.exists():
         old = spool_io._read(path)
         validate(old, r['agent'])
-        if any(old[k] != r[k] for k in FIELDS - {'created', 'expires'}):
+        bound = (set(old) | set(r)) - {'created', 'expires'}
+        if any(old.get(k) != r.get(k) for k in bound):
             raise ValueError('request-id-already-bound')
         r = old
     else:

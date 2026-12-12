@@ -2002,19 +2002,48 @@ if phase == 'admit':
         self.assertEqual(r.pool.leased_to(other), [str(app_path)])
         self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
 
-    def test_native_merge_resumes_when_implementation_sha_lags_the_mr_head(self):
+    def assert_native_merge_repairs_delivery(self, *, missing_merge_sha=False, stale_implementation_sha=False):
         card = task(1)
         r, mesh = self.setup_runner(card)
         attempt = self.merge_ready(r, mesh, card)
-        mesh.links[card["id"]][0]["metadata"].update(head_sha="a" * 40, implementation_sha="c" * 40)
+        link, = mesh.links[card["id"]]
+        metadata = link["metadata"]
+        if missing_merge_sha:
+            del metadata["merged_sha"]
+            wait = copy.deepcopy(attempt.wait)
+            del wait["merge"][checkout_scope.MERGE_SHA]
+            r.store.update(attempt, wait=wait)
+        if stale_implementation_sha:
+            metadata["implementation_sha"] = "c" * 40
+        metadata["unrelated"] = "preserved"
         self.occupy_app(r)
         write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
 
-        r.resume_ready(1)
+        def patch_delivery(task_id, link_id, changes):
+            self.assertEqual((task_id, link_id), (card["id"], link["id"]))
+            link["metadata"] = {**link["metadata"], **changes}
+            return copy.deepcopy(link)
 
-        resumed = r.store.get(attempt.id)
-        self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(attempt.id))
-        self.assertEqual([Path(path).parent.name for path in resumed.workspaces], ["extra"])
+        with patch.object(mesh, "patch_vcs_delivery", side_effect=patch_delivery, create=True) as delivery:
+            r.resume_ready(1)
+            resumed = r.store.get(attempt.id)
+            self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(attempt.id))
+            self.assertEqual([Path(path).parent.name for path in resumed.workspaces], ["extra"])
+            scope = checkout_scope.read_merge(r, attempt, "b" * 40)
+            delivery.assert_called_once_with(card["id"], link["id"], {
+                "implementation_sha": "a" * 40, "merged_sha": "b" * 40,
+            })
+        self.assertEqual(scope.links[0]["metadata"], {"head_sha": "a" * 40, "implementation_sha": "a" * 40,
+                                                     "merged_sha": "b" * 40, "unrelated": "preserved"})
+
+    def test_native_merge_repairs_missing_merge_sha_after_upgrade(self):
+        self.assert_native_merge_repairs_delivery(missing_merge_sha=True)
+
+    def test_native_merge_repairs_stale_implementation_sha(self):
+        self.assert_native_merge_repairs_delivery(stale_implementation_sha=True)
+
+    def test_native_merge_repairs_both_delivery_shas(self):
+        self.assert_native_merge_repairs_delivery(missing_merge_sha=True, stale_implementation_sha=True)
 
     def test_native_merge_resumes_ready_attempt_from_before_upgrade(self):
         card = task(1)
@@ -2035,16 +2064,19 @@ if phase == 'admit':
 
     def test_native_merge_revalidates_current_binding_forge_and_access(self):
         cases = [
-            ("foreign link", {"url": self.link("app")["url"], "status": "closed"}, {}, "binding missing"),
-            ("closed link", {"status": "closed"}, {}, "binding differs"),
-            ("Mesh SHA", {"metadata": {"implementation_sha": "a" * 40, "merged_sha": "c" * 40}}, {},
+            ("foreign project", {"url": self.link("app")["url"], "metadata": {"head_sha": "a" * 40}},
+             {}, "binding missing"),
+            ("foreign iid", {"external_id": "8", "metadata": {"head_sha": "a" * 40}}, {}, "binding differs"),
+            ("closed link", {"status": "closed", "metadata": {"head_sha": "a" * 40}}, {}, "binding differs"),
+            ("Mesh SHA", {"metadata": {"head_sha": "a" * 40, "merged_sha": "c" * 40}}, {},
              "binding differs"),
-            ("stale Mesh head", {"metadata": {"head_sha": "c" * 40, "implementation_sha": "a" * 40,
-                                               "merged_sha": "b" * 40}}, {}, "binding differs"),
+            ("stale Mesh head", {"metadata": {"head_sha": "c" * 40, "implementation_sha": "a" * 40}},
+             {}, "binding differs"),
             ("unavailable Mesh head", {"metadata": {"head_sha": "", "implementation_sha": "a" * 40,
                                                      "merged_sha": "b" * 40}}, {}, "binding differs"),
-            ("GitLab head", {}, {"sha": "c" * 40}, "GitLab head, merge commit or time differs"),
-            ("changed merge", {"metadata": {"implementation_sha": "a" * 40, "merged_sha": "c" * 40}},
+            ("GitLab head", {"metadata": {"head_sha": "a" * 40}},
+             {"sha": "c" * 40}, "GitLab head, merge commit or time differs"),
+            ("changed merge", {"metadata": {"head_sha": "a" * 40}},
              {"merge_commit_sha": "c" * 40}, "GitLab head, merge commit or time differs"),
             ("historical merge", {}, {"merged_at": "2020-01-01T00:00:00Z"}, "GitLab head, merge commit or time differs"),
         ]
@@ -2055,7 +2087,11 @@ if phase == 'admit':
                 attempt = self.merge_ready(r, mesh, card)
                 mesh.links[card["id"]][0].update(link_update)
                 r.gitlab.mr_rows["g/extra!7"].update(mr_update)
-                r.resume_ready(1)
+                with (patch.object(mesh, "patch_vcs_delivery", create=True) as delivery,
+                      patch.object(mesh, "sync_vcs_link", create=True) as sync):
+                    r.resume_ready(1)
+                delivery.assert_not_called()
+                sync.assert_not_called()
                 self.assertEqual(r.store.get(attempt.id).state, "ready")
                 self.assertIn(reason, r._resume_hold_reason.get(attempt.id, ""))
                 self.assertEqual(r.pool.leased_to(attempt.id), [])

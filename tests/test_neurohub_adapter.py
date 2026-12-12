@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from fakes import FakeMesh, task
-from mesh_runner import auth, delivery_requests, interactive
+from mesh_runner import auth, delivery_requests, interactive, neurohub_work
 from mesh_runner.adapters import neurohub
 from mesh_runner.execution_observations import launch_route
 from mesh_runner.runner import UNKNOWN_QUIET_MINUTES, make_adapter, make_alt_adapter
@@ -860,6 +860,73 @@ class NeuroHubDelivery(Bench):
         a_grok = self.r.store.create(self.agent.name, task(1000)["id"], "grok")
         with self.assertRaisesRegex(Exception, "NeuroHub working scope no longer admitted"):
             self.r._neurohub_work_scope(a_grok, self.agent.inline_env)
+
+    def _native_qa_fixture(self):
+        tid = self.a.task_id
+        self.agent.neurohub_work_tasks = False
+        self.r._routed_harness = "pi"
+        self.r.store.update(self.a, mode="review")
+        a = self.current()
+        scope = {"artifact_id": tid, "artifact_revision": "b" * 40,
+                 "required_capabilities": ["pi"], "preview_digest": "a" * 64}
+        gate = {"RES_BACKEND": "server", "RES_TASK_ROUTE": "neurohub/claude/api",
+                "RES_PROFILE": "neurohub/claude/api", "RES_TASK_ROUTE_GENERATION": "1234.5",
+                "RES_NATIVE_QA": "1",
+                "RES_ORDINARY_REVIEW": json.dumps(scope)}
+        self.r._remember_gate(a, gate)
+        env = {**self.agent.inline_env, neurohub.ACCOUNT_VAR: "neurohub/claude",
+               neurohub.WORK_VAR: "1", neurohub.ROLE_CONTEXT_VAR: "{}",
+               "MESH_RUNNER_NATIVE_QA_ROLE": "1"}
+        return a, scope, gate, env
+
+    def test_native_qa_scope_is_separate_from_work_and_rejects_legacy(self):
+        from mesh_runner.runner import TaskEnvHeld
+
+        a, scope, gate, env = self._native_qa_fixture()
+        tid = a.task_id
+        self.assertIn("MESH_RUNNER_NATIVE_QA_ELIGIBLE", self.r._hook_env(tid, "review", "reserve", a))
+        self.assertTrue(self.r._neurohub_work_scope(a, env))
+        for bad in ({**scope, "artifact_id": task(996)["id"]}, {**scope, "preview_digest": ""}):
+            self.r.store.mark(self.agent.name, tid, "gate",
+                              json.dumps({**gate, "RES_ORDINARY_REVIEW": json.dumps(bad)}))
+            with self.assertRaises(TaskEnvHeld):
+                self.r._neurohub_work_scope(a, env)
+        self.r.store.mark(self.agent.name, tid, "gate", json.dumps(gate))
+        self.r.store.update(a, turns=1)
+        legacy = self.current()
+        self.assertNotIn("MESH_RUNNER_NATIVE_QA_ELIGIBLE",
+                         self.r._hook_env(tid, "review", "reserve", legacy))
+        with self.assertRaises(TaskEnvHeld):
+            self.r._neurohub_work_scope(legacy, env)
+        self.agent.neurohub_work_tasks = True
+        self.r.store.update(legacy, mode="work")
+        with self.assertRaises(TaskEnvHeld):
+            self.r._neurohub_work_scope(self.current(), env)
+
+    def test_native_qa_new_revision_requires_a_fresh_attempt(self):
+        from mesh_runner.runner import TaskEnvHeld
+
+        original, scope, gate, env = self._native_qa_fixture()
+        tid = original.task_id
+        self.assertTrue(self.r._neurohub_work_scope(original, env))
+        neurohub_work.record_scope(self.r, original, env)
+        self.assertIsNone(self.r.store.mark(self.agent.name, tid, "neurohub_work_rule"))
+
+        revised = {**scope, "artifact_revision": "c" * 40, "preview_digest": "d" * 64}
+        new_gate = {**gate, "RES_ORDINARY_REVIEW": json.dumps(revised)}
+        self.r.store.mark(self.agent.name, tid, "gate", json.dumps(new_gate))
+        with self.assertRaisesRegex(TaskEnvHeld, "native QA scope changed"):
+            self.r._neurohub_work_scope(original, env)
+
+        self.assertTrue(self.r.life.to_completed(original, turns=1))
+        fresh = self.r.store.create(self.agent.name, tid, "pi", mode="review")
+        self.assertIn("MESH_RUNNER_NATIVE_QA_ELIGIBLE", self.r._hook_env(tid, "review", "reserve", fresh))
+        self.assertTrue(self.r._neurohub_work_scope(fresh, env))
+        neurohub_work.record_scope(self.r, fresh, env)
+
+        for attempt, expected in ((original, scope), (fresh, revised)):
+            mark = self.r.store.mark(self.agent.name, tid, f"neurohub_native_qa:{attempt.id}")
+            self.assertEqual(json.loads(mark[0]), expected)
 
     def test_kimi_paid_route_cannot_take_over_existing_attempt(self):
         self.agent.alt = {"pi": {"binary": self.agent.binary, "args": self.agent.args}}

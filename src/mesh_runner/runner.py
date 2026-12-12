@@ -41,6 +41,7 @@ import uuid
 from types import SimpleNamespace
 from pathlib import Path
 
+from . import acp_lifecycle
 from . import answer_desk
 from . import bob_checkout_scope
 from . import checkout_scope
@@ -117,7 +118,8 @@ from . import git_index_admission
 from . import maintenance
 from . import delivery_requests, mention_replay
 from . import unsent_owner_pause
-from . import neurohub_recovery, single_start, start_gate, start_queue
+from . import neurohub_recovery, neurohub_work, single_start, start_gate, start_queue
+from .neurohub_work import NEUROHUB_ENV_HOLD, TaskEnvHeld
 from .start_gate import GATE_HOLD, GATE_HOLD_TASK, GATE_HOLD_SECONDS, TASK_HOLD_SECONDS, OVERFLOW_KEY
 from . import headless_acceptance
 from . import workspace_requests
@@ -161,6 +163,7 @@ from .effects import (ACCESS_LABELS, BACKLOG_BLOCKER, EDGE_REMOVED_MARK, DECISIO
                       own_schedule_of, skip_state, is_ops_request)
 from .chat import ChatConfigError, ChatKeeper, ChatSpec, env_digest
 from .hostmem import LoadGate, LoadThresholds, MemoryGate, StartRamp, Thresholds
+from .gitlab_reads import GitLabDown, GitLabReads, TargetUnreadable
 from .mesh import Checkout, MeshClient, MeshError, automation_comment
 from .outcome import QUOTA_TIME_WAIT_GUIDANCE, quota_time_wait, open_mr_time_wait_guidance, QUEUE_WAIT_GUIDANCE, MANUAL_WAIT_GUIDANCE, DECISION_WAIT_GUIDANCE, Outcome, from_typed, typed_unparsed, foreign_code_wait, mr_merged_wait
 from . import gate_owner
@@ -169,7 +172,7 @@ from .selection import (AMBIGUOUS, CLOSED, StatusCategories, _read_unique_elsewh
                         known_category, order, parse_time, start_after_hold, static_skip_reason)
 from .store import ACTIVE, OPEN, Attempt, Store, iso, now
 from . import observation_budget
-from .wake import (_read_pinned, ci_result_detail, GitHub, GitLab, ProviderUnavailable, red_merge_statuses, wait_generation, changed_since, check as wake_check, foreign_comment, foreign_comments, is_human_comment, wakes_on_comment,
+from .wake import (_read_pinned, ci_result_detail, GitHub, GitLab, red_merge_statuses, wait_generation, changed_since, check as wake_check, foreign_comment, foreign_comments, is_human_comment, wakes_on_comment,
                    own_card_comment_event,
                    GITLAB_MR_URL, gitlab_mr_targets, vcs_event, typed_event, typed_wait, ci_delivery_key, ci_observation,
                    ci_observation_gen, ci_attempt_baseline, manual_pipeline_text, pipeline_host, owner_action_delivered, Delivered, PIPELINE_DONE,
@@ -248,7 +251,6 @@ LEFT_WHILE_IDLE = ("task left the agent while waiting", "task left the agent bef
 OWN_REVIEW_RESENT = "sent to review again: the card stays in review, the review router assigns the reviewer"
 CLOCK_SLACK = dt.timedelta(minutes=2)     # runner clock vs Mesh clock when matching comments to an attempt
 SELF_ECHO = dt.timedelta(minutes=2)       # webhooks of the agent's own last push/merge land this late
-GITLAB_DOWN_SECONDS = 120                 # after a failed GitLab read, review checks skip GitLab this long
 # A persisted time WAIT is checked for an open merge request of its card at most this often (a Mesh
 # links read and a forge read per check); a new time WAIT is checked once, when it is settled.
 OPEN_MR_RECHECK_SECONDS = 600
@@ -316,11 +318,6 @@ class LockLost(Exception):
     when the lock went with the card (review, the turn's own command), it is settled again next tick."""
 
 
-class TaskEnvHeld(chat_diag.EnvDenied):
-    def __init__(self, note: str = ""):
-        super().__init__(note or f"{NEUROHUB_ENV_HOLD}: the card is no longer admitted", "env_command_failed")
-
-
 class AlreadyRunning(Exception):
     pass
 
@@ -363,7 +360,6 @@ PROVIDER_REFUSAL_ROUTE = "provider_refusal_route"
 REFUSAL_COUNTERPART = {"claude": "codex", "codex": "claude"}
 CHAT_CHECK_SECONDS = 60
 TASK_ENV_HOLD = "TASK_ENV_HOLD=neurohub_pilot_not_admitted"
-NEUROHUB_ENV_HOLD = "NeuroHub pilot route held"
 NEUROHUB_ROUTE_CHANGED = f"{NEUROHUB_ENV_HOLD}: the admitted route changed"
 OWN_PROFILE_DAYS = 3       # a lane's status lists auth holds of the logins it launched this recently
 PAUSE_DENIAL = ": op_pause"      # note suffix of a launch refused because a pause landed mid-tick
@@ -510,66 +506,6 @@ def _drain_tail(stream, tail: "collections.deque[bytes]") -> None:
 def _clip(tail) -> str:
     """The drained lines as text, the whole bounded by MERGE_TAIL_CHARS."""
     return "\n".join(ln.decode("utf-8", "replace") for ln in tail)[-MERGE_TAIL_CHARS:]
-
-
-class _GitLabDown(Exception):
-    pass
-
-
-class _TargetUnreadable(Exception):
-    pass
-
-
-GITLAB_TARGET_UNREADABLE_SECONDS = 600
-
-
-class _GitLabReads:
-    """GitLab reads for one review evaluation: each MR or pipeline is read once. A
-    network error or a 5xx means GitLab is down: it is skipped for a while (a timeout
-    per target per tick otherwise). A 4xx is about that one target (outside the
-    token's scope, deleted): only it is skipped, the others are read."""
-
-    def __init__(self, runner: "AgentRunner"):
-        self.runner, self.memo = runner, {}
-
-    def _read(self, kind: str, target: str) -> dict:
-        key = (kind, target)
-        if key not in self.memo:
-            mono = time.monotonic()
-            if mono < self.runner._gitlab_down_until:
-                raise _GitLabDown()
-            if mono < self.runner._gitlab_unreadable.get(key, 0):
-                raise _TargetUnreadable()
-            try:
-                self.memo[key] = (self.runner.gitlab.get_mr(target) if kind == "mr"
-                                  else self.runner.gitlab.get_pipeline(target))
-            except ProviderUnavailable as e:  # an explicit provider that is not configured: this target only
-                self.runner._gitlab_unreadable[key] = mono + GITLAB_TARGET_UNREADABLE_SECONDS
-                log.info("%s: %s %s: %s; skipped for %ss", self.runner.agent.name, kind, target, e,
-                         GITLAB_TARGET_UNREADABLE_SECONDS)
-                raise _TargetUnreadable() from None
-            except urllib.error.HTTPError as e:
-                if 400 <= e.code < 500:
-                    self.runner._gitlab_unreadable[key] = mono + GITLAB_TARGET_UNREADABLE_SECONDS
-                    log.info("%s: GitLab %s %s: HTTP %s; skipped for %ss", self.runner.agent.name, kind, target,
-                             e.code, GITLAB_TARGET_UNREADABLE_SECONDS)
-                    raise _TargetUnreadable() from None
-                self._down(target, f"HTTP {e.code}")
-            except (OSError, ValueError) as e:     # network, timeout, a body that is not JSON
-                self._down(target, type(e).__name__)
-        return self.memo[key]
-
-    def _down(self, target: str, why: str) -> None:
-        self.runner._gitlab_down_until = time.monotonic() + GITLAB_DOWN_SECONDS
-        log.info("%s: GitLab read %s failed (%s); GitLab skipped for %ss", self.runner.agent.name, target, why,
-                 GITLAB_DOWN_SECONDS)
-        raise _GitLabDown() from None
-
-    def get_mr(self, target: str) -> dict:
-        return self._read("mr", target)
-
-    def get_pipeline(self, target: str) -> dict:
-        return self._read("pipeline", target)
 
 
 def _requires_release_confirmation(gate: dict) -> bool:
@@ -1022,6 +958,13 @@ class AgentRunner:
                             self.agent.name, task_id[:8], name[:40])
         return ""
 
+    def _read_chat_env(self) -> dict[str, str]:
+        """Ask the lane's env command for a route the API chat can launch."""
+        adapters = {self.agent.harness: self.adapter, **self.alt_adapters}
+        supported = [harness for harness, adapter in adapters.items()
+                     if isinstance(adapter, interactive.InteractiveAdapter)]
+        return self._read_env(chat_harnesses=supported, reason="chat-check")
+
     def _read_env(self, task_id: str = "", task_harness: str = "",
                   chat_harnesses: list[str] | None = None, reason: str = "") -> dict[str, str]:
         """Read the session environment: env file, then the operator's env
@@ -1029,7 +972,7 @@ class AgentRunner:
         A failure stops the start: a session on the wrong identity is worse than none.
         For a card start/resume the command sees MESH_RUNNER_TASK / MESH_RUNNER_LANE, so an
         operator route may pin one card to its own account (per-card overflow); a chat or card-less
-        read gets neither. Only the standing chat's read passes ``chat_harnesses``: the command sees
+        read gets neither. Chat reads can pass ``chat_harnesses``: the command sees
         MESH_RUNNER_STANDING_CHAT_HARNESSES and may route the chat to one of them."""
         env: dict[str, str] = {}
         if self.agent.env_file:
@@ -1859,19 +1802,21 @@ class AgentRunner:
         root = checkout_fence.default_dir() if self.cfg.checkout_fence else None
         return checkout_fence.FenceDir(root, self.agent_id)
 
-    def _publish_fence(self, a: Attempt) -> bool:
+    def _publish_fence(self, a: Attempt, *, require_revision: bool = False) -> bool:
         """Write the attempt's lock and the task's current ``input_revision`` for the MCP. False when the
         fence is on and the file could not be written: the turn must not start unfenced (fail closed).
-        An unreadable ``input_revision`` only leaves the revision out."""
+        A fenced ACP turn requires a token and a readable ``input_revision``."""
         fence = self._fence()
         if not fence.enabled or not a.checkout.get("token"):
-            return True
+            return not require_revision
         revision = None
         try:
             task = self._task(a.task_id) or {}
             revision = task.get("input_revision") if type(task.get("input_revision")) is int else None
         except MeshError as e:
-            log.info("%s: #%s input_revision not read (%s); fence without it", self.agent.name, a.task8, e)
+            log.info("%s: #%s input_revision not read (%s)", self.agent.name, a.task8, e)
+        if require_revision and (revision is None or revision < 0):
+            return False
         try:
             fence.publish(a.task_id, a.id, a.checkout, revision, turn=a.turns + 1)
         except (OSError, ValueError) as e:
@@ -2731,19 +2676,7 @@ class AgentRunner:
             return False
 
     def _neurohub_work_scope(self, a: Attempt, env: dict) -> bool:
-        if env.get(neurohub.WORK_VAR) != '1':
-            return False
-        harness = self._routed_harness
-        role = env.get(neurohub.ROLE_CONTEXT_VAR)
-        if (not self.agent.neurohub_work_tasks or not self.agent.api_optin
-                or harness not in neurohub.WORK_HARNESSES or not neurohub.account_ref(harness, env)
-                or env.get(neurohub.PILOT_VAR) != '1' or not neurohub.route_generation(env)
-                or env.get('MESH_RUNNER_TASK') != a.task_id
-                or env.get('MESH_RUNNER_LANE') != self.agent.name
-                or a.mode not in ('work', 'review', 'source-review')
-                or not isinstance(role, str) or not role or len(role.encode()) > 131072):
-            raise TaskEnvHeld('NeuroHub working scope no longer admitted')
-        return True
+        return neurohub_work.scope_allowed(self, a, env)
 
     def _neurohub_text_scope(self, a: Attempt, task: dict, env: dict) -> bool:
         """The operator's fresh exact-card pilot grant permits only empty Git scope.
@@ -3212,9 +3145,16 @@ class AgentRunner:
             a = self.store.get(a.id) or a
         adapter = self.adapter_for(a.harness)
         container_acp = isinstance(adapter, ACPAdapter)
+        fenced_acp = container_acp and adapter.config.mesh_checkout_fence
         if container_acp and (len(workspaces) != 1 or (a.turns and (not resume or not a.session_id))):
             self._hold_task_env(a, "ACP requires one workspace and continuity of an accepted session", expect)
             return False
+        acp_gitlab = None
+        if container_acp and adapter.config.gitlab_publish:
+            acp_gitlab = checkout_scope.acp_gitlab_target(self, a)
+            if acp_gitlab is None:
+                self._hold_task_env(a, "ACP GitLab publication requires an authorized leased repository", expect)
+                return False
         if not container_acp and resume and a.session_id and first_prompt is not None and (over := self._context_overheated(a)):
             # The session's context grew past the limit in one call; resuming it would
             # resend all of it on every call. The task continues in a new session, in this very turn, with
@@ -3263,7 +3203,9 @@ class AgentRunner:
             argv = (adapter.resume_argv if resume else adapter.start_argv)(
                 sid, self.agent.profile_dir, workspaces)
             if container_acp:
-                return adapter.bind_turn(argv, log_path.parent, log_path, a, self.cfg.mesh_url)
+                fence_path = self._fence().path(a.task_id).absolute() if fenced_acp else None
+                return adapter.bind_turn(argv, log_path.parent, log_path, a, self.cfg.mesh_url,
+                                         fence_path=fence_path, gitlab_target=acp_gitlab)
             if env.get(neurohub.WORK_VAR) == '1' and a.mode != 'work':
                 argv = adapter.with_read_only(argv)
             return self._with_override_marks(adapter, argv, a.task_id, a.harness)
@@ -3367,7 +3309,7 @@ class AgentRunner:
         # The turn's lock for the agent's own Mesh MCP, rewritten before the prompt can reach a session:
         # a resumed session writes with this attempt's lock and this turn's input_revision. Not written:
         # the turn does not start (it would run unfenced); the start is held like a disk hold and retried.
-        if not self._publish_fence(a):
+        if not self._publish_fence(a, require_revision=fenced_acp):
             self._release_gate(a, "fence-held")
             self._release_checkout(a)
             self.store.update(a, pid=0, stamp="", note="start held: checkout fence file not written")
@@ -3501,8 +3443,7 @@ class AgentRunner:
                                  read_only='--read-only' in argv, workspaces=issued,
                                  git_scopes=[self.pool.native_scope(a.id, p) for p in a.workspaces])
                     launch_env[neurohub.SCOPE_VAR] = json.dumps(scope, sort_keys=True)
-                    self.store.mark(self.agent.name, a.task_id, "neurohub_work_rule", a.id)
-                    self.store.mark(self.agent.name, a.task_id, f"neurohub_work_rule:{a.id}", "1")
+                    neurohub_work.record_scope(self, a, env)
             except (MeshError, OSError, ValueError, TypeError, WorkspaceError, TaskEnvHeld):
                 return self._deny_launch(a, intent, pending_wait, 'neurohub_payment_context_unreadable')
         # Codex hands its MCP children an allowlisted env: name the carrier for the Mesh MCP.
@@ -3625,6 +3566,8 @@ class AgentRunner:
                 self._api_unspent(a, api_attempt)
                 return self._deny_launch(a, intent, pending_wait, delivery_hold,
                                          before_spawn if reserved else None)
+            if container_acp and resume:
+                argv = adapter.route_resume_argv(argv, a, acp_lifecycle.current_routing_head(self, a))
             wrapper_pin = adapter.headless_wrapper_pin(
                 a.harness, self.cfg.headless_route_pins.get(self.agent.name), argv, interactive_driver)
             proc = adapter.spawn(Launch(argv, self.agent.profile_dir,
@@ -4441,19 +4384,8 @@ class AgentRunner:
                 self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS, runtime_identity.RESUME_NOTE)
                 self._log_hold('native resume', a.task8, runtime_identity.RESUME_NOTE)
             return
-        if (a.harness == "acp" and result.finished and result.session_id and not changed_session
-                and result.provider_status == "telemetry_failed"):
-            # An ACP command can already be durable on Mesh when telemetry export
-            # fails. Older CLIs reported this as a terminal error.
-            comments = self._comments(a.task_id)
-            read = self._read_outcome(a, result, comments)
-            if read.deferred:
-                self._defer_outcome_read(a)
-                return
-            if read.outcome is not None:
-                self._close_no_outcome_window(a)
-                self._settle_outcome(a, task, result, comments, read)
-                return
+        if acp_lifecycle.settle_result(self, a, task, result, changed_session=changed_session):
+            return
         stream_never_began = (not result.finished and not result.is_error and not result.final_text
                               and not result.session_id and bool(stderr.strip()))
         outage_turn = (result.provider_status in ("rate_limit", "unavailable", "session_missing")
@@ -7709,6 +7641,13 @@ class AgentRunner:
             return False
 
     def _delivery_recheck_request(self, request: dict) -> str:
+        if "archive" in request:
+            from .terminal_delivery_archive import apply
+
+            a = self.store.get(request["attempt"])
+            if not a or a.agent != self.agent.name or a.agent != request["agent"] or a.task_id != request["task"]:
+                return "rejected_owner"
+            return apply(self, a, request)
         if request['expires'] <= int(time.time()):
             return "rejected_expired"
         a = self.store.get(request['attempt'])
@@ -9956,14 +9895,14 @@ class AgentRunner:
             elif GITLAB_MR_URL.match(url) or github:
                 log.info("%s: #%s time WAIT accepted for %s: no forge observer reads it", self.agent.name,
                          tid[:8], url[:200])
-        reads = _GitLabReads(self) if targets else None
+        reads = GitLabReads(self) if targets else None
         open_mrs = []
         for target in targets:
             try:
                 mr = reads.get_mr(target)
                 if not isinstance(mr, dict):
                     raise ValueError("merge request unreadable")
-            except Exception as e:  # noqa: BLE001 - fail-open, as above (_GitLabDown, _TargetUnreadable, ...)
+            except Exception as e:  # noqa: BLE001 - fail-open, as above (GitLabDown, TargetUnreadable, ...)
                 log.info("%s: #%s time WAIT accepted for %s: the forge cannot be read now (%s)", self.agent.name,
                          tid[:8], target, type(e).__name__)
                 continue
@@ -10116,6 +10055,7 @@ class AgentRunner:
         wait.pop("ci_observation", None)
         wait.pop("ci_action_observation", None)
         wait.pop("card_comment_observation", None)
+        wait.pop("acp_routing_verdict", None)
         self._classify_person_ask(wait)
         cycle = self._wait_cycle(a, wait)
         cycle_sig = wait.get("cycle_told") if cycle else None
@@ -10130,16 +10070,24 @@ class AgentRunner:
         owner_decision = (self._gate_decision_for(task)
                           if a.mode == "work" and wait.get("kind") == "blocking" else "")
         owner_event = f"pending owner decision {owner_decision}; human gate remains active" if owner_decision else ""
-        event = owner_event or cycle or (self._merge_event(a, wait) if wait.get("kind") == "merge" else wake_check(
-            self.mesh, self.cats, self.gitlab, task, wait, self.agent_id,
-            comments if comments is not None else self.mesh.comments(a.task_id), now(),
-            max_wait=dt.timedelta(hours=self.cfg.max_wait_hours),
-            first_recheck=dt.timedelta(hours=self.cfg.wait_first_recheck_hours),
-            delivery_reader=lambda key: self._ci_delivered(a.task_id, key),
-            allow_action_required=True, comment_wake=self.cfg.comment_wake, agent_name=self.own_handles,
-            comment_wake_always_from=self.cfg.comment_wake_always_from,
-            decision_wake=self.agent.decision_wake or self.cfg.decision_wake, merge_gate=self.merge_enabled,
-            foreign_mr=lambda target, row: self._foreign_mr_card(a, row, target)))
+        event = owner_event or cycle
+        if not event:
+            if wait.get("kind") == "merge":
+                event = self._merge_event(a, wait)
+            else:
+                if comments is None:
+                    comments = self.mesh.comments(a.task_id)
+                event = acp_lifecycle.review_wake(self, a, task, wait, comments)
+                if not event:
+                    event = wake_check(
+                        self.mesh, self.cats, self.gitlab, task, wait, self.agent_id, comments, now(),
+                        max_wait=dt.timedelta(hours=self.cfg.max_wait_hours),
+                        first_recheck=dt.timedelta(hours=self.cfg.wait_first_recheck_hours),
+                        delivery_reader=lambda key: self._ci_delivered(a.task_id, key),
+                        allow_action_required=True, comment_wake=self.cfg.comment_wake, agent_name=self.own_handles,
+                        comment_wake_always_from=self.cfg.comment_wake_always_from,
+                        decision_wake=self.agent.decision_wake or self.cfg.decision_wake, merge_gate=self.merge_enabled,
+                        foreign_mr=lambda target, row: self._foreign_mr_card(a, row, target))
         negative = wait.pop("negative_observation", None)   # telemetry only, never persisted
         if wait.get("integration_blocked") and not expected_wait.get("integration_blocked"):
             self._comment(a.task_id, "⚠️ Integration blocked: GitLab observer unavailable. "
@@ -10174,6 +10122,8 @@ class AgentRunner:
                 # READY + wake text is the pending outbox. A gate/cap refusal
                 # must not consume it: acknowledge only with a real spawn.
                 wait["ci_action_delivery"] = action
+            if (met or action) and not card_delivery and not cycle:
+                acp_lifecycle.record_verifier_failure(self, a, wait, (delivery or action).get("result", {}))
             # a cycle notice is recorded as told in the same transaction as its wake: a lost wait
             # CAS records nothing, and a signature told meanwhile by another writer does not wake
             def claim():
@@ -12317,16 +12267,16 @@ class AgentRunner:
         return best
 
     @staticmethod
-    def _heads(targets: list[tuple[str, str]], gl: "_GitLabReads | None") -> list[str] | None:
+    def _heads(targets: list[tuple[str, str]], gl: "GitLabReads | None") -> list[str] | None:
         """Heads of the linked merge requests; empty = none known; None = GitLab is down
         right now (a verdict on a commit waits for it)."""
         out = []
         for kind, target in targets if gl else []:
             try:
                 sha = str(gl.get_mr(target).get("sha") or "").lower()
-            except _GitLabDown:
+            except GitLabDown:
                 return None
-            except _TargetUnreadable:
+            except TargetUnreadable:
                 continue
             if sha:
                 out.append(sha[:40])
@@ -12338,7 +12288,7 @@ class AgentRunner:
             links = self.mesh.vcs_links(task_id)
         except MeshError:
             return None
-        gl = _GitLabReads(self) if self.gitlab else None
+        gl = GitLabReads(self) if self.gitlab else None
         return self._heads([("mr", t) for t in gitlab_mr_targets(links, self.gitlab.base_url)] if gl else [], gl)
 
     def _ship_since(self, task: dict, comments: list[dict], since: dt.datetime) -> bool:
@@ -13136,7 +13086,7 @@ class AgentRunner:
             links = self.mesh.vcs_links(task["id"])
         except MeshError:
             links = []
-        gl = _GitLabReads(self) if self.gitlab else None
+        gl = GitLabReads(self) if self.gitlab else None
         targets = [("mr", t) for t in gitlab_mr_targets(links, self.gitlab.base_url)] if gl else []
         event = self._verdict_event(comments, since, lambda: self._heads(targets, gl), task=task)
         if event:
@@ -13175,7 +13125,7 @@ class AgentRunner:
         for kind, target in targets:
             try:
                 event = changed_since(gl, kind, target, since, SELF_ECHO)
-            except _GitLabDown:
+            except GitLabDown:
                 break
             except Exception as e:        # unreadable: no event, the hold stands
                 log.info("%s: #%s %s %s unreadable: %s", self.agent.name, task["id"][:8], kind, target, e)
@@ -13402,8 +13352,8 @@ class AgentRunner:
             return False
         try:
             target = ship_handoff.merge_target(
-                self.mesh, self.gitlab.base_url, _GitLabReads(self).get_mr, tid, named.group(1).lower())
-        except (MeshError, OSError, _GitLabDown, _TargetUnreadable):
+                self.mesh, self.gitlab.base_url, GitLabReads(self).get_mr, tid, named.group(1).lower())
+        except (MeshError, OSError, GitLabDown, TargetUnreadable):
             return False
         if target is None:
             return False
@@ -13974,6 +13924,9 @@ class AgentRunner:
             env[neurohub.TEXT_ELIGIBLE_VAR] = "1"
         if phase == 'reserve' and self._neurohub_work_rule_eligible(task_id, mode):
             env[neurohub.WORK_ELIGIBLE_VAR] = '1'
+        if phase in ("reserve", "admit", "paid-recheck") and neurohub_work.native_qa_eligible(
+                self, task_id, mode, attempt if (gate or {}).get("RES_NATIVE_QA") == "1" else None):
+            env["MESH_RUNNER_NATIVE_QA_ELIGIBLE"] = "1"
         if mode == source_review.MODE:
             unit = source_review.unit_for(self, task_id, attempt)
             if unit:
