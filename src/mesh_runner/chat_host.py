@@ -1,9 +1,7 @@
 """Wires the chat service into a runner: the per-agent launch plan and the loop thread.
 
-The plan reuses the agent's own routing (``_fresh_env``: account, profile, identity) and its
-interactive adapter, so a chat lands in the same profile (CLAUDE.md, skills, .mcp.json) as the
-agent's cards. A chat never runs headless: without an interactive adapter the turn fails with
-a stable error: a chat needs a live session a person can follow, not one process per turn.
+The plan asks the agent's env command for routing (account, profile, identity) to one of the
+lane's interactive adapters. Without an interactive route, the turn fails with a stable error.
 
 chat_workspace: ``none`` and ``read`` run in the agent's profile directory with no repository
 checkout. ``write`` leases a slot of the agent's card worktree pool (its first configured repo)
@@ -78,33 +76,31 @@ HISTORY_LIMIT = 20                                          # messages a new ses
 
 
 ENV_TTL = 30.0
-_env_cache: dict[int, tuple[float, dict, str, object, object]] = {}     # the entry holds its runner: ids recycle
+_env_cache: dict[tuple[int, bool], tuple[float, dict, str, object, object]] = {}
 _env_lock = threading.Lock()
 
 
-def routed(ar, clock=time.monotonic, ttl: float = ENV_TTL) -> tuple[dict, str, object]:
-    """``(env, harness, profile)`` of the lane's routing, one entry kept per agent: reading it runs the
-    lane's env command (the account router, ~3 s and sometimes far more under load), which a chat
-    answering a person cannot pay per message. Only the first call of an agent waits for it; an entry older
-    than ``ttl`` seconds is served as it is while one background refresh replaces it, so a lane moved to
-    another account is picked up within ``ttl`` plus one refresh. The router runs outside every lock. The
-    three values come from one entry and a chat builds its command line from them on a private adapter
-    (``pinned``), never from the shared adapter that card turns re-route. The entry is keyed on the lane
-    object itself (``ChatLane.owner``), so every ChatLane over one lane shares it."""
+def routed(ar, clock=time.monotonic, ttl: float = ENV_TTL, *, for_chat: bool = False) -> tuple[dict, str, object]:
+    """The lane's env, harness and profile. API Chat has its own cache entries so the Answer Desk and
+    metadata receiver keep the lane's ordinary route. The env command runs synchronously on the first
+    call for a route. After the TTL it refreshes in the background while callers use the cached route.
+    The entry holds its lane owner so an object's recycled id cannot match another lane's entry."""
     lane = lane_of(ar)
     owner = lane.owner
+    key = (id(owner), for_chat)
     lock = _agent_lock(owner)
     with lock:
         with _env_lock:
-            hit = _env_cache.get(id(owner))
-        if hit is None or hit[4] is not owner:                       # the agent's first call: nothing to serve, wait for the router
-            return _store(lane, clock, lane.read_env())
+            hit = _env_cache.get(key)
+        if hit is None or hit[4] is not owner:
+            return _store(lane, clock, lane.read_env(for_chat=for_chat), for_chat=for_chat)
         with _env_lock:
-            refresh = clock() - hit[0] >= ttl and id(owner) not in _refreshing
+            refresh = clock() - hit[0] >= ttl and key not in _refreshing
             if refresh:
-                _refreshing.add(id(owner))
+                _refreshing.add(key)
     if refresh:
-        threading.Thread(target=_refresh, args=(lane, clock, lock), name="chat-env-refresh", daemon=True).start()
+        threading.Thread(target=_refresh, args=(lane, clock, lock, for_chat),
+                         name="chat-env-refresh", daemon=True).start()
     return dict(hit[1]), hit[2], hit[3]
 
 
@@ -129,33 +125,36 @@ def pinned(adapter, profile):
     return own
 
 
-_refreshing: set[int] = set()
+_refreshing: set[tuple[int, bool]] = set()
 _agent_locks: dict[int, threading.RLock] = {}
 
 
-def _store(lane, clock, raw: dict) -> tuple[dict, str, object]:
+def _store(lane, clock, raw: dict, *, for_chat: bool) -> tuple[dict, str, object]:
     from .runner import session_env
-    env, harness, profile = lane.route_env(raw)          # pure: derived from the read env alone
+    env, harness, profile = lane.route_env(raw, for_chat=for_chat)          # pure: derived from the read env alone
     env = session_env(env)                                # what a session gets: the allowlisted runner env + the lane's
     with _env_lock:
-        _env_cache[id(lane.owner)] = (clock(), dict(env), harness, profile, lane.owner)
+        _env_cache[(id(lane.owner), for_chat)] = (clock(), dict(env), harness, profile, lane.owner)
     return dict(env), harness, profile
 
 
-def _refresh(lane, clock, lock) -> None:
+def _refresh(lane, clock, lock, for_chat: bool) -> None:
     try:
-        raw = lane.read_env()                    # the slow part, no lock held
+        raw = lane.read_env(for_chat=for_chat)                    # the slow part, no lock held
         with lock:
-            _store(lane, clock, raw)
+            _store(lane, clock, raw, for_chat=for_chat)
     except Exception as e:                       # the stale entry stays; the next call tries again
         log.warning("chat env refresh: %s", type(e).__name__)
     finally:
         with _env_lock:
-            _refreshing.discard(id(lane.owner))
+            _refreshing.discard((id(lane.owner), for_chat))
 
 
-def routed_env(ar, clock=time.monotonic, ttl: float = ENV_TTL) -> dict:
-    return routed(ar, clock, ttl)[0]
+def routed_env(ar, clock=time.monotonic, ttl: float = ENV_TTL, *, for_chat: bool = False) -> dict:
+    env, harness, _ = routed(ar, clock, ttl, for_chat=for_chat)
+    if not harness:
+        raise ChatRefused("headless_forbidden", "chats run in interactive sessions only")
+    return env
 
 
 MCP_NAME = "evc-mesh"
@@ -248,10 +247,11 @@ def make_plan(ar, client: ChatClient, chat_workspace: str = "none"):
     ar = lane_of(ar)
 
     def plan(turn: dict):
-        env, harness, profile = routed(ar)                 # account/profile routing, may raise
-        adapter = pinned(ar.adapter_for(harness), profile)
+        env, harness, profile = routed(ar, for_chat=True)  # account/profile routing, may raise
+        adapter = ar.adapter_for(harness) if harness else None
         if not isinstance(adapter, InteractiveAdapter):
             raise ChatRefused("headless_forbidden", "chats run in interactive sessions only")
+        adapter = pinned(adapter, profile)
         acp_read_only = turn.get("acp_read_only") is True
         workspace = "read" if acp_read_only else chat_workspace
         thread = turn["thread_id"]
@@ -358,7 +358,7 @@ class ChatHost:
     def _delete(self, agent_id: str, thread: str) -> bool:
         name = self._name(agent_id)
         # transcripts live under the agent's routed account; no env, no delete (the failure is acked and retried)
-        env = routed_env(self.runners[name])
+        env = routed_env(self.runners[name], for_chat=True)
         found = delete_chat(self.tmux, self.runner.cfg.state_dir, name, thread, env)
         if self.workspace == "write":                       # after the window is gone; a failed delete is retried
             self._return_if_gone(name, thread)

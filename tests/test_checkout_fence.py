@@ -11,6 +11,7 @@ import os
 import time
 import unittest
 import urllib.error
+from dataclasses import replace
 from unittest import mock
 from pathlib import Path
 
@@ -104,6 +105,24 @@ class FenceScenarios(Bench):
         self.settle_all(r)
         self.assertEqual(self.states(r)[t["id"][:8]], "completed")
         self.assertIsNone(r._fence().read(t["id"]))      # the lock is gone with the attempt
+
+    def test_fenced_acp_requires_a_token_and_a_nonnegative_input_revision(self):
+        t = task(21, input_revision=7)
+        r, a, gate = self.start_gated(FakeMesh([t], max_concurrent=1), t)
+        try:
+            with mock.patch.object(checkout_fence.FenceDir, "publish", autospec=True) as publish:
+                self.assertFalse(r._publish_fence(replace(a, checkout={}), require_revision=True))
+                publish.assert_not_called()
+                for revision in (None, -1, True, "7"):
+                    with (self.subTest(revision=revision),
+                          mock.patch.object(r, "_task", return_value={"input_revision": revision})):
+                        self.assertFalse(r._publish_fence(a, require_revision=True))
+                        publish.assert_not_called()
+                self.assertTrue(r._publish_fence(a, require_revision=True))
+                self.assertEqual(publish.call_args.args[4], 7)
+        finally:
+            gate.release()
+            self.settle_all(r)
 
     def test_runner_own_writes_on_a_held_card_carry_the_lock(self):
         t = task(2)

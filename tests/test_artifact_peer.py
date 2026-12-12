@@ -11,8 +11,10 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fakes import FakeAdapter, FakeMesh, task
 from test_runner import Bench
@@ -158,17 +160,23 @@ class PeerFixture(Bench):
         self.runner.store.update(attempt, mode="work")
         self.assert_denied(conn, "binding_inactive")
 
-    def route_zcode(self, *, outside=None):
+    def route_review(self, harness, *, outside=None):
         root = self.root.resolve()
-        native = root / "zcode.py"
+        native = root / "review.py"
         native.write_text("""
 import os, socket, sys
 
-prompt = next(arg.removeprefix("--prompt=") for arg in sys.argv if arg.startswith("--prompt="))
-checkout = next(line[4:] for line in prompt.splitlines() if line.startswith("  - /"))
-os.chdir(sys.argv[2] or checkout)
+broker, outside, harness, *args = sys.argv[1:]
+if harness == "codex":
+    assert "exec" in args
+    sys.stdin.buffer.read()
+    checkout = args[args.index("--add-dir") + 1]
+else:
+    prompt = next(arg.removeprefix("--prompt=") for arg in args if arg.startswith("--prompt="))
+    checkout = next(line[4:] for line in prompt.splitlines() if line.startswith("  - /"))
+os.chdir(outside or checkout)
 with socket.socket(socket.AF_UNIX) as client:
-    client.connect(sys.argv[1])
+    client.connect(broker)
     client.sendall(b"fixture")
     client.recv(1)
 """)
@@ -177,12 +185,12 @@ with socket.socket(socket.AF_UNIX) as client:
                    f'(deny network-outbound (remote unix-socket (literal "{self.endpoint}")))'
                    f'(deny file-write* (subpath "{self.endpoint.parent}"))'
                    f'(deny file-write* (subpath "{self.cfg.state_dir.resolve()}"))')
-        wrapper = root / "zcode-wrapper"
+        wrapper = root / f"{harness}-wrapper"
         argv = ["/usr/bin/sandbox-exec", "-p", sandbox, sys.executable, str(native),
-                str(self.broker_paths["builder"]), str(outside or "")]
+                str(self.broker_paths["builder"]), str(outside or ""), harness]
         wrapper.write_text("#!/bin/sh\nexec " + shlex.join(argv) + ' "$@"\n')
         wrapper.chmod(0o700)
-        codex = Path("/usr/bin/true")
+        codex = wrapper if harness == "codex" else Path("/usr/bin/true")
         config = root / "runner.toml"
         raw = f"""
 [runner.artifact_peer_admission.broker_sockets]
@@ -192,39 +200,60 @@ name = "builder"
 harness = "codex"
 launch_mode = "headless"
 binary = {json.dumps(str(codex))}
+"""
+        routes = {"codex": codex}
+        if harness == "zcode":
+            raw += f"""
 [agents.alt.zcode]
 binary = {json.dumps(str(wrapper))}
-""".encode()
+"""
+            routes["zcode"] = wrapper
         pins = {h: {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-                for h, path in (("codex", codex), ("zcode", wrapper))}
+                for h, path in routes.items()}
         config.with_name(config.name + headless_enrollment.PINS_SUFFIX).write_text(
             json.dumps({"builder": {"routes": pins}}))
-        _, self.cfg.headless_route_pins = headless_enrollment.verify_enrollment(raw, config)
+        _, self.cfg.headless_route_pins = headless_enrollment.verify_enrollment(raw.encode(), config)
         self.agent.harness = "codex"
-        self.agent.env_command = [sys.executable, "-c", 'print("MESH_RUNNER_HARNESS=zcode")']
-        self.agent.start_gate_command = [sys.executable, "-c", 'print("ORIGINAL_REVIEW_CROSS_FAMILY=glm")']
-        self.runner.alt_adapters["zcode"] = make_alt_adapter("zcode", {"binary": str(wrapper)})
+        if harness == "zcode":
+            self.agent.env_command = [sys.executable, "-c", 'print("MESH_RUNNER_HARNESS=zcode")']
+            self.agent.start_gate_command = [sys.executable, "-c", 'print("ORIGINAL_REVIEW_CROSS_FAMILY=glm")']
+            self.runner.alt_adapters["zcode"] = make_alt_adapter("zcode", {"binary": str(wrapper)})
+        else:
+            self.runner.adapter = make_alt_adapter("codex", {"binary": str(wrapper)})
         self.agent.feed_review = True
         self.mesh.set_category(self.card["id"], "review")
         return wrapper
 
     def test_pinned_cross_family_review_admits_own_checkout(self):
-        self.route_zcode()
+        self.route_review("zcode")
         self.runner.tick()
         [attempt] = self.runner.store.by_state("builder", ("running",))
         self.assertEqual((attempt.mode, attempt.harness), ("review", "zcode"))
         self.assert_admitted(attempt, self.accept("builder"))
 
-    def test_pinned_cross_family_review_refuses_foreign_checkout(self):
+    def assert_review_refuses_foreign_checkout(self, harness):
         foreign = self.root / "foreign-checkout"
         subprocess.run(["git", "-C", str(self.agent.repos[0].base), "worktree", "add",
                         "--detach", str(foreign)], check=True, capture_output=True, timeout=10)
-        self.route_zcode(outside=foreign)
+        self.route_review(harness, outside=foreign)
         self.runner.tick()
         self.assert_denied(self.accept("builder"), "cwd_outside_checkout")
 
+    def test_pinned_cross_family_review_refuses_foreign_checkout(self):
+        self.assert_review_refuses_foreign_checkout("zcode")
+
+    def test_pinned_codex_review_admits_own_checkout(self):
+        self.route_review("codex")
+        self.runner.tick()
+        [attempt] = self.runner.store.by_state("builder", ("running",))
+        self.assertEqual((attempt.mode, attempt.harness), ("review", "codex"))
+        self.assert_admitted(attempt, self.accept("builder"))
+
+    def test_pinned_codex_review_refuses_foreign_checkout(self):
+        self.assert_review_refuses_foreign_checkout("codex")
+
     def test_cross_family_review_refuses_drift_after_enrollment(self):
-        wrapper = self.route_zcode()
+        wrapper = self.route_review("zcode")
         wrapper.write_text(wrapper.read_text() + "# drift\n")
         self.runner.tick()
         self.assertFalse(self.runner.procs)
@@ -232,7 +261,7 @@ binary = {json.dumps(str(wrapper))}
         self.assertIn("headless-wrapper-mismatch", attempt.note)
 
     def test_cross_family_review_refuses_wrapper_changed_during_registration(self):
-        wrapper = self.route_zcode()
+        wrapper = self.route_review("zcode")
         marker = self.root / "unapproved-wrapper-ran"
         original_register = self.producer.register
 
@@ -261,6 +290,15 @@ binary = {json.dumps(str(wrapper))}
     def test_wrong_broker_lane(self):
         _, conn = self.start(broker="other")
         self.assert_denied(conn, "lane_mismatch")
+
+    def test_reused_launch_pid_does_not_bind(self):
+        attempt, conn = self.start()
+        self.assert_admitted(attempt, conn)
+        [launch] = self.producer._snapshot()
+        process_from_prior_pid_owner = replace(launch.process, unique=launch.process.unique + 1)
+        stale = replace(launch, process=process_from_prior_pid_owner)
+        with patch.object(self.producer, "_snapshot", return_value=(stale,)):
+            self.assert_denied(conn, "binding_missing")
 
     def test_owned_checkout_alone_does_not_bind_an_unregistered_peer(self):
         attempt, conn = self.start()

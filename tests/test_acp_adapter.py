@@ -7,17 +7,108 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fakes import FakeMesh, task, turn_rows, wait_card
+from mesh_runner import acp_lifecycle
+from mesh_runner.acp_bridge import verifier_failed
+from mesh_runner import repo_access
+from mesh_runner.checkout_scope import acp_gitlab_target
 from mesh_runner.adapters.base import TurnResult
 from mesh_runner.config import AgentConfig, ConfigError, load
 from mesh_runner.runner import AgentRunner, make_adapter
+from mesh_runner.workspace import RepoSpec
 from test_runner import Bench
 
 SESSION = "b5a24f06-770d-4c48-b860-e3c035501339"
 TASK = "10edbf1e-5cc5-45eb-83d6-d188b1798667"
 ATTEMPT = "cca86294-42a4-4c06-bc22-a339a01ab5c2"
+REVIEWER = "0ea934c5-a0c8-4a2d-a8af-bfa0cf6b94ee"
 
 
 class ACPWaitSettlement(Bench):
+    def test_acp_wall_timeout_ends_the_attempt_without_retrying(self):
+        source = task(1)
+        runner = self.runner(FakeMesh([source], max_concurrent=1))
+        self.addCleanup(runner.store.db.close)
+        runner.tick()
+        attempt = runner.store.by_state(self.agent.name, ("running",))[0]
+        runner.procs[attempt.id].wait(timeout=10)
+        runner.store.update(attempt, harness="acp", session_id=SESSION)
+        result = TurnResult(session_id=SESSION, finished=True, is_error=True,
+                            error="max_wall_minutes", provider_status="max_wall_minutes")
+        with patch.object(runner.adapter, "parse_turn", return_value=result):
+            runner.settle(attempt)
+        settled = runner.store.get(attempt.id)
+        self.assertIn(settled.state, ("failed", "completed"))
+        self.assertEqual((settled.turns, settled.no_outcome), (1, 0))
+
+    def test_acp_timeout_after_a_durable_wait_does_not_reopen_the_session(self):
+        source, target = task(1), task(2)
+        mesh = FakeMesh([source, target], max_concurrent=1)
+        runner = self.runner(mesh)
+        runner.tick()
+        attempt = runner.store.by_state(self.agent.name, ("running",))[0]
+        runner.procs[attempt.id].wait(timeout=10)
+        runner.store.update(attempt, harness="acp", session_id=SESSION)
+        row, wait = turn_rows(wait_card(target["id"][:8]))
+        row.update(task_id=attempt.task_id, session_id=attempt.id, turn_id=str(attempt.turns))
+        wait.update(target_task_id=target["id"])
+        mesh.outcomes = {attempt.task_id: [row]}
+        mesh.waits = {attempt.task_id: wait}
+        result = TurnResult(session_id=SESSION, finished=True, is_error=True,
+                            error="max_wall_minutes", provider_status="max_wall_minutes")
+        with patch.object(runner.adapter, "parse_turn", return_value=result):
+            runner.settle(attempt)
+        settled = runner.store.get(attempt.id)
+        self.assertIn(settled.state, ("failed", "completed"))
+        self.assertEqual((settled.turns, settled.no_outcome), (1, 0))
+        self.assertEqual(mesh.resolved[0][:3], (attempt.task_id, wait["id"], "cancelled"))
+
+    def test_only_a_fresh_reviewer_rejection_on_the_waited_linked_mr_routes_the_next_turn(self):
+        cases = ("unsigned", "user", "stale", "wrong-sha", "moved-head", "unlinked", "quoted", "superseded", "valid")
+        for number, case in enumerate(cases, 1):
+            with self.subTest(case=case):
+                source = task(number)
+                mesh = FakeMesh([source])
+                head, old = "a" * 40, "b" * 40
+                mr = {"state": "opened", "sha": old if case == "moved-head" else head}
+                gitlab = SimpleNamespace(base_url="https://git.test", get_mr=lambda _: mr)
+                if case != "unlinked":
+                    mesh.links = {source["id"]: [{"url": "https://git.test/g/app/-/merge_requests/8"}]}
+                self.cfg.comment_wake = "addressed"
+                runner = self.runner(mesh, gitlab)
+                runner.refresh_me()
+                runner.agent.acp = SimpleNamespace(routing_reviewer_ids=(REVIEWER,), routing_verifier_job="")
+                attempt = runner.store.create(self.agent.name, source["id"], "acp")
+                now = dt.datetime.now(dt.timezone.utc)
+                since = (now - dt.timedelta(seconds=10)).isoformat()
+                wait = {"kind": "mr", "target": "g/app!8", "since": since, "started": since,
+                        "mr_state": {"predicate": "merged", "state": "opened", "sha": head}}
+                runner.store.update(attempt, state="waiting", wait=wait, turns=1)
+                sha = old if case == "wrong-sha" else head
+                at = now - dt.timedelta(seconds=20 if case == "stale" else 3)
+                prefix = "> " if case == "quoted" else ""
+                comment = mesh.add_comment(source["id"], f"{prefix}Verify: DO-NOT-SHIP @{sha}",
+                                           author=TASK if case == "unsigned" else REVIEWER, at=at)
+                comment["author_type"] = "user" if case == "user" else "agent"
+                if case == "superseded":
+                    ship = mesh.add_comment(source["id"], f"Verify: SHIP @{head}",
+                                            author=REVIEWER, at=now - dt.timedelta(seconds=1))
+                    ship["author_type"] = "agent"
+                runner._wake_one(attempt)
+                current = runner.store.get(attempt.id)
+                verdict = current.wait.get("acp_routing_verdict")
+                if case == "valid":
+                    self.assertEqual(current.state, "ready")
+                    self.assertEqual(verdict, {"turn": 2, "reviewer": REVIEWER,
+                                               "target": "g/app!8", "sha": head})
+                    self.assertEqual(acp_lifecycle.current_routing_head(runner, current), ("g/app!8", head))
+                    mr["sha"] = old
+                    self.assertIsNone(acp_lifecycle.current_routing_head(runner, current))
+                    mr["sha"] = head
+                    mesh.links = {}
+                    self.assertIsNone(acp_lifecycle.current_routing_head(runner, current))
+                else:
+                    self.assertIsNone(verdict)
+
     def test_ingest_failure_cannot_discard_the_current_turn_wait(self):
         source, target = task(1), task(2)
         mesh = FakeMesh([source, target], max_concurrent=1)
@@ -42,17 +133,37 @@ class ACPWaitSettlement(Bench):
 
 
 class ACPConfigTests(unittest.TestCase):
-    def config(self, *, backend="docker", mode="build", launch="headless", extra="", harness="acp"):
+    def test_acp_routing_requires_the_configured_verifier_on_the_current_mr_head(self):
+        sha = "a" * 40
+        job = {"id": 90, "name": "verify:app", "status": "failed", "failure_reason": "script_failure"}
+        result = {"row": {"state": "opened", "sha": sha}, "pipeline": {"sha": sha, "id": 80}, "jobs": [job]}
+        self.assertTrue(verifier_failed("verify:app", result))
+        self.assertFalse(verifier_failed("verify:other", result))
+        self.assertFalse(verifier_failed("", result))
+        self.assertFalse(verifier_failed("verify:app", {**result, "pipeline": {"sha": "b" * 40, "id": 80}}))
+        for reason in ("", "job_execution_timeout", "stuck_or_timeout_failure", "runner_system_failure"):
+            with self.subTest(reason=reason):
+                self.assertFalse(verifier_failed("verify:app", {**result, "jobs": [dict(job, failure_reason=reason)]}))
+
+    def config(self, *, backend="docker", mode="build", launch="headless", extra="", harness="acp",
+               provider="neurohub", pilot_files=False, submodules="[]", mesh_fence="false", checkout_fence="true",
+               gitlab_publish="false", reviewers="[]"):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             key = root / "key"
             key.write_text("fixture")
             key.chmod(0o600)
+            for name in ("routing_policy.json", "SKILL.md"):
+                (root / name).write_text("fixture")
+            pilot = ('routing_policy_file = "routing_policy.json"\nskill_file = "SKILL.md"\n'
+                     'routing_verifier_job = "verify:app"'
+                     if pilot_files else "")
             path = root / "runner.toml"
             path.write_text(f"""
 [runner]
 mesh_url = "https://mesh.test"
 state_dir = "{root}"
+checkout_fence = {checkout_fence}
 [[agents]]
 name = "ACP lane"
 key_file = "{key}"
@@ -67,7 +178,7 @@ backend = "{backend}"
 mode_id = "{mode}"
 sidecar_image = "sha256:{'a' * 64}"
 workspace_image = "sha256:{'b' * 64}"
-provider = "neurohub"
+provider = "{provider}"
 endpoint = "https://provider.test"
 model = "fixture"
 secret_env = "TEST_ACP_KEY"
@@ -76,8 +187,35 @@ max_task_usd = 2.0
 max_wall_minutes = 2.0
 input_usd_per_mtok = 1.0
 output_usd_per_mtok = 1.0
+submodule_paths = {submodules}
+routing_reviewer_ids = {reviewers}
+mesh_checkout_fence = {mesh_fence}
+gitlab_publish = {gitlab_publish}
+{pilot}
 """)
             return load(path).agents[0]
+
+    def test_only_approved_relative_submodule_paths_reach_the_cli(self):
+        agent = self.config(submodules='["design/brandkit", "vendor/ui"]')
+        adapter = make_adapter(agent)
+        argv = adapter.start_argv(SESSION, Path("/private/profile"), [Path("/private/leased-slot")])
+        self.assertEqual([argv[i + 1] for i, flag in enumerate(argv) if flag == "--acp-submodule"],
+                         ["design/brandkit", "vendor/ui"])
+        for invalid in ('"design/brandkit"', '["../brandkit"]', '["/tmp/brandkit"]',
+                        '["design/./brandkit"]', '["design/.git"]', '["ui", "ui"]'):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ConfigError, "ACP"):
+                self.config(submodules=invalid)
+
+    def test_pilot_files_and_supported_providers_reach_the_cli(self):
+        for provider in ("anthropic", "openai", "neurohub"):
+            with self.subTest(provider=provider):
+                adapter = make_adapter(self.config(provider=provider, pilot_files=True))
+                argv = adapter.start_argv(SESSION, Path("/private/profile"), [Path("/private/leased-slot")])
+                self.assertEqual(argv[argv.index("--provider") + 1], provider)
+                for flag, name in (("--routing-policy", "routing_policy.json"), ("--skill-file", "SKILL.md")):
+                    path = Path(argv[argv.index(flag) + 1])
+                    self.assertTrue(path.is_absolute())
+                    self.assertEqual(path.name, name)
 
     def test_refuses_host_write_and_unverified_modes_before_creating_an_adapter(self):
         for kwargs in ({"backend": "host"}, {"mode": "workspace-write"}, {"launch": "interactive"},
@@ -115,6 +253,88 @@ output_usd_per_mtok = 1.0
         self.assertEqual(flags[flags.index("--acp-turn") + 1], "2")
         with self.assertRaisesRegex(ValueError, "HTTPS"):
             adapter.bind_turn(["evc-cli"], path.parent, path, current, "http://mesh.test/")
+
+    def test_fenced_cli_binding_requires_the_current_host_fence_path(self):
+        adapter = make_adapter(self.config(mesh_fence="true"))
+        current = SimpleNamespace(task_id=TASK, id=ATTEMPT, turns=1)
+        path = Path("/private/state/attempt.turn2.acp.jsonl")
+        fence = Path(f"/private/fences/agent/{TASK}.json")
+        args = adapter.bind_turn(["evc-cli"], path.parent, path, current, "https://mesh.test/", fence_path=fence)
+        self.assertEqual(args[args.index("--acp-checkout-fence-file") + 1], str(fence))
+        with self.assertRaisesRegex(ValueError, "checkout fence"):
+            adapter.bind_turn(["evc-cli"], path.parent, path, current, "https://mesh.test/")
+        with self.assertRaisesRegex(ConfigError, "checkout_fence"):
+            self.config(mesh_fence="true", checkout_fence="false")
+
+    def test_gitlab_publication_is_bound_to_the_authorized_leased_repository(self):
+        with self.assertRaisesRegex(ConfigError, "mesh_checkout_fence"):
+            self.config(gitlab_publish="true")
+        agent = self.config(mesh_fence="true", gitlab_publish="true")
+        adapter = make_adapter(agent)
+        path = Path("/private/state/attempt.turn2.acp.jsonl")
+        fence = Path(f"/private/fences/agent/{TASK}.json")
+        actual = "/private/leased-slot"
+        attempt = SimpleNamespace(task_id=TASK, id=ATTEMPT, turns=1, workspaces=[actual])
+        project = repo_access.identity("gitlab", "git.example.test", "pilot/private")
+        repo = RepoSpec("private", Path("/private/source"), branch="pilot-target", project=project)
+        row = dict(path=actual, pool=f"{agent.name}/private", state="leased", attempt=ATTEMPT)
+        runner = SimpleNamespace(agent=agent, cfg=SimpleNamespace(gitlab_url="https://git.example.test"),
+                                 pool=SimpleNamespace(rows=lambda: [row]), lane_repos=[repo])
+
+        with patch("mesh_runner.checkout_scope._refresh_access", return_value=True):
+            target = acp_gitlab_target(runner, attempt)
+            flags = adapter.bind_turn([], path.parent, path, attempt, "https://mesh.test/",
+                                      fence_path=fence, gitlab_target=target)
+            for flag, value in (("--acp-gitlab-host", project.host), ("--acp-gitlab-project", project.project_path),
+                                ("--acp-gitlab-remote", "origin"), ("--acp-gitlab-target-branch", "pilot-target"),
+                                ("--acp-gitlab-user", agent.gitlab_username)):
+                self.assertEqual(flags[flags.index(flag) + 1], value)
+            for field, value in (("attempt", SESSION), ("state", "held"), ("pool", "other/private")):
+                with patch.dict(row, {field: value}):
+                    self.assertIsNone(acp_gitlab_target(runner, attempt))
+            runner.lane_repos = []
+            self.assertIsNone(acp_gitlab_target(runner, attempt))
+            runner.lane_repos = [repo]
+        with patch("mesh_runner.checkout_scope._refresh_access", return_value=False):
+            self.assertIsNone(acp_gitlab_target(runner, attempt))
+        with self.assertRaisesRegex(ValueError, "GitLab publication"):
+            adapter.bind_turn([], path.parent, path, attempt, "https://mesh.test/", fence_path=fence)
+
+    def test_only_the_woken_acp_turn_receives_a_verifier_verdict(self):
+        adapter = make_adapter(self.config(pilot_files=True))
+        path = Path("/private/state/attempt.turn2.acp.jsonl")
+        current = SimpleNamespace(task_id=TASK, id=ATTEMPT, turns=1,
+                                  wait={"acp_routing_verdict": {"turn": 2, "job": "verify:app",
+                                                                "target": "g/app!8", "sha": "a" * 40}})
+        self.assertNotIn("--routing-verdict", adapter.route_resume_argv([], current, None))
+        head = ("g/app!8", "a" * 40)
+        for mismatch in (("g/app!9", head[1]), (head[0], "b" * 40)):
+            self.assertNotIn("--routing-verdict", adapter.route_resume_argv([], current, mismatch))
+        flags = adapter.route_resume_argv([], current, head)
+        self.assertEqual(flags[flags.index("--routing-verdict") + 1], "verifier_failed")
+        self.assertNotIn("--routing-verdict", adapter.bind_turn([], path.parent, path, current, "https://mesh.test/"))
+        current.turns = 2
+        flags = adapter.route_resume_argv([], current, head)
+        self.assertNotIn("--routing-verdict", flags)
+
+    def test_only_the_woken_acp_turn_receives_an_approved_review_verdict(self):
+        reviewers = json.dumps([REVIEWER])
+        adapter = make_adapter(self.config(pilot_files=True, reviewers=reviewers))
+        current = SimpleNamespace(task_id=TASK, id=ATTEMPT, turns=1, wait={})
+        for turn, reviewer in ((2, REVIEWER), (1, REVIEWER), (2, TASK)):
+            with self.subTest(turn=turn, reviewer=reviewer):
+                head = ("g/app!8", "a" * 40)
+                current.wait["acp_routing_verdict"] = {"turn": turn, "reviewer": reviewer,
+                                                      "target": head[0], "sha": head[1]}
+                flags = adapter.route_resume_argv([], current, head)
+                if turn == 2 and reviewer == REVIEWER:
+                    self.assertEqual(flags[flags.index("--routing-verdict") + 1], "review_failed")
+                else:
+                    self.assertNotIn("--routing-verdict", flags)
+        for kwargs in ({"reviewers": reviewers}, {"pilot_files": True, "reviewers": '["spark-reviewer-*"]'},
+                       {"pilot_files": True, "reviewers": json.dumps([REVIEWER, REVIEWER])}):
+            with self.subTest(**kwargs), self.assertRaisesRegex(ConfigError, "ACP"):
+                self.config(**kwargs)
 
     def test_only_the_current_acp_turn_can_park_the_attempt(self):
         created_at = "2026-12-11T00:01:00Z"

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
-from . import bob_checkout_scope, checkpoint_admission, prompt, repo_access, repo_admission, repo_requirements
+from . import acp_bridge, bob_checkout_scope, checkpoint_admission, prompt, repo_access, repo_admission, repo_requirements
 from .mesh import MeshError
 from .selection import parse_time
 from .workspace import InventoryError, RepoSpec, WorkspaceError
@@ -37,6 +37,25 @@ def _refresh_access(runner) -> bool:
         return observed == runner.access.current
     except (MeshError, OSError, ValueError):
         return False
+
+
+def acp_gitlab_target(runner, attempt) -> acp_bridge.GitLabPublishTarget | None:
+    """Pin publication to the exact leased repository still authorized to the lane."""
+    username = runner.agent.gitlab_username
+    if len(attempt.workspaces) != 1 or not username or not _refresh_access(runner):
+        return None
+    rows = [row for row in runner.pool.rows()
+            if row["attempt"] == attempt.id and row["state"] == "leased" and row["path"] == attempt.workspaces[0]]
+    if len(rows) != 1:
+        return None
+    lane, _, name = rows[0]["pool"].partition("/")
+    spec = next((repo for repo in runner.lane_repos if repo.name == name), None)
+    if lane != runner.agent.name or spec is None or not spec.project:
+        return None
+    provider, host, project = spec.project
+    if provider != "gitlab" or repo_access.card_identity(runner.cfg.gitlab_url, project) != spec.project:
+        return None
+    return acp_bridge.GitLabPublishTarget(host, project, spec.remote, spec.branch, username)
 
 
 def merge_commit(mr: dict) -> str:
@@ -136,26 +155,27 @@ def record_merge(runner, attempt, wait: dict, mr: dict, commit: str) -> bool:
     return True
 
 
-def _sync_merge(runner, attempt, wait: dict, mr: dict, commit: str) -> None:
-    """Record exact delivery evidence before resolving a native merge wait."""
+def _sync_merge(runner, attempt, wait: dict, mr: dict, commit: str, *, link: dict | None = None) -> dict:
+    """Record exact delivery evidence, keeping an already validated link on resume."""
     project, iid, head = _merge_target(wait, commit)
     _check_gitlab_merge(wait, mr, head, commit)
     origin = urlsplit(runner.gitlab.base_url).netloc
     path = f"/{project}/-/merge_requests/{iid}"
-    links = _merge_links(runner, attempt.task_id, origin, path)
-    if not links:
-        # A wait can name another card's MR. Require a delivery reference in
-        # GitLab itself before creating a binding that checkout will trust.
-        url = mr.get("web_url")
-        card = re.escape(attempt.task8)
-        named = (re.search(rf"(?:^|/){card}$", str(mr.get("source_branch") or ""), re.IGNORECASE)
-                 or re.search(rf"#{card}(?![0-9a-f])", str(mr.get("title") or ""), re.IGNORECASE))
-        if not named or not _merge_url_matches(url, origin, path):
-            raise MergeScopeRefused("post-merge checkout: missing Mesh MR link and no GitLab delivery reference")
-        links = [runner.mesh.add_merged_gitlab_link(attempt.task_id, iid, url)]
-    if len(links) != 1:
-        raise MergeScopeRefused("post-merge checkout: exact Mesh MR binding missing or ambiguous")
-    link, = links
+    if link is None:
+        links = _merge_links(runner, attempt.task_id, origin, path)
+        if not links:
+            # A wait can name another card's MR. Require a GitLab delivery reference
+            # before creating a binding that checkout will trust.
+            url = mr.get("web_url")
+            card = re.escape(attempt.task8)
+            named = (re.search(rf"(?:^|/){card}$", str(mr.get("source_branch") or ""), re.IGNORECASE)
+                     or re.search(rf"#{card}(?![0-9a-f])", str(mr.get("title") or ""), re.IGNORECASE))
+            if not named or not _merge_url_matches(url, origin, path):
+                raise MergeScopeRefused("post-merge checkout: missing Mesh MR link and no GitLab delivery reference")
+            links = [runner.mesh.add_merged_gitlab_link(attempt.task_id, iid, url)]
+        if len(links) != 1:
+            raise MergeScopeRefused("post-merge checkout: exact Mesh MR binding missing or ambiguous")
+        link, = links
     metadata = _merge_binding(link, attempt.task_id, iid, origin, path)
     if metadata.get("merged_sha") not in (None, "", commit):
         raise MergeScopeRefused("post-merge checkout: Mesh MR binding differs from the confirmed merge")
@@ -173,6 +193,7 @@ def _sync_merge(runner, attempt, wait: dict, mr: dict, commit: str) -> None:
         if (link["id"] != link_id or link.get("status") != "merged" or metadata.get("head_sha") != head
                 or any(metadata.get(key) != value for key, value in patch.items())):
             raise MergeScopeRefused("post-merge checkout: Mesh did not record the confirmed merge SHAs")
+    return link
 
 
 def read_merge(runner, attempt, commit: str) -> Scope:
@@ -194,11 +215,16 @@ def read_merge(runner, attempt, commit: str) -> Scope:
         raise MergeScopeRefused("post-merge checkout: exact Mesh MR binding missing or ambiguous")
     link, = candidates
     metadata = _merge_binding(link, attempt.task_id, iid, origin, path)
-    if (link.get("status") != "merged" or metadata.get("merged_sha") != commit
+    if (link.get("status") != "merged" or metadata.get("merged_sha") not in (None, "", commit)
             or metadata.get("head_sha", metadata.get("implementation_sha")) != head):
         raise MergeScopeRefused("post-merge checkout: Mesh MR binding differs from the confirmed merge")
     if not _refresh_access(runner):
         raise MergeScopeRefused("post-merge checkout: current repository permissions unavailable")
+    if metadata.get("merged_sha") != commit or metadata.get("implementation_sha") != head:
+        try:
+            link = _sync_merge(runner, attempt, wait, mr, commit, link=link)
+        except (MeshError, OSError, ValueError) as exc:
+            raise MergeScopeRefused("post-merge checkout: Mesh merge metadata could not be synchronized") from exc
     # Treat the verified completed MR as the requirement for this wake.
     return Scope([{**link, "status": "open"}])
 

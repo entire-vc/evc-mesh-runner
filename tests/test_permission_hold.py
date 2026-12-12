@@ -89,7 +89,11 @@ class PermissionHold(Bench):
         r._guard(a, "resume", restore)
         self.assertEqual(len(invoked), 1)
         folder.chmod(0o700)
-        self.assertEqual(link.lstat(), before)
+        after = link.lstat()
+        # Inspecting the link can update its access time without altering it.
+        for field in ("st_dev", "st_ino", "st_mode", "st_mtime_ns", "st_ctime_ns"):
+            self.assertEqual(getattr(after, field), getattr(before, field), field)
+        self.assertEqual(link.readlink(), folder)
         r._guard(a, "resume", restore)
         self.assertEqual(len(invoked), 2)
 

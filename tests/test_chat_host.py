@@ -1,3 +1,4 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,7 +48,7 @@ class Stub:
 
 def runner(state, adapter):
     ar = SimpleNamespace(_routed_harness="claude", agent=SimpleNamespace(profile_dir=state, harness="claude"),
-                         cfg=SimpleNamespace(state_dir=state), _read_env=lambda: {"HOME": "/h"}, _route_env=lambda raw: (dict(raw), "claude", None),
+                         cfg=SimpleNamespace(state_dir=state), _read_chat_env=lambda: {"HOME": "/h"}, _route_env=lambda raw: (dict(raw), "claude", None),
                          adapter_for=lambda h: adapter)
     return ar
 
@@ -104,6 +105,76 @@ class Plan(unittest.TestCase):
     def test_headless_adapter_is_refused_with_stable_code(self):
         with self.assertRaises(ChatRefused) as cm:
             make_plan(runner(self.state, object()), self.client)(self.turn)
+        self.assertEqual(cm.exception.code, "headless_forbidden")
+
+    def api_host(self, harness, alt, route, launch_mode="interactive"):
+        from mesh_runner.chat_lane import chat_lanes
+
+        agent = config.AgentConfig(
+            name="chat-agent", key="fake-agent-key", harness=harness, profile_dir=self.state,
+            repos=[], alt=alt, env_command=[sys.executable, "-c", route], launch_mode=launch_mode,
+        )
+        cfg = config.RunnerConfig(mesh_url="https://mesh.test", state_dir=self.state,
+                                  agents=[agent], chat_agents=(agent.name,))
+        lanes = chat_lanes(cfg)
+        self.addCleanup(lanes[0].store.db.close)
+        host = ChatHost(SimpleNamespace(cfg=cfg, agents=lanes), self.client, {"agent-id": agent.name},
+                        max_per_agent=2, host_cap=4, idle_minutes=10, chat_workspace="lane")
+        return host._delivery("agent-id").plan, lanes[0]
+
+    def test_api_chat_and_acp_do_not_reroute_cards_or_answer_desk(self):
+        from mesh_runner.answer_desk import desk_plan
+
+        plan, lane = self.api_host("agy", {"claude": {}, "codex": {}, "kimi": {}}, """
+import os
+if (os.environ.get("MESH_RUNNER_STANDING_CHAT_HARNESSES") == "claude,codex"
+        and "MESH_RUNNER_TASK" not in os.environ):
+    print("MESH_RUNNER_HARNESS=codex")
+    print("MESH_RUNNER_PROFILE=chat-profile")
+    print("CODEX_HOME=/acct/chat")
+else:
+    print("MESH_RUNNER_HARNESS=agy")
+    print("AGY_HOME=/acct/cards")
+""")
+        _, card_harness, _ = lane._route_env(lane._read_env("test-card"))
+        self.assertEqual(card_harness, "agy")
+        desk = desk_plan(lane, "test-card", "Question")
+        _, _, desk_env, _, desk_harness = desk(self.turn)
+        self.assertEqual((desk_harness, desk_env["AGY_HOME"]), ("agy", "/acct/cards"))
+
+        for read_only in (False, True):
+            with self.subTest(read_only=read_only):
+                argv, cwd, env, _, harness = plan({**self.turn, "acp_read_only": read_only})
+                command = argv[argv.index("--") + 1:]
+                self.assertEqual((harness, command[0]), ("codex", "codex"))
+                self.assertIn("chat-profile", command)
+                self.assertEqual("read-only" in command, read_only)
+                self.assertEqual(cwd, self.state)
+                self.assertEqual(env["CODEX_HOME"], "/acct/chat")
+                self.assertNotIn("AGY_HOME", env)
+                self.assertNotIn("MESH_RUNNER_STANDING_CHAT_HARNESSES", env)
+
+        card_env, card_harness, _ = lane._route_env(lane._read_env("test-card"))
+        self.assertEqual((card_harness, lane._routed_harness, card_env["AGY_HOME"]),
+                         ("agy", "agy", "/acct/cards"))
+        self.assertNotEqual(lane.adapter_for("codex").profile, "chat-profile")
+        _, _, desk_env, _, desk_harness = desk(self.turn)
+        self.assertEqual((desk_harness, desk_env["AGY_HOME"]), ("agy", "/acct/cards"))
+
+    def test_api_chat_refuses_a_route_to_an_unconfigured_harness(self):
+        plan, _ = self.api_host("claude", {}, "print('MESH_RUNNER_HARNESS=agy')")
+        with self.assertRaises(ChatRefused) as cm:
+            plan(self.turn)
+        self.assertEqual(cm.exception.code, "headless_forbidden")
+
+    def test_api_chat_refuses_when_the_lane_has_no_interactive_adapter(self):
+        plan, _ = self.api_host("agy", {"codex": {}}, """
+import os
+assert "MESH_RUNNER_STANDING_CHAT_HARNESSES" not in os.environ
+print("MESH_RUNNER_HARNESS=agy")
+""", launch_mode="headless")
+        with self.assertRaises(ChatRefused) as cm:
+            plan(self.turn)
         self.assertEqual(cm.exception.code, "headless_forbidden")
 
     def test_none_and_read_workspace_deny_write_tools_on_start_and_resume(self):
@@ -304,7 +375,7 @@ class LostTranscript(unittest.TestCase):
         write_meta(ad.dir, window_key("th-1"), {"session_id": sid, "harness": base.name})
         ar = runner(self.state, ad)
         ar._routed_harness = base.name
-        ar._read_env = ar._fresh_env = lambda: {"HOME": str(self.home)}
+        ar._read_chat_env = ar._fresh_env = lambda: {"HOME": str(self.home)}
         return make_plan(ar, self.client, "read")(self.turn)
 
     def history_calls(self):

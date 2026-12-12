@@ -1,19 +1,28 @@
 """The Runner-side command contract for the containerized ACP bridge."""
 
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .selection import parse_time
+
 
 _IMAGE = re.compile(r"sha256:[a-f0-9]{64}")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_JOB = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_SHA = re.compile(r"[a-f0-9]{40}(?:[a-f0-9]{24})?")
+_UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+_REVIEW = re.compile(r"Verify: (SHIP|DO-NOT-SHIP) @([a-f0-9]{40}(?:[a-f0-9]{24})?)")
+_SUBMODULE_PATH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
 MESH_KEY_ENV = "EVC_ACP_MESH_KEY"
 _TEXT_FIELDS = {
     "sidecar_image": "--sidecar-image", "workspace_image": "--agent-image",
     "provider": "--provider", "endpoint": "--endpoint", "model": "--model",
     "secret_env": "--secret-ref", "tokenledger_url": "--tokenledger-url",
     "tokenledger_token_env": "--tokenledger-token-env",
+    "routing_policy_file": "--routing-policy", "skill_file": "--skill-file",
 }
 _LIMITS = {
     "max_turn_usd": "--max-turn-usd", "max_task_usd": "--max-task-usd",
@@ -37,6 +46,72 @@ def mesh_mcp_url(mesh_url: str) -> str:
     return mesh_url.rstrip("/") + "/mcp"
 
 
+def lane_config(fields: dict, directory: Path) -> "Config":
+    options = dict(fields)
+    for field in ("submodule_paths", "routing_reviewer_ids"):
+        if isinstance(options.get(field), list):
+            options[field] = tuple(options[field])
+    for field in ("routing_policy_file", "skill_file"):
+        if field in options and isinstance(value := options[field], str) and value:
+            options[field] = str(directory / Path(value).expanduser())
+    return Config(**options)
+
+
+def is_mr_head(sha: object) -> bool:
+    return isinstance(sha, str) and _SHA.fullmatch(sha) is not None
+
+
+def verifier_failed(job: str, result: dict) -> bool:
+    """Use the GitLab observer's named job receipt, never the wake prompt."""
+    mr, pipeline = result.get("row", {}), result.get("pipeline", {})
+    sha = mr.get("sha") or ""
+    if not job or mr.get("state") != "opened" or not is_mr_head(sha) or pipeline.get("sha") != sha:
+        return False
+    jobs = [row for row in result.get("jobs", []) if row.get("name") == job]
+    return (len(jobs) == 1 and jobs[0].get("status") == "failed"
+            and jobs[0].get("failure_reason") == "script_failure")
+
+
+def rejecting_reviewer(reviewers: tuple[str, ...], comments: list[dict], since: str, head: str) -> str:
+    """Return the author of the latest allowlisted canonical verdict if it rejects this head."""
+    after = parse_time(since)
+    if after is None or not is_mr_head(head):
+        return ""
+    latest = after
+    rejected_by = ""
+    for comment in comments:
+        author = comment.get("author_id") or (comment.get("author") or {}).get("id")
+        if author not in reviewers or comment.get("author_type") != "agent" or comment.get("auto_summary"):
+            continue
+        at = parse_time(comment.get("created_at"))
+        if at is None or at <= after or at < latest:
+            continue
+        body = (comment.get("body") or "").strip().splitlines()
+        verdict = _REVIEW.fullmatch(body[0].rstrip()) if body else None
+        if not verdict or verdict[2] != head:
+            continue
+        # A same-time SHIP supersedes a rejection regardless of comment ordering.
+        if at == latest and verdict[1] == "DO-NOT-SHIP":
+            continue
+        latest = at
+        rejected_by = author if verdict[1] == "DO-NOT-SHIP" else ""
+    return rejected_by
+
+
+@dataclass(frozen=True)
+class GitLabPublishTarget:
+    host: str
+    project: str
+    remote: str
+    branch: str
+    username: str
+
+    def argv(self) -> list[str]:
+        return ["--acp-gitlab-host", self.host, "--acp-gitlab-project", self.project,
+                "--acp-gitlab-remote", self.remote, "--acp-gitlab-target-branch", self.branch,
+                "--acp-gitlab-user", self.username]
+
+
 @dataclass(frozen=True)
 class Config:
     backend: str
@@ -54,16 +129,54 @@ class Config:
     output_usd_per_mtok: float
     tokenledger_url: str = ""
     tokenledger_token_env: str = ""
+    routing_policy_file: str = ""
+    skill_file: str = ""
+    routing_verifier_job: str = ""
+    routing_reviewer_ids: tuple[str, ...] = ()
+    submodule_paths: tuple[str, ...] = ()
+    mesh_checkout_fence: bool = False
+    gitlab_publish: bool = False
 
     def __post_init__(self):
+        if type(self.mesh_checkout_fence) is not bool:
+            raise ValueError("ACP mesh_checkout_fence must be a boolean")
+        if type(self.gitlab_publish) is not bool or self.gitlab_publish and not self.mesh_checkout_fence:
+            raise ValueError("ACP gitlab_publish must be a boolean and requires mesh_checkout_fence")
         if (self.backend, self.mode_id) != ("docker", "build"):
             raise ValueError("ACP requires the verified Docker build mode")
         if any(not isinstance(value, str) or not _IMAGE.fullmatch(value)
                for value in (self.sidecar_image, self.workspace_image)):
             raise ValueError("ACP requires local images pinned by SHA-256")
-        if (self.provider not in ("openai", "neurohub") or not isinstance(self.model, str)
+        if (self.provider not in ("openai", "neurohub", "anthropic") or not isinstance(self.model, str)
                 or not self.model or not isinstance(self.endpoint, str) or not _https(self.endpoint)):
-            raise ValueError("ACP requires a Chat Completions model and HTTPS provider endpoint")
+            raise ValueError("ACP requires a supported provider, model and HTTPS provider endpoint")
+        for field in ("routing_policy_file", "skill_file"):
+            value = getattr(self, field)
+            if not isinstance(value, str) or "\0" in value:
+                raise ValueError(f"ACP {field} must name a regular file")
+            if value:
+                path = Path(value)
+                try:
+                    valid = path.is_absolute() and stat.S_ISREG(path.lstat().st_mode)
+                except OSError:
+                    valid = False
+                if not valid or (field == "skill_file" and path.name != "SKILL.md"):
+                    raise ValueError(f"ACP {field} must name a regular file")
+        if (not isinstance(self.routing_verifier_job, str) or (self.routing_verifier_job and
+                (not self.routing_policy_file or not _JOB.fullmatch(self.routing_verifier_job)))):
+            raise ValueError("ACP routing_verifier_job requires a routing policy and an exact GitLab job name")
+        reviewers = self.routing_reviewer_ids
+        if (not isinstance(reviewers, tuple) or (reviewers and not self.routing_policy_file)
+                or len(reviewers) > 16 or any(not isinstance(reviewer, str) or not _UUID.fullmatch(reviewer)
+                                              for reviewer in reviewers)
+                or len(set(reviewers)) != len(reviewers)):
+            raise ValueError("ACP routing_reviewer_ids requires a routing policy and distinct Mesh agent UUIDs")
+        paths = self.submodule_paths
+        if (not isinstance(paths, tuple) or len(paths) > 16 or
+                any(not isinstance(path, str) or len(path) > 240 or not _SUBMODULE_PATH.fullmatch(path)
+                    or any(part.lower() in (".", "..", ".git") for part in path.split("/")) for path in paths)
+                or len(set(paths)) != len(paths)):
+            raise ValueError("ACP submodule_paths must list up to 16 distinct relative Git submodule paths")
         if (not isinstance(self.secret_env, str) or not _ENV.fullmatch(self.secret_env)
                 or not isinstance(self.tokenledger_url, str) or not isinstance(self.tokenledger_token_env, str)
                 or (self.tokenledger_url and not _https(self.tokenledger_url))
@@ -82,6 +195,8 @@ class Config:
         for field, flag in (_TEXT_FIELDS | _LIMITS).items():
             if value := getattr(self, field):
                 argv.extend((flag, str(value)))
+        for path in self.submodule_paths:
+            argv.extend(("--acp-submodule", path))
         return argv
 
 

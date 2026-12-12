@@ -1,3 +1,18 @@
+## 0.2.219 — 2026-12-12
+
+- **CI test isolation.** Run the process-wide Git lock recovery tests after the parallel CI parts to avoid interference from unrelated UID children. Preserve fail-closed runtime lock-holder detection.
+- Allow an exact, owner-approved native Pi delivery intent to be archived on an aborted terminal attempt while preserving its outcome and closed task.
+- **Preserve Darwin artifact peer admission across headless exec.** The Runner uses the kernel's
+  process identity to match a registered launch while still validating the live socket peer's
+  audit token, checkout lease, and working directory.
+- **Route Agent Chat and ACP through the lane's interactive adapters.** The env command receives `MESH_RUNNER_STANDING_CHAT_HARNESSES` for these turns, so an interactive chat can share a lane with headless card turns.
+- ACP Docker lanes can select an Anthropic provider, a routing policy and a repository skill through their lane configuration.
+- An opted-in ACP lane can escalate once on a failed verifier job or a designated reviewer's rejection observed on the current head of its linked merge request. Wall time exhaustion ends the attempt without a retry.
+- ACP Docker lanes can include pinned content from approved submodules in their workspace snapshots.
+- An opted-in ACP Docker lane can carry the current checkout fence through the private sidecar bootstrap.
+- Repair missing merge commits and stale implementation SHAs in existing Mesh MR links when resuming an already satisfied merge wait with matching GitLab and Mesh evidence.
+- **Support scoped server capacity for fresh native review assignments.** The server reservation applies only to the exact review scope and does not enable paid work routing.
+
 ## 0.2.218 — 2026-12-11
 
 - **Binding-scoped reservation limits.** The controller validates each limit against the
