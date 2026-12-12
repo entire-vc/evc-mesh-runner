@@ -223,7 +223,7 @@ def has_prechange_marker(comments) -> bool:
         body = str(c.get("body") or "")
         if body.lstrip().startswith(_ROUTER_OWN):
             continue
-        if PRECHANGE_OPS_RE.search(body) or "Prechange-ops-review:" in body:
+        if PRECHANGE_OPS_RE.search(body):
             return True
     return False
 

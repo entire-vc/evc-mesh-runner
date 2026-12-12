@@ -130,6 +130,26 @@ class CatalogPassTest(unittest.TestCase):
         self.assertIsNone(read_applied(self.dir / "catalog"))
         self.assertEqual(mesh.reports, [])
 
+    def test_controller_applies_limits_only_for_permitted_binding_profiles(self):
+        body = desired()
+        profile_ref = "claude/alpha/subscription"
+        binding = {
+            "binding": {"agent_id": "agent", "workspace_id": WS, "grant_id": "grant"},
+            "permitted_profiles": [profile_ref],
+            "policy": {"primary_profiles": [profile_ref], "quota_edges": {}, "preferred_accounts": {}},
+            "reservation_limits": {profile_ref: {"max_concurrency": 1}},
+        }
+        body["catalog"]["bindings"]["scoped"] = binding
+        mesh = FakeMesh(body)
+        controller = self.controller(mesh)
+        self.assertEqual(controller.tick(NOW)["status"], "ok")
+        self.assertEqual(sorted(mesh.reports[0]["pools"]), ["claude/alpha/5h", "claude/alpha/7d"])
+
+        binding["reservation_limits"] = {"unpermitted": {"max_concurrency": 1}}
+        body.update(revision=4, digest=D2)
+        self.assertEqual(controller.tick(NOW + 60)["desired_errors"], ["reference"])
+        self.assertEqual(read_applied(self.dir / "catalog"), {"revision": 3, "digest": D1})
+
     def test_malformed_digest_keeps_the_previous_applied_revision(self):
         mesh = FakeMesh(desired(revision=3, digest=D1))
         ctl = self.controller(mesh)

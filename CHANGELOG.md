@@ -1,3 +1,10 @@
+## 0.2.218 — 2026-12-11
+
+- **Binding-scoped reservation limits.** The controller validates each limit against the
+  profiles permitted by its binding. Quota observations remain tied to the account's
+  physical pools.
+- **Recognize explicit PRE-CHANGE marker lines.** Mentions in ordinary comments and Markdown blockquotes no longer send code changes through the PRE-CHANGE admission gate.
+
 ## 0.2.217 — 2026-12-11
 
 - Synchronize GitLab merge evidence to the task link before resuming a native merge wait. Post-merge checkout uses the provider head when present, so an earlier implementation SHA cannot block a confirmed revised MR.
