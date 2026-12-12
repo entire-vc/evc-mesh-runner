@@ -273,6 +273,12 @@ def reference_errors(catalog) -> list[str]:
         permitted = b["permitted_profiles"]
         if any(r not in catalog["profiles"] for r in permitted):
             errors.append(f"bindings.{bref}: unknown permitted profile")
+        limits = b.get("reservation_limits", {})
+        if (not isinstance(limits, dict) or set(limits) - set(permitted)
+                or any(not isinstance(limit, dict) or set(limit) != {"max_concurrency"}
+                       or type(limit["max_concurrency"]) is not int
+                       or limit["max_concurrency"] < 1 for limit in limits.values())):
+            errors.append(f"bindings.{bref}: invalid reservation limit")
         pol = b["policy"]
         if any(r not in permitted for r in pol["primary_profiles"]):
             errors.append(f"bindings.{bref}: primary not permitted")
