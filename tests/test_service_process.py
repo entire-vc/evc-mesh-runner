@@ -106,6 +106,23 @@ class EntryPoint(unittest.TestCase):
         self.assertEqual(res.returncode, sp.EXIT_CONFIG)
         self.assertIn("not listed in service_processes", res.stderr)
 
+    def test_standalone_chat_refuses_unverified_lane_boundary(self):
+        state = self.tmp / 'state'
+        boundary = (
+            '[runner.lane_write_boundary]\n'
+            f'protected_paths = ["{self.tmp}"]\n'
+            f'tmux_socket = "{state / "tmux"}"\n'
+            f'provenance_socket = "{state / "operator"}"'
+        )
+        path = write_config(self.tmp, top='service_processes = ["chat"]',
+                            runner_extra=boundary, sections=CHAT.format(k=self.tmp / 'k'))
+        holder = sp.InstanceLock(state, "chat")
+        self.assertTrue(holder.acquire())
+        self.addCleanup(holder.release)
+        res = self.run_cli("chat", "--config", str(path))
+        self.assertEqual(res.returncode, sp.EXIT_CONFIG, res.stderr)
+        self.assertIn("lane-write-boundary-standalone-chat-unverified", res.stderr)
+
     def gmail_config(self):
         return write_config(self.tmp, top='service_processes = ["gmail"]',
                             runner_extra='gmail_watch_v1 = true\ngmail_watch_reader = ["/bin/true"]\npoll_seconds = 1')

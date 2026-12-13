@@ -11,7 +11,7 @@ Two separate things (docs/repository-access.md):
 
 The last valid Mesh state is kept in the runner's Store, so neither an outage, a malformed answer,
 nor a restart during one widens it, and a later ``null``/missing field after an explicit state does
-not silently reopen the legacy list. Pure data and the keeper; the runner applies the result.
+not silently reopen the legacy list. The runner applies the result to the workspace pool.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import json
 import logging
 import re
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 log = logging.getLogger("mesh_runner.repo_access")
@@ -206,3 +206,18 @@ class AccessKeeper:
             return {"source": "legacy"}
         return {"source": "mesh", "revision": self.current.revision,
                 "repositories": [str(i) for i in sorted(self.current.repositories)]}
+
+
+def sync_pool_inventory(pool, inventory: list, allowed: list) -> None:
+    with_rows = {row["pool"].split("/", 1)[1] for row in pool.rows()}
+    for spec in inventory:
+        if spec not in allowed and spec.name not in with_rows:
+            continue
+        registered = pool.repos.get(spec.name)
+        # A slot pins its clone, while a capacity change only limits further allocation.
+        if (registered is None or spec.name not in with_rows
+                or replace(registered, max_slots=spec.max_slots) == spec):
+            pool.repos[spec.name] = spec
+        else:
+            log.warning("%s: inventory repository %s differs from the registered one while it has "
+                        "slots; the registered clone stays until they are freed", pool.owner, spec.name)

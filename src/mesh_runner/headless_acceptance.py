@@ -5,9 +5,12 @@ cannot prove non-delivery: CLI hooks can be disabled, time out or fail open.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 import shlex
+import stat
 import sys
 from pathlib import Path
 
@@ -21,13 +24,50 @@ def receipt_key(key: str, token: str) -> str:
     return key + "." + token + ".native-accepted"
 
 
-def claude_argv(argv: list[str], directory: Path, key: str, intent: dict) -> list[str]:
-    command = shlex.join([sys.executable, str(Path(__file__).resolve()),
-                          str(directory), key, intent['token'], intent['sha256'], intent['session_id']])
+def claude_argv(argv: list[str], directory: Path, key: str, intent: dict, *, precreated=False) -> list[str]:
+    hook = [sys.executable, str(Path(__file__).resolve()),
+            str(directory), key, intent['token'], intent['sha256'], intent['session_id']]
+    if precreated:
+        hook.append('--precreated')
     settings_key = key + "." + intent['token'] + ".native-hooks"
     interactive.write_delivery(directory, settings_key, {"hooks": {"UserPromptSubmit": [
-        {"hooks": [{"type": "command", "command": command}]}]}})
+        {"hooks": [{"type": "command", "command": shlex.join(hook)}]}]}})
     return [*argv, "--settings", str(interactive.delivery_path(directory, settings_key))]
+
+
+def prepare_receipt(directory: Path, key: str, token: str) -> Path:
+    """Create the only per-intent data file the confined hook may write."""
+    path = interactive.delivery_path(directory, receipt_key(key, token))
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        interactive._full_fsync(parent)
+    finally:
+        os.close(parent)
+    return path
+
+
+def _write_precreated(path: Path, record: dict) -> None:
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'r+b') as out:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            raise ValueError('invalid native acceptance receipt file')
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        data = json.dumps(record).encode()
+        previous = out.read(len(data) + 1)
+        if previous == data:
+            interactive._full_fsync(fd)
+            return
+        if previous:
+            raise ValueError('native acceptance receipt already has different data')
+        out.seek(0)
+        out.write(data)
+        out.flush()
+        interactive._full_fsync(fd)
 
 
 def accepted(directory: Path, key: str, intent: dict) -> bool:
@@ -73,9 +113,14 @@ def main(argv: list[str]) -> int:
                 or not isinstance(event.get('prompt'), str)
                 or hashlib.sha256(event['prompt'].encode()).hexdigest() != digest):
             return 2                     # native UserPromptSubmit rejects this input
-        interactive.write_delivery(directory, receipt_key(key, token),
-            {"version": 1, "token": token, "sha256": digest, "session_id": sid,
-             "hook_event_name": "UserPromptSubmit"})
+        record = {"version": 1, "token": token, "sha256": digest, "session_id": sid,
+                  "hook_event_name": "UserPromptSubmit"}
+        if argv[6:] == ['--precreated']:
+            _write_precreated(interactive.delivery_path(directory, receipt_key(key, token)), record)
+        elif len(argv) == 6:
+            interactive.write_delivery(directory, receipt_key(key, token), record)
+        else:
+            return 2
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         return 2                         # no durable receipt, no hook authorization
     return 0

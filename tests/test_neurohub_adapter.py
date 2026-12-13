@@ -1,11 +1,17 @@
 """The native CLI process boundary, with real Runner launch, delivery and session reporting."""
+from contextlib import closing
+from dataclasses import replace
 import json
+import sqlite3
 import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
+
+import fakes
 
 from fakes import FakeMesh, task
-from mesh_runner import auth, delivery_requests, interactive, neurohub_work
+from mesh_runner import auth, delivery_requests, interactive, neurohub_work, spend_attribution
 from mesh_runner.adapters import neurohub
 from mesh_runner.execution_observations import launch_route
 from mesh_runner.runner import UNKNOWN_QUIET_MINUTES, make_adapter, make_alt_adapter
@@ -17,8 +23,10 @@ WRAPPER = r'''
 import argparse
 import json
 import os
+import runpy
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--model")
@@ -54,9 +62,19 @@ with (root / "sessions.jsonl").open("a") as fh:
                          "dirs": a.add_dir, "read_only": a.read_only,
                          "scope": os.environ.get("MESH_RUNNER_NEUROHUB_SCOPE"),
                          "role_context": bool(os.environ.get("MESH_RUNNER_NEUROHUB_ROLE_CONTEXT")),
-                         "payment_env": payment_env}) + "\n")
+                         "payment_env": payment_env,
+                         "spend_journal": os.environ.get("_MESH_RUNNER_SPEND_JOURNAL")}) + "\n")
 
 print(json.dumps({"type": "session", "session_id": session}))
+if path := os.environ.get("_MESH_RUNNER_SPEND_JOURNAL"):
+    writer_cls = runpy.run_path(os.environ["_MESH_RUNNER_SPEND_MODULE"])["BridgeWriter"]
+    writer = writer_cls(path, turn_token, os.environ["MESH_RUNNER_AGENT"], os.environ["MESH_RUNNER_AGENT_ID"],
+                        os.environ["MESH_RUNNER_TASK"], os.environ["MESH_RUNNER_MODE"],
+                        os.environ["MESH_RUNNER_GATE_RES_SPEND_HEAD"])
+    operation = writer.before_dispatch()
+    writer.observe_response(operation, [str(uuid4())])
+    writer.complete_dispatch(operation)
+    writer.close(1)
 usage = {"input_tokens": 140, "output_tokens": 9, "cached_input_tokens": 120, "reasoning_output_tokens": 2}
 model = (os.environ.get("FIXTURE_MODEL")
          or ("deepseek-v4-pro" if os.environ.get("MESH_RUNNER_NEUROHUB_ACCOUNT") == "deepseek/neurohub" else "qwen4-max"))
@@ -64,6 +82,9 @@ receipt = {"type": "model_call", "request_id": "call-1", "model": model,
            "usage": usage, "cost_usd": 0.0015}
 print(json.dumps(receipt))
 print(json.dumps(receipt))
+if status == "post_delivery_unknown":
+    print(json.dumps({"type": "result", "status": "delivery_unknown"}))
+    sys.exit(1)
 print(json.dumps({"type": "assistant", "text": "No quota change"}))
 if status == "interrupted":
     sys.exit(1)
@@ -105,6 +126,10 @@ if phase == "reserve":
     )
     profile = "grok/neurohub/api" if case == "wrong_profile" else actual_profile
     print("RES_PROFILE=" + profile)
+    if profile == "neurohub/gemini/api":
+        print("RES_SPEND_HEAD=" + ("a" * 40 if os.environ["MESH_RUNNER_MODE"] == "review" else "-"))
+        if not (route.parent / "old-spend-gate").exists():
+            print("RES_SPEND_PROTOCOL=2")
     print("RES_TASK_ROUTE_GENERATION=" + ("1234.5" if harness == "qwen" else "1234.6"))
     print("RES_TASK_ROUTE=" + ("grok/neurohub/api" if case == "wrong_task_route" else profile))
     print("RES_BACKEND=" + ("local" if case == "local" else "server"))
@@ -847,6 +872,9 @@ class NeuroHubDelivery(Bench):
                 self.assertEqual(launch_route(harness, argv).harness, harness)
 
     def test_pi_harness_routes_review_and_work_with_decoupled_providers(self):
+        # Emulate the UUID returned by the real Mesh identity endpoint.
+        self.enterContext(patch.object(fakes, "AGENT_ID", "192de449-076b-4eab-9294-3e84e407f8bb"))
+        self.configured_repos[0] = replace(self.configured_repos[0], max_slots=6)
         from mesh_runner.config import HARNESSES as CONFIG_HARNESSES
         self.assertIn("pi", neurohub.HARNESSES)
         self.assertIn("pi", CONFIG_HARNESSES)
@@ -856,19 +884,22 @@ class NeuroHubDelivery(Bench):
         self.assertEqual(launch_facts("pi", {neurohub.ACCOUNT_VAR: "neurohub/claude"})["provider"], "anthropic")
         self.assertEqual(launch_facts("pi", {neurohub.ACCOUNT_VAR: "neurohub/gemini"})["provider"], "google")
 
-        for idx, (acct, mode, model, want_provider, ro) in enumerate((
-            ("neurohub/claude", "review", "claude-sonnet-5-5", "anthropic", True),
-            ("neurohub/gemini", "work", "gemini-4-neon", "google", False),
-            ("neurohub/kimi", "work", "kimi-test-fixture", "moonshot", False),
+        for idx, (acct, mode, model, want_provider, ro, status) in enumerate((
+            ("neurohub/claude", "review", "claude-sonnet-5-5", "anthropic", True, "ok"),
+            ("neurohub/gemini", "work", "gemini-4-neon", "google", False, "ok"),
+            ("neurohub/gemini", "review", "gemini-4-neon", "google", True, "ok"),
+            ("neurohub/kimi", "work", "kimi-test-fixture", "moonshot", False, "ok"),
+            ("neurohub/gemini", "review", "gemini-4-neon", "google", True, "post_delivery_unknown"),
+            ("neurohub/gemini", "work", "gemini-4-neon", "google", False, "old_gate"),
         )):
-            with self.subTest(account=acct, mode=mode):
+            with self.subTest(account=acct, mode=mode, status=status):
                 (self.root / "sessions.jsonl").unlink(missing_ok=True)
                 self.agent.harness = "pi"
                 self.agent.binary = str(self.root / "mesh-neurohub-qwen")
                 self.agent.neurohub_work_tasks = True
                 self.route.write_text("pi")
                 self.gate_variant.write_text(f"pi:{acct}")
-                card = task(997 + idx, cat="review" if ro else "in_progress")
+                card = task(1010 + idx, cat="review" if ro else "in_progress")
                 if ro:
                     card["_mode"] = "review"
                 self.mesh = FakeMesh([card])
@@ -878,6 +909,7 @@ class NeuroHubDelivery(Bench):
                     neurohub.WORK_VAR: "1",
                     neurohub.ROLE_CONTEXT_VAR: '{"synthetic_role":true}',
                     "FIXTURE_MODEL": model,
+                    "FIXTURE_STATUS": status,
                     "FIXTURE_TASK": card["id"],
                     "FIXTURE_EXPECT_READ_ONLY": "1" if ro else "0",
                     "MESH_RUNNER_TASK": card["id"],
@@ -889,6 +921,13 @@ class NeuroHubDelivery(Bench):
                 self.addCleanup(self.r.store.db.close)
                 self.r.store.update(self.current(), state="aborted")
                 self.r.refresh_me()
+                if status == "old_gate":
+                    (self.root / "old-spend-gate").touch()
+                    self.r._start_one(card)
+                    self.assertFalse(self.r.procs)
+                    attempt, = self.r.store.on_task(card["id"])
+                    self.assertIn("neurohub_spend_journal_unavailable", attempt.note)
+                    continue
                 self.assertTrue(self.r._start_one(card), self.r.store.on_task(card["id"]))
                 started, = self.r.store.by_state(self.agent.name, ("running",))
                 self.assertEqual(self.r.procs[started.id].wait(timeout=10), 0)
@@ -905,6 +944,27 @@ class NeuroHubDelivery(Bench):
                 self.assertEqual(payment["MESH_RUNNER_GATE_RES_BACKEND"], "server")
                 self.assertEqual(payment["MESH_RUNNER_GATE_RES_CONSUMED"], "1")
                 self.assertEqual(payment["MESH_RUNNER_GATE_RES_GENERATION"], scope["checkout_generation"])
+                if acct == "neurohub/gemini":
+                    db_path = self.cfg.state_dir / "spend-attribution.sqlite"
+                    self.assertEqual(rec["spend_journal"], str(db_path))
+                    journal = spend_attribution.read(db_path, self.agent.name.casefold(), self.r.agent_id, card["id"])
+                    turn, = journal["turns"]
+                    self.assertEqual(turn["turn_id"], rec["caller_turn"])
+                    self.assertEqual(turn["artifact_id"], card["id"] if ro else None)
+                    self.assertEqual(turn["artifact_revision"], "a" * 40 if ro else None)
+                    op, = turn["operations"]
+                    self.assertTrue(op["gateway_request_id"].startswith("client:"))
+                    if status == "post_delivery_unknown":
+                        self.assertEqual(turn["status"], "incomplete")
+                        self.assertEqual(op["status"], "pending")
+                        self.assertIsNone(journal["journal_through"])
+                        self.assertEqual(self.r.store.get(started.id).state, "unknown")
+                        continue
+                    self.assertEqual(turn["status"], "enumerated")
+                    self.assertEqual(op["status"], "correlated")
+                    self.assertEqual(journal["journal_through"], turn["closed_at"])
+                else:
+                    self.assertIsNone(rec["spend_journal"])
                 self.assertEqual(self.mesh.reports, [
                     {"task": card["id"], "in": 140, "out": 9, "model": model, "cost": 0.0015},
                 ])
@@ -920,7 +980,7 @@ class NeuroHubDelivery(Bench):
         self.adapter = make_adapter(self.agent)
         self.r = self.runner(self.mesh)
         self.addCleanup(self.r.store.db.close)
-        a_grok = self.r.store.create(self.agent.name, task(1000)["id"], "grok")
+        a_grok = self.r.store.create(self.agent.name, task(1001)["id"], "grok")
         with self.assertRaisesRegex(Exception, "NeuroHub working scope no longer admitted"):
             self.r._neurohub_work_scope(a_grok, self.agent.inline_env)
 
@@ -990,6 +1050,69 @@ class NeuroHubDelivery(Bench):
         for attempt, expected in ((original, scope), (fresh, revised)):
             mark = self.r.store.mark(self.agent.name, tid, f"neurohub_native_qa:{attempt.id}")
             self.assertEqual(json.loads(mark[0]), expected)
+
+    def test_gemini_spend_settlement_retries_after_sqlite_lock_and_runner_restart(self):
+        self.enterContext(patch.object(fakes, "AGENT_ID", "192de449-076b-4eab-9294-3e84e407f8bb"))
+        self.agent.harness = "pi"
+        self.agent.neurohub_work_tasks = True
+        self.agent.repos = self.configured_repos
+        self.route.write_text("pi")
+        self.gate_variant.write_text("pi:neurohub/gemini")
+        card = task(1010, cat="in_progress")
+        self.mesh = FakeMesh([card])
+        self.agent.inline_env.update({
+            neurohub.ACCOUNT_VAR: "neurohub/gemini",
+            neurohub.ROUTE_GENERATION_VAR: "1234.6",
+            neurohub.WORK_VAR: "1",
+            neurohub.ROLE_CONTEXT_VAR: '{"synthetic_role":true}',
+            "FIXTURE_MODEL": "gemini-4-neon",
+            "FIXTURE_TASK": card["id"],
+            "MESH_RUNNER_TASK": card["id"],
+        })
+        self.adapter = make_adapter(self.agent)
+        self.r = self.runner(self.mesh)
+        self.r.store.update(self.current(), state="aborted")
+        self.r.refresh_me()
+        self.assertTrue(self.r._start_one(card), self.r.store.on_task(card["id"]))
+        started, = self.r.store.by_state(self.agent.name, ("running",))
+        self.assertEqual(self.r.procs[started.id].wait(timeout=10), 0)
+        intent = started.wait["interactive_prompt_intent"]
+        path = self.cfg.state_dir / "spend-attribution.sqlite"
+        subject = (self.agent.name.casefold(), self.r.agent_id, card["id"])
+
+        with closing(sqlite3.connect(path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            self.r.settle_finished()
+            held = self.r.store.get(started.id)
+            pending = spend_attribution.read(path, *subject)
+            turn, = pending["turns"]
+            op, = turn["operations"]
+            self.assertEqual(held.state, "running")
+            self.assertEqual(held.wait["interactive_prompt_intent"]["token"], intent["token"])
+            self.assertEqual(pending["journal_status"], "incomplete")
+            self.assertIsNone(pending["journal_through"])
+            self.assertEqual((turn["turn_id"], op["status"]), (intent["token"], "pending"))
+            self.assertTrue(op["gateway_request_id"].startswith("client:"))
+            self.assertFalse(self.mesh.reports)
+
+        self.r.store.db.close()
+        restarted = self.runner(self.mesh)
+        restarted.refresh_me()
+        restarted.settle_finished()
+        self.assertNotIn("interactive_prompt_intent", restarted.store.get(started.id).wait)
+        confirmed = spend_attribution.read(path, *subject)
+        recovered, = confirmed["turns"]
+        correlated, = recovered["operations"]
+        self.assertEqual(recovered["turn_id"], intent["token"])
+        self.assertEqual(correlated, {**op, "status": "correlated"})
+        self.assertEqual(confirmed["journal_status"], "enumerated")
+        self.assertEqual(confirmed["journal_through"], recovered["closed_at"])
+        self.assertEqual(len((self.root / "sessions.jsonl").read_text().splitlines()), 1)
+        self.assertEqual(len(self.mesh.reports), 1)
+        with closing(sqlite3.connect(path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            spend_attribution.confirm_settle(path, intent["token"], *subject)
+        self.assertEqual(spend_attribution.read(path, *subject)["turns"], confirmed["turns"])
 
     def test_kimi_paid_route_cannot_take_over_existing_attempt(self):
         self.agent.alt = {"pi": {"binary": self.agent.binary, "args": self.agent.args}}

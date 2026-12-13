@@ -30,6 +30,8 @@ Safety rules:
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
+from contextvars import ContextVar
 import datetime as dt
 import hashlib
 import json
@@ -38,6 +40,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import sqlite3
 import subprocess
@@ -52,6 +55,7 @@ from urllib.parse import urlsplit
 
 from . import progress
 from . import lane_transfer
+from .lane_write_policy import LaneWritePolicy, PolicyNotApplied
 from .store import OPEN, Attempt, Store, iso
 
 log = logging.getLogger("mesh_runner")
@@ -61,6 +65,24 @@ _BASE_LOCKS_GUARD = threading.Lock()
 
 
 _COMMON_DIRS: dict[str, str] = {}
+_WORKSPACE_WRITE_POLICY: ContextVar[LaneWritePolicy | None] = ContextVar("workspace_write_policy", default=None)
+
+
+@contextmanager
+def workspace_execution_policy(policy: LaneWritePolicy | None):
+    """Keep nested workspace Git operations under the policy of their owning entry point."""
+    if policy is None:
+        yield
+        return
+    token = _WORKSPACE_WRITE_POLICY.set(policy)
+    try:
+        yield
+    finally:
+        _WORKSPACE_WRITE_POLICY.reset(token)
+
+
+def workspace_write_policy() -> LaneWritePolicy | None:
+    return _WORKSPACE_WRITE_POLICY.get()
 
 # A lease starts a slot on the base's remote branch as of the base's last fetch. One start of a lane with
 # twelve repositories fetched each of them over the jump host, and the next start in the same tick did it
@@ -82,7 +104,8 @@ ARCHIVE_REF_PREFIX = "refs/mesh-runner/archive"  # outside refs/heads and refs/t
 ORPHAN_CANDIDATES = 60
 
 
-def base_lock(base: Path, *, timeout: float = 600) -> "TimedLock":
+def base_lock(base: Path, *, timeout: float = 600,
+              write_policy: LaneWritePolicy | None = None) -> "TimedLock":
     """One lock per repository for this process. Agents tick in parallel threads and
     two of them may pool the same repository — through one clone, or through two
     linked worktrees of it: git takes no retry on its config and ref locks, so
@@ -93,7 +116,8 @@ def base_lock(base: Path, *, timeout: float = 600) -> "TimedLock":
         key = _COMMON_DIRS.get(path)
     if key is None:
         try:
-            common = git(Path(path), "rev-parse", "--git-common-dir", timeout=timeout)
+            common = git(Path(path), "rev-parse", "--git-common-dir", timeout=timeout,
+                         write_policy=write_policy)
             key = os.path.realpath(os.path.join(path, common))
             with _BASE_LOCKS_GUARD:
                 _COMMON_DIRS[path] = key        # only a real resolution is remembered
@@ -270,10 +294,32 @@ def _fetch_ref_cas_only(stderr: str) -> bool:
     return found
 
 
-def _run_git(argv: list[str], *, env: dict[str, str], timeout: float) -> subprocess.CompletedProcess:
+def _run_git(argv: list[str], *, env: dict[str, str], timeout: float,
+             write_policy: LaneWritePolicy | None = None) -> subprocess.CompletedProcess:
     """One git process: its wait is cut into slices, so a lane whose tick runs a slow git command
     (a fetch, a checkpoint of a large worktree) keeps publishing its status row."""
-    return progress.run(argv, timeout=timeout, text=True, errors="surrogateescape", env=env)
+    if write_policy is None:
+        return progress.run(argv, timeout=timeout, text=True, errors="surrogateescape", env=env)
+
+    progress.beat()
+    deadline = time.monotonic() + timeout
+    try:
+        proc = write_policy.spawn(argv, env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, start_new_session=True, timeout=min(timeout, 10))
+    except PolicyNotApplied as exc:
+        raise WorkspaceError("workspace git refused: lane write policy did not apply") from exc
+    with proc:
+        try:
+            out, err = progress.communicate(proc, timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out.decode(errors="surrogateescape"),
+                                       err.decode(errors="surrogateescape"))
 
 
 _KILLED_GIT_LOCKS = ("index.lock", "HEAD.lock")
@@ -484,10 +530,18 @@ def _reclaim_killed_git_locks(cwd: Path, args: tuple[str, ...], gitdir: Path | N
 
 
 def git(cwd: Path, *args: str, check: bool = True, env: dict[str, str] | None = None,
-        timeout: float = 600, recover_locks: bool = True) -> str:
+        timeout: float = 600, recover_locks: bool = True,
+        write_policy: LaneWritePolicy | None = None) -> str:
     """Run Git; read-only observers must disable timeout lock recovery explicitly."""
     env = dict(env if env is not None else os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"            # never block the loop on a credential prompt
+    if write_policy is None:
+        write_policy = workspace_write_policy()
+    policy_args = {}
+    if write_policy is not None:
+        # A confined invocation cannot ask the unconfined supervisor to move worktree locks.
+        recover_locks = False
+        policy_args["write_policy"] = write_policy
     deadline = time.monotonic() + timeout
     for attempt in range(2):
         try:
@@ -503,7 +557,7 @@ def git(cwd: Path, *args: str, check: bool = True, env: dict[str, str] | None = 
                 except Exception:
                     gitdir, before = None, {}
             try:
-                res = _run_git(["git", "-C", str(cwd), *args], env=env, timeout=remaining)
+                res = _run_git(["git", "-C", str(cwd), *args], env=env, timeout=remaining, **policy_args)
             except subprocess.TimeoutExpired:
                 # the process is killed and reaped: a lock it took can never be released by it
                 if recover_locks:
@@ -646,11 +700,12 @@ class WorkspacePool:
                  env: dict[str, str] | None = None, owner: str = "default", min_free_gb: float = 0,
                  checkpoint_exclude_names: tuple | None = None,
                  archive_root: Path | None = None, archive_require_mount: Path | None = None,
-                 writer_lock=None):
+                 writer_lock=None, write_policy: LaneWritePolicy | None = None):
         lane_transfer.assert_admitted(store, owner, writer_lock=writer_lock, pool_root=root)
         if writer_lock is not None:
             writer_lock.check()
         self._writer_lock = writer_lock
+        self._write_policy = write_policy
         # env: the agent's environment, so fetches use its credentials (e.g. GIT_SSH_COMMAND)
         self.store, self.identity, self.env, self.owner = store, identity, env, owner
         self.min_free_gb = min_free_gb
@@ -665,6 +720,11 @@ class WorkspacePool:
         # gives back the capacity reservations of turns that ended meanwhile (``between_repos``)
         self.between: Callable[[], None] | None = None
         store.db.executescript(SCHEMA)
+
+    def run_git(self, path: Path, *args: str, **kwargs) -> str:
+        if self._write_policy is not None:
+            kwargs["write_policy"] = self._write_policy
+        return git(path, *args, **kwargs)
 
     def _assert_admitted(self) -> None:
         lane_transfer.assert_admitted(self.store, self.owner, writer_lock=self._writer_lock,
@@ -716,7 +776,7 @@ class WorkspacePool:
                 return "index flags may hide tracked changes"
             # Untracked scratch (evidence, logs) is archived on return, not a reason to keep
             # the slot: it held 11 of 12 slots of one lane forever. Tracked edits still hold.
-            if git(path, "status", "--porcelain", "--untracked-files=no", env=self.env):
+            if self.run_git(path, "status", "--porcelain", "--untracked-files=no", env=self.env):
                 return DIRTY_HOLD_NOTE
         except (WorkspaceError, UnicodeError) as e:
             return f"cannot verify: {e}"
@@ -724,7 +784,7 @@ class WorkspacePool:
 
     def index_flags_reason(self, path: Path, *, timeout: float = 600) -> str:
         """Fail closed when Git index flags could hide tracked working-tree edits."""
-        entries = git(path, "ls-files", "-v", "-z", timeout=timeout, env=self.env).split("\0")
+        entries = self.run_git(path, "ls-files", "-v", "-z", timeout=timeout, env=self.env).split("\0")
         for entry in entries:
             if not entry or len(entry) < 2:
                 continue
@@ -740,7 +800,7 @@ class WorkspacePool:
         trust a value remembered for another purpose."""
         base = os.path.realpath(repo.base)
         common = (metadata_query(Path(base), "common-dir") if metadata_query is not None else
-                  git(Path(base), "rev-parse", "--git-common-dir", timeout=timeout, env=self.env,
+                  self.run_git(Path(base), "rev-parse", "--git-common-dir", timeout=timeout, env=self.env,
                       recover_locks=recover_locks))
         return os.path.realpath(os.path.join(base, common))
 
@@ -818,7 +878,7 @@ class WorkspacePool:
         for name, repo in self.repos.items():
             if not self._rows(name, "free"):
                 continue
-            with base_lock(repo.base):
+            with base_lock(repo.base, write_policy=self._write_policy):
                 for row in self._rows(name, "free"):
                     path = Path(row["path"])
                     if not os.path.lexists(path / ".git"):
@@ -853,7 +913,7 @@ class WorkspacePool:
         why, admin = self._admin_check(path, repo, timeout=30)
         if why or os.path.lexists(os.path.join(admin, "locked")):
             return False
-        git(repo.base, "worktree", "lock", "--reason", self._lock_reason(), str(path), env=self.env, timeout=30)
+        self.run_git(repo.base, "worktree", "lock", "--reason", self._lock_reason(), str(path), env=self.env, timeout=30)
         return True
 
     def _unlock(self, path: Path, repo: RepoSpec) -> bool:
@@ -863,7 +923,7 @@ class WorkspacePool:
         why, admin = self._admin_check(path, repo, timeout=30)
         if why or not os.path.lexists(os.path.join(admin, "locked")):
             return False
-        git(repo.base, "worktree", "unlock", str(path), env=self.env, timeout=30)
+        self.run_git(repo.base, "worktree", "unlock", str(path), env=self.env, timeout=30)
         return True
 
     def _lock_quietly(self, path: Path, repo: RepoSpec) -> None:
@@ -882,7 +942,7 @@ class WorkspacePool:
         for name, repo in self.repos.items():
             if not self._rows(name):
                 continue
-            with base_lock(repo.base):
+            with base_lock(repo.base, write_policy=self._write_policy):
                 for row in self._rows(name):
                     path = Path(row["path"])
                     if not os.path.lexists(path / ".git"):
@@ -925,7 +985,7 @@ class WorkspacePool:
             env = {**base_env, "GIT_INDEX_FILE": index}
 
             def g(*args: str, check: bool = True) -> str:
-                return git(Path(real), f"--git-dir={common}", f"--work-tree={real}", *args, check=check, env=env)
+                return self.run_git(Path(real), f"--git-dir={common}", f"--work-tree={real}", *args, check=check, env=env)
 
             def measure(commit: str) -> tuple[list[str], list[str], list[str]]:
                 if os.path.exists(index):
@@ -1015,7 +1075,7 @@ class WorkspacePool:
                 continue
             path = Path(row["path"])
             try:
-                with base_lock(repo.base):
+                with base_lock(repo.base, write_policy=self._write_policy):
                     self._maintenance_guard(attempt, row["path"])
                     cur = self.store.db.execute("SELECT * FROM slots WHERE path=?", (row["path"],)).fetchone()
                     if not cur or dict(cur) != row or not self._orphan_admin(path, repo):
@@ -1045,7 +1105,7 @@ class WorkspacePool:
     def _orphan_branch(self, repo: RepoSpec, commit: str) -> str:
         """The one local branch whose tip is ``commit`` and that no worktree has checked out; '' otherwise.
         An orphaned slot lost its HEAD with its admin dir: this is the branch it most likely had."""
-        names = [r for r in git(repo.base, "for-each-ref", "--points-at", commit, "--format=%(refname)",
+        names = [r for r in self.run_git(repo.base, "for-each-ref", "--points-at", commit, "--format=%(refname)",
                                 "refs/heads", env=self.env).splitlines()
                  if r and not r.startswith("refs/heads/runner-keep/")]
         taken = {ref for _, ref in self._worktree_branches(repo)}
@@ -1068,8 +1128,8 @@ class WorkspacePool:
         dest = self._park_orphan(path)
         staging = self._staging_path(path)
         try:
-            git(repo.base, "worktree", "add", "--quiet", "--detach", str(staging), commit, env=self.env)
-            git(repo.base, "worktree", "move", str(staging), str(path), env=self.env)
+            self.run_git(repo.base, "worktree", "add", "--quiet", "--detach", str(staging), commit, env=self.env)
+            self.run_git(repo.base, "worktree", "move", str(staging), str(path), env=self.env)
         except WorkspaceError:
             if not os.path.lexists(path):
                 os.rename(dest, real)          # nothing was made at the path: the original goes back
@@ -1079,11 +1139,11 @@ class WorkspacePool:
         self._configure(path)
         self._keep_base_bare(repo)
         if ref:
-            git(path, "read-tree", "-u", "--reset", ref, env=self.env)
-            git(path, "reset", "--quiet", env=self.env)     # index back to HEAD; the files keep the saved state
+            self.run_git(path, "read-tree", "-u", "--reset", ref, env=self.env)
+            self.run_git(path, "reset", "--quiet", env=self.env)     # index back to HEAD; the files keep the saved state
         if branch:
             try:
-                git(path, "checkout", "--quiet", branch, env=self.env)
+                self.run_git(path, "checkout", "--quiet", branch, env=self.env)
             except WorkspaceError as e:
                 log.warning("%s: rebuilt worktree %s stays detached at %s: %s", self.owner, path, commit[:12], e)
                 branch = ""
@@ -1099,13 +1159,13 @@ class WorkspacePool:
 
     def _save_detached_commits(self, path: Path, repo: RepoSpec, attempt_id: str) -> str:
         """Keep commits of a detached HEAD that the remote lacks. Returns the ref or ''."""
-        if git(path, "symbolic-ref", "-q", "HEAD", check=False, env=self.env):
+        if self.run_git(path, "symbolic-ref", "-q", "HEAD", check=False, env=self.env):
             return ""                              # on a branch: the branch ref keeps them
-        ahead = git(path, "rev-list", "--count", "HEAD", "--not", f"--remotes={repo.remote}", env=self.env)
+        ahead = self.run_git(path, "rev-list", "--count", "HEAD", "--not", f"--remotes={repo.remote}", env=self.env)
         if ahead == "0":
             return ""
         ref = f"refs/heads/runner-keep/{attempt_id[:8]}-{path.name}"
-        git(path, "update-ref", ref, "HEAD", env=self.env)
+        self.run_git(path, "update-ref", ref, "HEAD", env=self.env)
         return ref
 
     def _rows(self, repo: str, state: str | None = None) -> list[dict]:
@@ -1130,7 +1190,7 @@ class WorkspacePool:
         a slot one of them left held for uncommitted changes, that slot is leased as it is."""
         self._assert_admitted()
         repo = self.repos[repo_name]
-        with base_lock(repo.base):
+        with base_lock(repo.base, write_policy=self._write_policy):
             self._assert_admitted()
             inherited = self._inherit(attempt_id, repo_name, repo, preferred_path, inherit_from)
             if inherited is not None:
@@ -1265,7 +1325,7 @@ class WorkspacePool:
                 if reason.startswith(POOL_ADMIN_HOLD_NOTE):
                     self._warn_admin(path, repo)
                 continue
-            git(path, "checkout", "--quiet", "--detach", start, env=self.env)
+            self.run_git(path, "checkout", "--quiet", "--detach", start, env=self.env)
             self._set(path, repo_name, "leased", attempt_id)
             return path
         if len(self._rows(repo_name)) >= repo.max_slots:
@@ -1278,8 +1338,8 @@ class WorkspacePool:
         # sharing one base clone. Adding under an owner-prefixed name and moving it into place keeps an
         # owner-unique admin id while the directory stays slot-N.
         staging = self._staging_path(path)
-        git(repo.base, "worktree", "add", "--quiet", "--detach", str(staging), start, env=self.env)
-        git(repo.base, "worktree", "move", str(staging), str(path), env=self.env)
+        self.run_git(repo.base, "worktree", "add", "--quiet", "--detach", str(staging), start, env=self.env)
+        self.run_git(repo.base, "worktree", "move", str(staging), str(path), env=self.env)
         if why := self._admin_reason(path, repo):
             self._set(path, repo_name, "held", note=f"{POOL_ADMIN_HOLD_NOTE}: {why}")
             self._warn_admin(path, repo)
@@ -1317,14 +1377,14 @@ class WorkspacePool:
         It is written there first and removed from the shared file second, so the base is bare at every
         moment. A base that is not bare, or has the extension off, is left alone; repeating the call changes
         nothing, which also repairs a base an earlier runner left in the broken form."""
-        if git(repo.base, "config", "--get", "extensions.worktreeConfig", check=False, env=self.env) != "true":
+        if self.run_git(repo.base, "config", "--get", "extensions.worktreeConfig", check=False, env=self.env) != "true":
             return
-        common = Path(git(repo.base, "rev-parse", "--path-format=absolute", "--git-common-dir", env=self.env))
+        common = Path(self.run_git(repo.base, "rev-parse", "--path-format=absolute", "--git-common-dir", env=self.env))
         shared = str(common / "config")
-        if git(repo.base, "config", "--file", shared, "--get", "core.bare", check=False, env=self.env) != "true":
+        if self.run_git(repo.base, "config", "--file", shared, "--get", "core.bare", check=False, env=self.env) != "true":
             return
-        git(repo.base, "config", "--file", str(common / "config.worktree"), "core.bare", "true", env=self.env)
-        git(repo.base, "config", "--file", shared, "--unset-all", "core.bare", env=self.env)
+        self.run_git(repo.base, "config", "--file", str(common / "config.worktree"), "core.bare", "true", env=self.env)
+        self.run_git(repo.base, "config", "--file", shared, "--unset-all", "core.bare", env=self.env)
         log.info("%s: base %s: core.bare moved to config.worktree (per-worktree config is on)", self.owner, repo.base)
 
     def _owner_tag(self) -> str:
@@ -1358,7 +1418,7 @@ class WorkspacePool:
             try:
                 if why := self._admin_reason(leftover, repo):
                     raise WorkspaceError(why)
-                git(repo.base, "worktree", "remove", str(leftover), env=self.env)
+                self.run_git(repo.base, "worktree", "remove", str(leftover), env=self.env)
             except WorkspaceError as e:
                 log.warning("%s: leftover staging worktree %s kept for operator inspection: %s",
                             self.owner, leftover, e)
@@ -1381,7 +1441,7 @@ class WorkspacePool:
             reason = "repository no longer configured" if repo is None else self.unsafe_reason(path, repo)
             if not reason:
                 try:
-                    with base_lock(repo.base):
+                    with base_lock(repo.base, write_policy=self._write_policy):
                         self._maintenance_guard(attempt_id, str(path))   # a window opened since the precheck
                         saved = self._save_detached_commits(path, repo, attempt_id)
                         self._free(path, repo)
@@ -1396,7 +1456,7 @@ class WorkspacePool:
                 self._maintenance_guard(attempt_id, str(path))
                 self._set(path, repo_name, "held", attempt_id, reason)
             else:
-                with base_lock(repo.base):
+                with base_lock(repo.base, write_policy=self._write_policy):
                     # holding a slot rewrites the pinned lease row: never under an opened window
                     self._maintenance_guard(attempt_id, str(path))
                     self._set(path, repo_name, "held", attempt_id, reason)
@@ -1424,7 +1484,7 @@ class WorkspacePool:
             if (repo is None or name in pinned or str(path) not in a.workspaces
                     or paths is not None and str(path) not in paths):
                 continue
-            with base_lock(repo.base):
+            with workspace_execution_policy(self._write_policy), base_lock(repo.base):
                 self._maintenance_guard(a.id, str(path))
                 try:
                     why, admin = self._admin_check(path, repo, timeout=30)
@@ -1470,8 +1530,9 @@ class WorkspacePool:
     def suspend(self, attempt_id: str, metadata: dict, *, writer_stopped: bool = False,
                 capture_revoked=None) -> list[str]:
         try:
-            return self._suspend(attempt_id, metadata, writer_stopped=writer_stopped,
-                                 capture_revoked=capture_revoked)
+            with workspace_execution_policy(self._write_policy):
+                return self._suspend(attempt_id, metadata, writer_stopped=writer_stopped,
+                                     capture_revoked=capture_revoked)
         except MaintenanceHeld:
             raise
         except WorkspaceError as exc:
@@ -1514,7 +1575,7 @@ class WorkspacePool:
         for slot in rows:
             repo_name = slot["pool"].split("/", 1)[1]
             repo, path = self.repos[repo_name], Path(slot["path"])
-            with base_lock(repo.base):
+            with base_lock(repo.base, write_policy=self._write_policy):
                 self._maintenance_guard(attempt_id, slot["path"])
                 # Snapshot, reset and clear below all run git in the slot: never through a foreign admin dir.
                 if self._orphan_admin(path, repo):
@@ -1532,8 +1593,8 @@ class WorkspacePool:
                     import uuid
                     cp = checkpoints.create(uuid.uuid4().hex, path,
                         {**metadata, "repo": repo_name, "attempt": attempt_id,
-                         "branch": git(path, "symbolic-ref", "-q", "HEAD", check=False, env=self.env),
-                         "base_sha": git(path, "rev-parse", f"{repo.remote}/{repo.branch}", env=self.env)})
+                         "branch": self.run_git(path, "symbolic-ref", "-q", "HEAD", check=False, env=self.env),
+                         "base_sha": self.run_git(path, "rev-parse", f"{repo.remote}/{repo.branch}", env=self.env)})
                     self.store.db.execute(
                         "INSERT INTO workspace_checkpoints VALUES(?,?,?,?,?,?,?)",
                         (self.owner, attempt_id, repo_name, str(cp), str(path), "verified", ""))
@@ -1549,9 +1610,9 @@ class WorkspacePool:
                 # Mark first: a retry must finish returning this lease, never recapture it.
                 self.store.db.execute("UPDATE workspace_checkpoints SET phase='releasing' "
                     "WHERE owner=? AND attempt=? AND repo=?", (self.owner, attempt_id, repo_name))
-                git(path, "reset", "--hard", "--quiet", env=self.env)
+                self.run_git(path, "reset", "--hard", "--quiet", env=self.env)
                 _clear_tree(path)
-                git(path, "checkout", "--quiet", "--force", "--detach",
+                self.run_git(path, "checkout", "--quiet", "--force", "--detach",
                     f"{repo.remote}/{repo.branch}", env=self.env)
                 self._forget_restore(path)
                 self._set(path, repo_name, "free")
@@ -1582,6 +1643,7 @@ class WorkspacePool:
             "PRIMARY KEY(owner,attempt,repo))")
         return Checkpoints(self.root.parent / "checkpoints" / self.owner,
                            capture_min_free_bytes=int(max(0, self.min_free_gb) * 1024**3),
+                           write_policy=self._write_policy,
                            **({} if self.checkpoint_exclude_names is None
                               else {'exclude_names': self.checkpoint_exclude_names}))
 
@@ -1630,7 +1692,7 @@ class WorkspacePool:
                 return True
             if head != base:
                 try:
-                    own = git(repo.base, "rev-list", "-n1", head, "--not", base, env=self.env)
+                    own = self.run_git(repo.base, "rev-list", "-n1", head, "--not", base, env=self.env)
                 except WorkspaceError:
                     return True
                 if own.strip():
@@ -1716,7 +1778,7 @@ class WorkspacePool:
     # -- branch ownership ----------------------------------------------------------------
     def _worktree_branches(self, repo: RepoSpec) -> list[tuple[Path, str]]:
         """(path, full branch ref) of every worktree of the base repository that has a branch checked out."""
-        out = git(repo.base, "worktree", "list", "--porcelain", env=self.env)   # fails closed: ownership unknown
+        out = self.run_git(repo.base, "worktree", "list", "--porcelain", env=self.env)   # fails closed: ownership unknown
         found, path = [], None
         for line in out.splitlines():
             if line.startswith("worktree "):
@@ -1778,7 +1840,7 @@ class WorkspacePool:
                             self.owner, name, row["path"], reason)
                 raise BranchInUse(f"branch {name} checked out in {slot_name} ({reason}); slot held",
                                   branch=name, holder_path=row["path"], live=False)
-            git(Path(row["path"]), "checkout", "--quiet", "--detach", env=self.env)
+            self.run_git(Path(row["path"]), "checkout", "--quiet", "--detach", env=self.env)
             log.info("%s: detached stale slot %s (state %s) to free branch %s for attempt %s",
                      self.owner, row["path"], row["state"], name, attempt_id[:8])
 
@@ -1801,7 +1863,7 @@ class WorkspacePool:
         multi-repo restore does not stop half way. restore() settles each row again under the lock it
         leases and replays with: nothing can take the branch between that check and the checkout."""
         for row in rows:
-            with base_lock(self.repos[row["repo"]].base):
+            with base_lock(self.repos[row["repo"]].base, write_policy=self._write_policy):
                 self._settle_row(attempt_id, row, checkpoints, pinned_manifests.get(row["repo"]))
 
     def restore(self, attempt_id: str, *, expected_repos: set[str] | None = None,
@@ -1831,7 +1893,7 @@ class WorkspacePool:
             repo = self.repos[row["repo"]]
             checkpoint = Path(row["checkpoint"])
             _, digest = pins.get(row["repo"], ("", ""))
-            with base_lock(repo.base):
+            with base_lock(repo.base, write_policy=self._write_policy):
                 self._maintenance_guard(attempt_id)
                 pinned = checkpoints.read(checkpoint, expected_sha256=digest) if digest else None
                 self._settle_row(attempt_id, row, checkpoints, pinned)  # same lock as lease and checkout
@@ -1910,7 +1972,7 @@ class WorkspacePool:
             repo = self.repos.get(slot["pool"].split("/", 1)[1])
             if repo is None:
                 continue
-            with base_lock(repo.base):
+            with base_lock(repo.base, write_policy=self._write_policy):
                 try:
                     self._maintenance_guard(slot["attempt"], slot["path"])
                 except WorkspaceError:
@@ -1939,9 +2001,9 @@ class WorkspacePool:
         env = {**env, "GIT_INDEX_FILE": str(index)}
         if index.exists():
             index.unlink()
-        git(path, "read-tree", "HEAD", env=env)
-        git(path, "add", "-A", "--", ".", env=env)
-        return git(path, "write-tree", env=env)
+        self.run_git(path, "read-tree", "HEAD", env=env)
+        self.run_git(path, "add", "-A", "--", ".", env=env)
+        return self.run_git(path, "write-tree", env=env)
 
     def _archive_dirty(self, path: Path, attempt_id: str) -> str:
         """Commit the slot's uncommitted state onto a ref that is never pushed and return it.
@@ -1953,22 +2015,22 @@ class WorkspacePool:
         name, email = self.identity or ("mesh-runner", "mesh-runner@localhost")
         env = {**base_env, "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
                "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
-        gitdir = Path(git(path, "rev-parse", "--absolute-git-dir", env=self.env))
+        gitdir = Path(self.run_git(path, "rev-parse", "--absolute-git-dir", env=self.env))
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         stem = f"{ARCHIVE_REF_PREFIX}/{(attempt_id or 'held')[:8]}-{path.name}-{stamp}"
         with tempfile.TemporaryDirectory(prefix="archive-index-", dir=gitdir) as scratch:
             index = Path(scratch) / "index"
             tree = self._snapshot_tree(path, env, index)
-            head = git(path, "rev-parse", "HEAD", env=self.env)
-            commit = git(path, "commit-tree", tree, "-p", head, "-m",
+            head = self.run_git(path, "rev-parse", "HEAD", env=self.env)
+            commit = self.run_git(path, "commit-tree", tree, "-p", head, "-m",
                          f"mesh-runner archive of uncommitted work\n\nslot: {path.name}\nattempt: {attempt_id}",
                          env=env)
             ref, n = stem, 0
-            while git(path, "rev-parse", "-q", "--verify", ref, check=False, env=self.env):
+            while self.run_git(path, "rev-parse", "-q", "--verify", ref, check=False, env=self.env):
                 n += 1
                 ref = f"{stem}-{n}"
-            git(path, "update-ref", ref, commit, "", env=self.env)      # "" = the ref must not exist
-            if git(path, "rev-parse", f"{ref}^{{tree}}", env=self.env) != tree:
+            self.run_git(path, "update-ref", ref, commit, "", env=self.env)      # "" = the ref must not exist
+            if self.run_git(path, "rev-parse", f"{ref}^{{tree}}", env=self.env) != tree:
                 raise WorkspaceError(f"archive ref {ref} does not hold the snapshot")
             if self._snapshot_tree(path, env, index) != tree:
                 raise WorkspaceError(f"slot changed while archiving; ref {ref} kept")
@@ -2007,7 +2069,7 @@ class WorkspacePool:
         repo = self.repos.get(row["pool"].split("/", 1)[1])
         if repo is None:
             raise WorkspaceError("repository not configured")
-        with base_lock(repo.base):
+        with base_lock(repo.base, write_policy=self._write_policy):
             self._maintenance_guard(row["attempt"], path)
             if self._archive_candidate(path, expect_attempt) != row:      # changed while waiting for the lock
                 raise WorkspaceError("slot changed before it could be archived")
@@ -2022,7 +2084,7 @@ class WorkspacePool:
                 try:
                     if reason:
                         ref = self._archive_dirty(slot, row["attempt"])
-                        git(slot, "reset", "--hard", "--quiet", env=self.env)
+                        self.run_git(slot, "reset", "--hard", "--quiet", env=self.env)
                     self._save_detached_commits(slot, repo, row["attempt"] or "held")
                     self._free(slot, repo)
                 except (OSError, UnicodeError, sqlite3.Error, subprocess.SubprocessError) as e:
@@ -2077,7 +2139,7 @@ class WorkspacePool:
             return "freed" + (f" (uncommitted work saved as {ref}; never pushed)" if ref else "")
         if reason:
             return f"still unsafe: {reason}"
-        with base_lock(repo.base):
+        with base_lock(repo.base, write_policy=self._write_policy):
             try:
                 self._maintenance_guard(dict(row)["attempt"], path)      # a window opened since the precheck
             except MaintenanceHeld as e:
@@ -2147,7 +2209,7 @@ class WorkspacePool:
         if not re.fullmatch(rf"(?:{modern}|{legacy})", os.path.basename(admin)):
             raise WorkspaceError(f"issue {path}: admin dir {admin} was not created for this slot")
         top = os.path.realpath(metadata_query(Path(real), "toplevel") if metadata_query is not None else
-                               git(Path(real), "rev-parse", "--show-toplevel", env=self.env,
+                               self.run_git(Path(real), "rev-parse", "--show-toplevel", env=self.env,
                                    timeout=timeout, recover_locks=recover_locks))
         if top != real:
             raise WorkspaceError(f"issue {path}: git toplevel {top} is not {real}")
@@ -2220,7 +2282,7 @@ class WorkspacePool:
         env = self.env
         if repo.fetch_url_overrides:
             env = dict(self.env if self.env is not None else os.environ)
-            parent = git(repo.base, "config", "--get", f"remote.{repo.remote}.url", env=env)
+            parent = self.run_git(repo.base, "config", "--get", f"remote.{repo.remote}.url", env=env)
             parent_host, parent_port, parent_path = _route_identity(parent)
             # Git inherits insteadOf into the parent fetch too. A matching
             # child must never make a rule eligible to rewrite that parent.
@@ -2228,7 +2290,7 @@ class WorkspacePool:
                 raise WorkspaceError("fetch URL override may not rewrite parent remote")
             # insteadOf is a PREFIX. Inspect every initialized descendant's
             # remotes so an external fork with a matching suffix cannot route.
-            raw = git(repo.base, "submodule", "foreach", "--quiet", "--recursive",
+            raw = self.run_git(repo.base, "submodule", "foreach", "--quiet", "--recursive",
                       "git config --get-regexp '^remote\\..*\\.url$' || test $? -eq 1", env=env)
             urls = [line.split(None, 1)[1] for line in raw.splitlines() if len(line.split(None, 1)) == 2]
             routes = []
@@ -2253,7 +2315,7 @@ class WorkspacePool:
                     env[f"GIT_CONFIG_VALUE_{n}"] = source
                     n += 1
                 env["GIT_CONFIG_COUNT"] = str(n)
-        git(repo.base, "fetch", repo.remote, "--prune", "--quiet", env=env)
+        self.run_git(repo.base, "fetch", repo.remote, "--prune", "--quiet", env=env)
 
     # Archive writes are bound to directory fds opened under the verified volume: once the destination
     # fd is open, every mkdir/create/verify is relative to it, so a lost or substituted mount can only
@@ -2782,14 +2844,14 @@ class WorkspacePool:
         """Drop the restore marker of a slot going back to the pool. Kept, it outlives the content it
         describes: the next restore of the same snapshot into this (now reset) slot was refused as
         "newer work" forever, and every such start paused the whole lane (live)."""
-        marker = Path(git(path, "rev-parse", "--git-path", RESTORE_MARKER, env=self.env))
+        marker = Path(self.run_git(path, "rev-parse", "--git-path", RESTORE_MARKER, env=self.env))
         marker = marker if marker.is_absolute() else path / marker
         marker.unlink(missing_ok=True)
 
     def _free(self, path: Path, repo: RepoSpec) -> None:
         self._archive_untracked(path)
         # Detach at the remote tip: frees any branch and pins no old commit.
-        git(path, "checkout", "--quiet", "--detach", f"{repo.remote}/{repo.branch}", env=self.env)
+        self.run_git(path, "checkout", "--quiet", "--detach", f"{repo.remote}/{repo.branch}", env=self.env)
         self._forget_restore(path)
         self._set(path, repo.name, "free")
 
@@ -2811,7 +2873,7 @@ class WorkspacePool:
         to the main config.worktree before atomically publishing the extension.
         The caller holds base_lock; config.lock also excludes external Git writers.
         """
-        common = Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", env=self.env))
+        common = Path(self.run_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", env=self.env))
         config, pending = common / "config", common / "config.lock"
         try:
             fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -2823,17 +2885,17 @@ class WorkspacePool:
                 original = config.read_bytes()
                 out.write(original)
             for key in ("core.bare", "core.worktree"):
-                value = git(path, "config", "--file", str(config), "--get", key, check=False, env=self.env)
+                value = self.run_git(path, "config", "--file", str(config), "--get", key, check=False, env=self.env)
                 if key == "core.bare":
-                    value = git(path, "config", "--file", str(config), "--type=bool", "--get", key,
+                    value = self.run_git(path, "config", "--file", str(config), "--type=bool", "--get", key,
                                 check=False, env=self.env)
                     if value != "true":
                         continue
                 elif not value:
                     continue
-                git(path, "config", "--file", str(common / "config.worktree"), key, value, env=self.env)
-                git(path, "config", "--file", str(pending), "--unset-all", key, env=self.env)
-            git(path, "config", "--file", str(pending), "extensions.worktreeConfig", "true", env=self.env)
+                self.run_git(path, "config", "--file", str(common / "config.worktree"), key, value, env=self.env)
+                self.run_git(path, "config", "--file", str(pending), "--unset-all", key, env=self.env)
+            self.run_git(path, "config", "--file", str(pending), "extensions.worktreeConfig", "true", env=self.env)
             if config.read_bytes() != original:
                 raise WorkspaceError("worktree config: shared config changed during migration")
             pending.chmod(stat.S_IMODE(config.stat().st_mode))
@@ -2844,7 +2906,7 @@ class WorkspacePool:
                 pending.unlink(missing_ok=True)
 
     def _configure(self, path: Path) -> None:
-        enabled = git(path, "config", "--type=bool", "--get", "extensions.worktreeConfig",
+        enabled = self.run_git(path, "config", "--type=bool", "--get", "extensions.worktreeConfig",
                       check=False, env=self.env) == "true"
         if not enabled:
             if not self.identity:
@@ -2852,8 +2914,8 @@ class WorkspacePool:
             self._enable_worktree_config(path)
         # Legacy bases may already have the extension and shared core.bare=true.
         # Repair only this owned slot; the shared base and other slots stay untouched.
-        git(path, "config", "--worktree", "core.bare", "false", env=self.env)
+        self.run_git(path, "config", "--worktree", "core.bare", "false", env=self.env)
         if not self.identity:
             return
-        git(path, "config", "--worktree", "user.name", self.identity[0], env=self.env)
-        git(path, "config", "--worktree", "user.email", self.identity[1], env=self.env)
+        self.run_git(path, "config", "--worktree", "user.name", self.identity[0], env=self.env)
+        self.run_git(path, "config", "--worktree", "user.email", self.identity[1], env=self.env)

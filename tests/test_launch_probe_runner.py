@@ -66,6 +66,21 @@ class ProbeWiring(HeadlessFixture):
         self.assertEqual(r._routed_harness, 'qwen')
         self.assertEqual(self.runs(), 0)  # The unrelated base Codex account is never observed.
 
+    def test_limit_routed_work_probes_the_selected_route_after_fresh_reserve(self):
+        r, t, pin = self.working_intake(select_paid=True)
+        r._limit_router = lambda request: request.writer_stopped()
+        a = self.prepare(r, t)
+        r.store.mark('builder', t['id'], f'limit_routed_work:{a.id}', str(a.turns))
+        r.store.mark('builder', t['id'], 'quota_admission_required', a.id)
+
+        reason, gate = r._gate('reserve', t['id'], a.mode, a)
+
+        self.assertEqual(reason, '')
+        self.assertTrue(pin.exists())
+        self.assertEqual(gate['ACCOUNT_CAPACITY_READY'], '1')
+        self.assertEqual(r._routed_harness, 'qwen')
+        self.assertEqual(self.runs(), 0)
+
     def test_working_intake_without_a_paid_route_still_requires_base_probe(self):
         r, t, pin = self.working_intake(select_paid=False)
         reason, _ = r._gate('reserve', t['id'], 'work', require_capacity=True)

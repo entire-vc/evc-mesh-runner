@@ -24,12 +24,14 @@ from mesh_runner import interactive
 from mesh_runner.adapters.base import proc_stamp
 from mesh_runner.adapters.kimi import KimiAdapter
 from mesh_runner.adapters.zcode import ZCodeAdapter
+from mesh_runner.runner import AgentRunner
+from mesh_runner.store import Store
 from test_runner import Bench
 
 VERSION = {"role": "meta", "type": "system.version", "version": "2.6.1"}
 LIMIT = ("error: failed to run prompt: provider.api_error: You've reached your 5-hour usage limit. Your quota will "
          "reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: "
-         "https://www.kimi.com/settings/subscription?tab=quota\nSee log: /var/lib/kimi-code/logs/kimi-code.log\n")
+         "https://www.kimi.com/settings/subscription?tab=quota\nSee log: .kimi-code/logs/kimi-code.log\n")
 SERVER = "error: failed to run prompt: provider.api_error: internal server error\n"
 AUTH = "error: failed to run prompt: provider.auth_error: 401 unauthorized, run /login\n"
 # what a fresh session did before the limit: one step and the output of one of its commands
@@ -69,10 +71,18 @@ class HeadlessKimiQuota(Bench):
         self.directory = interactive.agent_dir(self.cfg.state_dir, self.agent.name)
         self.directory.mkdir(parents=True, exist_ok=True)
 
-    def turn(self, stream, stderr, session="", harness="kimi"):
+    def turn(self, stream, stderr, session="", harness="kimi", *, reserve=None):
         """Turn 2 (``session``: a resume of that harness session, else a fresh one) ended with ``stream`` and
         ``stderr``. Returns the attempt."""
         a = self.r.store.create(self.agent.name, self.t["id"], harness, self.t["title"])
+        if reserve is not None:
+            self.r.store.update(a, turns=1, checkout={
+                "request_id": "original-request", "session_id": "original-session", "generation": 7,
+            })
+            a = self.r.store.get(a.id)
+            reason, gate = self.r._gate("admit", a.task_id, a.mode, a, reserve)
+            self.assertEqual(reason, "")
+            self.r._remember_gate(a, gate)
         self.workspaces = [str(self.r.pool.lease(a.id, "app"))]
         log = self.root / f"{a.id}.turn2.{harness}.jsonl"
         log.write_text("".join(json.dumps(e) + "\n" for e in stream))
@@ -202,6 +212,72 @@ class HeadlessKimiQuota(Bench):
         self.assertFalse(self.reconcile())
         self.assertEqual(self.r.store.get(self.a.id).state, "unknown")
         self.assertFalse(self.switched.exists())
+
+    def test_in_process_quota_route_keeps_exact_retry_eligible_after_turn_restore(self):
+        self.agent.api_optin = self.agent.neurohub_work_tasks = True
+        phases = self.root / "gate-phases"
+        routed = self.root / "route-changed"
+        hook = self.root / "gate.py"
+        hook.write_text(
+            "import os\nfrom pathlib import Path\n"
+            f"routed = Path({str(routed)!r}).exists()\n"
+            "phase = os.environ['MESH_RUNNER_PHASE']\n"
+            "reservation = os.environ.get('MESH_RUNNER_GATE_RES_ID', '')\n"
+            "eligible = os.environ.get('MESH_RUNNER_NEUROHUB_WORK_ELIGIBLE', '0')\n"
+            f"with Path({str(phases)!r}).open('a') as out:\n"
+            "    print(phase, eligible if phase == 'reserve' else reservation, file=out)\n"
+            "if phase == 'end':\n"
+            "    print('RELEASE_CONFIRMED=1')\n"
+            "elif phase == 'reserve' and eligible == '1':\n"
+            "    print('ACCOUNT_CAPACITY_READY=1\\nRES_BACKEND=server\\nRES_PROFILE=family/subscription/harness')\n"
+            "    print('RES_ID=' + ('res-retry' if routed else 'res-original'))\n"
+            "elif phase == 'admit' and not routed:\n"
+            "    print('ACCOUNT_CAPACITY_READY=1\\nRES_ADMITTED=1\\nRES_CONSUMED=1\\nRES_GENERATION=7')\n"
+            "else:\n"
+            "    print('HOLD=route: admission changed')\n"
+            "    raise SystemExit(76)\n"
+        )
+        self.agent.start_gate_command = self.agent.turn_end_command = [sys.executable, str(hook)]
+
+        def route(request):
+            self.assertEqual(request.turn, 2)
+            self.assertTrue(request.writer_stopped())
+            self.assertEqual(phases.read_text().splitlines()[-1], "end res-original")
+            self.assertTrue(request.admission.work_intake)
+            routed.touch()
+            return True
+
+        self.r._limit_router = route
+        self.r.lanes = [self.r]
+        reason, reserve = self.r._gate("reserve", self.t["id"], "work")
+        self.assertEqual(reason, "")
+        self.turn([VERSION], LIMIT, reserve=reserve)
+        self.assertFalse(self.reconcile())
+        self.assertTrue(routed.exists())
+
+        reopened = Store(self.r.store.path)
+        self.addCleanup(reopened.close)
+        restarted = AgentRunner(self.cfg, self.agent, reopened, mesh=self.mesh, adapter=self.adapter,
+                                limit_router=route)
+        restarted.refresh_me()
+        a = reopened.get(self.a.id)
+        self.assertEqual((a.state, a.turns), ("ready", 1))
+        self.assertEqual(a.wait["interactive_prompt_intent"], dict(self.intent, retryable=True))
+        self.assertTrue(restarted._neurohub_work_rule_eligible(a.task_id, a.mode, a))
+
+        retry = a.wait["interactive_prompt_intent"]
+        for change in ({"turn": 3}, {"token": "another-launch"}, {"prompt": "another prompt"}, {"retryable": False}):
+            with self.subTest(change=change):
+                reopened.update(a, wait={**a.wait, "interactive_prompt_intent": {**retry, **change}})
+                self.assertFalse(restarted._neurohub_work_rule_eligible(a.task_id, a.mode, reopened.get(a.id)))
+        reopened.update(a, wait={**self.pending, "interactive_prompt_intent": retry})
+        restarted._resume_one(reopened.get(a.id))
+        self.assertEqual(phases.read_text().splitlines(), [
+            "reserve 1", "admit res-original", "end res-original",
+            "reserve 1", "admit res-retry", "end res-retry",
+        ])
+        self.assertEqual((reopened.get(a.id).state, reopened.get(a.id).turns), ("ready", 1))
+        self.assertEqual(calls(self.calls), [])
 
     def test_routed_to_another_harness_carries_the_exact_prompt_into_a_new_session(self):
         # the on-limit command moved the lane off kimi (back to its claude harness, fake CLI)

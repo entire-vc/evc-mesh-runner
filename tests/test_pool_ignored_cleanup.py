@@ -1,5 +1,7 @@
 """Regenerable ignored dirs are removed only from idle, clean, free slots."""
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -46,6 +48,60 @@ class IgnoredCleanup(unittest.TestCase):
         for d in ('node_modules', 'target', '.next', 'dist', '.venv'):
             self.assertFalse((slot / d).exists())
         self.assertTrue((slot / 'README').exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_pool_maintenance_git_is_confined_without_a_lane_tick(self):
+        from mesh_runner.lane_write_policy import LaneWritePolicy, profile
+        from test_source_git import pinned_git
+
+        slot = self.slot(fill=("node_modules",))
+        root = self.root.resolve()
+        witness = root / "private"
+        witness.write_text("supervisor")
+        log = root / "git-log"
+        fixture_bin = root / "bin"
+        fixture_bin.mkdir()
+        fixture_git = fixture_bin / "git"
+        fixture_git.write_text(
+            "#!/bin/sh\n"
+            "if echo fixture > \"$FIXTURE_PRIVATE\"; then result=allowed; else result=denied; fi\n"
+            "printf '%s %s\\n' \"$3\" \"$result\" >> \"$FIXTURE_LOG\"\n"
+            "exec \"$FIXTURE_GIT\" \"$@\"\n"
+        )
+        fixture_git.chmod(0o755)
+        env = dict(os.environ, PATH=f"{fixture_bin}:{os.defpath}", FIXTURE_PRIVATE=str(witness),
+                   FIXTURE_LOG=str(log), FIXTURE_GIT=str(pinned_git().executable))
+        subprocess.run(["git", "-C", str(slot), "check-ignore", "-q", "--", "node_modules"],
+                       env=env, check=True)
+        self.assertIn("check-ignore allowed", log.read_text())
+        witness.write_text("supervisor")
+        log.write_text("")
+        policy = LaneWritePolicy(profile([witness]), witness)
+        self.pool = WorkspacePool(self.store, self.root / "pool", list(self.pool.repos.values()),
+                                  owner=self.pool.owner, env=env, write_policy=policy)
+        with patch.dict(os.environ, env):
+            self.assertEqual(len(self.run_prune()["dirs"]), 1)
+        self.assertIn("check-ignore denied", log.read_text())
+        self.assertNotIn("allowed", log.read_text())
+        self.assertFalse((slot / "node_modules").exists())
+        self.assertEqual(witness.read_text(), "supervisor")
+        witness.write_text("supervisor still writes")
+
+        attempt = self.store.create(self.pool.owner, "00000000-0000-4000-8000-000000000001", "claude")
+        released = self.pool.lease(attempt.id, "app")
+        git(released, "checkout", "-qb", "fixture-wait")
+        self.store.update(attempt, state="waiting", workspaces=[str(released)])
+        log.write_text("")
+        with patch.dict(os.environ, env):
+            self.pool.release_clean(attempt)
+        output = log.read_text()
+        self.assertIn("status denied", output)
+        self.assertIn("rev-list denied", output)
+        self.assertIn("checkout denied", output)
+        self.assertNotIn("allowed", output)
+        self.assertEqual(self.store.get(attempt.id).workspaces, [])
+        self.assertEqual(witness.read_text(), "supervisor still writes")
+        witness.write_text("supervisor also writes after release")
 
     def test_dry_run_changes_nothing(self):
         slot = self.slot()

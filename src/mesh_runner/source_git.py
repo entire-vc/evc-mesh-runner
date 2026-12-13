@@ -23,6 +23,7 @@ import subprocess
 import time
 
 from .source_transform import Refused
+from .workspace import workspace_write_policy
 
 
 _QUERIES = {"common-dir": "--git-common-dir", "toplevel": "--show-toplevel",
@@ -90,9 +91,13 @@ class MetadataGit:
             if query == "head":
                 argv.append("HEAD")
             deadline = time.monotonic() + 2
-            process = subprocess.Popen(
-                argv, cwd=cwd, env=dict(_ENV), stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)
+            policy = workspace_write_policy()
+            options = dict(cwd=cwd, env=dict(_ENV), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if policy is None:
+                process = subprocess.Popen(argv, close_fds=True, **options)
+            else:
+                process = policy.spawn(argv, timeout=deadline - time.monotonic(), **options)
             output = bytearray()
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)

@@ -31,8 +31,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .adapters.base import Adapter, Launch, TurnResult
+from .adapters.base import Adapter, Launch, LaunchProbeDenied, TurnResult
+
+if TYPE_CHECKING:
+    from .lane_write_policy import LaneWritePolicy
 
 log = logging.getLogger("mesh_runner")
 
@@ -180,8 +184,10 @@ def pid_alive(pid: int) -> bool:
 
 # ---------------------------------------------------------------------- tmux
 class Tmux:
-    def __init__(self, binary: str | list[str] = "tmux"):
+    def __init__(self, binary: str | list[str] = "tmux", *, socket_path: Path | None = None):
         self.cmd = list(binary) if isinstance(binary, (list, tuple)) else [binary]
+        if socket_path is not None:
+            self.cmd += ["-S", str(socket_path), "-f", "/dev/null"]
 
     def run(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
         try:
@@ -262,8 +268,14 @@ class InteractiveAdapter(Adapter):
     def __init__(self, base: Adapter, agent: str, state_dir: Path, tmux: str = "tmux",
                  max_sessions: int = 20, python: str | None = None,
                  background_wait_minutes: float = BACKGROUND_WAIT_MINUTES,
-                 memory_floor: tuple[float, float] = (0.0, 0.0)):
+                 memory_floor: tuple[float, float] = (0.0, 0.0), *,
+                 write_policy: LaneWritePolicy | None = None, tmux_socket: Path | None = None,
+                 fresh_pane: bool = False):
         super().__init__(base.binary, base.extra_args)
+        if (write_policy is None) != (tmux_socket is None):
+            raise ValueError("the interactive write policy requires its own tmux socket")
+        if fresh_pane and write_policy is None:
+            raise ValueError("a fresh admission pane requires a verified write policy")
         self.base = base
         self.name = base.name
         self.agent = agent
@@ -273,6 +285,9 @@ class InteractiveAdapter(Adapter):
         self.python = python or sys.executable
         self.background_wait_minutes = background_wait_minutes
         self.memory_floor = memory_floor
+        self.write_policy = write_policy
+        self.tmux_socket = tmux_socket
+        self.fresh_pane = fresh_pane
 
     # the runner routes a Codex lane to another profile by setting `profile` on its adapter:
     # it must reach the wrapped adapter, which builds the command line and names the model
@@ -309,6 +324,10 @@ class InteractiveAdapter(Adapter):
                 "--background-wait-minutes", "%g" % self.background_wait_minutes,
                 *(("--memory-hold-free-pct", "%g" % self.memory_floor[0],
                    "--memory-hold-swap-mb", "%g" % self.memory_floor[1]) if self.memory_floor[0] > 0 else ()),
+                *(("--lane-write-profile", self.write_policy.profile, "--lane-write-witness",
+                   str(self.write_policy.witness), "--tmux-socket", str(self.tmux_socket))
+                  if self.write_policy is not None else ()),
+                *(("--fresh-pane", "1") if self.fresh_pane else ()),
                 "--", *harness]
 
     def start_argv(self, session_id: str, cwd: Path, add_dirs: list[Path]) -> list[str]:
@@ -369,20 +388,26 @@ class InteractiveAdapter(Adapter):
         return self.base.parse_turn(log_path, env, started_at)
 
     def spawn(self, launch: Launch, log_path: Path):
+        if launch.write_policy is not None:
+            raise LaunchProbeDenied("interactive_lane_write_policy_requires_adapter")
         # the attempt id names the window: the turn log is <attempt>.turn<n>.<harness>.jsonl
         key = log_path.name.split(".")[0]
         head, tail = self._split(launch.argv)
         argv = head[:-1] + ["--key", key, "--"] + tail
-        return super().spawn(Launch(argv, launch.cwd, launch.env, launch.prompt, launch.on_created), log_path)
+        return super().spawn(Launch(argv, launch.cwd, launch.env, launch.prompt, launch.on_created,
+                                    isolate_driver=self.write_policy is not None), log_path)
 
 
 def wrap(base: Adapter, agent: str, mode: str, state_dir: Path, tmux: str, max_sessions: int,
          background_wait_minutes: float = BACKGROUND_WAIT_MINUTES,
-         memory_floor: tuple[float, float] = (0.0, 0.0)) -> Adapter:
+         memory_floor: tuple[float, float] = (0.0, 0.0), *,
+         write_policy: LaneWritePolicy | None = None, tmux_socket: Path | None = None,
+         fresh_pane: bool = False) -> Adapter:
     if mode == "headless" or not hasattr(base, "interactive_argv"):
         return base
     return InteractiveAdapter(base, agent, state_dir, tmux, max_sessions,
-                              background_wait_minutes=background_wait_minutes, memory_floor=memory_floor)
+                              background_wait_minutes=background_wait_minutes, memory_floor=memory_floor,
+                              write_policy=write_policy, tmux_socket=tmux_socket, fresh_pane=fresh_pane)
 
 
 # ---------------------------------------------------------------------- reaper

@@ -1,0 +1,169 @@
+# Mini supervisor write boundary
+
+Runner uses a Darwin Seatbelt profile inherited by lane processes and
+their descendants. The guarded supervisor and its trusted launch helpers
+retain their write access. Guarded activation requires the host installer's
+admission for the exact release and configuration. The Mini deployment
+requires a reviewed release ID and source digest, a separately signed host
+plan, and host admission. Keep registration disabled through that admission.
+
+## Protected objects
+
+- The physical release store covers the active release, the selection entry,
+  launch assets, and the paths used to resolve them.
+- The signed Runner config and every file loaded by a trusted launcher or
+  helper belong in the host path inventory. The inventory includes scripts,
+  interpreters, imported modules, LaunchAgent files, and trusted tmux config.
+- Account selection, start gates, turn-end hooks, quota and authentication
+  routing run on the supervisor side. Record the executable, interpreter,
+  import path and dynamic configuration for each. The account helper has a
+  route that also imports from the service user's `bin` directory. A signed
+  path list needs the physical targets for such routes before activation.
+- The physical state root covers the private plan, database and journals,
+  pane identities, and the private tmux endpoint. The provenance endpoint and
+  its directory also belong in the inventory if outside that root.
+- The profile protects each ancestor entry so a process cannot exchange a
+  protected subtree by renaming its parent. Pre-created delivery marker files
+  admit data writes under an exact path rule. Their directory entries remain
+  protected. Their contents are lane input.
+
+## Dispatch and readback
+
+| Route | Behavior | Check |
+| --- | --- | --- |
+| Interactive Claude and Codex cold start | The driver starts the native pane through Seatbelt on the dedicated tmux server. | Verify the startup receipt, then match the pane ID, PID, precise start, and kernel write denial. Test both a new server and a new window on the existing server. |
+| Interactive reuse | The driver repeats the kernel check and matches the saved identity before delivery. | Reuse the same pane. A disposable pane without the saved and live identity gets a refusal before prompt delivery. |
+| Claude and Codex headless, including fallback | The trusted launch gate starts the exact native command under Seatbelt and waits for proof before acknowledging exec. | Check the bound delivery receipt on both routes. Confirm a refusal never records native exec or prompt delivery. |
+| Account probe that launches native code | The probe helper and its child inherit the boundary. | Verify that the probe child gets a write denial on a fixture path writable by the supervisor. |
+| Runner worktree pool Git and prompt status reads | Git starts through the same confirmed native policy. The supervisor leaves Git locks in place on timeout when a confined invocation supplied the repository inputs. | Write and read Git config on a temporary workspace path, verify a refusal on a temporary protected state path, then repeat the write from the supervisor. |
+| Off-tick pool maintenance | Eviction, ignored cleanup and checkpoint operations carry the pool policy into nested Git, including check-ignore and base lock resolution. | Prune a temporary idle slot and verify each Git invocation is confined, the ignored directory is removed, and the supervisor can still update the fixture. |
+| Return clean worktrees during WAIT | Pool Git and lock resolution use the pool policy, including when invoked outside a lane tick. | Return a clean leased worktree and verify that status, reachability checks and branch detachment use confined Git. |
+| Withdrawn lease capture | Suspension applies the pool policy to Git used by the withdrawn lease callback, including when suspension runs outside a lane tick. | Suspend a stopped writer with a clean withdrawn lease and verify the snapshot retains its fingerprint. Require every fixture Git invocation to refuse a temporary private-state write and verify the supervisor can update it. |
+| Checkpoint capture, verification, compaction and restore | Checkpoint Git and its subprocesses inherit the workspace policy. The supervisor still publishes the verified manifest. The workspace and checkpoint scratch paths must be writable and physically outside the protected state tree. | Capture and restore a temporary dirty worktree. Require both Git execution paths to refuse a write to temporary private state during capture, then verify the manifest, restored contents and supervisor write. |
+| Scoped checkpoint plan and adoption | The operator replay binds the selected lane policy before starting Git. Runtime adoption inherits the tick policy. | Replay a disposable archived generation and confirm that nested Git receives the policy. Adopt the archive through the tick and check the archive digest and supervisor journal write. |
+| Lane tick, including source metadata | The tick carries the workspace policy to nested Git calls. The pinned source observer keeps its exact executable and checkout, bounded output and deadline, and requires confined execution. | Run a fixed metadata query in a disposable checkout, then use a pinned fixture executable to confirm denial on a disposable private file. Confirm the supervisor can still update the file. |
+| Lane-triggered merge subprocess | The command inherits the effective lane policy in its configured working directory and keeps the existing output and timeout handling. | Run the merge helper with disposable files. Verify denial on private state and a supervisor write after the command. |
+| Standing and interactive Mesh chat | Start on the dedicated tmux endpoint and require the bound pane identity for reuse. | Cold and warm starts and the idle probe succeed on the private endpoint. A foreign session gets an explicit refusal, including with adoption enabled. |
+| ACP read-only chat | The selected adapter must have the owning lane's bound profile and dedicated tmux endpoint. ACP additionally requests a read-only harness mode. | Require refusal for an unbound adapter before driver launch. Verify both kernel write denial and usable read-only start and resume on each exact harness. The Codex inner sandbox needs separate compatibility proof. |
+| Container ACP task start and resume | The lane boundary refuses this route before native readiness checks or workspace issue. | Confirm `lane-write-boundary-unsupported-route` and an unchanged session and turn count for a disposable launch and resume. |
+| One-shot Ops PRE-CHANGE native reviewer | The worker refuses in boundary mode before claiming the native lease. | Verify `native-lane-write-boundary-unverified` and an unchanged assigned receipt. |
+| Answer Desk | The interactive driver uses the pinned pane route. The native branch refuses in boundary mode. | Exercise the configured interactive route and require a typed refusal before native dispatch. |
+| Existing pinned headless enrollment | Activation refuses the combined config with `lane-write-boundary-pinned-wrapper-unsupported`. Darwin refuses the inner Seatbelt application under the active filesystem rules. | Verify that the existing pinned wrapper runs by itself, the nested wrapper cannot reach its disposable payload, and the combined config opens no listener. |
+| Metadata rendezvous | The Unix join requires an exception to the closed local Unix transport. | New requests receive `rejected_lane_write_boundary`; an already armed request preserves the business wait and starts no native process. |
+| Workspace readiness producer | The shipped config loader fixes `workspace_readiness_v1` at false. | A config that supplies the retired key receives a warning and leaves the producer disabled. |
+| Standalone non-integrated chat and unsupported harnesses | Refuse boundary mode on these paths. | Check the refusal before a launch or fallback. |
+
+### Delegated services and launch inputs
+
+Review the physical launch paths, interpreter and helper digests, dynamic
+configuration, and each delegated service's authority before admission.
+Pin each approved lane to its exact Unix sockets and record the service
+identity, policy revision, permitted operations, and write destinations.
+Audit files must have one link and a stable parent outside the authority of
+lanes and delegated operations. Leave routes closed until their authority
+and the native launcher are verified together.
+
+The policy denies outbound connections by default, including local Unix
+connections. A signed lane configuration can grant exact protected Unix
+endpoints. Runner rejects nonempty `loopback_tcp_ports`. The optional
+`system_dns` setting grants the physical macOS resolver socket.
+
+A workspace registry inside private state requires explicit aliases for all
+configured owners and `checkpoints`. Each alias must point to its pinned
+physical directory outside protected paths. Inspection refuses missing or
+changed aliases. For pre-install inspection, reproduce planned aliases and
+other physical inputs on disposable paths and record the substitutions.
+
+## Host admission and rollback
+
+For source and configuration review, run the target release's own guard
+with the pinned service interpreter and launch environment. Use the staged
+configuration and disposable protected paths when preparing fixture evidence.
+
+```sh
+"$runner_python" -B "$release/src/mesh_runner/launch_guard.py" \
+  --target-release "$release" --config "$runner_config" --inspect-lane-boundary
+```
+
+The inspection prints the physical release, config and state paths, the
+source tree digest, the config byte digest, the common policy digest and
+the policy digest for each lane with a Unix grant. It reuses the activation
+input checks and exits 2 for invalid inputs or missing boundary settings.
+It leaves the state directory, singleton and marker untouched. Record this
+output with the release identifier from the independently verified catalog
+or reviewed source bundle. The signed host plan also carries the exact
+delegated service revisions and the evidence for their admitted operations.
+Repeat the inspection against the host paths during PRE-CHANGE.
+
+After verifying the signed plan and draining previously started lane processes
+and legacy tmux servers, the host installation requires a UID 0 step to
+atomically publish `/private/var/db/mesh-runner/dispatch-admission.json` on
+the host. The service user's release installer runs the ordinary guarded
+activation after publication. The JSON
+object contains exactly `version` (integer 1), `install_plan_sha256` (the
+lowercase SHA-256 of the verified signed payload), and `binding` (the exact
+inspection object). The installer verifies the signature, checks the inspection
+against the signed plan, and verifies the service revisions recorded in that
+plan. Runner trusts this root-owned projection at startup. The projection
+is a regular file owned by UID 0 with mode 0444 and one link. Every ancestor is
+a physical directory owned by UID 0 without group or other write permission.
+Runner rejects symlinks and extended ACLs in the path or file.
+
+The guarded `--check` and ordinary activation verify the projection under the
+singleton. The launcher passes the approved plan digest in the existing
+handoff and records it as `lane_write_boundary_install_plan_sha256` in the
+activation marker. The exec child independently verifies the same projection
+while it holds the inherited singleton. The private provenance plan carries
+the same plan digest. Missing or divergent admission refuses an opted-in start
+with `lane-write-boundary-dispatch-unverified` before the marker is written.
+An existing admission also refuses a guarded start with the boundary removed.
+
+The native headless gate inherits dedicated append logs as standard output
+and standard error. Before launch, the supervisor checks that both are
+regular files with one link, owned by the supervisor and without group or
+other write access. Output paths with symlinks, additional hard links or
+non-regular entries fail the launch before native execution. Reused log
+files must pass the same checks. Treat their contents as lane output.
+
+The signed plan binds the release ID, physical release and source digest,
+loaded config and Seatbelt digests, launch and helper inventory, state root,
+tmux and provenance endpoints, the exact lane-to-socket map and reviewed
+service revisions, workspace alias targets, and observer enrollment. Compare
+the guarded start receipt with these bindings. Changed configuration bytes
+require a new guarded activation. The activation binding records
+the common policy digest in `lane_write_boundary_sha256` and the effective
+digest of each lane with a Unix route in `lane_write_boundary_routed_sha256`.
+
+Use temporary counterparts of the signed paths for denial probes. Exercise
+create, write, rename, delete, link, and replacement from the lane and a
+descendant, including parent and socket entries. Repeat the same operations
+from the supervisor as a positive control. Use the existing
+[startup provenance protocol](supervisor-startup-provenance.md) to verify the
+live activation from enrolled UID 0 and require the `peer_denied` response
+from the service UID on an operator protocol test connection.
+
+Run the guarded startup and rollback fixture from the same source bundle.
+
+```sh
+PYTHONPATH=src:tests python3.12 -m unittest \
+  test_launch_guard.LaunchGuard.test_admitted_supervisor_live_readback_and_rollback
+```
+
+The fixture runs the target guard and CLI as separate exec stages on temporary
+paths. It supplies test bytes for the root projection and a synthetic UID 0
+peer for the positive case. The service UID refusal uses the actual kernel
+peer. The live readback fails after a byte change in the loaded config's
+file or withdrawal of the dispatch admission. The guard refuses to start
+the opted-in release after withdrawal. The fixture then restores the previous
+release and config and verifies the activation marker and absence of the
+observer socket. Verify the actual root file and enrolled UID on the host during
+the signed PRE-CHANGE and live readback.
+
+Before any host change, record the installed release, loaded config, and
+release installer rollback receipt. On rollback, stop the admitted supervisor
+and withdraw registration and both plan projections. Restore the release and
+config using the verified installer receipt. Reconcile any workspace alias
+changes against the PRE-CHANGE inventory and retain the worktree and checkpoint data.
+Read back the restored supervisor process and config and
+check endpoint and registration state. The host installer owns the signed plan,
+admission, live readback and rollback.

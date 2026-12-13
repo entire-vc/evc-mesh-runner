@@ -53,6 +53,23 @@ class Driver(unittest.TestCase):
         evs = list(self.delivery(script).run({"turn_id": "turn-12345678"}, lambda: False))
         self.assertEqual(evs[-1], {"type": "final", "stop_reason": "end_turn"})
 
+    def test_isolated_driver_reads_lane_env_only_from_descriptor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / 'driver.py'
+            fixture.write_text('import json, os, sys\n'
+                               'assert "PYTHONHOME" not in os.environ\n'
+                               'with os.fdopen(int(sys.argv[2])) as fd:\n'
+                               '    assert json.load(fd)["PYTHONHOME"] == "/fixture-no-python-home"\n'
+                               'assert sys.stdin.read() == "prompt"\n'
+                               f'print({json.dumps(CLAUDE[1])!r})\n'
+                               f'print({json.dumps(CLAUDE[-1])!r})\n')
+            argv = [sys.executable, str(fixture), '--', '/usr/bin/false']
+            plan = lambda _: (argv, root, {'PYTHONHOME': '/fixture-no-python-home'}, 'prompt')
+            delivery = DriverDelivery('claude', plan, root / 'logs', isolate_driver=True)
+            events = list(delivery.run({'turn_id': 'isolated'}, lambda: False))
+            self.assertEqual(events[-1], {'type': 'final', 'stop_reason': 'end_turn'})
+
     def test_failed_turn_logs_its_reason(self):
         failed = {"type": "turn.failed", "error": {"message": "codex exited during start-up 3 times: Error: bootstrap"}}
         d = self.delivery("import sys\nsys.stdin.read()\nprint(%r)" % json.dumps(failed))

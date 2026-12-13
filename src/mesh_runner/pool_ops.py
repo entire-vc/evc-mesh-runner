@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+from functools import wraps
 import logging
 import math
 import itertools
@@ -23,9 +24,18 @@ from . import progress
 from .checkpoint import SCRATCH_PREFIXES, CheckpointBaseMissing, base_objects_dir, manifest_digest
 from .store import Store, iso
 from .workspace import (POOL_ADMIN_HOLD_NOTE, POOL_EVICTION_HOLD_NOTE, POOL_INDEX_FLAGS_HOLD_NOTE,
-                        WorkspacePool, WorkspaceError, _COMMON_DIRS, base_lock, git)
+                        WorkspacePool, WorkspaceError, _COMMON_DIRS, _run_git, base_lock, git,
+                        workspace_execution_policy, workspace_write_policy)
 
 _SIZE_CACHE: dict[str, tuple[float, int | None]] = {}
+
+
+def _with_pool_policy(operation):
+    @wraps(operation)
+    def run(pool: WorkspacePool, *args, **kwargs):
+        with workspace_execution_policy(getattr(pool, "_write_policy", None)):
+            return operation(pool, *args, **kwargs)
+    return run
 
 
 def summary(store: Store, root: Path) -> dict:
@@ -42,7 +52,7 @@ def summary(store: Store, root: Path) -> dict:
             size = 0
         else:
             try:
-                result = subprocess.run(["du", "-sk", str(root)], capture_output=True,
+                result = subprocess.run(["/usr/bin/du", "-sk", str(root)], capture_output=True,
                                         text=True, timeout=3)
                 if result.returncode == 0:
                     size = int(result.stdout.split()[0]) / 1024
@@ -64,6 +74,7 @@ def summary(store: Store, root: Path) -> dict:
             "disk_free_gb": free, "evicted_total": evicted}
 
 
+@_with_pool_policy
 def eviction_candidates(pool: WorkspacePool, *, idle_hours: float, keep: int, deadline: float | None = None) -> list[dict]:
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=idle_hours)
     candidates = []
@@ -156,6 +167,7 @@ def _bounded_base_lock(base: Path, deadline: float):
         lock.release()
 
 
+@_with_pool_policy
 def evict(pool: WorkspacePool, *, idle_hours: float, keep: int, limit: int, apply: bool = False,
           deadline: float | None = None) -> list[str]:
     """Remove at most limit slots; apply only under CLI's exclusive runner lock.
@@ -232,7 +244,7 @@ def _budget(deadline: float, cap: float) -> float:
 def _dir_bytes(path: Path, deadline: float) -> int:
     """du estimate; an expired budget raises instead of reporting a bogus 0."""
     try:
-        result = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True,
+        result = subprocess.run(["/usr/bin/du", "-sk", str(path)], capture_output=True, text=True,
                                 timeout=_budget(deadline, 60))
         return int(result.stdout.split()[0]) * 1024 if result.returncode == 0 else 0
     except subprocess.TimeoutExpired:
@@ -355,8 +367,15 @@ def _prunable_dirs(pool: WorkspacePool, path: Path, deadline: float) -> list[Pat
                 continue
             if git(path, "ls-files", "--", rel, timeout=_budget(deadline, 30), env=pool.env):
                 continue                                   # tracked content inside
-            if subprocess.run(["git", "-C", str(path), "check-ignore", "-q", "--", rel],
-                              env=pool.env, timeout=_budget(deadline, 30)).returncode != 0:
+            argv = ["git", "-C", str(path), "check-ignore", "-q", "--", rel]
+            policy = workspace_write_policy()
+            timeout = _budget(deadline, 30)
+            if policy is None:
+                ignored = subprocess.run(argv, env=pool.env, timeout=timeout)
+            else:
+                env = pool.env if pool.env is not None else dict(os.environ)
+                ignored = _run_git(argv, env=env, timeout=timeout, write_policy=policy)
+            if ignored.returncode != 0:
                 continue
         except (OSError, WorkspaceError, subprocess.TimeoutExpired):
             continue
@@ -364,6 +383,7 @@ def _prunable_dirs(pool: WorkspacePool, path: Path, deadline: float) -> list[Pat
     return found
 
 
+@_with_pool_policy
 def prune_ignored(pool: WorkspacePool, *, idle_hours: float, apply: bool = False,
                   deadline: float | None = None) -> dict:
     """Delete regenerable ignored dirs (node_modules, target, ...) from idle free slots.
@@ -558,6 +578,7 @@ def _orphan_scratch(path: Path) -> bool:
     return (getattr(st, "st_birthtime", None) or st.st_mtime) < PROCESS_STARTED
 
 
+@_with_pool_policy
 def prune_checkpoints(pool: WorkspacePool, *, grace_hours: float, apply: bool = False,
                       deadline: float | None = None, checkpoint_pins: dict[str, str] | None = None) -> dict:
     """Remove workspace checkpoints that nothing can restore any more, and the refs pinning them.
@@ -728,6 +749,7 @@ def _remember_compact(db, path: Path, reason: str, *, final: bool) -> None:
                (str(path), reason, time.time(), int(final)))
 
 
+@_with_pool_policy
 def compact_checkpoints(pool: WorkspacePool, *, apply: bool = False, deadline: float | None = None,
                         checkpoint_pins: dict[str, str] | None = None) -> dict:
     """One-shot migration: rewrite waiting old-format snapshots (still holding regenerable caches)

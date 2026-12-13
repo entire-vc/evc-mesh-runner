@@ -3,6 +3,7 @@ import datetime as dt
 import sys
 import tracemalloc
 import tempfile
+import unittest
 from pathlib import Path
 
 from mesh_runner import config
@@ -270,6 +271,25 @@ class BoundedOutput(MergeBench):
 
 
 class Gate(MergeBench):
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_merge_child_has_no_supervisor_write_access(self):
+        from mesh_runner.lane_write_policy import LaneWritePolicy, profile
+
+        runner = self.runner(FakeMesh([task(1)]), FakeGitLab())
+        witness = self.gate_dir.resolve() / "private"
+        witness.write_text("supervisor")
+        command = ["/bin/sh", "-c",
+                   'if echo fixture > "$1"; then echo allowed; else echo denied; fi',
+                   "fixture", str(witness)]
+        self.assertEqual(runner._run_merge_command(command, {}), (0, "allowed"))
+        witness.write_text("supervisor")
+        runner._lane_write_policy = LaneWritePolicy(profile([witness]), witness)
+        code, output = runner._run_merge_command(command, {})
+        self.assertEqual(code, 0)
+        self.assertEqual(output.splitlines()[-1], "denied")
+        self.assertEqual(witness.read_text(), "supervisor")
+        witness.write_text("positive control")
+
     def test_runs_with_the_lane_environment_in_its_cwd(self):
         self.agent.env_command = [sys.executable, "-c", "print('LANE_ID=lane-7')"]
         import os

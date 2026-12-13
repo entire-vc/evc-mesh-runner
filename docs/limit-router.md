@@ -1,15 +1,40 @@
-# Programmatic limit router
+# Limit router
 
-An embedding application may pass `limit_router=callback` to `AgentRunner`.
+An embedding application may pass `limit_routers={lane_name: callback}` to
+`Runner` or `limit_router=callback` to a standalone `AgentRunner`. `Runner`
+validates the named lanes and callbacks before opening state.
+
 The synchronous callback receives a frozen `mesh_runner.limit_routing.LimitRequest`:
 the original lane, task, attempt, turn, harness and mode, a tuple of limit evidence
 pairs, and `writer_stopped()`. These values come from the current attempt and
 typed turn evidence, rather than inherited environment variables.
 
-This hook is optional and has no configuration, command-line or subprocess
-activation mechanism. Without it, `on_limit_command` behaves as before. With it,
-the callback replaces that command: exceptions and values other than literal
-`True` hold routing and never fall through to the subprocess command.
+With a callback, exceptions and values other than literal `True` hold routing.
+Lanes without a callback use their configured `on_limit_command`.
+
+## Installed Runner
+
+The standard release ships with `PIN = None` in
+`src/mesh_runner/_limit_router_pin.py`. A signed private activation build places
+the package at `activation/limit-router.zip` in the same release and includes
+one literal pin in the signed source tree:
+
+```python
+PIN = {"lane": "<configured lane>", "sha256": "<lowercase SHA-256 of the entire ZIP>"}
+```
+
+The ZIP contains `__init__.py` and the adapter's private Python modules at its
+root. The entry point exports `build_limit_router(config_path, lane)`, which
+returns the synchronous callback. Private modules use relative imports within
+the ZIP. Absolute imports are for Python's standard library and `mesh_runner`.
+The signed bundle executes as trusted Runner code.
+
+The launch guard verifies the package and lane while holding the singleton and
+records the pin in `activated-release.json` and the exec handoff. The CLI
+revalidates the package against that receipt after adopting the lock, then
+loads the verified bytes before constructing Runner. Activation refuses path,
+digest or lane drift. The CLI supplies the callback only to the pinned lane.
+Rolling back the release restores its corresponding adapter pin.
 
 ## Release and writer checks
 
@@ -40,8 +65,8 @@ independently read server reservations, validate account and release policy,
 check its route snapshot under an atomic compare-and-set, and preserve the
 original task scope. It must not infer readiness from missing state. A committed
 route still requires ordinary fresh selection and admission before any launch.
+When the released reservation carried eligible work intake, a successful route
+preserves that eligibility for the same attempt and turn across a restart.
 
-This interface does not install an application-specific adapter or enable any
-provider route. Such an adapter must be composed explicitly within the trusted
-embedding application; subprocess environment variables cannot supply this
-callback's authority.
+The adapter owns the application-specific policy and the in-process call to its
+compare-and-set. Only the synchronous callback has the writer fence.

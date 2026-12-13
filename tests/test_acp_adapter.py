@@ -11,6 +11,7 @@ from mesh_runner import acp_lifecycle
 from mesh_runner.acp_bridge import verifier_failed
 from mesh_runner import repo_access
 from mesh_runner.checkout_scope import acp_gitlab_target
+from mesh_runner import lane_write_policy
 from mesh_runner.adapters.base import TurnResult
 from mesh_runner.config import AgentConfig, ConfigError, load
 from mesh_runner.runner import AgentRunner, make_adapter
@@ -21,6 +22,30 @@ SESSION = "b5a24f06-770d-4c48-b860-e3c035501339"
 TASK = "10edbf1e-5cc5-45eb-83d6-d188b1798667"
 ATTEMPT = "cca86294-42a4-4c06-bc22-a339a01ab5c2"
 REVIEWER = "0ea934c5-a0c8-4a2d-a8af-bfa0cf6b94ee"
+
+
+class ACPBoundaryTests(Bench):
+    def test_boundary_refuses_container_before_native_readiness_or_spawn(self):
+        sources = [task(1), task(2)]
+        runner = self.runner(FakeMesh(sources))
+        self.addCleanup(runner.store.db.close)
+        runner.agent.harness = runner._routed_harness = "acp"
+        witness = self.root.resolve() / "boundary.json"
+        witness.touch()
+        runner._lane_write_policy = lane_write_policy.LaneWritePolicy(
+            lane_write_policy.profile([witness]), witness)
+        for source, resume in zip(sources, (False, True)):
+            with self.subTest(resume=resume):
+                attempt = runner.store.create(self.agent.name, source["id"], "acp")
+                runner.store.update(attempt, state="ready", session_id=SESSION if resume else "", turns=int(resume))
+                with patch.object(runner, "_launch_ready", return_value=False) as readiness:
+                    self.assertFalse(runner._spawn(attempt, "prompt", resume, ("ready",), env={}))
+                readiness.assert_not_called()
+                held = runner.store.get(attempt.id)
+                self.assertEqual(held.note, "lane-write-boundary-unsupported-route")
+                self.assertEqual((held.pid, held.session_id, held.turns),
+                                 (0, SESSION if resume else "", int(resume)))
+                self.assertFalse(runner.procs)
 
 
 class ACPWaitSettlement(Bench):

@@ -28,7 +28,7 @@ class HostAdmissionTests(Repository):
         super().setUp()
         self.cfg = SimpleNamespace(state_dir=self.root, memory_hold_free_pct=10,
                                    memory_hold_swap_mb=100, load_hold_per_cpu=4,
-                                   load_release_per_cpu=2)
+                                   load_release_per_cpu=2, lane_write_boundary=None)
         self.agent = SimpleNamespace(name="review-lane", max_parallel=1)
         self.ledger = review.Ledger(self.root / "ops-prechange.sqlite3")
         self.addCleanup(self.ledger.close)
@@ -303,6 +303,16 @@ def main():
         self.source["labels"].append("hold")
         with self.assertRaisesRegex(review.Refused, "source-held"):
             worker.run(self.cfg, self.root / "unused.toml", self.ledger, row)
+        self.assertEqual(self.ledger.get(row["id"])["state"], "assigned")
+        with self.assertRaisesRegex(review.Refused, "native-lease-missing"):
+            self.ledger.native(row["id"])
+        self.assertEqual(self.comments, [])
+
+    def test_boundary_mode_refuses_unconfined_worker_before_claim(self):
+        cfg, config, row = self.interrupted_native()
+        cfg.lane_write_boundary = object()
+        with self.assertRaisesRegex(review.Refused, "native-lane-write-boundary-unverified"):
+            worker.run(cfg, config, self.ledger, row)
         self.assertEqual(self.ledger.get(row["id"])["state"], "assigned")
         with self.assertRaisesRegex(review.Refused, "native-lease-missing"):
             self.ledger.native(row["id"])

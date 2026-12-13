@@ -61,17 +61,26 @@ Source context, subject pins and criteria must still match. The new immutable
 request records `retry_of`, runs selection again and uses its own native lease.
 Repeating that retry observes the same new request. The old receipt is retained.
 
-For a fleet gate `no_selection:no_available_route` hold, the owner can run
-`ops-prechange release` on the refused request on the original host. The command
+For a fleet gate `no_selection:no_available_route` or `account_switch_not_wired`
+hold, the owner can run `ops-prechange release` on the original host. The command
 correlates the configured gate digest, the gate log and both reservation
 journals. If they establish a refusal before reserve, the receipt shows
 `native.phase=reserve-refused`, `native.released=0` and a
 `RESERVE_REFUSAL_PROOF` digest. The owner can then use `--retry-request` when the
-ordinary selector and admission have capacity. Missing or conflicting evidence
-returns `native-reservation-pointer-unknown` and keeps the original request
-blocked. A settled server reservation from another identified lane does not
-prevent recovery unless it matches the native lease. Retain the original gate
-log and reservation journals until recovery.
+ordinary selector and admission have capacity. The account-switch refusal
+requires the paired log entries for the proposed profile and the capacity hold.
+For a retry, the gate must admit the independent reviewer's selected native profile.
+If the configured gate has since changed, supply `--historical-gate` with the
+absolute path to the original `mesh-runner-gate.py` from the exact archived
+revision. Release hashes those bytes against the digest already recorded for
+the request. The historical file is used only as evidence. Reserve, admit and
+ordinary reservation release still use the configured gate.
+Missing or conflicting evidence returns `native-reservation-pointer-unknown`
+and keeps the original request blocked. The server journal can distinguish a
+settled reservation from another lane, or a reservation for an older consumed
+checkout with a complete writer identity in another configured binding. A
+matching native lease always blocks pointerless recovery. Retain the original
+gate log and reservation journals until recovery.
 
 A separate explicit recovery is available for Codex refusing to load its MCP
 transport configuration before emitting any JSON event. After repairing that

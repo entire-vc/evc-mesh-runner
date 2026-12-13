@@ -125,6 +125,17 @@ def pinned(adapter, profile):
     return own
 
 
+def require_lane_driver(lane, adapter) -> None:
+    boundary = getattr(lane.cfg, 'lane_write_boundary', None)
+    if boundary is None:
+        return
+    policy = getattr(lane.owner, '_lane_write_policy', None)
+    if (policy is None or not isinstance(adapter, InteractiveAdapter)
+            or getattr(adapter, 'write_policy', None) != policy
+            or getattr(adapter, 'tmux_socket', None) != boundary.tmux_socket):
+        raise ChatRefused('lane_write_boundary_unverified', 'chat adapter has no verified lane write policy')
+
+
 _refreshing: set[tuple[int, bool]] = set()
 _agent_locks: dict[int, threading.RLock] = {}
 
@@ -249,6 +260,7 @@ def make_plan(ar, client: ChatClient, chat_workspace: str = "none"):
     def plan(turn: dict):
         env, harness, profile = routed(ar, for_chat=True)  # account/profile routing, may raise
         adapter = ar.adapter_for(harness) if harness else None
+        require_lane_driver(ar, adapter)
         if not isinstance(adapter, InteractiveAdapter):
             raise ChatRefused("headless_forbidden", "chats run in interactive sessions only")
         adapter = pinned(adapter, profile)
@@ -309,7 +321,9 @@ class ChatHost:
                  host_cap: int, idle_minutes: float, chat_workspace: str = "none", pool: ChatPool | None = None):
         self.runner, self.client = runner, client
         self.by_id = agent_ids                              # Mesh agent id -> runner agent name
-        self.tmux = interactive.Tmux(runner.cfg.tmux_binary)
+        self.boundary = getattr(runner.cfg, 'lane_write_boundary', None)
+        self.tmux = (interactive.Tmux(runner.cfg.tmux_binary, socket_path=self.boundary.tmux_socket)
+                     if self.boundary else interactive.Tmux(runner.cfg.tmux_binary))
         self.runners = {ar.agent.name: lane_of(ar) for ar in runner.agents}    # name -> ChatLane
         # one pool per runner: hosts of several agents share the host cap (each host has its own claim key)
         self.pool = pool or ChatPool(max_per_agent=max_per_agent, max_host=host_cap, idle_minutes=idle_minutes,
@@ -338,7 +352,7 @@ class ChatHost:
         ar = lane_of(self.runners[self._name(agent_id)])
         # the harness here is only a fallback: the plan returns the one its environment was routed with
         return DriverDelivery(ar.routed_harness, make_plan(ar, self.client, self.workspace),
-                              self.runner.cfg.state_dir / "chat" / "logs")
+                              self.runner.cfg.state_dir / "chat" / "logs", isolate_driver=self.boundary is not None)
 
     def _return_if_gone(self, name: str, thread: str) -> None:
         """Give the chat's slot back once its window is confirmed gone by a listing that tmux answered;

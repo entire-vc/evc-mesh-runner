@@ -9,6 +9,10 @@ including lanes that share the supervisor UID. The installer must enroll an
 operator UID distinct from the service UID and provision the exact socket group.
 The host may enroll UID 0 when the supervisor runs as a non-root service.
 A host without this boundary keeps the operation disabled.
+With the lane write boundary enabled, live readback also verifies the loaded
+configuration's digest against its file and rechecks the root-owned dispatch
+admission. Configuration drift or withdrawal of the admission returns
+`activation_mismatch`.
 
 ## Plan projection
 
@@ -19,7 +23,7 @@ state directory with mode 0600. The object has exactly these fields.
 | --- | --- |
 | `version` | Integer 2 |
 | `release`, `tree` | Physical signed release path and guarded Python source tree SHA-256 |
-| `install_plan_sha256` | SHA-256 of the independently verified signed plan payload |
+| `install_plan_sha256` | SHA-256 of the independently verified signed plan payload. A launch with the lane write boundary requires the same digest in the root-owned dispatch admission and guarded activation binding. |
 | `interpreter`, `git` | Exact `{path, sha256}` of the resolved Python launcher and pinned Git binary |
 | `runtime` | Exact `{service_uid, cwd, argv_sha256, launch_env_sha256, process_executable_sha256, python_optimize}` from the signed launch binding |
 | `operator` | Exact `{uid, gid, directory}` of the admitted peer and physical operator socket directory |

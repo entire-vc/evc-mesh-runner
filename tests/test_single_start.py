@@ -1,4 +1,6 @@
 """One useful start cannot become a second reserve or exec after a restart."""
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -8,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from unittest import mock
 from uuid import uuid4
 
@@ -95,6 +98,33 @@ class DurableFence(unittest.TestCase):
                 single_start.claim(self.s, "builder", TASK, codex_id=rec["id"])
             with self.assertRaises(single_start.Denied):
                 single_start.launch(self.s, a, resume=True)
+
+    def test_operator_archive_replay_inherits_lane_write_policy(self):
+        from mesh_runner.workspace import workspace_write_policy
+
+        policy = object()
+        boundary = mock.Mock()
+        boundary.bind.return_value = policy
+        root = self.path.parent
+        agent = SimpleNamespace(name="builder", repos=[])
+        cfg = SimpleNamespace(state_dir=root, pool_root=root / "pool", config_path=root / "runner.toml",
+                              gitlab_url="https://git.example", host_repositories=[],
+                              agents=[agent], lane_write_boundary=boundary)
+        generation = str(uuid4())
+
+        def replay(*args, **kwargs):
+            self.assertIs(workspace_write_policy(), policy)
+            self.assertTrue(kwargs["replay"])
+            return {"replay": True}
+
+        argv = ["--config", str(cfg.config_path), "--agent", agent.name, "--task", TASK,
+                "--repository", "g/app", "--checkpoint-plan", "--checkpoint-generation", generation]
+        with mock.patch("mesh_runner.config.load", return_value=cfg), mock.patch(
+                "mesh_runner.checkpoint_archive.plan", side_effect=replay), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(single_start.command(argv), 0)
+        boundary.bind.assert_called_once_with(mock.ANY, cfg.config_path, cfg.state_dir, cfg.pool_root,
+                                              pool_owners=mock.ANY, lane=agent.name)
+        self.assertIsNone(workspace_write_policy())
 
     def test_preview_idempotency_and_explicit_replacement(self):
         rid = str(uuid4())
@@ -186,7 +216,7 @@ class DurableFence(unittest.TestCase):
         rec = arm(self.s)["record"]
         a = self.s.create("builder", TASK, "qwen")
         for authorization in ("", "http://control.test/tasks/permission", "https://control.test",
-                              "https:///tasks/permission", "https://" + "user:password" + "@control.test/permission",
+                              "https:///tasks/permission", "https://" + "fixture-user:fixture-pass" + "@control.test/permission",
                               "https://[invalid/permission", "https://control.test:bad/path",
                               "https://:443/path", "https://control.test:65536/path", None,
                               *MALFORMED_LINKS):

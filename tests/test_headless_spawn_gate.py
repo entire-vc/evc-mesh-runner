@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+import unittest
 import uuid
 from pathlib import Path
 
@@ -258,6 +259,50 @@ class HeadlessFixture(Bench):
                 interrupt_group(receipt['pid'], signal.SIGKILL)
 
 class HeadlessSpawnGate(HeadlessFixture):
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_runner_supplies_policy_to_headless_native_exec(self):
+        self.protected_resume('codex')
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_confined_claude_records_native_acceptance(self):
+        from mesh_runner import headless_acceptance
+
+        r, a = self.protected_resume('claude')
+        directory = interactive.agent_dir(self.cfg.state_dir, self.agent.name)
+        intent = r.store.get(a.id).wait['interactive_prompt_intent']
+        self.assertEqual(r.procs[a.id].wait(timeout=10), 0)
+        self.assertTrue(headless_acceptance.accepted(directory, a.id, intent))
+
+    def protected_resume(self, kind):
+        from mesh_runner import lane_write_policy
+
+        self.configure(kind)
+        if kind == 'claude':
+            self.agent.inline_env['HEADLESS_ACCEPT'] = '1'
+        root = self.root.resolve()
+        state = self.cfg.state_dir = root / 'state'
+        state.mkdir(mode=0o700, exist_ok=True)
+        self.cfg.workspace_pool_root = root / 'pool'
+        self.cfg.workspace_pool_root.mkdir()
+        launch = root / 'launch'
+        launch.mkdir()
+        cfg_path = root / 'fixture.toml'
+        cfg_path.write_text('fixture')
+        self.cfg.config_path = str(cfg_path)
+        self.cfg.lane_write_boundary = lane_write_policy.BoundarySettings(
+            (launch,), state / 'tmux', state / 'operator'
+        )
+        t = task(931, cat='in_progress')
+        r = self.runner(FakeMesh([t]))
+        a = self.prepare(r, t)
+        self.assertTrue(r._spawn(a, self.mandatory, resume=True, expect=('ready',)))
+        self.wait_for(lambda: self.records('starts'))
+        pid = self.records('starts')[0]['pid']
+        release = Path(spawn_gate.__file__).resolve().parents[2]
+        policy = self.cfg.lane_write_boundary.bind(release, cfg_path, state, self.cfg.pool_root)
+        self.assertTrue(policy.confirms(pid))
+        return r, a
+
     def test_claude_before_registration(self):
         self.crash('claude', 'before-register')
 

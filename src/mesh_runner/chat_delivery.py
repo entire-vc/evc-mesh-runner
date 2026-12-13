@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from . import chat_diag
+from . import chat_diag, lane_write_policy
 from .interactive import CHAT_PREFIX, HOST_WAIT_EVENT
 
 log = logging.getLogger(__name__)
@@ -156,10 +156,12 @@ class DriverDelivery:
     started) or ``cancelled`` (cancelled before any window started: the chat holds no session)."""
 
     def __init__(self, harness: str, plan: Callable[[dict], tuple[list[str], Path, dict, str]],
-                 log_dir: Path, poll: float = 0.2, term_wait: float = 20.0, wait_for_room: bool = True):
+                 log_dir: Path, poll: float = 0.2, term_wait: float = 20.0, wait_for_room: bool = True,
+                 *, isolate_driver: bool = False):
         self.harness, self.plan, self.log_dir = harness, plan, Path(log_dir)
         self.poll, self.term_wait = poll, term_wait
         self.wait_for_room = wait_for_room
+        self.isolate_driver = isolate_driver
         self.diag_dir = self.log_dir.parent
 
     def run(self, turn: dict, cancelled: Callable[[], bool]) -> Iterator[dict]:
@@ -240,9 +242,15 @@ class DriverDelivery:
         when the driver gave up its wait for a window (nothing was started or pasted; that run's own
         error events are not yielded)."""
         turn = {} if turn is None else turn
-        with os.fdopen(fd, "ab") as out, open(os.open(errlog, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as err:
-            proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.PIPE, stdout=out, stderr=err,
-                                    start_new_session=True)
+        with os.fdopen(fd, "ab") as out:
+            if self.isolate_driver:
+                with lane_write_policy.open_lane_output(errlog) as err:
+                    proc = lane_write_policy.spawn_driver(argv, cwd, env, stdout=out, stderr=err)
+            else:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                with os.fdopen(os.open(errlog, flags, 0o600), "ab") as err:
+                    proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.PIPE, stdout=out,
+                                            stderr=err, start_new_session=True)
         try:
             proc.stdin.write(prompt.encode())
             proc.stdin.close()

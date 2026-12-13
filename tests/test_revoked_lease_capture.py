@@ -1,16 +1,23 @@
 """A stopped writer may preserve a clean withdrawn lease without regaining its grant."""
 import json
+import os
+import subprocess
+import sys
+import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from fakes import FUTURE_AT, FakeMesh, task, wait_time, write_replies
 from mesh_runner import repo_access
 from mesh_runner.checkpoint import fingerprint
+from mesh_runner.lane_write_policy import BoundarySettings
 from mesh_runner.revoked_lease_capture import separate_for_resume
 from mesh_runner.workspace import WorkspaceError, RepoSpec, git
 import test_ownership_legacy_revocation as legacy
 import test_ownership_workspace_return as ownership
 from test_runner import Bench
+from test_source_git import pinned_git
 from test_workspace import make_repo
 
 
@@ -18,7 +25,17 @@ class LiveRevocation(Bench):
     write_config = legacy.LegacyRevocation.write_config
     give_back = ownership.OwnershipWorkspaceReturn.give_back
 
-    def live(self):
+    def live(self, *, write_boundary=False):
+        if write_boundary:
+            root = self.root.resolve()
+            state = self.cfg.state_dir = root / 'state'
+            state.mkdir()
+            self.cfg.workspace_pool_root = root / 'pool'
+            self.cfg.workspace_pool_root.mkdir()
+            launch = root / 'launch-input'
+            launch.write_text('fixture')
+            self.cfg.config_path = str(launch)
+            self.cfg.lane_write_boundary = BoundarySettings((), state / 'tmux', state / 'operator')
         side_root = self.root / 'side'
         side_root.mkdir()
         self.agent.repos.append(RepoSpec('side', make_repo(side_root)))
@@ -48,6 +65,46 @@ class LiveRevocation(Bench):
         r = self.runner(r.mesh)
         r.refresh_me()
         return r, original, r.store.get(a.id), app, side
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_withdrawn_lease_capture_git_is_confined_without_a_lane_tick(self):
+        r, _, attempt, _, side = self.live(write_boundary=True)
+        side_before = fingerprint(side)
+        root = self.root.resolve()
+        witness = self.cfg.state_dir / 'private-plan'
+        witness.write_text('supervisor')
+        log = root / 'git-log'
+        fixture_bin = root / 'bin'
+        fixture_bin.mkdir()
+        fixture_git = fixture_bin / 'git'
+        fixture_git.write_text(
+            '#!/bin/sh\n'
+            'if echo fixture > "$FIXTURE_PRIVATE"; then result=allowed; else result=denied; fi\n'
+            'printf "%s %s %s\\n" "$2" "$3" "$result" >> "$FIXTURE_LOG"\n'
+            'exec "$FIXTURE_GIT" "$@"\n'
+        )
+        fixture_git.chmod(0o755)
+        env = dict(os.environ, PATH=f"{fixture_bin}:{os.defpath}", FIXTURE_PRIVATE=str(witness),
+                   FIXTURE_LOG=str(log), FIXTURE_GIT=str(pinned_git().executable))
+        subprocess.run(["git", "-C", str(side), "rev-parse", "HEAD"], env=env, check=True,
+                       stdout=subprocess.DEVNULL)
+        self.assertIn("rev-parse allowed", log.read_text())
+        witness.write_text("supervisor")
+        log.write_text("")
+        r.pool.env = env
+
+        with patch.dict(os.environ, env):
+            r._suspend_workspaces(attempt, 'ownership')
+
+        observations = log.read_text()
+        self.assertIn(f"{side} ls-files denied", observations)
+        self.assertNotIn(" allowed", observations)
+        self.assertEqual(witness.read_text(), "supervisor")
+        witness.write_text("supervisor still writes")
+        row = next(row for row in r.pool._checkpoint_rows(attempt.id) if row['repo'] == 'side')
+        self.assertEqual(row['phase'], 'released')
+        self.assertEqual(r.pool._checkpoints().read(Path(row['checkpoint']))['fingerprint'], side_before)
+        self.assertEqual(fingerprint(side), side_before)
 
     def test_clean_live_lease_is_snapshotted_then_author_returns_with_original_work(self):
         r, original, a, app, side = self.live()

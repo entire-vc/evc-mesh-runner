@@ -11,15 +11,17 @@ import argparse
 from contextlib import closing, redirect_stdout
 import hashlib
 import io
+import json
 import os
 import sqlite3
 from pathlib import Path
+import re
 import stat
 import sys
 import time
 import types
 
-from .ops_prechange import Ledger, MODE, Refused, actor, available, check, client, digest
+from .ops_prechange import Ledger, MODE, Refused, actor, available, check, client, digest, uuid
 
 
 OUTPUT_KEYS = frozenset({
@@ -48,13 +50,19 @@ def configured_gate(agent):
             or not Path(command[0]).name.startswith("python")):
         raise Refused("native-gate-protocol-unsupported")
     path = Path(command[1])
+    return path, *gate_source(path)
+
+
+def gate_source(path):
     if not path.is_absolute() or path.suffix != ".py" or path.resolve() != path:
         raise Refused("unsafe-native-gate")
-    info = path.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, os.getuid()} or info.st_mode & 0o022:
-        raise Refused("unsafe-native-gate")
-    code = path.read_bytes()
-    return path, code, hashlib.sha256(code).hexdigest()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, os.getuid()} or info.st_mode & 0o022:
+            raise Refused("unsafe-native-gate")
+        code = stream.read()
+    return code, hashlib.sha256(code).hexdigest()
 
 
 def historical_file(path, cutoff):
@@ -65,8 +73,60 @@ def historical_file(path, cutoff):
     return info
 
 
-def pre_reserve_refusal_proof(cfg, row, native):
-    """Corroborate the fleet gate's no-selection branch with both reservation journals."""
+def logged_pre_reserve_refusal(messages, prefix):
+    """Match only gate decisions that return before any capacity reservation."""
+    if len(messages) != 2 or not all(message.startswith(prefix) for message in messages):
+        return False
+    selected, held = (message[len(prefix):] for message in messages)
+    if selected == b"passthrough no_selection:no_available_route":
+        return held == b"hold fresh_capacity_required:no_selection:no_available_route"
+    return (held == b"hold fresh_capacity_required:account_switch_not_wired"
+            and re.fullmatch(rb"passthrough account_switch_not_wired profile="
+                             rb"(?:[a-zA-Z0-9_.-]+/)+[a-zA-Z0-9_.-]+", selected) is not None)
+
+
+def separate_consumed_checkout(row, lease_id, cutoff, other_lanes):
+    """Corroborate the checkout identity against the stored acquire request."""
+    try:
+        binding = row["lane"].casefold()
+        request = uuid(row["checkout_request_id"])
+        uuid(row["server_id"])
+        generation = row["checkout_generation"]
+        fence = row["fence"]
+        worker, _, worker_request = row["worker_ref"].rpartition("/")
+        acquire = json.loads(row["acquire"])
+        return (
+            row["state"] == "consumed" and binding in other_lanes and row["binding_id"] == binding
+            and row["created"] < cutoff and row["updated"] >= row["created"]
+            and request != lease_id and row["writer_generation"] != lease_id
+            and type(generation) is int and generation > 0 and row["writer_generation"] == str(generation)
+            and type(fence) is int and fence > 0
+            and worker.casefold() == binding and worker_request == request
+            and isinstance(acquire, dict) and type(acquire.get("checkout_generation")) is int
+            and isinstance(row["profile_id"], str) and bool(row["profile_id"])
+            and all(acquire.get(key) == row[key] for key in
+                    ("task_id", "profile_id", "checkout_generation", "checkout_request_id", "worker_ref"))
+        )
+    except (AttributeError, IndexError, TypeError, ValueError, Refused):
+        return False
+
+
+def journal_has_ambiguous_reservation(db, task_id, lease_id, cutoff, *, lane, other_lanes, server):
+    recent = "(created>=? OR updated>=?)"
+    params = []
+    if server:
+        recent = f"(lane IS NULL OR lane='' OR lower(lane)=?) AND {recent}"
+        params.append(lane.casefold())
+    rows = db.execute(
+        "SELECT * FROM reservations WHERE writer_generation=? OR (task_id=? AND "
+        f"(state IS NOT 'released' OR created IS NULL OR updated IS NULL OR ({recent})))",
+        (lease_id, task_id, *params, cutoff, cutoff),
+    )
+    return any(not server or not separate_consumed_checkout(row, lease_id, cutoff, other_lanes) for row in rows)
+
+
+def pre_reserve_refusal_proof(cfg, row, native, *, historical_gate=None):
+    """Corroborate a known pre-reserve refusal with both reservation journals."""
     unknown = "native-reservation-pointer-unknown"
     if (row["state"] != "refused" or native["phase"] != "reserve-uncertain"
             or native["gate"] or native["pid"] is not None or native["runtime"] is not None):
@@ -75,6 +135,7 @@ def pre_reserve_refusal_proof(cfg, row, native):
     reviewer = next((agent for agent in cfg.agents if agent.name == lane), None)
     if reviewer is None:
         raise Refused(unknown)
+    other_lanes = sorted({agent.name.casefold() for agent in cfg.agents} - {lane.casefold()})
     # The legacy hook timestamps its log to the second. Include that entire second
     # in the journal checks and reject every other matching reserve log line.
     cutoff = int(row["created"])
@@ -84,7 +145,15 @@ def pre_reserve_refusal_proof(cfg, row, native):
     stamps, messages = [], []
     try:
         path, _, gate_sha = configured_gate(reviewer)
-        if path.name != "mesh-runner-gate.py" or gate_sha != native["gate_sha256"]:
+        if path.name != "mesh-runner-gate.py":
+            raise Refused(unknown)
+        if historical_gate is not None:
+            if historical_gate.name != path.name:
+                raise Refused(unknown)
+            # These bytes are evidence for the recorded digest only. The
+            # configured hook remains the sole executable account gate.
+            _, gate_sha = gate_source(historical_gate)
+        if gate_sha != native["gate_sha256"]:
             raise Refused(unknown)
         log = Path.home() / ".mesh-runner/gate.log"
         log_info = historical_file(log, row["created"])
@@ -97,9 +166,7 @@ def pre_reserve_refusal_proof(cfg, row, native):
                     messages.append(line[19 + len(scope):].rstrip(b"\n").split(b" trace=", 1)[0])
                     if len(messages) > 2:
                         raise Refused(unknown)
-        if (messages != [prefix + b"passthrough no_selection:no_available_route",
-                         prefix + b"hold fresh_capacity_required:no_selection:no_available_route"]
-                or stamps[0] != stamps[1]):
+        if not logged_pre_reserve_refusal(messages, prefix) or stamps[0] != stamps[1]:
             raise Refused(unknown)
         # Reserve writes either a local reservation or a server intent. A server
         # acquire requires admit, which this lease never reached. Keep released
@@ -108,26 +175,20 @@ def pre_reserve_refusal_proof(cfg, row, native):
             journal = Path.home() / ".mesh-writer-leases" / name
             info = historical_file(journal, row["created"])
             with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
+                db.row_factory = sqlite3.Row
                 db.execute("BEGIN")
                 history = db.execute("SELECT 1 FROM reservations WHERE created < ? LIMIT 1", (cutoff,)).fetchone()
-                recent = "created>=? OR updated>=?"
-                lane_params = ()
-                if name == "server-reservations.sqlite":
-                    # A settled server entry for another known lane belongs to a
-                    # separate turn. Exact lease matches and unsettled rows still count.
-                    recent = f"(lane IS NULL OR lane='' OR lane=?) AND ({recent})"
-                    lane_params = (lane,)
-                ambiguous = db.execute(
-                    "SELECT 1 FROM reservations WHERE writer_generation=? OR (task_id=? AND "
-                    f"(state IS NOT 'released' OR created IS NULL OR updated IS NULL OR ({recent}))) LIMIT 1",
-                    (native["lease_id"], task_id, *lane_params, cutoff, cutoff)).fetchone()
+                ambiguous = journal_has_ambiguous_reservation(
+                    db, task_id, native["lease_id"], cutoff, lane=lane, other_lanes=other_lanes,
+                    server=name == "server-reservations.sqlite",
+                )
                 if not history or ambiguous or not os.path.samestat(info, historical_file(journal, row["created"])):
                     raise Refused(unknown)
         if not os.path.samestat(log_info, historical_file(log, row["created"])):
             raise Refused(unknown)
         refused_at = stamps[0].decode("ascii")
         time.strptime(refused_at, "%Y-%m-%dT%H:%M:%S")
-    except (OSError, sqlite3.Error, ValueError):
+    except (OSError, sqlite3.Error, ValueError, Refused):
         raise Refused(unknown) from None
     return digest({"request": row["id"], "lease": native["lease_id"], "gate_sha256": gate_sha,
                    "refused_at": refused_at})

@@ -1,4 +1,4 @@
-"""Real SQLite, exec and inherited singleton tests; no internal mocks."""
+"""Guard checks using real SQLite, exec and inherited singletons."""
 import fcntl
 import hashlib
 import importlib.util
@@ -11,11 +11,16 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import tomllib
 import unittest
 import uuid
+import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from mesh_runner import launch_guard as guard
 from mesh_runner import supervisor_provenance as provenance
@@ -60,6 +65,258 @@ class LaunchGuard(unittest.TestCase):
         store.update(a, state=status, wait={'interactive_prompt_intent': {'token': 'fixture'}} if intent else {})
         store.db.close()
 
+    def test_lane_boundary_is_pinned_to_the_guarded_config(self):
+        from mesh_runner import config, lane_write_policy
+
+        state = self.state.resolve()
+        state.mkdir(mode=0o700)
+        release = self.release.resolve()
+        endpoint = state / "p"
+        endpoint.mkdir(mode=0o700)
+        launch = self.root.resolve() / "launch"
+        launch.mkdir()
+        source = self.config.resolve()
+        pool = state.parent / "pool"
+        pool.mkdir()
+        fixture = (
+            '[runner]\nmesh_url="http://invalid.local"\nstate_dir=' + json.dumps(str(state))
+            + '\nworkspace_pool_root=' + json.dumps(str(pool))
+            + '\n[runner.lane_write_boundary]\nprotected_paths=' + json.dumps([str(launch)])
+            + '\ntmux_socket=' + json.dumps(str(endpoint / "tmux"))
+            + '\nprovenance_socket=' + json.dumps(str(endpoint / "operator"))
+            + '\n'
+        )
+        source.write_text(fixture)
+        boundary = config.load(source).lane_write_boundary
+        policy = boundary.bind(release, source, state, pool)
+        self.assertEqual(policy.witness, source)
+        for path in (release, launch, endpoint / "tmux", endpoint / "operator"):
+            self.assertIn(str(path), policy.profile)
+        with self.assertRaisesRegex(guard.GuardRefused, "lane-write-boundary-unverified"):
+            guard.inherited_lock(config.load(source), require_if_enrolled=True)
+        binding = {"state": str(state), "config_sha256": guard.digest(source.read_bytes()),
+                   "tree": guard.target_identity(release)}
+        guard.verify_activation_inputs(release, source, binding)
+        self.assertEqual(binding[lane_write_policy.VERIFIED_PROFILE], policy.digest)
+        overlapping = state / "worktrees"
+        overlapping.mkdir()
+        source.write_text(fixture.replace(str(pool), str(overlapping)))
+        binding["config_sha256"] = guard.digest(source.read_bytes())
+        with self.assertRaisesRegex(guard.GuardRefused, "workspace pool overlaps protected paths"):
+            guard.verify_activation_inputs(release, source, binding)
+        checkpoints = state.parent / "checkpoints"
+        checkpoints.mkdir()
+        (overlapping / "fixture").symlink_to(pool, target_is_directory=True)
+        (overlapping / "checkpoints").symlink_to(checkpoints, target_is_directory=True)
+        nested_fixture = (
+            fixture.replace(str(pool), str(overlapping))
+            + "\n[runner.lane_write_boundary.workspace_pool_aliases]"
+            + "\nfixture=" + json.dumps(str(pool))
+            + "\ncheckpoints=" + json.dumps(str(checkpoints))
+            + '\n[[agents]]\nname="fixture"\n'
+        )
+        source.write_text(nested_fixture)
+        binding["config_sha256"] = guard.digest(source.read_bytes())
+        guard.verify_activation_inputs(release, source, binding)
+        checked = self.invoke(None, "--check")
+        self.assertIn("lane-write-boundary-dispatch-unverified", checked.stderr)
+        source.write_text(nested_fixture + '\n[[agents]]\nname="missing-owner"\n')
+        binding["config_sha256"] = guard.digest(source.read_bytes())
+        with self.assertRaisesRegex(guard.GuardRefused, "workspace alias is missing"):
+            guard.verify_activation_inputs(release, source, binding)
+        source.write_text(fixture)
+        binding["config_sha256"] = guard.digest(source.read_bytes())
+        (endpoint / "tmux").touch()
+        with self.assertRaisesRegex(guard.GuardRefused, "endpoint is not a Unix socket"):
+            guard.verify_activation_inputs(release, source, binding)
+        (endpoint / "tmux").unlink()
+        checked = self.invoke(None, "--check")
+        self.assertEqual(checked.returncode, 2, checked.stderr)
+        self.assertIn("lane-write-boundary-dispatch-unverified", checked.stderr)
+        refused = self.invoke(None, "--once")
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("lane-write-boundary-dispatch-unverified", refused.stderr)
+        self.assertFalse((state / guard.MARKER).exists())
+        self.assertFalse((state / "runner.sqlite").exists())
+        source.write_text(fixture.replace(str(endpoint / "operator"), str(endpoint / "tmux")))
+        with self.assertRaisesRegex(config.ConfigError, "distinct"):
+            config.load(source)
+
+    def test_lane_boundary_records_effective_profiles_for_named_broker_routes(self):
+        from mesh_runner import lane_write_policy
+
+        unconfigured = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(unconfigured.returncode, 2, unconfigured.stderr)
+        self.assertIn('lane-write-boundary-not-configured', unconfigured.stderr)
+        self.assertFalse(self.state.exists())
+        self.config.write_text('[[runner]]\n')
+        invalid_config = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(invalid_config.returncode, 2, invalid_config.stderr)
+        self.assertIn('runner-config-invalid', invalid_config.stderr)
+        root = self.root.resolve()
+        release, state, source = self.release.resolve(), root / 'state', self.config.resolve()
+        pool, broker_dir = root / 'pool', root / 'b'
+        for directory in (state, pool, broker_dir):
+            directory.mkdir(mode=0o700)
+        endpoint = broker_dir / 's'
+        with socket.socket(socket.AF_UNIX) as broker:
+            broker.bind(str(endpoint))
+            endpoint.chmod(0o600)
+            source.write_text(
+                f'[runner]\nmesh_url="http://invalid.local"\nstate_dir={json.dumps(str(state))}\n'
+                f'workspace_pool_root={json.dumps(str(pool))}\n'
+                f'[runner.artifact_peer_admission]\nsocket={json.dumps(str(state / "peer"))}\n'
+                f'[runner.artifact_peer_admission.broker_sockets]\nfixture={json.dumps(str(endpoint))}\n'
+                f'[runner.lane_write_boundary]\nprotected_paths={json.dumps([str(broker_dir)])}\n'
+                f'tmux_socket={json.dumps(str(state / "tmux"))}\n'
+                f'provenance_socket={json.dumps(str(state / "read"))}\n'
+                f'[runner.lane_write_boundary.lane_unix_sockets]\n'
+                f'fixture={json.dumps([str(endpoint)])}\n'
+                '[[agents]]\nname="fixture"\n[[agents]]\nname="neighbor"\n'
+            )
+            binding = {"state": str(state), "config_sha256": guard.digest(source.read_bytes()),
+                       "tree": guard.target_identity(release)}
+            guard.verify_activation_inputs(release, source, binding)
+            settings = lane_write_policy.parse_settings(
+                tomllib.loads(source.read_text())['runner']['lane_write_boundary'])
+            owners = ('fixture', 'neighbor')
+            default = settings.bind(release, source, state, pool, pool_owners=owners)
+            routed = settings.bind(release, source, state, pool, pool_owners=owners, lane='fixture')
+            self.assertNotEqual(default.digest, routed.digest)
+            self.assertEqual(binding[lane_write_policy.VERIFIED_PROFILE], default.digest)
+            self.assertEqual(binding[lane_write_policy.VERIFIED_ROUTED_PROFILES], {'fixture': routed.digest})
+            inspected = self.invoke(None, '--inspect-lane-boundary')
+            self.assertEqual(inspected.returncode, 0, inspected.stderr)
+            self.assertEqual(json.loads(inspected.stdout), {
+                'version': 1,
+                'release': str(release),
+                'tree': guard.target_identity(release),
+                'config': str(source),
+                'config_sha256': guard.digest(source.read_bytes()),
+                'state': str(state),
+                lane_write_policy.VERIFIED_PROFILE: default.digest,
+                lane_write_policy.VERIFIED_ROUTED_PROFILES: {'fixture': routed.digest},
+            })
+            self.assertEqual(list(state.iterdir()), [])
+            candidate = source.read_text()
+            invalid = (
+                (candidate.replace(f'fixture={json.dumps([str(endpoint)])}',
+                                   f'neighbor={json.dumps([str(endpoint)])}'), "matching lane Unix grant"),
+                (candidate.replace(str(state / "peer"), str(root / "peer")), "private state"),
+                (candidate.replace(str(state / "peer"), str(state / "read")), "private state"),
+                (candidate.replace('[runner.lane_write_boundary]\n',
+                                   '[runner.lane_write_boundary]\nloopback_tcp_ports=[443]\n'),
+                 "does not support loopback TCP ports"),
+            )
+            for content, reason in invalid:
+                with self.subTest(reason=reason):
+                    source.write_text(content)
+                    baseline = {"state": str(state), "config_sha256": guard.digest(source.read_bytes()),
+                                "tree": guard.target_identity(release)}
+                    with self.assertRaisesRegex(guard.GuardRefused, reason):
+                        guard.verify_activation_inputs(release, source, baseline)
+                    inspected = self.invoke(None, '--inspect-lane-boundary')
+                    self.assertEqual(inspected.returncode, 2, inspected.stderr)
+                    self.assertIn(reason, inspected.stderr)
+                    self.assertEqual(inspected.stdout, '')
+
+    def test_lane_boundary_admission_binds_guard_and_cli_to_the_same_plan(self):
+        from mesh_runner import config, limit_router_activation
+
+        bundle = self.limit_router_activation()
+        state = self.state.resolve()
+        state.mkdir(mode=0o700)
+        pool = state.parent / 'pool'
+        pool.mkdir()
+        source = self.config.resolve()
+        source.write_text(
+            source.read_text().replace('[runner]\n', f'[runner]\nworkspace_pool_root={json.dumps(str(pool))}\n')
+            + '\n'
+            f'[runner.lane_write_boundary]\nprotected_paths={json.dumps([str(state)])}\n'
+            f'tmux_socket={json.dumps(str(state / "tmux"))}\n'
+            f'provenance_socket={json.dumps(str(state / "read"))}\n'
+        )
+        release = self.release.resolve()
+        with patch.object(guard, '__file__', str(self.program)):
+            candidate = guard.inspect_lane_boundary(release, source)
+        self.assertEqual(candidate[limit_router_activation.RECEIPT], {
+            'lane': 'pilot', 'sha256': guard.digest(bundle.read_bytes()),
+        })
+        approval = {'version': 1, 'install_plan_sha256': 'a' * 64, 'binding': candidate}
+        approved = json.dumps(approval).encode()
+        untrusted = state.parent / 'untrusted'
+        untrusted.mkdir(mode=0o700)
+        untrusted.chmod(0o777)
+        projection = untrusted / 'dispatch-admission.json'
+        projection.write_bytes(approved)
+        projection.chmod(0o444)
+        with (patch.object(guard, '__file__', str(self.program)),
+              patch.object(guard, 'DISPATCH_ADMISSION', projection)):
+            with self.assertRaisesRegex(guard.GuardRefused, 'lane-write-boundary-dispatch-unverified'):
+                guard.prepare(release, source)
+        self.assertFalse((state / guard.MARKER).exists())
+
+        with (patch.object(guard, '__file__', str(self.program)),
+              patch.object(guard, 'read_dispatch_admission', return_value=approved) as read):
+            lock, handoff = guard.prepare(release, source)
+            with lock:
+                checked = guard.check_locked(release, source, lock.fileno())
+                marker = json.loads((state / guard.MARKER).read_text())
+                self.assertEqual(checked, marker)
+                self.assertEqual(marker[guard.DISPATCH_PLAN_SHA256], 'a' * 64)
+                cfg = config.load(source)
+
+                read.return_value = json.dumps({**approval, 'install_plan_sha256': 'b' * 64}).encode()
+                with patch.dict(os.environ, {guard.HANDOFF: json.dumps(handoff)}):
+                    with self.assertRaisesRegex(guard.GuardRefused, 'inherited-singleton-invalid'):
+                        guard.inherited_lock(cfg, require_if_enrolled=True)
+
+                read.return_value = approved
+                inherited_fd = os.dup(lock.fileno())
+                try:
+                    with patch.dict(os.environ, {guard.HANDOFF: json.dumps({**handoff, 'fd': inherited_fd})}):
+                        inherited = guard.inherited_lock(cfg, require_if_enrolled=True)
+                except BaseException:
+                    os.close(inherited_fd)
+                    raise
+                with inherited:
+                    self.assertEqual(inherited.fileno(), inherited_fd)
+                    self.assertEqual(cfg.guarded_limit_router.lane, 'pilot')
+
+            source.write_bytes(source.read_bytes() + b'\n# different config bytes\n')
+            with self.assertRaisesRegex(guard.GuardRefused, 'lane-write-boundary-dispatch-unverified'):
+                guard.prepare(release, source)
+            self.assertEqual(json.loads((state / guard.MARKER).read_text()), marker)
+
+            source.write_text(source.read_text().split('[runner.lane_write_boundary]\n', 1)[0])
+            with self.assertRaisesRegex(guard.GuardRefused, 'lane-write-boundary-dispatch-unverified'):
+                guard.prepare(release, source)
+            self.assertEqual(json.loads((state / guard.MARKER).read_text()), marker)
+
+    def test_startup_provenance_plan_must_match_dispatch_admission(self):
+        from mesh_runner import lane_write_policy
+
+        state = self.state.resolve()
+        state.mkdir(mode=0o700)
+        release = self.release.resolve()
+        source = release / 'src/mesh_runner'
+        binding = {'release': str(release), 'tree': 'a' * 64, 'state': str(state)}
+        operator_uid = 0 if os.geteuid() != 0 else 2300
+        plan = {'version': 2, 'release': str(release), 'tree': binding['tree'],
+                'install_plan_sha256': 'b' * 64, 'interpreter': {}, 'git': {},
+                'runtime': {'service_uid': os.geteuid(), 'cwd': str(release),
+                            'argv_sha256': 'c' * 64, 'process_executable_sha256': 'd' * 64,
+                            'python_optimize': 0, 'launch_env_sha256': 'e' * 64},
+                'operator': {'uid': operator_uid, 'gid': os.getegid(), 'directory': str(state)}}
+        self.write_private(state / provenance.PLAN, plan)
+        self.assertEqual(provenance._plan(state, source, binding), plan)
+        binding.update({lane_write_policy.VERIFIED_PROFILE: 'f' * 64,
+                        guard.DISPATCH_PLAN_SHA256: 'a' * 64})
+        with self.assertRaises(provenance.Refused):
+            provenance._plan(state, source, binding)
+        binding[guard.DISPATCH_PLAN_SHA256] = plan['install_plan_sha256']
+        self.assertEqual(provenance._plan(state, source, binding), plan)
+
     def test_operator_protocol_accepts_only_approved_peer_and_empty_input(self):
         def exchange(peer_uid, request):
             server, client = socket.socketpair()
@@ -76,6 +333,16 @@ class LaunchGuard(unittest.TestCase):
         self.assertEqual(exchange(2300, b'unexpected'),
                          {'version': 1, 'ok': False, 'error': 'invalid_request'})
 
+    def test_operator_socket_must_match_lane_policy_before_publication(self):
+        state = self.state.resolve()
+        (state / "other").mkdir(parents=True)
+        recorder = SimpleNamespace(plan={"operator": {"directory": str(state / "other")}})
+        settings = SimpleNamespace(provenance_socket=state / "p" / provenance.SOCKET)
+        runner = SimpleNamespace(cfg=SimpleNamespace(lane_write_boundary=settings))
+        with self.assertRaises(provenance.Refused):
+            provenance.start_operator(recorder, runner, None)
+        self.assertFalse((state / provenance.RECEIPT).exists())
+
     def test_real_exec_once_then_pending_same_target_restart(self):
         first = self.invoke(None, '--once')
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -87,7 +354,99 @@ class LaunchGuard(unittest.TestCase):
         self.assertEqual(binding, (self.state / guard.MARKER).read_bytes())
         self.assertTrue(guard.pending(self.state))  # restart did not fake success
 
-    def start_operator_fixture(self, tweak=None, *, python_optimize=None, operator_uid=None):
+    def limit_router_activation(self, lane='pilot'):
+        fixture = self.root / 'fixture-value'
+        fixture.write_text('fixture')
+        fixture.chmod(0o600)
+        self.config.write_text(self.config.read_text().replace('http://invalid.local', 'http://[::1]:1'))
+        with self.config.open('a') as out:
+            for name in ('pilot', 'neighbor'):
+                out.write(f'\n[[agents]]\nname="{name}"\nharness="claude"\npaused=true\n'
+                          f'profile_dir={json.dumps(str(self.root / name))}\n'
+                          f'key_file={json.dumps(str(fixture))}\n')
+        bundle = self.release / 'activation/limit-router.zip'
+        bundle.parent.mkdir()
+        with zipfile.ZipFile(bundle, 'w') as archive:
+            archive.writestr('__init__.py', 'from .adapter import build_limit_router\n')
+            archive.writestr('adapter.py', """import fcntl
+
+def build_limit_router(config_path, lane):
+    with (config_path.parent / 'state/runner.lock').open() as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise RuntimeError('adapter started without singleton')
+    config_path.with_suffix('.observed').write_text(lane)
+    return lambda request: False
+""")
+        pin = self.release / 'src/mesh_runner/_limit_router_pin.py'
+        pin.write_text('PIN = ' + repr({'lane': lane, 'sha256': guard.digest(bundle.read_bytes())}) + '\n')
+        return bundle
+
+    def test_limit_router_activation_uses_pinned_package_after_real_exec(self):
+        bundle = self.limit_router_activation()
+
+        class NoWork(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response_only(404)
+                self.end_headers()
+
+        with HTTPServer(('127.0.0.1', 0), NoWork) as server:
+            self.config.write_text(self.config.read_text().replace(
+                'http://[::1]:1', f'http://{server.server_address[0]}:{server.server_port}'))
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                result = self.invoke(None, '--once')
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.config.with_suffix('.observed').read_text(), 'pilot')
+        marker = json.loads((self.state / guard.MARKER).read_text())
+        self.assertEqual(marker['limit_router_adapter'], {
+            'lane': 'pilot', 'sha256': guard.digest(bundle.read_bytes()),
+        })
+
+    def test_limit_router_activation_refuses_mutated_package(self):
+        bundle = self.limit_router_activation()
+        with zipfile.ZipFile(bundle, 'a') as archive:
+            archive.writestr('unsigned.py', 'raise RuntimeError("unapproved code")')
+        result = self.invoke(None, '--once')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('limit-router-adapter-digest-mismatch', result.stderr)
+        self.assertFalse(self.config.with_suffix('.observed').exists())
+        self.assertFalse((self.state / guard.MARKER).exists())
+
+    def test_limit_router_activation_refuses_nonconfigured_lane(self):
+        self.limit_router_activation(lane='missing')
+        result = self.invoke(None, '--once')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('limit-router-adapter-lane-mismatch', result.stderr)
+        self.assertFalse(self.config.with_suffix('.observed').exists())
+
+    def test_limit_router_activation_refuses_symlinked_package(self):
+        bundle = self.limit_router_activation()
+        other = self.root / 'elsewhere.zip'
+        bundle.rename(other)
+        bundle.symlink_to(other)
+        result = self.invoke(None, '--once')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('limit-router-adapter-path-invalid', result.stderr)
+        self.assertFalse(self.config.with_suffix('.observed').exists())
+
+    def test_limit_router_activation_refuses_drift_after_handoff(self):
+        bundle = self.limit_router_activation()
+        lock, value = guard.prepare(self.release, self.config)
+        with lock:
+            bundle.write_bytes(bundle.read_bytes() + b'modified during exec')
+            self.rejected_handoff(value, lock.fileno())
+        self.assertFalse(self.config.with_suffix('.observed').exists())
+
+    def start_operator_fixture(self, tweak=None, *, python_optimize=None, operator_uid=None,
+                               dispatch_admission=None):
         def artifact(path):
             path = path.resolve()
             return {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -122,6 +481,26 @@ def _synthetic_peer_identity(conn):
 
 _fixture_rendezvous.peer_identity = _synthetic_peer_identity
 """.encode())
+        if dispatch_admission is not None:
+            pool = self.root.resolve() / 'pool'
+            pool.mkdir()
+            with self.config.open('a') as stream:
+                stream.write(f'workspace_pool_root={json.dumps(str(pool))}\n'
+                             f'[runner.lane_write_boundary]\nprotected_paths={json.dumps([str(endpoint_dir)])}\n'
+                             f'tmux_socket={json.dumps(str(self.state.resolve() / "tmux"))}\n'
+                             f'provenance_socket={json.dumps(str(endpoint))}\n')
+            # Only replace the filesystem read of the root installer's file.
+            self.program.write_text(self.program.read_text().replace(
+                'def _unique_pairs(pairs):',
+                f'def read_dispatch_admission():\n    return Path({str(dispatch_admission)!r}).read_bytes()\n\n'
+                'def _unique_pairs(pairs):', 1))
+            inspect = self.invoke(None, '--inspect-lane-boundary')
+            self.assertEqual(inspect.returncode, 0, inspect.stderr)
+            self.write_private(dispatch_admission, {'version': 1, 'install_plan_sha256': 'a' * 64,
+                                                    'binding': json.loads(inspect.stdout)})
+            checked = self.invoke(None, '--check')
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertFalse((self.state / guard.MARKER).exists())
         pin = self.state / provenance.PLAN
         interpreter = artifact(Path(sys.executable))
         child_env = {'PATH': os.defpath, 'HOME': str(self.root)}
@@ -178,6 +557,51 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
             conn.shutdown(socket.SHUT_WR)
             with conn.makefile('rb') as reply:
                 return json.loads(reply.readline())
+
+    @unittest.skipIf(0 in (os.getuid(), os.geteuid()), 'requires a non-root service UID')
+    def test_admitted_supervisor_live_readback_and_rollback(self):
+        dispatch = self.root.resolve() / 'dispatch-admission.json'
+        legacy_config = self.config.read_bytes()
+        legacy_release = self.root.resolve() / 'previous-release'
+        shutil.copytree(self.release, legacy_release)
+        child, endpoint, approved, plan, _ = self.start_operator_fixture(
+            operator_uid=0, dispatch_admission=dispatch)
+        admitted_config = self.config.read_bytes()
+        reply = self.read_operator(endpoint)
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['startup']['process']['pid'], child.pid)
+        self.assertEqual(reply['startup']['install_plan_sha256'], plan['install_plan_sha256'])
+        self.assertEqual(reply['observation']['observer_uid'], 0)
+        approved.unlink()
+        self.assertEqual(self.read_operator(endpoint)['error'], 'peer_denied')
+        approved.touch()
+
+        self.config.write_bytes(admitted_config + b'\n# Different live bytes\n')
+        self.assertEqual(self.read_operator(endpoint)['error'], 'activation_mismatch')
+        self.config.write_bytes(admitted_config)
+        self.assertTrue(self.read_operator(endpoint)['ok'])
+        dispatch.unlink()
+        self.assertEqual(self.read_operator(endpoint)['error'], 'activation_mismatch')
+        child.terminate()
+        child.wait(timeout=10)
+        self.assertFalse(endpoint.exists())
+
+        missing = self.invoke(None, '--check')
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        self.assertIn(guard.DISPATCH_UNVERIFIED, missing.stderr)
+        (self.state / provenance.PLAN).unlink()
+        self.config.write_bytes(legacy_config)
+        rollback = subprocess.run(
+            [sys.executable, str(legacy_release / 'src/mesh_runner/launch_guard.py'),
+             '--target-release', str(legacy_release), '--config', str(self.config.resolve()), '--once'],
+            text=True, capture_output=True, timeout=15)
+        self.assertEqual(rollback.returncode, 0, rollback.stderr)
+        marker = json.loads((self.state / guard.MARKER).read_text())
+        self.assertNotIn(guard.DISPATCH_PLAN_SHA256, marker)
+        self.assertEqual(marker['release'], str(legacy_release))
+        self.assertEqual(marker['tree'], guard.target_identity(legacy_release))
+        self.assertEqual(marker['config_sha256'], guard.digest(legacy_config))
+        self.assertFalse(endpoint.exists())
 
     def test_supervisor_startup_provenance_matches_imports_and_rejects_drift(self):
         child, endpoint, approved, plan, source = self.start_operator_fixture()
@@ -414,7 +838,7 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
         self.assertEqual(self.invoke(other, '--check').returncode, 0)
         self.assertEqual((self.state / guard.MARKER).read_bytes(), old)
 
-    def headless_config(self):
+    def headless_config(self, runner_settings=""):
         # Darwin's Unix sockets need short physical paths.
         sockets = tempfile.TemporaryDirectory(prefix='guard-peer-', dir='/tmp')
         self.addCleanup(sockets.cleanup)
@@ -423,7 +847,7 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
         wrapper.write_bytes(b'#!/bin/sh\nexec /usr/bin/sandbox-exec -p "(version 1)(deny default)" /usr/bin/true "$@"\n')
         wrapper.chmod(0o700)
         base = self.config.read_text().replace('http://invalid.local', 'http://[::1]:1')
-        self.config.write_text(base + f'''
+        self.config.write_text(base + runner_settings + f'''
 [runner.artifact_peer_admission]
 socket = {json.dumps(str(endpoint))}
 [runner.artifact_peer_admission.broker_sockets]
@@ -585,6 +1009,22 @@ if "_MESH_RUNNER_GUARDED_LOCK" in os.environ:
         self.assertFalse((self.state / guard.MARKER).exists())
         self.assertFalse((self.state / 'runner.sqlite').exists())
         self.assertFalse(endpoint.exists())
+
+    def test_headless_enrollment_conflicts_with_supervisor_write_boundary(self):
+        state = self.state.resolve()
+        state.mkdir(mode=0o700, exist_ok=True)
+        pool = state.parent / 'pool'
+        pool.mkdir()
+        env, endpoint, trace, wrapper, _ = self.headless_config(
+            '\nworkspace_pool_root=' + json.dumps(str(pool)) + '\n')
+        with self.config.open('a') as out:
+            out.write('\n[runner.lane_write_boundary]\n'
+                      + 'protected_paths=' + json.dumps([str(wrapper)]) + '\n'
+                      + 'tmux_socket=' + json.dumps(str(state / 'tmux')) + '\n'
+                      + 'provenance_socket=' + json.dumps(str(state / 'operator')) + '\n')
+        self.assert_headless_refused(env, endpoint, 'lane-write-boundary-pinned-wrapper-unsupported')
+        self.assertFalse(trace.exists())
+        self.assertFalse((state / guard.MARKER).exists())
 
     def test_headless_guard_refuses_alternative_route(self):
         env, endpoint, trace, _, _ = self.headless_config()

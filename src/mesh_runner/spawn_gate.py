@@ -21,11 +21,25 @@ if __package__ in (None, ""):
 from mesh_runner.adapters.base import proc_stamp
 from mesh_runner import headless_enrollment, launch_probe, rendezvous
 from mesh_runner.interactive import read_delivery, write_delivery
+from mesh_runner.lane_write_policy import LaneWritePolicy, PolicyNotApplied
 
 
 def main(argv: list[str]) -> int:
     path, token, digest, status_fd = Path(argv[1]), argv[2], argv[3], int(argv[4])
-    native = argv[6:]
+    write_policy = None
+    if argv[5] == '--':
+        env = dict(os.environ)
+        native = argv[6:]
+    elif len(argv) > 10 and argv[5] == '--lane-write-policy' and argv[9] == '--':
+        write_policy = LaneWritePolicy(argv[6], Path(argv[7]))
+        env_fd = int(argv[8])
+        if env_fd <= 2 or env_fd == status_fd:
+            return 1
+        with os.fdopen(env_fd, "rb") as source:
+            env = json.load(source)
+        native = argv[10:]
+    else:
+        return 1
     directory, key = path.parent, path.name.removesuffix('.delivery.json')
     journal = read_delivery(directory, key)
     if journal.get('token') != token or journal.get('sha256') != digest:
@@ -43,7 +57,6 @@ def main(argv: list[str]) -> int:
     if not prompt or hashlib.sha256(prompt).hexdigest() != digest:
         return 0                    # EOF/partial input never authorizes native exec
     phase('received')
-    env = dict(os.environ)
     env.pop('_MESH_RUNNER_PROMPT_INTENT', None)
     env.pop('_MESH_RUNNER_PROMPT_SHA256', None)
     wrapper = env.pop(headless_enrollment.WRAPPER_HANDOFF, None)
@@ -56,10 +69,10 @@ def main(argv: list[str]) -> int:
                 phase('launch-probe-denied', launch_status='denied', launch_reason=reason)
                 status(launch_denied=reason)
                 return 1
-        return launch(native, env, prompt, phase, status, status_fd)
+        return launch(native, env, prompt, phase, status, status_fd, write_policy=write_policy)
 
 
-def launch(native, env, prompt, phase, status, status_fd):
+def launch(native, env, prompt, phase, status, status_fd, *, write_policy=None):
     helper = env.pop('_MESH_RUNNER_LAUNCH_PROBE', None)
     expect = env.pop('_MESH_RUNNER_LAUNCH_EXPECT', '')
     rv_spec = env.pop('_MESH_RUNNER_RENDEZVOUS', None)
@@ -69,7 +82,7 @@ def launch(native, env, prompt, phase, status, status_fd):
         try:
             spec = json.loads(helper)
             obs = launch_probe.observe(spec['argv'], launch_probe.build_context(native, env, os.getcwd()),
-                                       version=spec['version'])
+                                       version=spec['version'], write_policy=write_policy)
         except (ValueError, TypeError, KeyError, OSError):
             obs = launch_probe.unknown('invalid_request')
         if not obs.available or (expect and obs.account_ref != expect):
@@ -102,7 +115,7 @@ def launch(native, env, prompt, phase, status, status_fd):
             status(launch_denied='rendezvous_invalid_window')
             return 1
     try:
-        return supervise(native, env, prompt, phase, status, window, facts)
+        return supervise(native, env, prompt, phase, status, window, facts, write_policy=write_policy)
     finally:
         if window is not None:
             window.close()
@@ -110,13 +123,20 @@ def launch(native, env, prompt, phase, status, status_fd):
             os.close(parent_fd)
 
 
-def supervise(native, env, prompt, phase, status, window, facts):
+def supervise(native, env, prompt, phase, status, window, facts, *, write_policy=None):
     with tempfile.TemporaryFile() as stdin:
         stdin.write(prompt)
         stdin.seek(0)
         phase('native-exec-intent')
         try:
-            proc = subprocess.Popen(native, stdin=stdin, env=env)
+            if write_policy is None:
+                proc = subprocess.Popen(native, stdin=stdin, env=env)
+            else:
+                proc = write_policy.spawn(native, env, stdin=stdin)
+        except PolicyNotApplied:
+            phase('lane-policy-refused')
+            status(launch_denied='lane_write_policy_unconfirmed')
+            return 1
         except OSError as exc:
             phase('native-exec-error', errno=exc.errno)
             status(errno=exc.errno)

@@ -41,9 +41,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import progress
-from .workspace import RESTORE_MARKER, RestoreRefused, TimedLock, WorkspaceError, git
+from .lane_write_policy import LaneWritePolicy, PolicyNotApplied
+from .workspace import (RESTORE_MARKER, RestoreRefused, TimedLock, WorkspaceError, git,
+                        workspace_execution_policy, workspace_write_policy)
 
 log = logging.getLogger("mesh_runner")
+
+
+def _popen(args, *, timeout: float, env=None, **kwargs):
+    policy = workspace_write_policy()
+    if policy is None:
+        return subprocess.Popen(args, env=env, **kwargs)
+    kwargs.setdefault('stdin', subprocess.DEVNULL)
+    try:
+        return policy.spawn(args, dict(os.environ) if env is None else env, timeout=min(timeout, 10),
+                            **kwargs)
+    except PolicyNotApplied as exc:
+        raise WorkspaceError('checkpoint refused: lane write policy did not apply') from exc
+
 
 def _run(args, *, timeout=600, input=None, capture_output=False, check=False, **kwargs):
     """subprocess.run with a deadline that also holds when the child is stuck in uninterruptible IO.
@@ -55,7 +70,7 @@ def _run(args, *, timeout=600, input=None, capture_output=False, check=False, **
         kwargs['stdout'] = kwargs['stderr'] = subprocess.PIPE
     if input is not None:
         kwargs['stdin'] = subprocess.PIPE
-    proc = subprocess.Popen(args, **kwargs)
+    proc = _popen(args, timeout=timeout, **kwargs)
     try:
         out, err = progress.communicate(proc, input, timeout)
     except subprocess.TimeoutExpired as e:
@@ -1313,9 +1328,9 @@ def _blob_digests(repo: Path, oids: list, keep: set, timeout: float = 600, env: 
     through one `git cat-file --batch`: no file is written and nothing is held in memory but `keep`."""
     if not oids:
         return {}
-    proc = subprocess.Popen(['git', '-C', str(repo), 'cat-file', '--batch'], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            env=env if env is not None else dict(os.environ, **_READ_ONLY_GIT))
+    proc = _popen(['git', '-C', str(repo), 'cat-file', '--batch'], timeout=timeout,
+                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                  env=env if env is not None else dict(os.environ, **_READ_ONLY_GIT))
     timer = threading.Timer(timeout, proc.kill)     # a killed reader ends the stream: the proof fails
     timer.daemon = True
     timer.start()
@@ -1367,8 +1382,10 @@ def _blob_digests(repo: Path, oids: list, keep: set, timeout: float = 600, env: 
 class Checkpoints:
     def __init__(self, root: Path, reserve_bytes: int = 512 * 1024 * 1024, *, capture_min_free_bytes: int = 0,
                  exclude_names: tuple = DEFAULT_EXCLUDE_NAMES, slim: bool = True,
-                 max_untracked_bytes: int = MAX_UNTRACKED_BYTES, max_nested_bytes: int | None = None):
+                 max_untracked_bytes: int = MAX_UNTRACKED_BYTES, max_nested_bytes: int | None = None,
+                 write_policy: LaneWritePolicy | None = None):
         self.root = root
+        self.write_policy = write_policy
         self.max_nested_bytes = MAX_NESTED_REPO_BYTES if max_nested_bytes is None else max_nested_bytes
         self.slim = slim
         self.max_untracked_bytes = max_untracked_bytes
@@ -1387,7 +1404,7 @@ class Checkpoints:
             raise WorkspaceError('checkpoint: insufficient disk budget; lease retained')
 
     def create(self, key: str, source: Path, metadata: dict) -> Path:
-        with _IO_LOCK:
+        with _IO_LOCK, workspace_execution_policy(self.write_policy):
             return self._create_best(key, source, metadata)
 
     def _create_best(self, key: str, source: Path, metadata: dict) -> Path:
@@ -2681,7 +2698,7 @@ class Checkpoints:
                                              *spec)).hexdigest()}
 
     def verify(self, checkpoint: Path, in_place: bool = False) -> None:
-        with _IO_LOCK:
+        with _IO_LOCK, workspace_execution_policy(self.write_policy):
             self._verify(checkpoint, in_place)
 
     def verify_pinned(self, checkpoint: Path, expected_sha256: str) -> None:
@@ -2696,7 +2713,7 @@ class Checkpoints:
         into the target before it checks the result, so damage found only there costs the target slot; the
         commits are proven by the restore before it touches the target. Raises WorkspaceError naming the
         damaged component."""
-        with _IO_LOCK:
+        with _IO_LOCK, workspace_execution_policy(self.write_policy):
             data = self.read(checkpoint)
             subs = data.get('submodules', [])
             delta = data.get('delta')
@@ -2784,7 +2801,7 @@ class Checkpoints:
         The capture slot is usually gone by now. The base commit is taken from the object store the
         manifest records, else from `base_objects` (the pool's base clone, for a manifest written
         before `objects` was recorded); `CheckpointBaseMissing` when that store lacks it."""
-        with _IO_LOCK:
+        with _IO_LOCK, workspace_execution_policy(self.write_policy):
             return self._compact(checkpoint, base_objects, expected_manifest_sha)
 
     def _compact(self, checkpoint: Path, base_objects: Path | None = None,
@@ -2859,7 +2876,7 @@ class Checkpoints:
         in-progress marker for this checkpoint, or no marker at all (fresh/freed slot, or an
         earlier runner killed mid-replay), allows retrying over a provably partial replay. Any
         unexpected, corrupt, symlinked or foreign restore marker fails closed."""
-        with _IO_LOCK:
+        with _IO_LOCK, workspace_execution_policy(self.write_policy):
             data = self.read(checkpoint, expected_sha256=expected_sha256)
             expected_digest = self._result_digest(data)
             marker = self._marker(target)

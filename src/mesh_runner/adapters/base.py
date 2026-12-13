@@ -18,10 +18,14 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from mesh_runner.lane_write_policy import LaneWritePolicy
 
 from mesh_runner.headless_enrollment import WRAPPER_HANDOFF
 
@@ -78,6 +82,8 @@ class Launch:
     gate_path: Path | None = None
     rendezvous: dict | None = None
     wrapper_pin: tuple[int, dict[str, str]] | None = None
+    write_policy: LaneWritePolicy | None = None
+    isolate_driver: bool = False
 
 
 # Native loader failures differ by host (Darwin has distinct Mach-O errors).
@@ -238,10 +244,19 @@ class Adapter:
 
     # -- shared process handling -----------------------------------------------------------
     def spawn(self, launch: Launch, log_path: Path) -> subprocess.Popen:
+        if launch.isolate_driver and launch.gate_path is not None:
+            raise ValueError('interactive-driver-cannot-use-headless-gate')
         if launch.rendezvous is not None and launch.gate_path is None:
             raise ValueError('rendezvous-requires-supervisor')
         if launch.wrapper_pin is not None and launch.gate_path is None:
             raise ValueError('wrapper-pin-requires-supervisor')
+        if launch.write_policy is not None:
+            if launch.gate_path is None:
+                raise LaunchProbeDenied('lane_write_policy_requires_supervisor')
+            if launch.rendezvous is not None:
+                raise LaunchProbeDenied('lane_write_policy_rendezvous_unavailable')
+            if launch.wrapper_pin is not None:
+                raise LaunchProbeDenied('lane_write_policy_pinned_wrapper_unsupported')
         rendezvous_spec = None
         if launch.rendezvous is not None:
             from mesh_runner.rendezvous import validate
@@ -252,11 +267,27 @@ class Adapter:
             validate(spec['binding'])
             # Validate serialization before opening logs or pipes.
             rendezvous_spec = json.dumps(spec, separators=(',', ':'))
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        out = open(log_path, "ab")
-        err = open(log_path.with_suffix(".stderr"), "ab")
+        protected_output = launch.write_policy is not None or launch.isolate_driver
+        out = None
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            error_path = log_path.with_suffix(".stderr")
+            if protected_output:
+                from mesh_runner.lane_write_policy import open_lane_output
+                out = open_lane_output(log_path)
+                err = open_lane_output(error_path)
+            else:
+                out = open(log_path, "ab")
+                err = open(error_path, "ab")
+        except (OSError, ValueError) as exc:
+            if out is not None:
+                out.close()
+            if protected_output:
+                raise LaunchProbeDenied("lane_write_policy_output_unverified") from exc
+            raise
         status_read = status_write = None
         parent_read = parent_write = None
+        native_env_file = None
         parent_lock = threading.Lock()
         env = dict(launch.env)
         env.pop('_MESH_RUNNER_RENDEZVOUS', None)
@@ -275,19 +306,38 @@ class Adapter:
         if launch.gate_path is not None:
             status_read, status_write = os.pipe()
             gate = Path(__file__).resolve().parent.parent / 'spawn_gate.py'
-            argv = [sys.executable, str(gate), str(launch.gate_path),
-                    launch.env['_MESH_RUNNER_PROMPT_INTENT'], launch.env['_MESH_RUNNER_PROMPT_SHA256'],
-                    str(status_write), '--', *argv]
+            gate_args = [str(gate), str(launch.gate_path), launch.env['_MESH_RUNNER_PROMPT_INTENT'],
+                         launch.env['_MESH_RUNNER_PROMPT_SHA256'], str(status_write)]
         if rendezvous_spec is not None:
             parent_read, parent_write = os.pipe()
             env = dict(env, _MESH_RUNNER_RENDEZVOUS=json.dumps(
                 dict(json.loads(rendezvous_spec), parent_fd=parent_read), separators=(',', ':')))
         try:
             try:
-                proc = subprocess.Popen(argv, cwd=str(launch.cwd), env=env,
-                                        stdin=subprocess.PIPE, stdout=out, stderr=err,
-                                        start_new_session=True,
-                                        pass_fds=tuple(fd for fd in (status_write, parent_read) if fd is not None))
+                env_fd = None
+                if launch.gate_path is not None:
+                    policy = launch.write_policy
+                    if policy is None:
+                        argv = [sys.executable, *gate_args, '--', *argv]
+                    else:
+                        native_env_file = tempfile.TemporaryFile()
+                        native_env_file.write(json.dumps(env).encode())
+                        native_env_file.seek(0)
+                        env_fd = native_env_file.fileno()
+                        # The trusted gate starts isolated. Only the confined native exec gets the lane env.
+                        argv = [sys.executable, '-I', '-S', *gate_args,
+                                '--lane-write-policy', policy.profile, str(policy.witness),
+                                str(env_fd), '--', *argv]
+                        env = {}
+                if launch.isolate_driver:
+                    from mesh_runner.lane_write_policy import spawn_driver
+                    proc = spawn_driver(argv, launch.cwd, env, stdout=out, stderr=err)
+                else:
+                    proc = subprocess.Popen(argv, cwd=str(launch.cwd), env=env,
+                                            stdin=subprocess.PIPE, stdout=out, stderr=err,
+                                            start_new_session=True,
+                                            pass_fds=tuple(fd for fd in (status_write, parent_read, env_fd)
+                                                           if fd is not None))
             except BaseException as exc:
                 cancel_rendezvous()
                 if status_read is not None:
@@ -297,6 +347,8 @@ class Adapter:
                     raise LaunchExecError(exc) from exc
                 raise
         finally:
+            if native_env_file is not None:
+                native_env_file.close()
             out.close()
             err.close()
             if status_write is not None:
