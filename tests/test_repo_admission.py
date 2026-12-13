@@ -749,6 +749,10 @@ class LocalCanonAdmission(RealConfigFixture):
         from mesh_runner.workspace import InventoryError, OwnershipAdmissionRefused
 
         r, old, _ = self.authorize_local_handback()
+        r.tick()
+        running = r.store.open_for_task(old.agent, old.task_id)
+        app_path, = (Path(path) for path in running.workspaces if Path(path).parent.name == 'app')
+        (app_path / 'README').write_text('app work before wait\n')
         self.settle_all(r)
         owner = r.store.open_for_task(old.agent, old.task_id)
         card = r.mesh.tasks[owner.task_id]
@@ -1829,11 +1833,12 @@ if phase == 'admit':
         r, mesh, rows = self.bob_scope_runner(card)
         write_replies(self.replies, {card["id"][:8]: wait_time(why="external work")})
         r.start_new(1)
+        running, = r.store.on_task(card["id"])
+        source, = running.workspaces
+        (Path(source) / "README").write_text("edit before wait\n")
         self.settle_all(r)
         other, app_path = self.occupy_app(r)
-        attempt, = r.store.on_task(card["id"])
-        source, = attempt.workspaces
-        (Path(source) / "README").write_text("edit before wait\n")
+        attempt = r.store.get(running.id)
         r._suspend_waiting(attempt, requested=True)
         self.assertEqual(r.pool.leased_to(attempt.id), [])
         self.assertEqual(len(r.pool._checkpoint_rows(attempt.id)), 1)
@@ -1928,10 +1933,11 @@ if phase == 'admit':
         mesh.links[card["id"]] = [self.link("extra")]
         write_replies(self.replies, {card["id"][:8]: wait_time(why="external work")})
         r.start_new(1)
-        self.settle_all(r)
-        attempt, = r.store.on_task(card["id"])
-        source, = attempt.workspaces
+        running, = r.store.on_task(card["id"])
+        source, = running.workspaces
         (Path(source) / "README").write_text("edit before wait\n")
+        self.settle_all(r)
+        attempt = r.store.get(running.id)
         r._suspend_waiting(attempt, requested=True)
         self.assertEqual(r.pool.leased_to(attempt.id), [])
         self.assertEqual({row["repo"]: row["phase"] for row in r.pool._checkpoint_rows(attempt.id)},
@@ -2221,12 +2227,13 @@ if phase == 'admit':
         r, mesh, card, attempt, source = self.suspend_extra()
         mesh.links[card["id"]].append(self.link("app"))
         r.resume_ready(1)
+        running = r.store.get(attempt.id)
+        app_path, = set(running.workspaces) - {source}
+        (Path(app_path) / "README").write_text("edit after first expansion\n")
         self.settle_all(r)
         expanded = r.store.get(attempt.id)
         self.assertEqual(expanded.state, "waiting")
         self.assertEqual(len(expanded.workspaces), 2)
-        app_path, = set(expanded.workspaces) - {source}
-        (Path(app_path) / "README").write_text("edit after first expansion\n")
 
         self.grants, self.revision = [self.app, self.extra, third], 3
         r.refresh_me()
@@ -2283,10 +2290,11 @@ if phase == 'admit':
         mesh.links[card["id"]] = [link]
         write_replies(self.replies, {card["id"][:8]: wait_time(why="external work")})
         r.start_new(1)
-        self.settle_all(r)
-        original, = r.store.on_task(card["id"])
-        source, = original.workspaces
+        running, = r.store.on_task(card["id"])
+        source, = running.workspaces
         (Path(source) / "README").write_text("edit before ownership change\n")
+        self.settle_all(r)
+        original = r.store.get(running.id)
         mesh.tasks[card["id"]]["assignee_id"] = "agent-lead"
         r.tick()
         self.assertEqual(r.store.get(original.id).state, "completed")
@@ -2339,6 +2347,10 @@ class ResumeAdmitsLaneRepos(AdmissionFixture):
         write_replies(self.replies, {a.task8: wait_time(why='external work')})
         r.mesh.set_category(dependency['id'], 'done')
         r.tick()
+        running = r.store.get(a.id)
+        self.assertEqual(running.state, 'running')
+        for path in running.workspaces:
+            (Path(path) / 'new-work.txt').write_text('edits during resumed turn\n')
         self.settle_all(r)
         return r.store.get(a.id)
 

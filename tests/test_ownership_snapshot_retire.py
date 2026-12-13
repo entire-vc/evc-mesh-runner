@@ -30,11 +30,9 @@ class OwnershipSnapshotRetire(Bench):
                                      for t in (original, other)})
         r = self.runner(FakeMesh([original]))
         r.tick()
-        self.settle_all(r)
-        first = r.store.by_state('builder', ('waiting',))[0]
         r.mesh.tasks[original['id']]['assignee_id'] = 'agent-lead'
-        r.tick()
-        self.assertEqual(r.store.get(first.id).state, 'completed')
+        first = self.finish_turn(r)
+        self.assertEqual(first.state, 'completed')
         self.agent.repos[0] = replace(self.agent.repos[0], max_slots=2)
         r.pool.repos['app'] = self.agent.repos[0]
         return r, original, first
@@ -65,7 +63,8 @@ class OwnershipSnapshotRetire(Bench):
         later = self.give_back(r, original)
         self.assertNotIn(later.state, ('aborted', 'aborted-notified'))
         self.assertEqual(r._starts_paused_until, 0.0)
-        self.assertEqual(len(later.workspaces), 1)
+        self.assertEqual(later.state, 'waiting')
+        self.assertEqual(later.workspaces, [])
         self.assertFalse([c for c in r.mesh.comments_all(original['id']) if 'snapshots' in str(c)])
 
     def test_committed_work_of_a_live_card_is_kept_and_adopted(self):

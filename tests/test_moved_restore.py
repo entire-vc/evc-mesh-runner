@@ -29,6 +29,8 @@ class MovedRestore(Bench):
         write_replies(self.replies, {t['id'][:8]: WAIT})
         r = self.runner(FakeMesh([t]))
         r.tick()
+        running = r.store.by_state('builder', ('running',))[0]
+        (Path(running.workspaces[0]) / 'README').write_text('checkpoint work')
         self.settle_all(r)
         return r, r.store.by_state('builder', ('waiting',))[0]
 

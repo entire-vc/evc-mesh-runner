@@ -10,16 +10,15 @@ from test_runner import Bench, make_repo
 
 
 class OwnershipWorkspaceReturn(Bench):
-    def departed(self, *, dirty=False):
+    def departed(self, *, dirty=False, ownership_during_turn=False, skip_index_hash=False):
         original, other = task(51), task(52)
         self.agent.repos[0] = replace(self.agent.repos[0], max_slots=1)
         write_replies(self.replies, {t['id'][:8]: wait_time(why='external fixture event')
                                      for t in (original, other)})
         r = self.runner(FakeMesh([original]))
         r.tick()
-        self.settle_all(r)
-        first = r.store.by_state('builder', ('waiting',))[0]
-        path = Path(first.workspaces[0])
+        running = r.store.by_state('builder', ('running',))[0]
+        path = Path(running.workspaces[0])
         branch = 'builder/original-work'
         git(path, 'checkout', '-q', '-b', branch)
         (path / 'README').write_text('original task commit\n')
@@ -29,24 +28,44 @@ class OwnershipWorkspaceReturn(Bench):
         if dirty:
             self.expected_tree = 'original task uncommitted work\n'
             (path / 'README').write_text(self.expected_tree)
-        r.mesh.tasks[original['id']]['assignee_id'] = 'agent-lead'
-        r.tick()
+        if skip_index_hash:
+            # Keep skipHash in effect for every Git command that can refresh the
+            # source index during capture, even when it uses a separate environment.
+            git(path, 'config', '--local', 'index.skipHash', 'true')
+            git(path, 'update-index', '--force-write-index')
+        if ownership_during_turn:
+            r.mesh.tasks[original['id']]['assignee_id'] = 'agent-lead'
+            first = self.finish_turn(r)
+        else:
+            first = self.finish_turn(r)
+            self.assertEqual(first.state, 'waiting')
+            r.mesh.tasks[original['id']]['assignee_id'] = 'agent-lead'
+            r.tick()
         self.assertEqual(r.store.get(first.id).state, 'completed')
         self.assertFalse(group_alive(first.pid, first.stamp))
+        if skip_index_hash:
+            snapshot = Path(r.pool._checkpoint_rows(first.id)[0]['checkpoint'])
+            self.assertEqual((snapshot / 'index').read_bytes()[-20:], bytes(20))
+            git(self.agent.repos[0].base, 'config', '--local', '--unset', 'index.skipHash')
         r.mesh.tasks[other['id']] = other
         r.tick()
-        self.settle_all(r)
-        holder = next(a for a in r.store.by_state('builder', ('waiting',)) if a.task_id == other['id'])
+        running = r.store.by_state('builder', ('running',))[0]
+        self.assertEqual(running.task_id, other['id'])
+        for workspace in running.workspaces:
+            (Path(workspace) / 'holder-draft.txt').write_text('holder work in progress\n')
+        holder = self.finish_turn(r)
+        self.assertEqual(holder.state, 'waiting')
         self.assertEqual(holder.workspaces, first.workspaces)
         self.agent.repos[0] = replace(self.agent.repos[0], max_slots=2)
         r.pool.repos['app'] = self.agent.repos[0]
         return r, original, first, holder, branch, head
 
-    def give_back(self, r, original):
+    def give_back(self, r, original, *, live=False):
         r.mesh.tasks[original['id']]['assignee_id'] = AGENT_ID
         r.mesh.tasks[original['id']]['updated_at'] = '2026-11-01T00:00:00Z'
         r.tick()
-        self.settle_all(r)
+        if not live:
+            self.settle_all(r)
         return next(a for a in r.store.on_task(original['id']) if a.state != 'completed')
 
     def assert_binding(self, r, attempt, branch, head):
@@ -217,11 +236,11 @@ class OwnershipWorkspaceReturn(Bench):
         self.assertTrue((snapshot / 'manifest.json').is_file())                  # the only copy is kept
         self.assertEqual(r.pool._checkpoint_rows(first.id)[0]['phase'], 'transferred')
 
-    def damaged_start_heals(self, damage, heal):
+    def damaged_start_heals(self, damage, heal, *, skip_index_hash=False):
         """A snapshot damaged after its capture is found before the start leases a slot: three refused
         starts leave the pool as it was and the lane starting, the snapshot is kept, and the card starts
         once it is whole."""
-        r, original, first, holder, branch, head = self.departed()
+        r, original, first, holder, branch, head = self.departed(skip_index_hash=skip_index_hash)
         snapshot = Path(r.pool._checkpoint_rows(first.id)[0]['checkpoint'])
         damage(snapshot)
         r.mesh.tasks[original['id']]['assignee_id'] = AGENT_ID
@@ -266,10 +285,6 @@ class OwnershipWorkspaceReturn(Bench):
         self.assertEqual(r.pool._checkpoint_rows(later.id), [])          # nothing transferred
         self.assertEqual(r.pool.leased_to(later.id), [])
 
-    # Git's `index.skipHash` writes an all-zero trailer, which proves nothing; an index cut
-    # to its header behind that trailer passed the check, and the restore held a slot per retry
-    SKIPHASH = {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'index.skipHash', 'GIT_CONFIG_VALUE_0': 'true'}
-
     @staticmethod
     def drop_digests(snapshot):
         """The manifest as a runner wrote it before it recorded index digests: every snapshot on disk at
@@ -278,19 +293,18 @@ class OwnershipWorkspaceReturn(Bench):
         manifest.pop('index_sha256')
         (snapshot / 'manifest.json').write_text(json.dumps(manifest))
 
+    # Git's `index.skipHash` writes an all-zero trailer, which proves nothing; an index cut
+    # to its header behind that trailer passed the check, and the restore held a slot per retry
     def skiphash_damage_heals(self, damage, legacy=False):
-        import os
-        from unittest import mock
-        with mock.patch.dict(os.environ, self.SKIPHASH):
-            kept = {}
+        kept = {}
 
-            def cut(s):
-                if legacy:
-                    self.drop_digests(s)
-                kept['index'] = (s / 'index').read_bytes()
-                self.assertEqual(kept['index'][-20:], bytes(20))           # captured as git wrote it
-                (s / 'index').write_bytes(damage(kept['index']))
-            self.damaged_start_heals(cut, lambda s: (s / 'index').write_bytes(kept['index']))
+        def cut(s):
+            if legacy:
+                self.drop_digests(s)
+            kept['index'] = (s / 'index').read_bytes()
+            (s / 'index').write_bytes(damage(kept['index']))
+
+        self.damaged_start_heals(cut, lambda s: (s / 'index').write_bytes(kept['index']), skip_index_hash=True)
 
     def test_a_skiphash_index_cut_to_its_header_holds_the_card_before_any_lease_and_heals(self):
         self.skiphash_damage_heals(lambda raw: raw[:12] + bytes(20))
@@ -307,41 +321,35 @@ class OwnershipWorkspaceReturn(Bench):
     def test_a_legacy_skiphash_index_cut_to_its_header_holds_the_card_before_any_lease_and_heals(self):
         self.skiphash_damage_heals(lambda raw: raw[:12] + bytes(20), legacy=True)
 
-    def legacy_adoption_replays(self, env, replays):
-        import os
+    def legacy_adoption_replays(self, replays, *, skip_index_hash=False):
         from unittest import mock
         from mesh_runner.checkpoint import Checkpoints
-        with mock.patch.dict(os.environ, env):
-            r, original, first, holder, branch, head = self.departed()
-            self.drop_digests(Path(r.pool._checkpoint_rows(first.id)[0]['checkpoint']))
-            later = r.store.create('builder', original['id'], self.agent.harness)
-            with mock.patch.object(Checkpoints, '_replay', autospec=True, side_effect=Checkpoints._replay) as replay:
-                r.pool.adopt_checkpoints(first.id, later.id)
-                self.assertEqual(replay.call_count, replays)
-                paths, _ = r.pool.restore(later.id)
-            self.assertEqual(git(Path(paths[0]), 'rev-parse', 'HEAD'), head)
-            self.assertEqual((Path(paths[0]) / 'README').read_text(), self.expected_tree)
+
+        r, original, first, holder, branch, head = self.departed(skip_index_hash=skip_index_hash)
+        self.drop_digests(Path(r.pool._checkpoint_rows(first.id)[0]['checkpoint']))
+        later = r.store.create('builder', original['id'], self.agent.harness)
+        with mock.patch.object(Checkpoints, '_replay', autospec=True, side_effect=Checkpoints._replay) as replay:
+            r.pool.adopt_checkpoints(first.id, later.id)
+            self.assertEqual(replay.call_count, replays)
+            paths, _ = r.pool.restore(later.id)
+        self.assertEqual(git(Path(paths[0]), 'rev-parse', 'HEAD'), head)
+        self.assertEqual((Path(paths[0]) / 'README').read_text(), self.expected_tree)
 
     def test_a_legacy_snapshot_is_adopted_without_a_replay_when_its_index_checksum_proves_it(self):
-        self.legacy_adoption_replays({}, 0)
+        self.legacy_adoption_replays(0)
 
     def test_a_sound_legacy_skiphash_snapshot_is_proven_by_one_replay_and_starts(self):
-        self.legacy_adoption_replays(self.SKIPHASH, 1)
+        self.legacy_adoption_replays(1, skip_index_hash=True)
 
     def test_a_sound_skiphash_snapshot_starts(self):
-        import os
-        from unittest import mock
-        with mock.patch.dict(os.environ, self.SKIPHASH):
-            r, original, first, holder, branch, head = self.departed()
-            index = Path(r.pool._checkpoint_rows(first.id)[0]['checkpoint']) / 'index'
-            self.assertEqual(index.read_bytes()[-20:], bytes(20))
-            r.mesh.tasks[original['id']]['assignee_id'] = AGENT_ID
-            r.mesh.tasks[original['id']]['updated_at'] = '2026-11-01T00:00:00Z'
-            r.tick()
-            self.settle_all(r)
-            later = next(a for a in r.store.on_task(original['id']) if a.state not in ('completed', 'aborted',
-                                                                                       'aborted-notified'))
-            self.assert_binding(r, later, branch, head)
+        r, original, first, holder, branch, head = self.departed(skip_index_hash=True)
+        r.mesh.tasks[original['id']]['assignee_id'] = AGENT_ID
+        r.mesh.tasks[original['id']]['updated_at'] = '2026-11-01T00:00:00Z'
+        r.tick()
+        self.settle_all(r)
+        later = next(a for a in r.store.on_task(original['id']) if a.state not in ('completed', 'aborted',
+                                                                                   'aborted-notified'))
+        self.assert_binding(r, later, branch, head)
 
 
 class CheckpointFaultsStayWithTheCard(OwnershipWorkspaceReturn):
@@ -388,7 +396,8 @@ class CheckpointFaultsStayWithTheCard(OwnershipWorkspaceReturn):
         later = self.give_back(r, original)
         self.assertNotIn(later.state, ('aborted', 'aborted-notified'))
         self.assertEqual(r._starts_paused_until, 0.0)
-        self.assertEqual(len(later.workspaces), 1)
+        self.assertEqual(later.state, 'waiting')
+        self.assertEqual(later.workspaces, [])
         notes = [c for c in r.mesh.comments_all(original['id']) if 'snapshots' in str(c)]
         self.assertEqual(len(notes), 1)
 

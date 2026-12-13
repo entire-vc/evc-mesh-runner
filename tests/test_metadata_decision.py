@@ -242,9 +242,12 @@ print(json.dumps({"role": "meta", "type": "session.resume_hint", "session_id": s
         write_replies(self.replies, {t["id"][:8]: wait_time(why="now code work")})
         with patch.object(mesh, "checkout", side_effect=change_scope):
             runner.tick()
+        running = runner.store.by_state(self.agent.name, ("running",))[0]
+        self.assertEqual(len(running.workspaces), 1)
+        self.assertEqual(runner.pool.leased_to(running.id), running.workspaces)
         a = self.finish_turn(runner)
-        self.assertEqual(len(a.workspaces), 1)
-        self.assertEqual(runner.pool.leased_to(a.id), a.workspaces)
+        self.assertEqual((a.state, a.workspaces), ("waiting", []))
+        self.assertEqual(runner.pool.leased_to(a.id), [])
 
     def test_code_transition_admits_workspace_before_resuming_same_attempt(self):
         t = decision()

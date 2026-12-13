@@ -25,7 +25,7 @@ class RevokedRepositoryReturn(Bench):
         self.agent.repos.append(RepoSpec('side', make_repo(side)))
         r, task, previous, holder, branch, head = self.departed(dirty=True)
         if side_work or full_wip:
-            previous = self.give_back(r, task)
+            previous = self.give_back(r, task, live=True)
             for name in ('app', 'side'):
                 path = next(Path(p) for p in previous.workspaces if Path(p).parent.name == name)
                 if name == 'side' and side_work:
@@ -37,7 +37,7 @@ class RevokedRepositoryReturn(Bench):
                     (path / 'untracked').write_text('untracked work\n')
                     self.expected_fingerprint = fingerprint(path)
             r.mesh.tasks[task['id']]['assignee_id'] = 'agent-lead'
-            r.tick()
+            self.finish_turn(r)
             self.assertEqual(r.store.get(previous.id).state, 'completed')
         spec = self.migrate(r, name='app')
         access = repo_access.Access(2, frozenset([spec.project]))

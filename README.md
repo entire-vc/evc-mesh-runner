@@ -667,7 +667,15 @@ Before creating a decision fallback, the runner checks for a recipient's answer 
 on the asking card or an explicitly named open incident. Progress notes and answers from another actor
 do not settle the request. An order naming a merge request or branch can instead reach the recipient's
 matching active card in the same project. The match must be unambiguous; delivery leaves the asking
-card waiting for the recipient's answer.
+card waiting for the recipient's answer. A named card labeled `no-runner` is skipped for direct delivery.
+If no named recipient card is available, the ordinary request card carries the existing Mesh request ID
+and instructs the recipient to answer it with `answer_decision`.
+
+To recover an open decision previously delivered to a card held by `no-runner`, give the recipient
+the asking card and the request ID from the original `ask_agent` comment. The recipient can read the
+question on the asking card or in their open Mesh decision inbox and call `answer_decision` with that
+ID from an available session. Mesh writes the answer on the asking card and wakes the asker. Use
+the original request and leave the held card's label in place.
 
 `native_result_dir` and `native_result_channels_dir` are also read from `[runner]`, but they are
 not ordinary options: the native-result adoption protocol checks them in the file itself

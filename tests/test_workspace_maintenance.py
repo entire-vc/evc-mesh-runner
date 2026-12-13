@@ -316,6 +316,7 @@ class Maintenance(WorkspaceRequests):
 
     def test_restart_and_late_time_keep_hold_until_exact_finish(self):
         r, (a, other) = self.parked(2)
+        (Path(other.workspaces[0]) / 'README').write_text('work owned by the other attempt\n')
         got = self.answer(r, a, self.ask(r, a))
         window = got['window']
         restarted = self.runner(r.mesh)

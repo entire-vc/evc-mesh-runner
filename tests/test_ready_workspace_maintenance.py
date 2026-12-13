@@ -102,6 +102,7 @@ class ReadyMaintenance(Bench):
         old_clock = r.store.mark(a.agent, a.task_id, 'workspace_ready_hold')[0]
         old_wait = dict(a.wait)
         other_paths = r.pool.leased_to(other.id)
+        Path(other_paths[0], 'README').write_text('other waiting work')
         restarted = self.runner(r.mesh)
         with patch.object(restarted, '_spawn') as spawn:
             restarted.tick()

@@ -122,7 +122,8 @@ class AttemptStateMachine:
 
     def to_waiting(self, a, marks: dict[str, str] | None = None, **changes) -> bool:
         """Park on an event: the turn ended in a wait, a ready attempt is parked again without a turn, or a native
-        delivery is held for repair. The slot is freed; session and workspaces are kept."""
+        delivery is held for repair. The turn slot is freed and the session is kept. The runner
+        separately returns verified clean worktrees to the pool."""
         return self.to(a, WAITING, marks, **changes)
 
     def to_ready(self, a, marks: dict[str, str] | None = None, **changes) -> bool:

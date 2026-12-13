@@ -13,7 +13,8 @@ from mesh_runner import config, runtime_identity
 from mesh_runner.runner import Runner
 from mesh_runner.adapters.codex import CodexAdapter
 from mesh_runner.store import Store
-from test_runner import Bench
+from mesh_runner.workspace import RepoSpec
+from test_runner import Bench, make_repo
 from fakes import FakeMesh, task, write_replies, wait_time, calls
 
 NONROOT = os.getuid() > 0 and os.getgid() > 0 and 0 not in os.getgroups()
@@ -343,9 +344,10 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
         write_replies(self.replies, {t['id'][:8]: wait_time(why='external fixture')})
         r = self.runner(FakeMesh([t]))
         r.tick()
-        self.settle_all(r)
-        a = r.store.by_state('builder', ('waiting',))[0]
-        sid, leased = a.session_id, r.pool.leased_to(a.id)
+        running = r.store.by_state('builder', ('running',))[0]
+        a = self.finish_turn(r)
+        sid, leased = a.session_id, running.workspaces
+        self.assertEqual((a.state, a.workspaces), ('waiting', []))
         self.native_session(sid)
         self.assertEqual(len(calls(self.calls)), 1)
         r.store.update(a, state='ready', wake_text='fixture ready')
@@ -353,34 +355,74 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
         r._resume_one(a)
         self.assertEqual(r.store.get(a.id).state, 'ready')
         self.assertEqual(len(calls(self.calls)), 1)
-        self.assertEqual(r.pool.leased_to(a.id), leased)
+        self.assertEqual(r.pool.leased_to(a.id), [])
         self.agent.inline_env.pop('HOME')
         r._resume_one(r.store.get(a.id))
-        self.settle_all(r)
-        self.assertEqual(len(calls(self.calls)), 2)
-        self.assertEqual(r.store.get(a.id).session_id, sid)
+        resumed = r.store.get(a.id)
+        self.assertEqual((resumed.state, resumed.session_id, resumed.workspaces), ('running', sid, leased))
         self.assertEqual(r.pool.leased_to(a.id), leased)
+        self.finish_turn(r)
+        self.assertEqual(len(calls(self.calls)), 2)
 
     def test_missing_native_session_holds_without_rotation_or_new_writer(self):
         t = task(3)
         write_replies(self.replies, {t['id'][:8]: wait_time(why='external fixture')})
         r = self.runner(FakeMesh([t]))
         r.tick()
-        self.settle_all(r)
-        a = r.store.by_state('builder', ('waiting',))[0]
-        sid, leased = a.session_id, r.pool.leased_to(a.id)
+        running = r.store.by_state('builder', ('running',))[0]
+        a = self.finish_turn(r)
+        sid, leased = a.session_id, running.workspaces
+        self.assertEqual((a.state, a.workspaces), ('waiting', []))
         r.store.update(a, state='ready', wake_text='fixture ready')
         r._resume_one(a)
         self.assertEqual(len(calls(self.calls)), 1)
         self.assertEqual(r.store.get(a.id).state, 'ready')
         self.assertEqual(r.store.get(a.id).session_id, sid)
-        self.assertEqual(r.pool.leased_to(a.id), leased)
+        self.assertEqual(r.pool.leased_to(a.id), [])
         self.native_session(sid)
         r._resume_one(r.store.get(a.id))
-        self.settle_all(r)
-        self.assertEqual(len(calls(self.calls)), 2)
-        self.assertEqual(r.store.get(a.id).session_id, sid)
+        resumed = r.store.get(a.id)
+        self.assertEqual((resumed.state, resumed.session_id, resumed.workspaces), ('running', sid, leased))
         self.assertEqual(r.pool.leased_to(a.id), leased)
+        self.finish_turn(r)
+        self.assertEqual(len(calls(self.calls)), 2)
+
+    def test_busy_original_slot_returns_the_reissued_slot_until_native_resume_is_safe(self):
+        extra = self.root / 'extra'
+        extra.mkdir()
+        self.agent.repos.append(RepoSpec('extra', make_repo(extra), max_slots=4))
+        t = task(3)
+        write_replies(self.replies, {t['id'][:8]: wait_time(why='external fixture')})
+        r = self.runner(FakeMesh([t]))
+        r.tick()
+        running = r.store.by_state('builder', ('running',))[0]
+        self.native_session(running.session_id)
+        paths = {Path(path).parent.name: path for path in running.workspaces}
+        draft = Path(paths['extra'], 'README')
+        draft.write_text('work in progress')
+        a = self.finish_turn(r)
+        self.assertEqual(a.workspaces, [paths['extra']])
+        other = r.store.create('builder', task(9)['id'], 'claude')
+        original_path = str(r.pool.lease(other.id, 'app'))
+        self.assertEqual(paths['app'], original_path)
+
+        r.store.update(a, state='ready', wake_text='fixture ready')
+        r._resume_one(a)
+        held = r.store.get(a.id)
+        self.assertEqual((held.state, held.session_id, held.workspaces),
+                         ('ready', a.session_id, [paths['extra']]))
+        self.assertIn('moved native session', held.note)
+        self.assertEqual(r.pool.leased_to(a.id), [paths['extra']])
+        self.assertEqual(draft.read_text(), 'work in progress')
+        self.assertEqual(r.pool.leased_to(other.id), [original_path])
+        self.assertEqual(len(calls(self.calls)), 1)
+
+        r.pool.release(other.id)
+        r._resume_one(held)
+        resumed = r.store.get(a.id)
+        self.assertEqual((resumed.state, resumed.session_id), ('running', a.session_id))
+        self.assertCountEqual(resumed.workspaces, paths.values())
+        self.finish_turn(r)
 
     def test_supplied_launch_env_cannot_bypass_home_assertion(self):
         t = task(2)
@@ -396,8 +438,10 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
         write_replies(self.replies, {t['id'][:8]: wait_time(why='external fixture')})
         r = self.runner(FakeMesh([t]))
         r.tick()
-        self.settle_all(r)
-        a = r.store.by_state('builder', ('waiting',))[0]
+        running = r.store.by_state('builder', ('running',))[0]
+        Path(running.workspaces[0], 'README').write_text('checkpoint work in progress')
+        a = self.finish_turn(r)
+        self.assertEqual(a.workspaces, running.workspaces)
         sid, leased = a.session_id, r.pool.leased_to(a.id)
         self.native_session(sid)
         r._suspend_waiting(a, requested=True)
@@ -419,6 +463,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {}}))
         self.assertEqual(len(calls(self.calls)), 2)
         self.assertEqual(r.store.get(a.id).session_id, sid)
         self.assertEqual(r.pool.leased_to(a.id), leased)
+        self.assertEqual(Path(leased[0], 'README').read_text(), 'checkpoint work in progress')
 
     def test_resume_does_not_copy_another_account_transcript(self):
         t = task(5)
