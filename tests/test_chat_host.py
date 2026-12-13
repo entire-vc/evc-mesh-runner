@@ -72,6 +72,16 @@ class Plan(unittest.TestCase):
         self.assertEqual(session_id_for("th-1"), session_id_for("th-1"))
         self.assertNotEqual(session_id_for("th-1"), session_id_for("th-2"))
 
+    def test_chat_with_configured_boundary_refuses_an_unbound_interactive_adapter(self):
+        from mesh_runner.interactive import InteractiveAdapter
+        ad = Stub(self.state)
+        ad.__class__ = type("A", (Stub, InteractiveAdapter), {})
+        ar = runner(self.state, ad)
+        ar.cfg.lane_write_boundary = SimpleNamespace(tmux_socket=self.state / 'private-tmux')
+        with self.assertRaises(ChatRefused) as refused:
+            make_plan(ar, self.client)(self.turn)
+        self.assertEqual(refused.exception.code, 'lane_write_boundary_unverified')
+
     def test_a_claude_chat_session_may_read_its_attachment_directory(self):
         # the files are saved under the state directory, outside the session's cwd: without the directory in
         # its scope a Claude session asks for a read permission nobody in a chat window answers

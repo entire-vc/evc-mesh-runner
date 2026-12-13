@@ -605,6 +605,8 @@ def command(argv=None):
     p.add_argument("--file", action="append", default=[], metavar="PATH=SHA256")
     p.add_argument("--criteria")
     p.add_argument("--request")
+    p.add_argument("--historical-gate", type=Path,
+                   help="release only: absolute path to the exact original mesh-runner-gate.py")
     retry = p.add_mutually_exclusive_group()
     retry.add_argument("--retry-request", help="explicit new request after a settled refusal before native launch")
     retry.add_argument("--retry-config-refusal", help="explicit new request after a proven, released Codex transport config refusal")
@@ -613,6 +615,8 @@ def command(argv=None):
     retry_request = args.retry_request or args.retry_config_refusal or args.retry_interrupted_native
     if retry_request and args.action != "dispatch":
         p.error("retry flags require dispatch")
+    if args.historical_gate is not None and args.action != "release":
+        p.error("--historical-gate requires release")
     ledger = None
     try:
         cfg = load(args.config)
@@ -633,7 +637,7 @@ def command(argv=None):
                     raise Refused("source-owner-required")
                 from .ops_prechange_worker import collect
                 row = collect(cfg, Path(args.config).expanduser().resolve(), ledger, row,
-                              release_only=args.action == "release")
+                              release_only=args.action == "release", historical_gate=args.historical_gate)
         else:
             files = {}
             for pin in args.file:

@@ -26,6 +26,8 @@ HEARTBEAT_SECONDS = 30
 
 def host_admission(cfg, agent, ledger, row):
     """Read ordinary host/lane holds without opening the scheduler's writer registry."""
+    if cfg.lane_write_boundary is not None:
+        raise Refused("native-lane-write-boundary-unverified")
     path = cfg.state_dir / "status.json"
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 8 * 1024 * 1024:
@@ -282,23 +284,26 @@ def assessment(adapter, env, ledger, row, log):
     return result
 
 
-def collect(cfg, config_path, ledger, row, release_only=False):
+def collect(cfg, config_path, ledger, row, release_only=False, *, historical_gate=None):
     """Settle a stopped recorded worker; never launch, resume or kill a session."""
     with ledger.worker_lock(row["id"]):
-        return _collect(cfg, config_path, ledger, ledger.get(row["id"]), release_only)
+        return _collect(cfg, config_path, ledger, ledger.get(row["id"]), release_only, historical_gate)
 
 
-def _collect(cfg, config_path, ledger, row, release_only):
+def _collect(cfg, config_path, ledger, row, release_only, historical_gate):
     native = ledger.native(row["id"])
     if ((native["pid"] and group_alive(native["pid"]))
             or (not native["pid"] and (native["runtime"] or not release_only))):
         raise Refused("native-process-not-settled")
     if release_only and reserve_refusal_settled(native):
         return row
+    if historical_gate is not None and (not release_only or native["released"] or native["gate"].get("RES_ID")):
+        raise Refused("historical-gate-requires-pointerless-release")
     if not native["released"]:
         if not native["gate"].get("RES_ID"):
             from .ops_prechange_gate import pre_reserve_refusal_proof
-            ledger.record_reserve_refusal(row["id"], pre_reserve_refusal_proof(cfg, row, native))
+            proof = pre_reserve_refusal_proof(cfg, row, native, historical_gate=historical_gate)
+            ledger.record_reserve_refusal(row["id"], proof)
             return row
         gate(config_path, ledger, row, "end")
     if release_only:

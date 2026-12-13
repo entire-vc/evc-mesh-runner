@@ -7,9 +7,9 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
-from fakes import FakeMesh, task, wait_time, write_replies
+from fakes import FakeMesh, calls as child_calls, task, wait_time, write_replies
 from mesh_runner.adapters.base import proc_stamp
-from mesh_runner.runner import AgentRunner, GATE_RELEASE_PENDING
+from mesh_runner.runner import AgentRunner, GATE_RELEASE_PENDING, Runner
 from mesh_runner.store import Store
 from test_runner import Bench
 
@@ -68,6 +68,65 @@ class LimitRouter(Bench):
     def test_empty_gate_without_observed_confirmation_is_a_hold(self):
         self.assertFalse(self.r._switch_on_limit(self.a))
         self.assertEqual(self.calls, [])
+
+    def admit_and_release(self, *, eligible=True, admitted_generation=7, released_turn=1):
+        self.r.refresh_me()
+        self.agent.api_optin = True
+        self.agent.neurohub_work_tasks = eligible
+        self.r.store.update(self.a, state='starting', turns=0)
+        self.a = self.r.store.get(self.a.id)
+        script = self.root / 'capacity_gate.py'
+        script.write_text(
+            "import os\n"
+            "if os.environ['MESH_RUNNER_PHASE'] == 'reserve':\n"
+            "    print('RES_ID=res-original\\nRES_BACKEND=server\\nRES_PROFILE=family/subscription/harness')\n"
+            "    print('_limit_work_intake=1')\n"
+            "else:\n"
+            "    assert 'MESH_RUNNER_GATE__limit_work_intake' not in os.environ\n"
+            f"    print('RES_ADMITTED=1\\nRES_CONSUMED=1\\nRES_GENERATION={admitted_generation}')\n"
+        )
+        self.agent.start_gate_command = [sys.executable, str(script)]
+        reason, gate = self.r._gate('reserve', self.a.task_id, 'work')
+        self.assertEqual(reason, '')
+        self.r.store.update(self.a, checkout={
+            'request_id': 'request', 'generation': 7, 'session_id': 'session',
+        }, workspaces=[str(self.root)])
+        self.a = self.r.store.get(self.a.id)
+        reason, gate = self.r._gate('admit', self.a.task_id, 'work', self.a, gate)
+        self.assertEqual(reason, '')
+        self.r._remember_gate(self.a, gate)
+        self.r.store.update(self.a, state='running', turns=released_turn)
+        self.a = self.r.store.get(self.a.id)
+        self.r._release_gate(self.a, 'turn-end')
+        self.assertTrue(self.r._switch_on_limit(self.a))
+        return self.calls[-1].admission
+
+    def test_limit_has_the_original_admitted_profile_and_intake_decision(self):
+        admission = self.admit_and_release()
+        self.assertEqual(admission.profile_id, 'family/subscription/harness')
+        self.assertTrue(admission.work_intake)
+
+    def test_hook_stdout_cannot_manufacture_work_intake(self):
+        admission = self.admit_and_release(eligible=False)
+        self.assertEqual(admission.profile_id, 'family/subscription/harness')
+        self.assertFalse(admission.work_intake)
+
+    def test_mismatched_checkout_generation_cannot_supply_an_admission(self):
+        self.assertIsNone(self.admit_and_release(admitted_generation=8))
+
+    def test_mismatched_turn_cannot_supply_an_admission(self):
+        self.assertIsNone(self.admit_and_release(released_turn=2))
+
+    def test_replaced_checkout_after_release_holds_routing(self):
+        checkout = {'request_id': 'request', 'generation': 1, 'session_id': 'session'}
+        for generation in (2, True):
+            with self.subTest(generation=generation):
+                self.r.store.update(self.a, checkout=checkout)
+                self.a = self.r.store.get(self.a.id)
+                self.release()
+                self.r.store.update(self.a, checkout={**checkout, 'generation': generation})
+                self.assertFalse(self.r._switch_on_limit(self.a))
+                self.assertEqual(self.calls, [])
 
     def test_exit_zero_without_release_confirmation_is_a_hold(self):
         self.agent.turn_end_command = [sys.executable, '-c', 'pass']
@@ -225,8 +284,13 @@ class FinishedTurnRouter(Bench):
         t = task(1)
         calls = []
         ended = self.root / 'released'
+        self.agent.api_optin = self.agent.neurohub_work_tasks = True
         self.agent.start_gate_command = [sys.executable, '-c',
-            'print("ACCOUNT_CAPACITY_READY=1\\nRES_ID=res-turn\\nRES_ADMITTED=1")']
+            'import os\n'
+            'print("ACCOUNT_CAPACITY_READY=1\\nRES_ID=res-turn\\nRES_PROFILE=family/subscription/harness\\nRES_BACKEND=server")\n'
+            'if os.environ["MESH_RUNNER_PHASE"] == "admit":\n'
+            '    print("RES_ADMITTED=1\\nRES_CONSUMED=1")\n'
+            '    print("RES_GENERATION=" + os.environ["MESH_RUNNER_CHECKOUT_GENERATION"])']
         self.agent.turn_end_command = [sys.executable, '-c',
             f'from pathlib import Path; Path({str(ended)!r}).touch(); print("RELEASE_CONFIRMED=1")']
         journal = Path(__file__).parent / 'fixtures' / 'claude_headless_rate_limit_rejected.jsonl'
@@ -247,6 +311,136 @@ class FinishedTurnRouter(Bench):
         self.settle_all(r)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].task_id, t['id'])
+        self.assertEqual(calls[0].admission.profile_id, 'family/subscription/harness')
+        self.assertTrue(calls[0].admission.work_intake)
         self.assertFalse(calls[0].writer_stopped())
         self.assertEqual(self.states(r)[t['id'][:8]], 'waiting')
         self.assertEqual(r._limit_released, {})
+
+    def test_scoped_route_still_requires_fresh_admission_before_resume(self):
+        card = task(1)
+        self.agent.launch_mode = 'headless'
+        self.agent.api_optin = self.agent.neurohub_work_tasks = True
+        phases = self.root / 'gate-phases'
+        changed = self.root / 'route-changed'
+        self.agent.start_gate_command = [sys.executable, '-c',
+            'import os\nfrom pathlib import Path\n'
+            'phase = os.environ["MESH_RUNNER_PHASE"]\n'
+            'if phase in ("reserve", "admit"):\n'
+            f'    with Path({str(phases)!r}).open("a") as out:\n'
+            '        reservation = os.environ.get("MESH_RUNNER_GATE_RES_ID", "")\n'
+            '        print(phase + (" " + reservation if phase == "admit" else ""), file=out)\n'
+            f'changed = Path({str(changed)!r}).exists()\n'
+            'if phase == "reserve" and changed:\n'
+            '    if os.environ.get("MESH_RUNNER_NEUROHUB_WORK_ELIGIBLE") != "1":\n'
+            '        raise SystemExit(76)\n'
+            'if phase == "admit" and changed:\n'
+            '    print("HOLD=route: admission changed")\n'
+            '    raise SystemExit(76)\n'
+            'print("ACCOUNT_CAPACITY_READY=1\\nRES_BACKEND=server")\n'
+            'if phase == "reserve":\n'
+            '    print("RES_ID=" + ("res-retry" if changed else "res-original"))\n'
+            'print("RES_PROFILE=family/subscription/harness")\n'
+            'if phase == "admit":\n'
+            '    print("RES_ADMITTED=1\\nRES_CONSUMED=1")\n'
+            '    print("RES_GENERATION=" + os.environ["MESH_RUNNER_CHECKOUT_GENERATION"])']
+        self.agent.turn_end_command = [sys.executable, '-c',
+            'import os\nfrom pathlib import Path\n'
+            f'with Path({str(phases)!r}).open("a") as out:\n'
+            '    print("release " + os.environ["MESH_RUNNER_GATE_RES_ID"], file=out)\n'
+            'print("RELEASE_CONFIRMED=1")']
+        journal = Path(__file__).parent / 'fixtures' / 'claude_headless_rate_limit_rejected.jsonl'
+        write_replies(self.replies, {card['id'][:8]: f'JOURNAL:{journal}'})
+
+        def route(request):
+            self.assertEqual(request.task_id, card['id'])
+            self.assertTrue(request.writer_stopped())
+            self.assertEqual(phases.read_text().splitlines()[-1], 'release res-original')
+            self.assertTrue(request.admission.work_intake)
+            changed.touch()
+            return True
+
+        mesh = FakeMesh([card], max_concurrent=1)
+        with (patch('mesh_runner.runner.MeshClient', return_value=mesh),
+              patch('mesh_runner.runner.make_adapter', return_value=self.adapter)):
+            runner = Runner(self.cfg, lock=False, limit_routers={'builder': route})
+        lane, = runner.agents
+        self._runners = [lane]
+        self.addCleanup(runner.store.close)
+        self.addCleanup(lane.store.close)
+        runner.tick()
+        self.settle_all(lane)
+        self.assertTrue(changed.exists())
+        self.assertEqual(phases.read_text().splitlines(),
+                         ['reserve', 'admit res-original', 'release res-original',
+                          'reserve', 'admit res-retry', 'release res-retry'])
+        original, = child_calls(self.calls)
+        self.assertEqual(original['task'], card['id'][:8])
+        self.assertFalse(original['resume'])
+
+        reopened = Store(lane.store.path)
+        self.addCleanup(reopened.close)
+        restored, = reopened.on_task(card['id'])
+        restarted = AgentRunner(self.cfg, self.agent, reopened, mesh=mesh,
+                                adapter=self.adapter, limit_router=route)
+        restarted.refresh_me()
+        self.assertTrue(restarted._neurohub_work_rule_eligible(card['id'], 'work', restored))
+        self.assertFalse(restarted._neurohub_work_rule_eligible(card['id'], 'work'))
+        self.assertFalse(restarted._neurohub_work_rule_eligible(
+            card['id'], 'work', dataclasses.replace(restored, turns=restored.turns + 1)))
+
+        stock = AgentRunner(self.cfg, self.agent, reopened, mesh=mesh, adapter=self.adapter)
+        stock.refresh_me()
+        self.assertFalse(stock._neurohub_work_rule_eligible(card['id'], 'work', restored))
+
+
+class RunnerLimitRouter(Bench):
+    def test_scoped_router_uses_release_fence_and_peer_uses_existing_command(self):
+        calls = []
+        legacy_calls = self.root / 'legacy-calls'
+        self.agent.on_limit_command = [sys.executable, '-c',
+            'import os\nfrom pathlib import Path\n'
+            f'with Path({str(legacy_calls)!r}).open("a") as out:\n'
+            '    print(os.environ["MESH_RUNNER_TASK"], file=out)']
+        self.agent.turn_end_command = [sys.executable, '-c', 'print("RELEASE_CONFIRMED=1")']
+        self.cfg.agents.append(dataclasses.replace(self.agent, name='peer', repos=[]))
+
+        def route(request):
+            self.assertTrue(request.writer_stopped())
+            calls.append(request)
+            return True
+
+        runner = Runner(self.cfg, lock=False, limit_routers={'builder': route})
+        self._runners = runner.agents
+        self.addCleanup(runner.store.close)
+        for lane in runner.agents:
+            self.addCleanup(lane.store.close)
+        scoped, peer = runner.agents
+        scoped_task, peer_task = task(1)['id'], task(2)['id']
+        a = scoped.store.create('builder', scoped_task, 'claude')
+        scoped.store.update(a, state='running', turns=1)
+        self.assertFalse(scoped._switch_on_limit(a))
+        self.assertEqual(calls, [])
+        self.assertFalse(legacy_calls.exists())
+
+        scoped.store.mark('builder', scoped_task, 'gate',
+                          json.dumps({'RES_ID': 'res-scoped', 'RES_ADMITTED': '1'}))
+        scoped._release_gate(a, 'turn-end')
+        self.assertTrue(scoped._switch_on_limit(a))
+        request, = calls
+        self.assertEqual((request.agent, request.task_id, request.attempt_id),
+                         ('builder', scoped_task, a.id))
+        self.assertFalse(request.writer_stopped())
+        self.assertFalse(legacy_calls.exists())
+
+        other = peer.store.create('peer', peer_task, 'claude')
+        self.assertTrue(peer._switch_on_limit(other))
+        self.assertEqual(legacy_calls.read_text().splitlines(), [peer_task])
+        self.assertEqual(calls, [request])
+
+    def test_invalid_scopes_are_refused_before_state_is_opened(self):
+        for routers in ({'unknown': lambda request: True}, {'builder': None}):
+            with self.subTest(lane=next(iter(routers))):
+                with self.assertRaisesRegex(ValueError, 'limit router'):
+                    Runner(self.cfg, lock=False, limit_routers=routers)
+                self.assertFalse(self.cfg.state_dir.exists())

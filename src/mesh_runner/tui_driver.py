@@ -36,6 +36,7 @@ from mesh_runner.interactive import (BACKGROUND_WAIT_MINUTES, CHAT_PREFIX, GUARD
                                      read_delivery, write_delivery)
 from mesh_runner import path_guard  # noqa: E402
 from mesh_runner import limit_hold  # noqa: E402
+from mesh_runner.lane_write_policy import LaneWritePolicy  # noqa: E402
 
 def read_own_meta(directory: Path, key: str) -> dict | None:
     """The window's metadata under this runner's state root, or None when the file is absent or
@@ -373,12 +374,18 @@ class Driver:
     def __init__(self, harness: str, agent: str, state: Path, tmux: Tmux, max_sessions: int, cwd: Path,
                  session_id: str, mode: str, key: str, argv: list[str], out=None, env: dict | None = None,
                  python: str | None = None, clock=time.time, sleep=time.sleep, timeouts: dict | None = None,
-                 memory_floor: tuple[float, float] = (0.0, 0.0), memory_reader=None):
+                 memory_floor: tuple[float, float] = (0.0, 0.0), memory_reader=None,
+                 pane_policy: LaneWritePolicy | None = None, fresh_pane: bool = False):
         self.harness, self.agent, self.dir = harness, agent, Path(state)
         # (hold free %, hold swap MB) of the runner's memory gate: no window starts while the host is under it
         self.memory_floor = (float(memory_floor[0]), float(memory_floor[1]))
         self.memory_reader = memory_reader
         self.tmux, self.max_sessions, self.cwd = tmux, max_sessions, Path(cwd)
+        self.pane_policy = pane_policy
+        if fresh_pane and pane_policy is None:
+            raise ValueError("a fresh admission pane requires a verified write policy")
+        self.fresh_pane = fresh_pane
+        self.fresh_pane_started = False
         self.sid, self.mode, self.key, self.argv = session_id, mode, key, list(argv)
         self.out = out or sys.stdout
         self.env = {k: v for k, v in dict(os.environ if env is None else env).items() if not SCRUB_ENV.match(k)}
@@ -450,6 +457,12 @@ class Driver:
         journal = read_delivery(self.dir, self.key)
         if journal.get("token") != self.prompt_intent or journal.get("sha256") != self.prompt_sha256:
             raise DriverError("interactive delivery journal identity mismatch")
+        if phase == "send-intent" and self.require_pane_policy() is not None:
+            facts["pane_policy_identity"] = self.meta["pane_policy_identity"]
+            if self.fresh_pane:
+                if not self.fresh_pane_started:
+                    raise DriverError("fresh admission pane unconfirmed", close=True)
+                facts["fresh_pane"] = True
         write_delivery(self.dir, self.key, {**journal, **facts, "phase": phase})
 
     def native_binding(self) -> dict:
@@ -548,7 +561,8 @@ class Driver:
         env = [f"{k}={self.env[k]}" for k in sorted(self.env)]
         # a window started without this map's guard (or with another map) cannot take the turn
         guard = ["--path-guard", str(self.moves)] if self.moves_file else []
-        return hashlib.sha256("\0".join(env + ["--"] + argv + guard).encode()).hexdigest()[:16]
+        boundary = [self.pane_policy.profile, str(self.pane_policy.witness)] if self.pane_policy else []
+        return hashlib.sha256("\0".join(env + ["--"] + argv + guard + boundary).encode()).hexdigest()[:16]
 
     def died_in_bootstrap(self) -> str:
         """The harness's start-up error line when the window died before taking our prompt
@@ -949,8 +963,10 @@ class Driver:
         from mesh_runner import hostmem
         return hostmem.short_now(free_pct, swap_mb, self.memory_reader or hostmem.read_host)
 
-    def new_window(self, command: list[str]) -> None:
+    def new_window(self, command: list[str], *, event_file: Path | None = None) -> None:
         """Create the window; a session another driver creates or kills meanwhile is retried."""
+        if self.pane_policy is not None:
+            command = self.pane_policy.command(command, event_file=event_file)
         # remain-on-exit in the same tmux command: a harness that dies at once leaves its
         # last screen behind for the error, instead of a window that is simply gone
         keep = [";", "set-option", "-w", "-t", self.target, "remain-on-exit", "on"]
@@ -970,6 +986,20 @@ class Driver:
             self.sleep(0.2)
         raise DriverError(f"interactive session does not start: {err[:200]}")
 
+    def pane_policy_identity(self) -> list[str] | None:
+        if self.pane_policy is None:
+            return None
+        panes = self.tmux.run("list-panes", "-t", self.target, "-F", "#{pane_dead} #{pane_id} #{pane_pid}")
+        return self.pane_policy.pane_identity(panes)
+
+    def require_pane_policy(self) -> int | None:
+        if self.pane_policy is None:
+            return None
+        identity = self.pane_policy_identity()
+        if identity and identity == self.meta.get("pane_policy_identity"):
+            return int(identity[1])
+        raise DriverError("pane write policy unconfirmed", close=True)
+
     def private_dir(self) -> None:
         """The state directory holds the session env file: 0700, also when it existed."""
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -978,6 +1008,8 @@ class Driver:
     def start_window(self) -> None:
         self.private_dir()
         self.events.unlink(missing_ok=True)
+        if self.pane_policy is not None:
+            os.close(os.open(self.events, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         argv = self.harness_argv()
         env = {k: v for k, v in self.env.items() if ENV_KEY.fullmatch(k)}
         env.setdefault("TERM", "xterm-256color")
@@ -988,7 +1020,8 @@ class Driver:
             for k, v in env.items():
                 fh.write(f"export {k}={shlex.quote(v)}\n")
         f = shlex.quote(str(env_file))
-        inner = f". {f}; rm -f {f}; exec {' '.join(shlex.quote(x) for x in argv)}"
+        setup = f". {f}; rm -f {f}; " if self.pane_policy is None else f". {f} || exit; "
+        inner = f"{setup}exec {' '.join(shlex.quote(x) for x in argv)}"
         try:
             deadline = self.clock() + self.t["cap_wait"]
             told = waited = False
@@ -996,7 +1029,11 @@ class Driver:
                 with self.host_lock():                   # count, evict and create as one step
                     short = self.memory_short()          # read now, not the runner's cached reading
                     if not short and self.make_room():
-                        self.new_window(["/usr/bin/env", "-i", "/bin/sh", "-c", inner])
+                        command = ["/usr/bin/env", "-i", "/bin/sh", "-c", inner]
+                        if self.pane_policy is None:
+                            self.new_window(command)
+                        else:
+                            self.new_window(command, event_file=self.events)
                         # complete before the lock lets anyone count it: busy, and just started, so a rival's
                         # make_room never reads it as idle since the epoch (last_end=0) when no live claim protects it
                         self.meta.update({"harness": self.harness, "digest": self.digest(), "session_id": self.sid,
@@ -1024,7 +1061,12 @@ class Driver:
         except (DriverError, Cancelled):
             env_file.unlink(missing_ok=True)
             raise
-        self.wait_ready()
+        try:
+            self.wait_ready()
+            self.require_pane_policy()
+        finally:
+            if self.pane_policy is not None:
+                env_file.unlink(missing_ok=True)
 
     def wait_ready(self) -> None:
         deadline = self.clock() + self.t["ready"]
@@ -1038,6 +1080,14 @@ class Driver:
             self.beat()
             if self.window_state() != "alive":
                 raise DriverError("interactive session exited at start: " + self.tail(), close=True)
+            if self.pane_policy is not None and "pane_policy_identity" not in self.meta:
+                identity = self.pane_policy_identity()
+                if identity is None:
+                    self.sleep(self.t["poll"])
+                    continue
+                self.meta["pane_policy_identity"] = identity
+                self.save()
+            self.require_pane_policy()
             if self.harness == "claude":
                 for ev in self.read_events():
                     if ev.get("hook_event_name") == "SessionStart":
@@ -1076,6 +1126,7 @@ class Driver:
                 self.answer_menu(text)
                 keyed, keyed_at = text, self.clock()
             self.sleep(self.t["poll"])
+        self.require_pane_policy()
         text = self.screen()
         if TRUST_RE.search(text) or (self.harness == "codex" and UPDATE_RE.search(text)
                                      and not CODEX_READY_RE.search(text)):
@@ -1101,32 +1152,40 @@ class Driver:
 
     def ensure_session(self) -> None:
         state = self.window_state()
-        reuse = (state == "alive" and self.mode == "resume" and self.meta.get("harness") == self.harness
+        self.fresh_pane_started = False
+        reuse = (not self.fresh_pane and state == "alive" and self.mode == "resume"
+                 and self.meta.get("harness") == self.harness
                  and self.meta.get("digest") == self.digest()
                  and (not self.sid or self.meta.get("session_id") in ("", self.sid)))
         why = ("reuse" if reuse else "start" if state == "absent" else "restart: " + ", ".join(
-            r for r, bad in (("mode start", self.mode != "resume"), ("harness", self.meta.get("harness") != self.harness),
+            r for r, bad in (("fresh admission pane", self.fresh_pane), ("mode start", self.mode != "resume"),
+                             ("harness", self.meta.get("harness") != self.harness),
                              ("environment or command", self.meta.get("digest") != self.digest()),
                              ("session", bool(self.sid) and self.meta.get("session_id") not in ("", self.sid)),
                              ("window dead", state == "dead")) if bad))
         print(f"interactive: {why}", file=sys.stderr, flush=True)
         self.resumed_history = False
         if reuse:
+            self.require_pane_policy()
             # a busy session (it goes on after a background task, or a cut-off turn still
             # runs) is not interrupted: turn() waits for it to become idle before pasting
             return
         if state != "absent":
             self.tmux.run("kill-window", "-t", self.target)
+            if self.fresh_pane and self.window_state() != "absent":
+                raise DriverError("previous admission pane could not be retired", close=True)
         busy = self.meta.get("busy_pid")
         forget(self.dir, self.key)
         self.meta = {"busy_pid": busy}
         self.save()                                      # still claimed while the window is rebuilt
         self.beat(force=True)                            # forget() dropped the progress file too
         self.start_window()
+        self.fresh_pane_started = self.fresh_pane
         self.resumed_history = self.mode == "resume"
 
     # ------------------------------------------------------------------ turn
     def paste(self, prompt: str) -> None:
+        self.require_pane_policy()
         buf = self.dir / f"{self.key}.prompt"
         fd = os.open(buf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
@@ -1142,6 +1201,7 @@ class Driver:
                     break
         finally:
             buf.unlink(missing_ok=True)
+        self.require_pane_policy()
         self.tmux.run("send-keys", "-t", self.target, "Enter")
 
     def pasted(self, prompt: str) -> bool:
@@ -2141,11 +2201,25 @@ def timeouts_from(opts: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     opts, harness = parse_args(list(sys.argv[1:] if argv is None else argv))
+    policy_fields = [opts.get(key) for key in ("lane_write_profile", "lane_write_witness", "tmux_socket",
+                                                "driver_env_fd")]
+    if any(value is not None for value in policy_fields) and not all(policy_fields):
+        raise SystemExit("the interactive write policy requires a profile, witness, tmux socket and private environment")
+    profile, witness, tmux_socket, env_fd = policy_fields
+    pane_policy = LaneWritePolicy(profile, Path(witness)) if profile else None
+    env = None
+    if env_fd is not None:
+        if int(env_fd) <= 2 or not sys.flags.isolated or not sys.flags.no_site:
+            raise SystemExit("the interactive driver requires an isolated startup")
+        with os.fdopen(int(env_fd), "rb") as source:
+            env = json.load(source)
     driver = Driver(harness=opts["harness"], agent=opts["agent"], state=Path(opts["state"]),
-                    tmux=Tmux(opts.get("tmux", "tmux")), max_sessions=int(opts.get("max_sessions", 20)),
+                    tmux=Tmux(opts.get("tmux", "tmux"), socket_path=Path(tmux_socket) if tmux_socket else None),
+                    max_sessions=int(opts.get("max_sessions", 20)),
                     cwd=Path(opts["cwd"]), session_id=opts.get("session", ""), mode=opts.get("mode", "start"),
                     key=opts["key"], argv=harness,
                     timeouts=timeouts_from(opts),
+                    env=env, pane_policy=pane_policy, fresh_pane=opts.get("fresh_pane") == "1",
                     memory_floor=(float(opts.get("memory_hold_free_pct", 0)), float(opts.get("memory_hold_swap_mb", 0))))
 
     def interrupt(signum, frame):

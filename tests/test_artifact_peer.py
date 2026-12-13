@@ -1,4 +1,4 @@
-"""Use the real headless Runner, Unix peer credentials, and leased worktrees on Darwin."""
+"""Exercise Runner admission against Darwin Unix peers and leased worktrees."""
 import array
 import datetime as dt
 import hashlib
@@ -17,9 +17,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fakes import FakeAdapter, FakeMesh, task
+from test_interactive import FAKE_HARNESS
 from test_runner import Bench
+from tmux_support import check_tmux
 
-from mesh_runner import artifact_peer, headless_enrollment
+from mesh_runner import artifact_peer, headless_enrollment, interactive, lane_write_policy
+from mesh_runner.adapters.claude import ClaudeAdapter
 from mesh_runner.runner import make_alt_adapter
 
 
@@ -48,11 +51,11 @@ class LeaseMesh(FakeMesh):
 
 class SettingsTest(unittest.TestCase):
     def test_opt_in_and_explicit_headless_route(self):
-        self.assertIsNone(artifact_peer.parse_settings(None, []))
+        self.assertIsNone(artifact_peer.parse_settings(None, {}))
         raw = {"socket": "/p/runner.sock", "broker_sockets": {"builder": "/p/broker.sock"}}
         with self.assertRaises(ValueError):
-            artifact_peer.parse_settings(raw, [SimpleNamespace(name="builder", launch_mode="interactive")])
-        config = artifact_peer.parse_settings(raw, [SimpleNamespace(name="builder", launch_mode="headless")])
+            artifact_peer.parse_settings(raw, {"builder": "interactive"})
+        config = artifact_peer.parse_settings(raw, {"builder": "headless"})
         self.assertEqual(config.broker_sockets, {"builder": Path("/p/broker.sock")})
 
     def test_snapshot_executes_verified_bytes_after_source_replacement(self):
@@ -150,6 +153,103 @@ class PeerFixture(Bench):
         self.assert_denied(conn, "binding_inactive")
         conn.shutdown(socket.SHUT_RDWR)
         self.runner.procs[attempt.id].wait(timeout=4)
+
+    def test_interactive_tick_registers_the_live_pane(self):
+        tmux_binary = check_tmux(self)
+        state = self.cfg.state_dir.resolve()
+        tmux_socket = self.endpoint.parent / "tmux"
+        tmux = interactive.Tmux(tmux_binary, socket_path=tmux_socket)
+        self.addCleanup(tmux.run, "kill-server")
+        broker = self.broker_paths["builder"]
+        witness = state / "witness"
+        witness.touch()
+        self.cfg.tmux_binary = tmux_binary
+        self.cfg.workspace_pool_root = self.root / "worktrees"
+        self.runner.pool.root = self.cfg.workspace_pool_root / self.agent.name
+        self.cfg.launch_mode = self.agent.launch_mode = self.runner.launch_mode = "interactive"
+        self.cfg.artifact_peer_admission = self.producer.settings
+        self.runner._lane_write_policy = lane_write_policy.LaneWritePolicy(lane_write_policy.profile(
+            [state], control_sockets=[tmux_socket, broker], unix_sockets=[broker]), witness)
+        self.runner._lane_tmux_socket = tmux_socket
+        self.runner._tmux = tmux
+        probe = '\n    '.join((
+            'import socket',
+            'worktree, = [args[i+1] for i, value in enumerate(args) if value == "--add-dir"]',
+            'os.chdir(worktree)',
+            'with socket.socket(socket.AF_UNIX) as peer:',
+            f'    peer.connect({str(broker)!r})',
+            '    peer.sendall(b"fixture")',
+            '    peer.recv(1)',
+        ))
+        native = self.root / "native.py"
+        native.write_text(f"#!{sys.executable}\n" + FAKE_HARNESS.replace(
+            ' + f" [{prompt}]"', '').replace("def say(prompt):", f"def say(prompt):\n    {probe}"))
+        native.chmod(0o700)
+        self.agent.env.update(FAKE_ROOT=str(self.root), FAKE_KIND="claude", FAKE_REPLY="turn done",
+                              HOME=str(self.root), CLAUDE_CONFIG_DIR=str(self.root / "claude-config"))
+        self.agent.inline_env = dict(self.agent.env)
+        self.agent.declared_env = dict(self.agent.env)
+        self.runner.adapter = self.runner._launch(ClaudeAdapter(str(native)))
+
+        self.runner.tick()
+        attempts = self.runner.store.by_state("builder", ("running",))
+        self.assertEqual(len(attempts), 1)
+        self.brokers["builder"].settimeout(12)
+        conn = self.accept("builder")
+        self.assert_admitted(attempts[0], conn)
+        conn.sendall(b"1")
+
+    def test_interactive_binds_only_current_pane_and_lease(self):
+        tmux_binary = check_tmux(self)
+        attempt, supervisor_child = self.start()
+        root = self.endpoint.parent
+        tmux_socket = root / "tmux"
+        tmux = interactive.Tmux(tmux_binary, socket_path=tmux_socket)
+        self.addCleanup(tmux.run, "kill-server")
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        witness = state / "witness"
+        witness.touch()
+        broker = self.broker_paths["builder"]
+        policy = lane_write_policy.LaneWritePolicy(lane_write_policy.profile(
+            [state], control_sockets=[tmux_socket, broker], unix_sockets=[broker]), witness)
+        worktree = str(Path(attempt.workspaces[0]).resolve(strict=True))
+
+        def start_pane(turn):
+            delivery = artifact_peer.PaneDelivery(interactive.delivery_path(state, attempt.id),
+                                                  str(turn), hashlib.sha256(str(turn).encode()).hexdigest(), policy)
+            journal = {"token": delivery.token, "sha256": delivery.digest, "phase": "reserved"}
+            interactive.write_delivery(state, attempt.id, journal)
+            self.producer.register(attempt, [worktree], pane=delivery)
+            peer = NATIVE.replace("sys.stdin.buffer.read()", "")
+            command = policy.command(["/bin/sh", "-c", '"$@" & wait', "fixture", sys.executable,
+                                      "-c", peer, worktree, str(broker)])
+            name = f"turn-{turn}"
+            if turn == 1:
+                result = tmux.run("new-session", "-d", "-s", "fixture", "-n", name, *command)
+            else:
+                result = tmux.run("new-window", "-d", "-t", "fixture:", "-n", name, *command)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            conn = self.accept("builder")
+            pane = policy.pane_identity(tmux.run("list-panes", "-t", f"fixture:{name}", "-F",
+                                                "#{pane_dead} #{pane_id} #{pane_pid}"))
+            self.assertIsNotNone(pane)
+            self.assert_denied(conn, "binding_missing")
+            if turn == 1:
+                self.assert_denied(supervisor_child, "binding_missing")
+            interactive.write_delivery(state, attempt.id, {**journal, "phase": "send-intent",
+                                       "pane_policy_identity": pane, "fresh_pane": True})
+            return conn
+
+        first = start_pane(1)
+        self.assert_admitted(attempt, first)
+        self.assertTrue(self.runner.store.update(attempt, turns=2))
+        self.assert_denied(first, "binding_inactive")
+        second = start_pane(2)
+        self.assert_admitted(attempt, second)
+        self.assert_denied(first, "binding_missing")
+        self.assertTrue(self.runner.store.update(attempt, checkout={**attempt.checkout, "generation": 2}))
+        self.assert_denied(second, "binding_inactive")
 
     def test_review_lane_physical_checkout(self):
         self.agent.feed_review = True

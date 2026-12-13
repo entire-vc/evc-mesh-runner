@@ -16,6 +16,10 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .lane_write_policy import BoundarySettings, LaneWritePolicy
 
 
 VERSION = 1
@@ -25,6 +29,7 @@ LOCAL_PEERTOKEN = 6
 MAX_REPLY = 4096
 MAX_PROCESS_DEPTH = 64
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+PINNED_WRAPPER_UNSUPPORTED = "lane-write-boundary-pinned-wrapper-unsupported"
 
 
 @dataclass(frozen=True)
@@ -33,7 +38,8 @@ class Settings:
     broker_sockets: dict[str, Path]
 
 
-def parse_settings(raw, agents) -> Settings | None:
+def parse_settings(raw, modes: dict[str, str], *, boundary: BoundarySettings | None = None,
+                   state: Path | None = None) -> Settings | None:
     if raw is None:
         return None
     if not isinstance(raw, dict) or raw.keys() != {"socket", "broker_sockets"}:
@@ -46,12 +52,24 @@ def parse_settings(raw, agents) -> Settings | None:
         return Path(value)
 
     brokers = raw["broker_sockets"]
-    names = {agent.name for agent in agents if agent.launch_mode == "headless"}
-    if not isinstance(brokers, dict) or not brokers or not brokers.keys() <= names:
+    if not isinstance(brokers, dict) or not brokers:
+        raise ValueError("artifact_peer_admission requires named broker sockets")
+    if boundary is None and any(modes.get(name) != "headless" for name in brokers):
         raise ValueError("artifact_peer_admission broker_sockets must name explicitly headless lanes")
     settings = Settings(path(raw["socket"]), {name: path(value) for name, value in brokers.items()})
     if len({settings.socket, *settings.broker_sockets.values()}) != len(brokers) + 1:
         raise ValueError("artifact_peer_admission socket paths must be distinct")
+    if boundary is not None:
+        if any(modes.get(name) == "headless" for name in brokers):
+            raise ValueError(PINNED_WRAPPER_UNSUPPORTED)
+        if any(modes.get(name) not in ("", "interactive") for name in brokers):
+            raise ValueError("artifact_peer_admission guarded broker_sockets must name interactive lanes")
+        if (state is None or settings.socket == state or not settings.socket.is_relative_to(state)
+                or settings.socket in (boundary.tmux_socket, boundary.provenance_socket)):
+            raise ValueError("artifact_peer_admission requires a separate socket in private state")
+        grants = dict(boundary.lane_unix_sockets)
+        if any(endpoint not in grants.get(name, ()) for name, endpoint in settings.broker_sockets.items()):
+            raise ValueError("artifact_peer_admission broker socket requires a matching lane Unix grant")
     return settings
 
 
@@ -116,6 +134,14 @@ class Root:
 
 
 @dataclass(frozen=True)
+class PaneDelivery:
+    journal: Path
+    token: str
+    digest: str
+    policy: LaneWritePolicy
+
+
+@dataclass(frozen=True)
 class Launch:
     lane: str
     attempt: str
@@ -125,6 +151,7 @@ class Launch:
     lease: tuple[str, str]
     process: Process
     roots: tuple[Root, ...]
+    pane: PaneDelivery | None
 
 
 def identity(stat) -> tuple[int, int]:
@@ -170,8 +197,11 @@ class Producer:
         return db.execute("SELECT attempt, pool, updated_at FROM slots WHERE path=? AND state='leased'",
                           (path,)).fetchone()
 
-    def register(self, attempt, issued: list[str]) -> None:
-        """Publish only a fresh supervisor child, after the registry commits running."""
+    def register(self, attempt, issued: list[str], pane: PaneDelivery | None = None) -> None:
+        """Bind the supervisor child after the registry commits running.
+
+        For tmux, the child is the driver that attests the new pane in the delivery journal.
+        """
         if attempt.agent not in self.settings.broker_sockets or attempt.mode not in ("work", "review"):
             return
         self.revoke(attempt.id)
@@ -198,7 +228,7 @@ class Producer:
             return
         if roots:
             launch = Launch(attempt.agent, attempt.id, attempt.mode, attempt.turns,
-                            generation, lease, process, tuple(roots))
+                            generation, lease, process, tuple(roots), pane)
             with self._lock:
                 self._launches[attempt.id] = launch
 
@@ -210,14 +240,44 @@ class Producer:
         with self._lock:
             return tuple(self._launches.values())
 
-    def _ancestry(self, pid: int, uid: int, version: int) -> tuple[Process, ...]:
+    def _process_root(self, launch: Launch) -> Process | None:
+        delivery = launch.pane
+        if delivery is None:
+            return launch.process
+        from .adapters.base import precise_stamp
+
+        try:
+            journal = json.loads(delivery.journal.read_text())
+            if (not isinstance(journal, dict) or journal.get("token") != delivery.token
+                    or journal.get("sha256") != delivery.digest or journal.get("fresh_pane") is not True
+                    or journal.get("phase") not in ("send-intent", "accepted")):
+                return None
+            pane_id, raw_pid, stamp = journal["pane_policy_identity"]
+            if not (isinstance(pane_id, str) and pane_id.startswith("%") and pane_id[1:].isdigit()
+                    and isinstance(raw_pid, str) and raw_pid.isascii() and raw_pid.isdigit()
+                    and isinstance(stamp, str) and stamp):
+                return None
+            process = self.darwin.process(int(raw_pid))
+            if (self.darwin.process(launch.process.pid).launch_identity != launch.process.launch_identity
+                    or process.uid != launch.process.uid or precise_stamp(process.pid) != stamp
+                    or not delivery.policy.confirms(process.pid)
+                    or self.darwin.process(process.pid).launch_identity != process.launch_identity
+                    or precise_stamp(process.pid) != stamp):
+                return None
+            return process
+        except (Denied, OSError, KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+    def _ancestry(self, pid: int, uid: int, version: int,
+                  panes: set[tuple[int, int, int, int, int]]) -> tuple[Process, ...]:
         first = self.darwin.process(pid)
         if (first.uid, first.version) != (uid, version) or uid != os.geteuid():
             raise Denied("peer_changed")
         chain = [first]
         for _ in range(MAX_PROCESS_DEPTH):
             child = chain[-1]
-            if (child.ppid, child.parent_unique) == (self.supervisor.pid, self.supervisor.unique):
+            if (child.launch_identity in panes
+                    or (child.ppid, child.parent_unique) == (self.supervisor.pid, self.supervisor.unique)):
                 return tuple(chain)
             if child.ppid <= 1 or not child.parent_unique:
                 raise Denied("binding_missing")
@@ -266,14 +326,16 @@ class Producer:
         finally:
             peer.detach()  # The receive loop owns the descriptor.
         uid, pid, version = audit[1], audit[5], audit[7]
-        chain = self._ancestry(pid, uid, version)
-        identities = {process.launch_identity for process in chain}
-        matches = [launch for launch in self._snapshot() if launch.process.launch_identity in identities]
+        roots_by_launch = [(launch, self._process_root(launch)) for launch in self._snapshot()]
+        panes = {process.launch_identity for launch, process in roots_by_launch if launch.pane and process}
+        chain = self._ancestry(pid, uid, version, panes)
+        lineage = {process.launch_identity for process in chain}
+        matches = [(launch, process) for launch, process in roots_by_launch if process and process.launch_identity in lineage]
         if not matches:
             raise Denied("binding_missing")
         if len(matches) != 1:
             raise Denied("binding_ambiguous")
-        launch = matches[0]
+        launch, process = matches[0]
         if launch.lane != lane:
             raise Denied("lane_mismatch")
         path, vnode = self.darwin.cwd(pid)
@@ -285,7 +347,11 @@ class Producer:
             raise Denied("binding_ambiguous")
         root = roots[0]
         self._active(launch, root)
-        if self._ancestry(pid, uid, version) != chain or self.darwin.cwd(pid) != (path, vnode):
+        if launch.pane is not None:
+            current = self._process_root(launch)
+            if current is None or current.launch_identity != process.launch_identity or not launch.pane.policy.confirms(pid):
+                raise Denied("binding_inactive")
+        if self._ancestry(pid, uid, version, panes) != chain or self.darwin.cwd(pid) != (path, vnode):
             raise Denied("peer_changed")
         expires = self._active(launch, root)
         with self._lock:

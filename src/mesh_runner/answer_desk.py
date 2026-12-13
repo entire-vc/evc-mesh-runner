@@ -181,7 +181,7 @@ def desk_plan(ar, task_id: str, text: str, read_only: bool = True):
     MCP, which ``answer_decision`` needs), the profile directory as cwd. ``read_only``: the harness denies
     commands and writes; otherwise the lane's ordinary tools, as on a request card."""
     from .chat_delivery import window_key
-    from .chat_host import pinned, routed, session_for
+    from .chat_host import pinned, require_lane_driver, routed, session_for
     from .chat_lane import lane_of
     from .interactive import InteractiveAdapter
     lane = lane_of(ar)
@@ -189,6 +189,7 @@ def desk_plan(ar, task_id: str, text: str, read_only: bool = True):
     def plan(turn: dict):
         env, harness, profile = routed(lane)
         adapter = pinned(lane.adapter_for(harness), profile)
+        require_lane_driver(lane, adapter)
         interactive = isinstance(adapter, InteractiveAdapter)
         if not interactive:
             adapter.dir = _native_dir(lane.cfg.state_dir, lane.name)
@@ -1041,7 +1042,8 @@ class AnswerDesk:
         key = window_key(thread_of(task_id))
         # the desk keeps its own queue: a turn without room on the host comes back instead of waiting on
         delivery = DriverDelivery(lane.routed_harness, desk_plan(lane, task_id, text, self.read_only(ar)),
-                                  Path(self.cfg.state_dir) / "answer_desk" / "logs", wait_for_room=False)
+                                  Path(self.cfg.state_dir) / "answer_desk" / "logs", wait_for_room=False,
+                                  isolate_driver=getattr(self.cfg, 'lane_write_boundary', None) is not None)
         deadline = time.monotonic() + LEASE_SECONDS
         last = ""
         name = ar.agent.name
@@ -1091,7 +1093,9 @@ class AnswerDesk:
     def _tmux(self):
         if self.tmux is None:
             from .interactive import Tmux
-            self.tmux = Tmux(self.cfg.tmux_binary)
+            boundary = getattr(self.cfg, 'lane_write_boundary', None)
+            self.tmux = (Tmux(self.cfg.tmux_binary, socket_path=boundary.tmux_socket)
+                         if boundary else Tmux(self.cfg.tmux_binary))
         return self.tmux
 
     def _reap(self, now: float) -> None:

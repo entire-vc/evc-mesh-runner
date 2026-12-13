@@ -481,6 +481,9 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "neurohub-recovery-arm":
         from .neurohub_recovery import command
         return command(args_in[1:], arm=True)
+    if args_in and args_in[0] == "spend-attribution":
+        from .spend_attribution import command
+        return command(args_in[1:])
     if args_in and args_in[0] == "manifest-review":
         from .manifest_review import command
         return command(args_in[1:])
@@ -847,10 +850,16 @@ def main(argv: list[str] | None = None) -> int:
             p.error('duplicate checkpoint pin ID')
     cfg = config_mod.load(args.config)
     startup_lock = None
+    limit_routers = {}
     if args.command in ("run", "once"):
+        from .limit_router_activation import AdapterRefused
         try:
-            startup_lock = launch_guard.inherited_lock(cfg, headless_only=True)
-        except launch_guard.GuardRefused as exc:
+            startup_lock = launch_guard.inherited_lock(cfg, require_if_enrolled=True)
+            if (adapter := cfg.guarded_limit_router) is not None:
+                limit_routers[adapter.lane] = adapter.build(Path(cfg.config_path))
+        except (launch_guard.GuardRefused, AdapterRefused) as exc:
+            if startup_lock is not None:
+                startup_lock.close()
             print(exc, file=sys.stderr)
             return 2
     if args.command == "pool" and args.apply and not (args.evict or args.prune_ignored or args.prune_checkpoints or args.compact_checkpoints):
@@ -905,7 +914,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     else:
         try:
-            runner = Runner(cfg) if startup_lock is None else Runner(cfg, startup_lock=startup_lock)
+            runner = Runner(cfg) if startup_lock is None else Runner(
+                cfg, startup_lock=startup_lock, limit_routers=limit_routers)
         except AlreadyRunning as e:
             print(e, file=sys.stderr)
             return 2
@@ -923,6 +933,7 @@ def main(argv: list[str] | None = None) -> int:
         print()
         return 0
     stop = threading.Event()
+    runner.config_reload.install_signal_handler()
     for sig in (signal.SIGTERM, signal.SIGINT):     # launchd stop: finish the ticks, then exit
         # set from a helper thread: Event.set() inside a handler can deadlock on the
         # Event's own lock if the signal lands while the main thread waits on it

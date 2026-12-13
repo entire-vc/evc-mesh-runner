@@ -8,7 +8,7 @@ from pathlib import Path
 
 from fakes import FakeMesh, task
 from test_headless_spawn_gate import BoundaryCodex, HeadlessFixture, NATIVE
-from mesh_runner import rendezvous_requests as requests
+from mesh_runner import lane_write_policy, rendezvous_requests as requests
 from mesh_runner import workspace_requests as spool
 from mesh_runner.rendezvous import digest, exchange
 
@@ -136,6 +136,23 @@ class ResumeTests(HeadlessFixture):
         self.assertEqual(r._runtime_rendezvous_request(dict(req, session=str(uuid.uuid4()))),
                          'rejected_identity')
         self.assertEqual(r.store.get(a.id).state, 'waiting')
+        self.assertEqual(len(self.records('starts')), 1)
+
+    def test_write_boundary_refuses_new_and_already_armed_metadata_resumes(self):
+        r, a, req = self.prepared()
+        original = copy.deepcopy(a.wait)
+        self.assertEqual(r._runtime_rendezvous_request(req), 'armed')
+        witness = self.root.resolve() / 'boundary.json'
+        witness.touch()
+        r._lane_write_policy = lane_write_policy.LaneWritePolicy(
+            lane_write_policy.profile([witness]), witness)
+        new_req = dict(req, request_id=str(uuid.uuid4()))
+        self.assertEqual(r._runtime_rendezvous_request(new_req), 'rejected_lane_write_boundary')
+        r._resume_one(r.store.get(a.id))
+        after = r.store.get(a.id)
+        self.assertEqual(after.state, 'waiting')
+        self.assertEqual(after.wait, original)
+        self.assertIsNone(requests.active(r.store, after))
         self.assertEqual(len(self.records('starts')), 1)
 
     def test_long_endpoint_refuses_before_native_start_and_restores_wait(self):

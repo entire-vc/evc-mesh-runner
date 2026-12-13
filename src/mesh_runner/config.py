@@ -69,8 +69,9 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import artifact_peer, asks, catalog_launch, effort_policy
+from . import artifact_peer, asks, catalog_launch, effort_policy, lane_write_policy
 from . import runtime_identity
+from .limit_router_activation import VerifiedAdapter
 from . import acp_bridge
 from . import api_mode as _api_mode
 from . import pricing as _pricing
@@ -778,8 +779,11 @@ class RunnerConfig:
     runtime_identity: runtime_identity.RuntimeIdentity | None = None
     workspace_pool_root: Path | None = None
     artifact_peer_admission: artifact_peer.Settings | None = None
+    lane_write_boundary: lane_write_policy.BoundarySettings | None = None
     headless_route_pins: dict[str, dict[str, dict[str, str]]] = field(
         default_factory=dict, init=False, compare=False, repr=False)   # from the guarded singleton handoff
+    guarded_limit_router: VerifiedAdapter | None = field(
+        default=None, init=False, compare=False, repr=False)   # from the guarded singleton handoff
     bob_checkout_scope: Path | None = None
 
     @property
@@ -816,6 +820,12 @@ def _str_list(value, key: str, name: str) -> list[str]:
     if not isinstance(value, list) or any(not isinstance(v, str) or not v.strip() for v in value):
         raise ConfigError(f"agent {name}: {key} must be a list of names")
     return [v.strip() for v in value]
+
+
+def _agent_argv(value, key: str, name: str) -> None:
+    if (not isinstance(value, list) or any(not isinstance(arg, str) or "\0" in arg for arg in value)
+            or (key == "env_command" and value and not value[0].strip())):
+        raise ConfigError(f"agent {name}: {key} must be an argument list")
 
 
 def _argv_list(value, key: str, name: str) -> list[list[str]]:
@@ -1072,12 +1082,22 @@ def editor_port(cfg: "RunnerConfig") -> int:
 
 
 def _repo_spec(x: dict, where: str, project: tuple = ()) -> RepoSpec:
+    if (not isinstance(x, dict) or not isinstance(x.get("name"), str)
+            or x["name"].strip() in {"", ".", ".."} or "/" in x["name"] or "\0" in x["name"]
+            or not isinstance(x.get("base"), str) or not x["base"].strip()):
+        raise ConfigError(f"{where}: each repository needs a name without '/' and a base")
+    max_slots = x.get("max_slots", 4)
+    if type(max_slots) is not int or max_slots < 0:
+        raise ConfigError(f"{where}: max_slots must be a nonnegative integer")
+    for key in ("remote", "branch"):
+        if key in x and (not isinstance(x[key], str) or not x[key].strip()):
+            raise ConfigError(f"{where}: {key} must be a nonempty string")
     overrides = x.get("fetch_url_overrides", {})
     if not isinstance(overrides, dict) or any(not isinstance(k, str) or not isinstance(v, str)
                                               for k, v in overrides.items()):
         raise ConfigError("fetch_url_overrides must be a table of URL strings")
     return RepoSpec(name=x["name"], base=_path(x["base"]), remote=x.get("remote", "origin"),
-                    branch=x.get("branch", "main"), max_slots=int(x.get("max_slots", 4)),
+                    branch=x.get("branch", "main"), max_slots=max_slots,
                     fetch_url_overrides=tuple(overrides.items()), project=project,
                     pool_alias_of=x.get("pool_alias_of", "") if project else "")
 
@@ -1134,10 +1154,20 @@ def _bool_option(value, key: str) -> bool:
     return value
 
 
-def load(path: str | Path) -> RunnerConfig:
+def bind_lane_write_policy(cfg: RunnerConfig, lane: str) -> lane_write_policy.LaneWritePolicy | None:
+    boundary = cfg.lane_write_boundary
+    if boundary is None:
+        return None
+    return boundary.bind(Path(__file__).resolve().parents[2], Path(cfg.config_path),
+                         cfg.state_dir, cfg.pool_root,
+                         pool_owners=(agent.name for agent in cfg.agents), lane=lane)
+
+
+def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
     from .native_result_config import sha, unrelated
     from .gate_owner import admission_pin
-    source_raw = Path(path).read_bytes()
+    if source_raw is None:
+        source_raw = Path(path).read_bytes()
     raw = tomllib.loads(source_raw.decode())
     native_pin = raw.get("native_result_adoption")
     if native_pin is not None:
@@ -1150,6 +1180,7 @@ def load(path: str | Path) -> RunnerConfig:
     try:
         identity_pin = runtime_identity.parse(r.get("runtime_identity"))
         runtime_identity.check(identity_pin, os.environ)
+        lane_boundary = lane_write_policy.parse_settings(r.get("lane_write_boundary"))
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
     _warn_retired(r)
@@ -1229,7 +1260,12 @@ def load(path: str | Path) -> RunnerConfig:
                 raise ConfigError("ACP container configuration has missing or unknown fields") from exc
             except ValueError as exc:
                 raise ConfigError(str(exc)) from exc
+        for name in ("args", "env_command"):
+            _agent_argv(a.get(name, []), name, a["name"])
         for alt, spec in (a.get("alt") or {}).items():
+            if not isinstance(spec, dict):
+                raise ConfigError("alternate harness configuration must be a table")
+            _agent_argv(spec.get("args", []), f"alt.{alt}.args", a["name"])
             if alt not in HARNESSES:
                 raise ConfigError(f"agent {a.get('name')}: alt harness must be one of {', '.join(HARNESSES)}")
             if alt == "acp":
@@ -1243,7 +1279,9 @@ def load(path: str | Path) -> RunnerConfig:
         if "mcp_allow" in a and harness != "agy":
             raise ConfigError(f"agent {a.get('name')}: mcp_allow is read by harness agy only "
                               "(an agy route takes it under [agents.alt.agy])")
-        repos = [_repo_spec(x, f"agent {a.get('name')} repos") for x in a.get("repos") or []]
+        repos = [_repo_spec(x, f"agent {a['name']} repos") for x in a.get("repos") or []]
+        if len({repo.name for repo in repos}) != len(repos):
+            raise ConfigError(f"agent {a['name']}: repository names must be unique")
         ident = a.get("identity")
         if "project_ids" in a:
             # removed lane option: Mesh membership decides which projects a lane serves
@@ -1311,7 +1349,7 @@ def load(path: str | Path) -> RunnerConfig:
             task_route_harnesses=[str(h) for h in (a.get("task_route_harnesses") or [])],
             env_file=_path(a.get("env_file")),
             preamble_file=a.get("preamble_file", ""),
-            paused=bool(a.get("paused", False)),
+            paused=_flag(a.get("paused", False), "paused", a["name"]),
             lead=a.get("lead", ""),
             pool=str(a.get("pool", "")),
             review_prompt_file=a.get("review_prompt_file", ""),
@@ -1332,15 +1370,26 @@ def load(path: str | Path) -> RunnerConfig:
     names = [a.name for a in agents]
     if len(set(names)) != len(names):
         raise ConfigError("agent names must be unique")
+    state_dir = _path(r.get("state_dir") or _default_state_dir())
+    try:
+        peer_admission = artifact_peer.parse_settings(
+            r.get("artifact_peer_admission"),
+            {agent.name: agent.launch_mode for agent in agents},
+            boundary=lane_boundary,
+            state=state_dir.resolve() if lane_boundary is not None else None,
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
     spend_turn_fields, spend_account_refs = _spend_report(raw.get("spend_report"))
     cfg = RunnerConfig(
         mesh_url=r["mesh_url"],
         runtime_identity=identity_pin,
         bob_checkout_scope=_bob_checkout_scope(r.get("bob_checkout_scope")),
-        state_dir=_path(r.get("state_dir") or _default_state_dir()),
+        state_dir=state_dir,
         workspace_pool_root=_workspace_pool_root(r.get("workspace_pool_root")),
         agents=agents,
-        artifact_peer_admission=artifact_peer.parse_settings(r.get("artifact_peer_admission"), agents),
+        artifact_peer_admission=peer_admission,
+        lane_write_boundary=lane_boundary,
         host_repositories=_host_repositories(raw.get("repositories")),
         local_canon_repositories=_local_canon_repositories(raw.get("local_canon_repositories")),
         source_preparation_enabled=_source_preparation_enabled(r),

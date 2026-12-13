@@ -385,6 +385,7 @@ class ZCodeModelAttestationTests(unittest.TestCase):
     def test_spawn_refuses_prechange_drift_without_executing_child(self):
         ar = runner_mod.AgentRunner.__new__(runner_mod.AgentRunner)
         ar.cfg = RunnerConfig(mesh_url="", state_dir=self.dir, agents=[])
+        ar._lane_write_policy = None
         ar._writer_lock = None
         ar.store = Store(self.dir / "runner.sqlite")
         self.addCleanup(ar.store.db.close)
@@ -412,6 +413,7 @@ class ZCodeModelAttestationTests(unittest.TestCase):
     def test_spawn_refuses_prechange_env_without_gate_even_when_start_gate_unset(self):
         ar = runner_mod.AgentRunner.__new__(runner_mod.AgentRunner)
         ar.cfg = RunnerConfig(mesh_url="", state_dir=self.dir, agents=[])
+        ar._lane_write_policy = None
         ar._writer_lock = None
         ar.store = Store(self.dir / "runner.sqlite")
         self.addCleanup(ar.store.db.close)

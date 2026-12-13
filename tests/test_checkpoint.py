@@ -3,14 +3,24 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mesh_runner.checkpoint import DEFAULT_EXCLUDE_NAMES, Checkpoints, _copy_file, _gitdir, fingerprint, submodule_plan
+from mesh_runner.checkpoint import (
+    DEFAULT_EXCLUDE_NAMES,
+    Checkpoints,
+    _copy_file,
+    _gitdir,
+    _run,
+    fingerprint,
+    submodule_plan,
+)
 from mesh_runner.config import ConfigError, _exclude_names
+from mesh_runner.lane_write_policy import LaneWritePolicy, profile
 from mesh_runner.store import Store
 from mesh_runner.workspace import RESTORE_MARKER, RepoSpec, RestoreRefused, WorkspacePool, WorkspaceError, git
 from test_workspace import make_repo
@@ -38,6 +48,41 @@ class Checkpoint(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires Darwin Seatbelt')
+    def test_confined_checkpoint_create_and_restore_preserve_supervisor_write_access(self):
+        state = self.root.resolve() / 'state'
+        state.mkdir()
+        config = state / 'config'
+        git(self.source, 'config', '--file', str(config), 'fixture.value', 'supervisor')
+        policy = LaneWritePolicy(profile([state]), state)
+        pool = WorkspacePool(self.store, self.root / 'pool', [RepoSpec('app', self.base)],
+                             owner='agent', write_policy=policy)
+        checkpoints = pool._checkpoints()
+        (self.source / 'README').write_text('checkpointed changes')
+        expected = fingerprint(self.source)
+        real_bundle = checkpoints._bundle
+
+        def verify_during_capture(*args):
+            probe = _run(['git', 'config', '--file', str(config), 'fixture.value', 'checkpoint'],
+                         capture_output=True)
+            self.assertNotEqual(probe.returncode, 0)
+            with self.assertRaises(WorkspaceError):
+                git(self.source, 'config', '--file', str(config), 'fixture.value', 'checkpoint')
+            return real_bundle(*args)
+
+        with patch.object(checkpoints, '_bundle', side_effect=verify_during_capture):
+            saved = checkpoints.create('fixture', self.source, {})
+        self.assertTrue((saved / 'manifest.json').is_file())
+        self.assertTrue((saved / 'commits.bundle').is_file())
+        (self.source / 'README').write_text('later changes')
+        checkpoints.restore(saved, self.source)
+        self.assertEqual(expected, fingerprint(self.source))
+        self.assertEqual('supervisor', git(self.source, 'config', '--file', str(config),
+                                           '--get', 'fixture.value'))
+        git(self.source, 'config', '--file', str(config), 'fixture.value', 'supervisor-again')
+        self.assertEqual('supervisor-again', git(self.source, 'config', '--file', str(config),
+                                                 '--get', 'fixture.value'))
 
     def test_full_round_trip_restart_and_once_only(self):
         p = self.source

@@ -657,8 +657,14 @@ class ReserveRefusalRecoveryTests(HTTPRepository):
             with sqlite3.connect(path) as db:
                 db.execute("CREATE TABLE reservations(task_id TEXT, state TEXT, created REAL, updated REAL, "
                            "writer_generation TEXT, lane TEXT)")
+                if path == self.journals[1]:
+                    for column in ("binding_id TEXT", "checkout_generation INTEGER", "checkout_request_id TEXT",
+                                   "server_id TEXT", "fence INTEGER", "worker_ref TEXT", "profile_id TEXT",
+                                   "acquire TEXT"):
+                        db.execute("ALTER TABLE reservations ADD COLUMN " + column)
                 past = time.time() - 60
-                db.execute("INSERT INTO reservations VALUES (?, 'released', ?, ?, NULL, 'reviewer')", (TASK, past, past))
+                db.execute("INSERT INTO reservations(task_id, state, created, updated, writer_generation, lane) "
+                           "VALUES (?, 'released', ?, ?, NULL, 'reviewer')", (TASK, past, past))
         # External host boundary: scope gate logs and reservation journals to the fixture.
         scope = patch.dict(os.environ, HOME=str(self.root))
         scope.start()
@@ -714,7 +720,8 @@ class ReserveRefusalRecoveryTests(HTTPRepository):
                 if path is not None:
                     self.no_route()
                     with sqlite3.connect(path) as db:
-                        db.execute("INSERT INTO reservations VALUES (?, 'released', ?, ?, NULL, 'reviewer')",
+                        db.execute("INSERT INTO reservations(task_id, state, created, updated, writer_generation, lane) "
+                                   "VALUES (?, 'released', ?, ?, NULL, 'reviewer')",
                                    (TASK, self.first["created"], self.first["created"]))
                 with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
                     self.release()
@@ -724,6 +731,66 @@ class ReserveRefusalRecoveryTests(HTTPRepository):
                 if path is not None:
                     with sqlite3.connect(path) as db:
                         db.execute("DELETE FROM reservations WHERE created>=?", (self.first["created"],))
+
+    def test_account_switch_refusal_needs_exact_log_pair_and_clean_journals(self):
+        rid = self.first["id"]
+        row, before = self.ledger.get(rid), self.ledger.native(rid)
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(row["created"]))
+        prefix = f"{stamp} [reviewer] #{TASK[:8]} reserve: runtime.route_execution: #{TASK[:8]}"
+        original_log = (f"{prefix} passthrough account_switch_not_wired"
+                        " profile=codex/alternate/subscription trace=codex/alternate/subscription:available\n"
+                        f"{prefix} hold fresh_capacity_required:account_switch_not_wired\n")
+        for content in (
+            original_log.replace("hold fresh_capacity_required:account_switch_not_wired",
+                                 "hold fresh_capacity_required:no_selection:no_available_route"),
+            original_log.replace(" profile=codex/alternate/subscription", ""),
+            original_log.replace(" trace=", " status=unexpected trace="),
+            original_log + original_log,
+        ):
+            self.log.write_text(content)
+            with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+                self.release()
+            self.assertEqual(self.ledger.native(rid), before)
+        self.log.write_text(original_log)
+        for path in self.journals:
+            with self.subTest(path=path), sqlite3.connect(path) as db:
+                db.execute("INSERT INTO reservations(task_id, state, created, updated, writer_generation, lane) "
+                           "VALUES (?, 'released', ?, ?, ?, 'reviewer')",
+                           (TASK, row["created"], row["created"], before["lease_id"]))
+                db.commit()
+                with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+                    self.release()
+                with self.assertRaisesRegex(review.Refused, "retry-requires"):
+                    self.retry()
+                self.assertEqual(self.ledger.native(rid), before)
+                db.execute("DELETE FROM reservations WHERE writer_generation=?", (before["lease_id"],))
+        self.assertEqual(self.release(), row)
+        settled = self.ledger.native(rid)
+        self.assertEqual(settled["phase"], "reserve-refused")
+        self.assertFalse(settled["released"])
+        self.assertRegex(settled["gate"]["RESERVE_REFUSAL_PROOF"], r"^[0-9a-f]{64}$")
+        self.assertEqual(self.retry()["unit"], dict(row["unit"], retry_of=rid))
+
+    def test_release_uses_only_historical_gate_bytes_pinned_in_the_request(self):
+        self.no_route()
+        configured = Path(self.reviewer.start_gate_command[1])
+        original = self.root / "archive" / configured.name
+        original.parent.mkdir()
+        original.write_bytes(configured.read_bytes())
+        configured.write_text("# newer configured gate\n")
+        before = self.ledger.native(self.first["id"])
+        with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+            self.release()
+        wrong = self.root / "wrong" / configured.name
+        wrong.parent.mkdir()
+        wrong.write_bytes(configured.read_bytes())
+        with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+            worker.collect(self.cfg, self.root / "config.toml", self.ledger, self.first,
+                           release_only=True, historical_gate=wrong)
+        self.assertEqual(self.ledger.native(self.first["id"]), before)
+        worker.collect(self.cfg, self.root / "config.toml", self.ledger, self.first,
+                       release_only=True, historical_gate=original)
+        self.assertEqual(self.ledger.native(self.first["id"])["phase"], "reserve-refused")
 
     def test_release_refuses_recently_touched_older_reservation(self):
         self.no_route()
@@ -741,7 +808,8 @@ class ReserveRefusalRecoveryTests(HTTPRepository):
         before = self.ledger.native(rid)
         now = self.first["created"]
         with sqlite3.connect(self.journals[1]) as db:
-            db.execute("INSERT INTO reservations VALUES (?, 'released', ?, ?, ?, 'owner')",
+            db.execute("INSERT INTO reservations(task_id, state, created, updated, writer_generation, lane) "
+                       "VALUES (?, 'released', ?, ?, ?, 'owner')",
                        (TASK, now, now, "42"))
             db.commit()
             for lane, state, generation in (
@@ -764,6 +832,46 @@ class ReserveRefusalRecoveryTests(HTTPRepository):
             self.release()
         self.assertEqual(self.ledger.native(rid)["phase"], "reserve-refused")
         self.assertEqual(self.retry()["unit"]["retry_of"], rid)
+
+    def test_release_distinguishes_an_older_consumed_checkout_in_another_binding(self):
+        self.no_route()
+        rid = self.first["id"]
+        row, before = self.ledger.get(rid), self.ledger.native(rid)
+        now = row["created"]
+        checkout = str(uuid4())
+        worker_ref = f"Owner/{checkout}"
+        server_id = str(uuid4())
+        profile_id = "codex/owner/subscription"
+        acquire = review.canonical({"task_id": TASK, "checkout_generation": 42, "checkout_request_id": checkout,
+                                    "worker_ref": worker_ref, "profile_id": profile_id})
+        with sqlite3.connect(self.journals[1]) as db:
+            db.execute("INSERT INTO reservations VALUES "
+                       "(?, 'consumed', ?, ?, '42', 'owner', 'owner', 42, ?, ?, 1, ?, ?, ?)",
+                       (TASK, int(now) - 1, now, checkout, server_id, worker_ref, profile_id, acquire))
+            db.commit()
+            for column, ambiguous, good in (("binding_id", "reviewer", "owner"),
+                                             ("writer_generation", before["lease_id"], "42"),
+                                             ("checkout_request_id", None, checkout),
+                                             ("checkout_request_id", "not-a-uuid", checkout),
+                                             ("checkout_request_id", str(uuid4()), checkout),
+                                             ("worker_ref", f"Reviewer/{checkout}", worker_ref),
+                                             ("worker_ref", f"Owner/{uuid4()}", worker_ref),
+                                             ("acquire", acquire.replace(TASK, str(uuid4())), acquire),
+                                             ("acquire", "{", acquire),
+                                             ("server_id", "not-a-uuid", server_id),
+                                             ("created", now, int(now) - 1)):
+                with self.subTest(column=column):
+                    db.execute(f"UPDATE reservations SET {column}=? WHERE state='consumed'", (ambiguous,))
+                    db.commit()
+                    with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+                        self.release()
+                    self.assertEqual(self.ledger.native(rid), before)
+                    db.execute(f"UPDATE reservations SET {column}=? WHERE state='consumed'", (good,))
+                    db.commit()
+            self.release()
+            self.assertEqual(db.execute("SELECT state FROM reservations WHERE state='consumed'").fetchall(),
+                             [("consumed",)])
+        self.assertEqual(self.ledger.native(rid)["phase"], "reserve-refused")
 
     def test_release_refuses_mismatched_or_duplicate_gate_history(self):
         self.no_route()

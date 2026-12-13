@@ -210,6 +210,9 @@ def command(argv: list[str]) -> int:
         # unlisted, the runner serves it in-process: a second copy would claim the same turns or jobs
         print(f"service {args.name}: not listed in service_processes of {args.config}", file=sys.stderr)
         return EXIT_CONFIG
+    if args.name == "chat" and cfg.lane_write_boundary is not None:
+        print("lane-write-boundary-standalone-chat-unverified", file=sys.stderr)
+        return EXIT_CONFIG
     os.umask(0o077)                          # chat files, logs and tokens: the runner's own mode
     cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = InstanceLock(cfg.state_dir, args.name)

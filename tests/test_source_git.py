@@ -78,6 +78,30 @@ class SourceGitTests(unittest.TestCase):
             spawn.assert_not_called()
         self.assertEqual(len(self.observer()(self.base, "head")), 40)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_metadata_child_uses_workspace_write_boundary(self):
+        from mesh_runner.lane_write_policy import LaneWritePolicy, profile
+        from mesh_runner.workspace import workspace_execution_policy
+
+        witness = self.root / "private"
+        witness.write_text("supervisor")
+        executable = self.root / "fixture-git"
+        executable.write_text(
+            "#!/bin/sh\n"
+            "[ \"$(pwd -P)\" = '" + str(self.base) + "' ] || exit 1\n"
+            "if echo fixture > '" + str(witness) + "'; then echo allowed; else echo denied; fi\n"
+        )
+        executable.chmod(0o755)
+        fixture = self.observer(executable, hashlib.sha256(executable.read_bytes()).hexdigest())
+        self.assertEqual(fixture(self.base, "common-dir"), "allowed")
+        witness.write_text("supervisor")
+        policy = LaneWritePolicy(profile([witness]), witness)
+        with workspace_execution_policy(policy):
+            self.assertEqual(fixture(self.base, "common-dir"), "denied")
+            self.assertEqual(len(self.observer()(self.base, "head")), 40)
+        self.assertEqual(witness.read_text(), "supervisor")
+        self.assertEqual(fixture(self.base, "common-dir"), "allowed")
+
     def test_executable_drift_timeout_and_oversized_output_are_generic(self):
         executable = self.root / "fixture-git"
         for body in ("exec /bin/sleep 5", "printf '%05000d' 0",

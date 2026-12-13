@@ -4,6 +4,8 @@ import logging
 import time
 
 from . import access_recovery, delivery_resolution, neurohub_recovery
+from .adapters.neurohub import WORK_ELIGIBLE_VAR
+from .limit_routing import ReleasedAdmission
 from .runner_messages import gate_hold_reason, pool_hold_ref, writer_hold, _quota_only_gate_refusal
 from .store import Attempt
 
@@ -14,6 +16,9 @@ GATE_HOLD_TASK = 76                 # start gate exit code: hold this task only;
 GATE_HOLD_SECONDS = 120
 TASK_HOLD_SECONDS = 600                # a hold of one task (gate exit 76): re-asked when the task changes
 OVERFLOW_KEY = "TASK_ROUTE_OVERFLOW"
+# Runner-owned metadata on a successful reserve. The hook output parser only
+# accepts uppercase names, and _hook_env keeps this key out of child processes.
+LIMIT_WORK_INTAKE = "_limit_work_intake"
 
 
 def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = None,
@@ -23,10 +28,15 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
     (heartbeat of a running turn), `transport` (chat-only, no reservation). ('', merged outputs) = go; (reason, gate) = hold."""
     gate = dict(gate or {})
     gate.pop(OVERFLOW_KEY, None)               # only this run's own output may ask for overflow
+    work_intake = gate.pop(LIMIT_WORK_INTAKE, False) is True
+    limit_router = getattr(self, "_limit_router", None)
+    reserved = (gate.get("RES_ID"), gate.get("RES_PROFILE"), gate.get("RES_BACKEND"))
     paid = (neurohub_recovery.bound_scope(self.store, attempt)
             if attempt is not None and phase in ("reserve", "admit") else None)
     if phase == "admit" and attempt is not None:
         self._neurohub_admits.pop(attempt.id, None)
+        if limit_router is not None:
+            self._limit_admits.pop(attempt.id, None)
     if phase != "transport":
         self._gate_task_only = False
         self._gate_pool_held = ""
@@ -59,7 +69,8 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
         return ("account capacity admission requires a capable start gate", gate) if quota_required else ("", gate)
     # A new working rule selects its task profile during reserve. Observing the
     # lane's base account first could deny a different, fully admitted route.
-    probe_after_route = phase == "reserve" and (paid or self._neurohub_work_rule_eligible(task_id, mode))
+    probe_after_route = phase == "reserve" and (
+        paid or self._neurohub_work_rule_eligible(task_id, mode, attempt))
     if phase in ("reserve", "admit") and self.agent.launch_probe_command and not probe_after_route:
         obs = self._capture_launch(task_id, attempt)
         if quota_required and obs is not None and not obs.available:
@@ -118,6 +129,15 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
                     and fresh.get("RES_ADMITTED") == "1" and fresh.get("RES_GENERATION")):
                 if receipt := self._neurohub_reservation(attempt, gate):
                     self._neurohub_admits[attempt.id] = receipt
+                if limit_router is not None:
+                    binding = self._limit_admission_binding(attempt, gate)
+                    if binding and reserved == binding[:3]:
+                        self._limit_admits[attempt.id] = (
+                            attempt.turns + 1, binding, ReleasedAdmission(reserved[1], work_intake),
+                        )
+        if (phase == "reserve" and limit_router is not None
+                and hook_env.get(WORK_ELIGIBLE_VAR) == "1"):
+            gate[LIMIT_WORK_INTAKE] = True
         if phase in ("reserve", "admit"):
             self._route_hold_seen = None
         return "", gate

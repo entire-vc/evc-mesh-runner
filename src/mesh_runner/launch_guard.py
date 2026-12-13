@@ -19,6 +19,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -27,14 +28,22 @@ import tomllib
 from pathlib import Path
 
 if __package__:
-    from . import headless_enrollment, runtime_identity
+    from . import (artifact_peer, headless_enrollment, lane_write_policy, lane_writer_lock,
+                   limit_router_activation, runtime_identity)
 else:  # the installed launcher is invoked by its absolute script path
+    import artifact_peer
     import headless_enrollment
+    import lane_write_policy
+    import lane_writer_lock
+    import limit_router_activation
     import runtime_identity
 
 CAPABILITY = 1
 HANDOFF = '_MESH_RUNNER_GUARDED_LOCK'
 MARKER = 'activated-release.json'
+DISPATCH_UNVERIFIED = 'lane-write-boundary-dispatch-unverified'
+DISPATCH_PLAN_SHA256 = 'lane_write_boundary_install_plan_sha256'
+DISPATCH_ADMISSION = Path('/private/var/db/mesh-runner/dispatch-admission.json')
 
 
 class GuardRefused(RuntimeError):
@@ -46,6 +55,10 @@ def digest(raw):
 
 
 def target_identity(release: Path) -> str:
+    return _target_inputs(release)[0]
+
+
+def _target_inputs(release: Path) -> tuple[str, bytes | None]:
     source = release / 'src' / 'mesh_runner'
     module = source / 'launch_guard.py'
     try:
@@ -59,16 +72,18 @@ def target_identity(release: Path) -> str:
     paths = sorted(source.rglob('*.py'))
     if not paths or len(paths) > 2048 or not (source / 'runner.py').is_file():
         raise GuardRefused('target-tree-invalid')
-    entries, size = [], 0
+    entries, size, adapter_pin = [], 0, None
     for path in paths:
         if path.is_symlink() or not path.is_file():
             raise GuardRefused('target-tree-invalid')
         raw = path.read_bytes()
+        if path == source / limit_router_activation.PIN_FILE:
+            adapter_pin = raw
         size += len(raw)
         if size > 16 * 1024 * 1024:
             raise GuardRefused('target-tree-too-large')
         entries.append([str(path.relative_to(release)), digest(raw)])
-    return digest(json.dumps(entries, separators=(',', ':')).encode())
+    return digest(json.dumps(entries, separators=(',', ':')).encode()), adapter_pin
 
 
 def configured_state(config: Path) -> tuple[Path, str]:
@@ -77,6 +92,8 @@ def configured_state(config: Path) -> tuple[Path, str]:
 
 def configured_snapshot(raw: bytes) -> tuple[Path, str]:
     runner = tomllib.loads(raw.decode())['runner']
+    if not isinstance(runner, dict):
+        raise GuardRefused('runner-config-invalid')
     try:
         runtime_identity.check(runtime_identity.parse(runner.get('runtime_identity')), os.environ)
     except ValueError as exc:
@@ -238,14 +255,126 @@ def assert_held(fd: int, path: Path):
 def verify_activation_inputs(release: Path, config: Path, binding: dict) -> None:
     snapshot = config.read_bytes()
     expected = Path(binding['state']), binding['config_sha256']
-    if configured_snapshot(snapshot) != expected or target_identity(release) != binding['tree']:
+    identity, adapter_pin = _target_inputs(release)
+    if configured_snapshot(snapshot) != expected or identity != binding['tree']:
         raise GuardRefused('activation-input-changed')
     try:
-        verified = headless_enrollment.verify_enrollment(snapshot, config)
-    except headless_enrollment.EnrollmentRefused as exc:
+        raw = tomllib.loads(snapshot.decode())
+        runner = raw['runner']
+        settings = lane_write_policy.parse_settings(runner.get("lane_write_boundary"))
+        if settings is None:
+            verified = headless_enrollment.verify_enrollment(snapshot, config)
+            if verified is not None:
+                binding[headless_enrollment.VERIFIED_CONFIG], binding[headless_enrollment.VERIFIED_ROUTES] = verified
+        else:
+            pool_root = runner.get("workspace_pool_root")
+            if not isinstance(pool_root, str) or Path(pool_root).as_posix() != pool_root:
+                raise ValueError("lane write boundary requires explicit workspace_pool_root")
+            modes = {}
+            admission = runner.get("artifact_peer_admission")
+            if settings.workspace_pool_aliases or settings.lane_unix_sockets or admission is not None:
+                agents = raw.get("agents", [])
+                if not isinstance(agents, list) or not all(
+                    isinstance(agent, dict) and isinstance(agent.get("name"), str) for agent in agents
+                ):
+                    raise ValueError("lane write boundary lane inventory is invalid")
+                modes = {agent["name"]: agent.get("launch_mode", "") for agent in agents}
+            state = Path(binding["state"])
+            artifact_peer.parse_settings(admission, modes, boundary=settings, state=state)
+            binding.update(settings.profile_digests(release, config, state, Path(pool_root), pool_owners=modes))
+        pin = limit_router_activation.parse_pin(adapter_pin)
+        if pin is not None:
+            agents = raw.get('agents', [])
+            if not isinstance(agents, list) or not all(isinstance(agent, dict) for agent in agents):
+                raise GuardRefused('limit-router-adapter-lane-mismatch')
+            lanes = [agent.get('name') for agent in agents]
+            limit_router_activation.verify(release, pin, lanes)
+            binding[limit_router_activation.RECEIPT] = pin
+    except (ValueError, limit_router_activation.AdapterRefused) as exc:
         raise GuardRefused(str(exc)) from None
-    if verified is not None:
-        binding[headless_enrollment.VERIFIED_CONFIG], binding[headless_enrollment.VERIFIED_ROUTES] = verified
+
+
+def inspect_lane_boundary(release: Path, config: Path) -> dict:
+    """Describe the target guard's exact inputs before host admission."""
+    release, config = release.resolve(strict=True), config.resolve(strict=True)
+    if Path(__file__).resolve().parents[2] != release:
+        raise GuardRefused('lane-write-boundary-target-guard-required')
+    state, config_sha = configured_state(config)
+    binding = {'version': 1, 'release': str(release), 'tree': target_identity(release),
+               'config': str(config), 'config_sha256': config_sha, 'state': str(state)}
+    verify_activation_inputs(release, config, binding)
+    if lane_write_policy.VERIFIED_PROFILE not in binding:
+        raise GuardRefused('lane-write-boundary-not-configured')
+    return binding
+
+
+def read_dispatch_admission() -> bytes:
+    """Read the authorized installer's projection through root-owned directories."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(DISPATCH_ADMISSION.anchor, dir_flags)
+    try:
+        for component in (*DISPATCH_ADMISSION.parts[1:-1], None):
+            info = os.fstat(directory)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise GuardRefused(DISPATCH_UNVERIFIED)
+            lane_writer_lock.require_no_acl(directory)
+            if component is not None:
+                child = os.open(component, dir_flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+        name = DISPATCH_ADMISSION.name
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o444 or not 0 < info.st_size <= 256 * 1024):
+                raise GuardRefused(DISPATCH_UNVERIFIED)
+            lane_writer_lock.require_no_acl(fd)
+            content = stream.read(info.st_size + 1)
+            observed = os.fstat(fd)
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (len(content) != info.st_size or observed != info or current != info
+                    or observed.st_ctime_ns != info.st_ctime_ns or current.st_ctime_ns != info.st_ctime_ns):
+                raise GuardRefused(DISPATCH_UNVERIFIED)
+            return content
+    finally:
+        os.close(directory)
+
+
+def _unique_pairs(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError('duplicate dispatch admission field')
+    return value
+
+
+def verify_dispatch_admission(release: Path, binding: dict) -> None:
+    has_boundary = lane_write_policy.VERIFIED_PROFILE in binding
+    try:
+        raw = read_dispatch_admission()
+    except FileNotFoundError:
+        if not has_boundary:
+            return
+        raise GuardRefused(DISPATCH_UNVERIFIED) from None
+    except (OSError, lane_writer_lock.Refused):
+        raise GuardRefused(DISPATCH_UNVERIFIED) from None
+    if not has_boundary or Path(__file__).resolve().parents[2] != release:
+        raise GuardRefused(DISPATCH_UNVERIFIED)
+    expected = {key: value for key, value in binding.items() if key != DISPATCH_PLAN_SHA256}
+    try:
+        admission = json.loads(raw, object_pairs_hook=_unique_pairs)
+        if (not isinstance(admission, dict) or admission.keys() != {'version', 'install_plan_sha256', 'binding'}
+                or type(admission['version']) is not int or admission['version'] != 1
+                or json.dumps(admission['binding'], sort_keys=True) != json.dumps(expected, sort_keys=True)):
+            raise GuardRefused(DISPATCH_UNVERIFIED)
+        plan = admission['install_plan_sha256']
+        if not isinstance(plan, str) or not re.fullmatch(r'[0-9a-f]{64}', plan):
+            raise GuardRefused(DISPATCH_UNVERIFIED)
+        if binding.get(DISPATCH_PLAN_SHA256, plan) != plan:
+            raise GuardRefused(DISPATCH_UNVERIFIED)
+        binding[DISPATCH_PLAN_SHA256] = plan
+    except ValueError:
+        raise GuardRefused(DISPATCH_UNVERIFIED) from None
 
 
 def check_locked(release: Path, config: Path, fd: int, previous_config: Path | None = None) -> dict:  # noqa: ARG001
@@ -257,6 +386,7 @@ def check_locked(release: Path, config: Path, fd: int, previous_config: Path | N
     binding = {'version': 1, 'release': str(release), 'tree': identity,
                'config': str(config), 'config_sha256': config_sha, 'state': str(state)}
     verify_activation_inputs(release, config, binding)
+    verify_dispatch_admission(release, binding)
     validate_pending_binding(state, binding, release)
     return binding
 
@@ -278,6 +408,7 @@ def prepare(release: Path, config: Path, *, bind: bool = True, previous_config: 
                    'config': str(config), 'config_sha256': config_sha, 'state': str(state)}
         # Both config and complete target tree are checked again under singleton.
         verify_activation_inputs(release, config, binding)
+        verify_dispatch_admission(release, binding)
         validate_pending_binding(state, binding, release)
         if bind:
             publish_marker(state, binding)
@@ -291,22 +422,28 @@ def prepare(release: Path, config: Path, *, bind: bool = True, previous_config: 
         raise
 
 
-def inherited_lock(cfg, *, headless_only: bool = False):
+def inherited_lock(cfg, *, require_if_enrolled: bool = False):
     """Adopt only a held fd for this inode/config/target; never unlock/relock it."""
     raw = os.environ.get(HANDOFF)
-    if raw is None and not (headless_only and cfg.artifact_peer_admission is not None):
+    lane_boundary = getattr(cfg, "lane_write_boundary", None)
+    pinned = getattr(cfg, "artifact_peer_admission", None) is not None and lane_boundary is None
+    if raw is None and lane_boundary is not None:
+        raise GuardRefused('lane-write-boundary-unverified')
+    if raw is None and not (require_if_enrolled and pinned):
         return None
     try:
         value = json.loads(raw) if raw is not None else {}
         if not isinstance(value, dict):
             raise ValueError()
         proof = headless_enrollment.VERIFIED_CONFIG
-        opted_in = cfg.artifact_peer_admission is not None
-        if headless_only and not opted_in and proof not in value:
-            return None
+        lane_proof = lane_write_policy.VERIFIED_PROFILE
         os.environ.pop(HANDOFF, None)
-        if opted_in and proof not in value:
+        if pinned and proof not in value:
             raise GuardRefused('headless-enrollment-unverified')
+        if lane_boundary is not None and (lane_proof not in value or DISPATCH_PLAN_SHA256 not in value):
+            raise GuardRefused('lane-write-boundary-unverified')
+        if lane_proof in value and lane_boundary is None:
+            raise GuardRefused('lane-write-boundary-unverified')
         if proof in value and (
                 value[proof] != cfg.native_config_preimage
                 or value.get('config_sha256') != cfg.native_config_preimage):
@@ -318,27 +455,50 @@ def inherited_lock(cfg, *, headless_only: bool = False):
         fd = value['fd']
         if type(fd) is not int or fd < 3:
             raise ValueError()
+        release = Path(__file__).resolve().parents[2]
         state = cfg.state_dir.resolve()
+        if lane_boundary is not None:
+            profiles = lane_boundary.profile_digests(Path(value['release']), Path(cfg.config_path),
+                                                     cfg.state_dir, cfg.pool_root,
+                                                     pool_owners=(agent.name for agent in cfg.agents))
+            if (any(value.get(key) != expected for key, expected in profiles.items()) or
+                    value.get('config_sha256') != cfg.native_config_preimage):
+                raise ValueError()
         path = state / 'runner.lock'
         info, actual = os.fstat(fd), path.stat()
+        binding = {key: item for key, item in value.items() if key not in ('fd', 'device', 'inode')}
         if ((info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)
                 or (info.st_dev, info.st_ino) != (value['device'], value['inode'])
                 or value['state'] != str(state) or not cfg.config_path
                 or configured_state(Path(cfg.config_path)) != (state, value['config_sha256'])
                 or str(Path(cfg.config_path).resolve()) != value['config']
-                or Path(__file__).resolve().parents[2] != Path(value['release'])
-                or target_identity(Path(value['release'])) != value['tree']
-                or json.loads((state / MARKER).read_text()) != {k: v for k, v in value.items() if k not in ('fd', 'device', 'inode')}):
+                or str(release) != value['release']
+                or json.loads((state / MARKER).read_text()) != binding):
             raise ValueError()
         # The same open description must actually own the existing singleton.
         assert_held(fd, path)
-        if opted_in:
+        identity, adapter_pin = _target_inputs(release)
+        if identity != value['tree']:
+            raise ValueError()
+        if lane_boundary is not None:
+            verify_dispatch_admission(release, binding)
+        pin = limit_router_activation.parse_pin(adapter_pin)
+        if value.get(limit_router_activation.RECEIPT) != pin:
+            raise ValueError()
+        if pin is not None:
+            if cfg.native_config_preimage != value['config_sha256']:
+                raise ValueError()
+            cfg.guarded_limit_router = limit_router_activation.verify(
+                release, pin, [agent.name for agent in cfg.agents])
+        if pinned:
             routes = value[headless_enrollment.VERIFIED_ROUTES]
             if not isinstance(routes, dict) or routes.keys() != cfg.artifact_peer_admission.broker_sockets.keys():
                 raise ValueError()
             cfg.headless_route_pins = routes
         os.set_inheritable(fd, False)
         return os.fdopen(fd, 'r+')
+    except limit_router_activation.AdapterRefused as exc:
+        raise GuardRefused(f'inherited-singleton-invalid: {exc}') from None
     except (OSError, ValueError, KeyError, TypeError, GuardRefused):
         raise GuardRefused('inherited-singleton-invalid') from None
 
@@ -349,11 +509,19 @@ def main(argv=None):
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--previous-config', type=Path, default=None,
                         help='accepted for compatibility; unused')
-    parser.add_argument('--check', action='store_true')
+    preflight = parser.add_mutually_exclusive_group()
+    preflight.add_argument('--check', action='store_true')
+    preflight.add_argument('--inspect-lane-boundary', action='store_true',
+                           help='print the target inputs for independent host admission')
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--log-level', default='INFO')
     args = parser.parse_args(argv)
     try:
+        if args.inspect_lane_boundary:
+            if args.once:
+                parser.error('--once cannot be combined with --inspect-lane-boundary')
+            print(json.dumps(inspect_lane_boundary(args.target_release, args.config), sort_keys=True))
+            return 0
         lock, value = prepare(args.target_release, args.config, bind=not args.check,
                             previous_config=args.previous_config)
         if args.check:
@@ -363,8 +531,9 @@ def main(argv=None):
         env = dict(os.environ)
         env['PYTHONPATH'] = str(Path(value['release']) / 'src')
         env[HANDOFF] = json.dumps(value, sort_keys=True)
+        python_flags = ['-P'] if limit_router_activation.RECEIPT in value else []
         # Existing interpreter and existing CLI; no service, worker or second owner.
-        os.execve(sys.executable, [sys.executable, '-m', 'mesh_runner.cli',
+        os.execve(sys.executable, [sys.executable, *python_flags, '-m', 'mesh_runner.cli',
                   'once' if args.once else 'run', '--config', value['config'],
                   '--log-level', args.log_level], env)
     except (GuardRefused, OSError, ValueError, KeyError) as exc:

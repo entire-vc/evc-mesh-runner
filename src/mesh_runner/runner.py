@@ -38,6 +38,7 @@ import threading
 import time
 import urllib.error
 import uuid
+from collections.abc import Mapping
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -76,6 +77,8 @@ from . import runtime_identity
 from . import lane_transfer
 from . import lane_admission
 from . import lane_writer_lock
+from .lane_write_policy import LaneWritePolicy
+from .merge_command import MERGE_QUEUED, MERGE_RIGHTS, merge_404, render_argv, run as run_merge_command
 from . import merge_job
 from . import __version__
 from . import effort_policy
@@ -93,13 +96,14 @@ from . import receipt_spend
 from . import operator_alert
 from . import harness_hold
 from . import first_start, start_hold
+from .first_start import GAVE_UP_REFED_NOTE, LEFT_WHILE_IDLE
 from . import prestart_hold
 from . import op_resolve
 from . import delivery_resolution
 from . import asks
 from . import card_wait_reconcile
 from . import limit_hold
-from .limit_routing import LimitRequest, LimitRouter
+from .limit_routing import LimitRequest, LimitRouter, ReleasedAdmission
 from . import deploy_inventory
 from . import next_action
 from . import merge_order, ship_handoff
@@ -134,6 +138,7 @@ from . import path_guard
 from . import delivery_recovery
 from . import launch_guard
 from . import watchdog
+from . import spend_attribution
 from .adapters.base import Adapter, Launch, LaunchExecError, LaunchProbeDenied, TurnResult, group_alive, interrupt_group, pid_reused, proc_stamp, read_events
 from .adapters.acp import ACPAdapter
 from .acp_bridge import MESH_KEY_ENV as ACP_MESH_KEY_ENV
@@ -157,9 +162,9 @@ from . import lifecycle_wait
 from . import services
 from . import recovery_wait
 from . import stall_wait
-from . import config_receipt
+from . import config_receipt, config_reload
 from . import config as config_mod
-from .config import AgentConfig, RunnerConfig, read_env_file
+from .config import AgentConfig, RunnerConfig, bind_lane_write_policy, read_env_file
 from .effects import (ACCESS_LABELS, BACKLOG_BLOCKER, EDGE_REMOVED_MARK, DECISION_REQUEST_LABEL, SKIP_EVALUATE, SKIP_EVERY, Effects, own_schedule,
                       own_schedule_of, skip_state, is_ops_request)
 from .chat import ChatConfigError, ChatKeeper, ChatSpec, env_digest
@@ -181,7 +186,7 @@ from .wake import (_read_pinned, ci_result_detail, GitHub, GitLab, red_merge_sta
 from .workspace import (
     DIRTY_HOLD_NOTE, BranchInUse, CheckpointSuspendError, InventoryError, MaintenanceHeld,
     OwnershipAdmissionRefused, RepoSpec, RestoreRefused, WorkspaceError, WorkspacePool,
-    base_lock as maintenance_lock, git,
+    _run_git as run_workspace_git, base_lock as maintenance_lock, workspace_execution_policy,
 )
 from .workspace_scope import (RECEIPT_KEY, assignment_problem, metadata_instructions, metadata_only, metadata_receipt,
                               read_only, recorded_scope)
@@ -210,7 +215,6 @@ TURN_CAP_WINDOW = 10                # turn cap: how many recent outcomes are loo
 CAP_WAIT = "cap_wait"                # store mark: a capped task waiting for new input
 # store mark: the UTC day a RUNNER GAVE UP with nobody above this agent started the card again in a fresh session
 GAVE_UP_REFED = "gave_up_refed"
-GAVE_UP_REFED_NOTE = "gave up: started again in a fresh session"   # note of the attempt that gave up and was re-fed
 HANDBACK_WAIT = "handback_wait"      # store mark: the WAIT a review session handed the task back with
 VCS_CAP_WAITS = ("pipeline", "mr", "merge")   # declared waits a cap evaluates instead of "any link change"
 LOOP_COMMENT_MIN = 40               # loop guard: shortest gist (characters) of a comment that counts as news
@@ -247,8 +251,6 @@ REVIEW_NO_VERDICT_EVENTS = frozenset({"quiet_resolution", "operator_resolution",
 TASK_WIDE = "*"     # marks agent for once-per-task limits that must hold across a reassignment
 REVIEW_REFUSAL_GAP = dt.timedelta(hours=1)
 REVIEW_REFUSALS_AFTER_NOTICE = 2      # refusals a card gets after a comment once its notice was given today    # refusals further apart than this are not one streak
-# attempts that did no work of their own: the task left the agent while it was parked
-LEFT_WHILE_IDLE = ("task left the agent while waiting", "task left the agent before resuming")
 OWN_REVIEW_RESENT = "sent to review again: the card stays in review, the review router assigns the reviewer"
 CLOCK_SLACK = dt.timedelta(minutes=2)     # runner clock vs Mesh clock when matching comments to an attempt
 SELF_ECHO = dt.timedelta(minutes=2)       # webhooks of the agent's own last push/merge land this late
@@ -450,17 +452,9 @@ def agent_env(agent: AgentConfig) -> dict[str, str]:
     return session_env(agent.env)
 
 
-MERGE_TAIL_LINES = 40
-MERGE_TAIL_CHARS = 6000
-MERGE_LINE_CHARS = 2000        # bytes kept of one output line
 MERGE_HISTORY = 8
 MERGE_ENV_RETRIES = 3
 MERGE_FOLLOWS = 5                  # head moves followed by the gate per wait
-# the merge gate's last line when it is queued behind a pipeline: the one convention the runner parses
-MERGE_QUEUED = re.compile(r"^\s*⏳\s*WAIT\s+pipeline:(?P<target>[\w.\-/]+#[1-9]\d{0,11})(?!\d)")
-# the gate's last line when every check passed but the lane's GitLab identity may not merge into the
-# target (a protected branch, a Developer author): the merge goes to the card's lead
-MERGE_RIGHTS = re.compile(r"^\s*⛔\s*MERGE\s+RIGHTS\s+(?P<target>[\w.\-/]+![1-9]\d{0,11})(?!\d)")
 MERGE_DELEGATE_READS = 5           # unreadable reads of the lead's merge-only card before the author is told
 # the note the lead's runner leaves on its merge-only card when the lead may not merge either; the
 # author's wait reads it there (a runner note wakes nobody by itself)
@@ -471,40 +465,6 @@ LEAD_RIGHTS_NOTE = re.compile(r"^\[runner\] merge gate: ⛔ MERGE RIGHTS (?P<tar
 MERGER_NO_ACCESS = "merger-no-access"
 NO_ACCESS_NOTE = "merge gate: ⛔ MERGER NO ACCESS"
 MERGE_ONLY_REASON_CHARS = 600      # of the closed merge-only card's last comment quoted to the author
-
-
-def merge_404(tail: str, iid: str) -> bool:
-    """The gate's output says GitLab answered 404 for merge request ``iid`` (glab: ``failed to get
-    merge request <iid>: 404 Not Found``; the API path ``merge_requests/<iid>``), anywhere in the tail:
-    tool noise may follow the refusal line."""
-    pat = re.compile(r"(?i)(?:merge[ _]requests?[/ ]+!?" + re.escape(str(iid)) + r"(?!\d))[^\n]*\b404\b")
-    return bool(pat.search(tail or ""))
-
-
-def _drain_tail(stream, tail: "collections.deque[bytes]") -> None:
-    """Read ``stream`` to EOF keeping only the last ``tail.maxlen`` non-blank lines, each cut to
-    MERGE_LINE_CHARS bytes. Memory is bounded by lines x cap plus one read chunk, however much
-    the child prints or however long one line is."""
-    cur = bytearray()
-    while True:
-        chunk = stream.read(65536)
-        if not chunk:
-            break
-        parts = chunk.split(b"\n")
-        for n, part in enumerate(parts):
-            if len(cur) < MERGE_LINE_CHARS:
-                cur += part[:MERGE_LINE_CHARS - len(cur)]
-            if n < len(parts) - 1:
-                if cur.strip():
-                    tail.append(bytes(cur))
-                cur.clear()
-    if cur.strip():
-        tail.append(bytes(cur))
-
-
-def _clip(tail) -> str:
-    """The drained lines as text, the whole bounded by MERGE_TAIL_CHARS."""
-    return "\n".join(ln.decode("utf-8", "replace") for ln in tail)[-MERGE_TAIL_CHARS:]
 
 
 def _requires_release_confirmation(gate: dict) -> bool:
@@ -561,6 +521,13 @@ def _turn_number(path: Path) -> int:
     return int(m.group(1)) if m else 0
 
 
+@dataclasses.dataclass(frozen=True)
+class _LimitRelease:
+    scope: tuple
+    admission: ReleasedAdmission | None
+    work_intake_key: str | None
+
+
 class AgentRunner:
     def __init__(self, cfg: RunnerConfig, agent: AgentConfig, store: Store, mesh: MeshClient | None = None,
                  adapter: Adapter | None = None, gitlab: GitLab | None = None,
@@ -572,7 +539,8 @@ class AgentRunner:
             lane_transfer.assert_admitted(store, agent.name, writer_lock=self._writer_lock,
                                           pool_root=cfg.pool_root)
             self._limit_router = limit_router
-            self._limit_released: dict[str, tuple] = {}   # in-memory proof; never reconstructed from marks
+            self._limit_admits: dict[str, tuple[int, tuple, ReleasedAdmission]] = {}
+            self._limit_released: dict[str, _LimitRelease] = {}
             self._initialize(cfg, agent, store, mesh, adapter, gitlab)
         except BaseException:
             if self._writer_lock is not None:
@@ -592,7 +560,10 @@ class AgentRunner:
         self._settling: str | None = None       # the attempt settle() is ending now
         # the runner decides how turns run (launch_mode); an agent may override it
         self.launch_mode = agent.launch_mode or cfg.launch_mode
-        self._tmux = interactive.Tmux(cfg.tmux_binary)
+        boundary = cfg.lane_write_boundary
+        self._lane_write_policy = bind_lane_write_policy(cfg, agent.name)
+        self._lane_tmux_socket = None if boundary is None else boundary.tmux_socket
+        self._tmux = interactive.Tmux(cfg.tmux_binary, socket_path=self._lane_tmux_socket)
         self._reap_due = 0.0
         self._dead_slot_seen: dict[str, float] = {}      # slot path -> monotonic time of the last look
         self._ownership_seen: dict[str, float] = {}      # task id -> monotonic time of the last note look
@@ -691,13 +662,14 @@ class AgentRunner:
                                             max_age_hours=float(c.get("max_age_hours", 0)),
                                             adopt=bool(c.get("adopt", False)),
                                             tmux=[cfg.tmux_binary, *list(c.get("tmux_args") or [])]),
-                                   agent.name, agent.profile_dir, cfg.state_dir)
+                                   agent.name, agent.profile_dir, cfg.state_dir,
+                                   write_policy=self._lane_write_policy, tmux_socket=self._lane_tmux_socket)
         self.pool = WorkspacePool(store, cfg.pool_root, agent.repos, agent.identity, env=self.env,
                                   owner=agent.name, min_free_gb=cfg.min_free_gb,
                                   checkpoint_exclude_names=cfg.checkpoint_exclude_names,
                                   archive_root=cfg.archive_root,
                                   archive_require_mount=cfg.archive_require_mount,
-                                  writer_lock=self._writer_lock)
+                                  writer_lock=self._writer_lock, write_policy=self._lane_write_policy)
         self.pool.between = self._between_repos
         # Mesh repository_access, last-known-good from the Store (survives a restart during an outage)
         self.access = repo_access.AccessKeeper(store, agent.name)
@@ -809,10 +781,15 @@ class AgentRunner:
             log.warning("event log: %s", e)
 
     def _launch(self, base: Adapter) -> Adapter:
+        admission = self.cfg.artifact_peer_admission
+        fresh_pane = (self._lane_write_policy is not None and admission is not None
+                      and self.agent.name in admission.broker_sockets)
         return interactive.wrap(base, self.agent.name, self.launch_mode, self.cfg.state_dir,
                                 self.cfg.tmux_binary, self.cfg.interactive_max_sessions,
                                 background_wait_minutes=self.cfg.background_wait_minutes,
-                                memory_floor=(self.cfg.memory_hold_free_pct, self.cfg.memory_hold_swap_mb))
+                                memory_floor=(self.cfg.memory_hold_free_pct, self.cfg.memory_hold_swap_mb),
+                                write_policy=self._lane_write_policy, tmux_socket=self._lane_tmux_socket,
+                                fresh_pane=fresh_pane)
 
     def reap_interactive(self) -> None:
         """Close interactive sessions nobody will use warm (see interactive.reap). Runs in
@@ -2653,8 +2630,9 @@ class AgentRunner:
         except (MeshError, OSError, ValueError, TypeError):
             return False
 
-    def _neurohub_work_rule_eligible(self, task_id: str, mode: str) -> bool:
-        """New working intake or this rule's existing attempt; never adopt legacy sessions."""
+    def _neurohub_work_rule_eligible(self, task_id: str, mode: str,
+                                     attempt: Attempt | None = None) -> bool:
+        """New intake, existing paid scope, or the exact turn routed after release."""
         if codex_single_start.protected(task_id):
             return False
         if (not self.agent.neurohub_work_tasks or not self.agent.api_optin
@@ -2678,7 +2656,20 @@ class AgentRunner:
                     marked = ((receipt and receipt[0] == previous.id)
                               or bool(self.store.mark(self.agent.name, task_id, f'neurohub_work_rule:{previous.id}')))
                     if not marked:
-                        return False
+                        if (self._limit_router is None or mode != "work" or attempt is None
+                                or attempt.id != previous.id or attempt.turns != previous.turns):
+                            return False
+                        routed = self.store.mark(self.agent.name, task_id,
+                                                 f"limit_routed_work:{previous.id}")
+                        if not routed:
+                            return False
+                        if routed[0] != str(previous.turns):
+                            intent = previous.wait.get("interactive_prompt_intent")
+                            if (previous.state != "ready" or not isinstance(intent, dict)
+                                    or intent.get("retryable") is not True
+                                    or attempt.wait.get("interactive_prompt_intent") != intent
+                                    or routed[0] != self._limit_prompt_retry_key(intent, previous.turns + 1)):
+                                return False
             return True
         except (MeshError, OSError, ValueError, TypeError):
             return False
@@ -3031,6 +3022,10 @@ class AgentRunner:
         routed = self._routed_harness
         rebind_harness = routed != a.harness and (routed == self.agent.harness or routed in self.alt_adapters)
         launch_harness = routed if rebind_harness else a.harness
+        write_policy = getattr(self, "_lane_write_policy", None)
+        if write_policy is not None and launch_harness not in ('claude', 'codex'):
+            self._hold_task_env(a, "lane-write-boundary-unsupported-route", expect)
+            return False
         if (neurohub_recovery.bound_scope(self.store, a)
                 and launch_harness != neurohub_recovery.HARNESS):
             self._hold_task_env(a, NEUROHUB_ROUTE_CHANGED, expect)
@@ -3165,6 +3160,11 @@ class AgentRunner:
                 self.store.update(a, harness=routed)
             a = self.store.get(a.id) or a
         adapter = self.adapter_for(a.harness)
+        interactive_driver = isinstance(adapter, interactive.InteractiveAdapter)
+        if write_policy is not None and interactive_driver and (
+                adapter.write_policy != write_policy or adapter.tmux_socket != self._lane_tmux_socket):
+            self._hold_task_env(a, "lane-write-boundary-unsupported-route", expect)
+            return False
         container_acp = isinstance(adapter, ACPAdapter)
         fenced_acp = container_acp and adapter.config.mesh_checkout_fence
         if container_acp and (len(workspaces) != 1 or (a.turns and (not resume or not a.session_id))):
@@ -3337,7 +3337,6 @@ class AgentRunner:
             self._set_resume_hold(a, time.monotonic() + GATE_HOLD_SECONDS,
                                   "start held: checkout fence file not written")
             return False
-        interactive_driver = isinstance(adapter, interactive.InteractiveAdapter)
         if metadata and interactive_driver:
             return False
         if profile:
@@ -3411,7 +3410,8 @@ class AgentRunner:
                             ("turns", "session_id", "log_path", "turn_started_at", "source_read_at")}}
         # Journal first: a crash between the two writes leaves an orphan journal that no intent
         # names (harmless), never an intent without a journal that recovery cannot classify.
-        interactive.write_delivery(interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id,
+        delivery_directory = interactive.agent_dir(self.cfg.state_dir, self.agent.name)
+        interactive.write_delivery(delivery_directory, a.id,
                                    {"version": 1, "token": intent["token"], "sha256": intent["sha256"],
                                     "phase": "reserved"})
         if not self.life.to_starting(a, expect=expect,
@@ -3438,8 +3438,13 @@ class AgentRunner:
                 self.procs.pop(a.id, None)
                 raise RuntimeError("attempt state changed while starting; session stopped")
             producer = self._artifact_peer_producer()
-            if producer is not None and not interactive_driver:
-                producer.register(a, issued)
+            if producer is not None:
+                if not interactive_driver and write_policy is None:
+                    producer.register(a, issued)
+                elif interactive_driver and adapter.fresh_pane:
+                    producer.register(a, issued, pane=artifact_peer.PaneDelivery(
+                        interactive.delivery_path(delivery_directory, a.id), intent["token"], intent["sha256"],
+                        adapter.write_policy))
 
         launch_env = self._writer_launch_env(a, env, expect)
         if container_acp:
@@ -3512,9 +3517,17 @@ class AgentRunner:
                 return self._deny_launch(a, intent, pending_wait, exc.reason)
             argv = api_mode.with_budget(argv, min(self._api_cfg().pools[p].run for p in api_route.pools))
             api_attempt = f"{a.id}:turn{intent['turn']}"
+        native_policy = None if interactive_driver else write_policy
         if not interactive_driver and a.harness == "claude":
-            argv = headless_acceptance.claude_argv(argv,
-                interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id, intent)
+            directory = interactive.agent_dir(self.cfg.state_dir, self.agent.name)
+            if native_policy is not None:
+                try:
+                    receipt = headless_acceptance.prepare_receipt(directory, a.id, intent['token'])
+                    native_policy = native_policy.with_event_file(receipt)
+                except (OSError, ValueError):
+                    return self._deny_launch(a, intent, pending_wait, 'lane_write_acceptance_unavailable')
+            argv = headless_acceptance.claude_argv(argv, directory, a.id, intent,
+                                                    precreated=native_policy is not None)
         # Last recheck before any native child: a hold/revocation that landed after admission denies.
         from . import access_recovery
         if access_recovery.held(self.store, self.agent.name, a.task_id):
@@ -3535,7 +3548,7 @@ class AgentRunner:
                      and not (api_attempt and k == api_mode.KEY_VAR)}, self.agent.profile_dir)
                 obs = launch_probe.observe(launch_probe.helper_command(
                     self.agent.launch_probe_command, self.agent.launch_probe_version), context,
-                    version=self.agent.launch_probe_version)
+                    version=self.agent.launch_probe_version, write_policy=write_policy)
             except (ValueError, OSError):
                 obs = launch_probe.unknown(launch_probe.LOCAL["invalid"])
             if (interactive_driver and not obs.available and obs.status != "quota_blocked"
@@ -3610,11 +3623,28 @@ class AgentRunner:
                 except single_start.Denied as exc:
                     return self._deny_launch(a, intent, pending_wait, str(exc),
                                              before_spawn if reserved else None)
+            if neurohub.account_ref(routed, env) == "neurohub/gemini":
+                # Drop the incoming values. Only the admitted Runner can place
+                # its private dispatch writer into the canonical bridge.
+                launch_env.pop(spend_attribution.JOURNAL_VAR, None)
+                launch_env.pop(spend_attribution.MODULE_VAR, None)
+                if env.get(neurohub.WORK_VAR) == "1":
+                    try:
+                        if gate.get(spend_attribution.GATE_PROTOCOL) != str(spend_attribution.SCHEMA_VERSION):
+                            raise spend_attribution.Refused("incompatible spend bridge protocol")
+                        launch_env.update(spend_attribution.prepare_launch(
+                            self.cfg.state_dir / "spend-attribution.sqlite", intent["token"],
+                            self.agent.name, self.agent_id, a.task_id, a.mode,
+                            gate[spend_attribution.GATE_HEAD]))
+                    except (KeyError, OSError, sqlite3.Error, spend_attribution.Refused):
+                        return self._deny_launch(a, intent, pending_wait, "neurohub_spend_journal_unavailable",
+                                                 before_spawn if reserved else None)
             proc = adapter.spawn(Launch(argv, self.agent.profile_dir,
                                        launch_env, prompt_text,
                                        registered, None if interactive_driver else interactive.delivery_path(
                                            interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id),
-                                       rendezvous=rendezvous_spec, wrapper_pin=wrapper_pin), log_path)
+                                       rendezvous=rendezvous_spec, wrapper_pin=wrapper_pin,
+                                       write_policy=native_policy), log_path)
         except LaunchProbeDenied as exc:
             self.procs.pop(a.id, None)
             self._api_unspent(a, api_attempt)
@@ -5573,11 +5603,42 @@ class AgentRunner:
         return res.returncode == 0
 
     @staticmethod
+    def _limit_prompt_retry_key(intent: object, launched_turn: int) -> str | None:
+        """Bind quota intake to the pending prompt whose launch will be unwound."""
+        if not isinstance(intent, dict) or type(intent.get("turn")) is not int or intent["turn"] != launched_turn:
+            return None
+        prior = intent.get("prior")
+        if not isinstance(prior, dict) or type(prior.get("turns")) is not int or prior["turns"] != launched_turn - 1:
+            return None
+        token, digest, prompt = (intent.get(k) for k in ("token", "sha256", "prompt"))
+        if (not isinstance(token, str) or not token or not isinstance(prompt, str)
+                or hashlib.sha256(prompt.encode("utf-8")).hexdigest() != digest):
+            return None
+        return json.dumps([launched_turn, token, digest])
+
+    @staticmethod
     def _limit_scope(a: Attempt) -> tuple:
         return (a.id, a.agent, a.task_id, a.turns, a.harness, a.mode, a.state,
-                a.pid, a.stamp, a.turn_started_at)
+                a.pid, a.stamp, a.turn_started_at, AgentRunner._limit_checkout(a))
 
-    def _limit_writer_stopped(self, a: Attempt, proof: tuple | None) -> bool:
+    @staticmethod
+    def _limit_checkout(a: Attempt) -> tuple:
+        checkout = a.checkout or {}
+        generation = checkout.get("generation")
+        return (generation if type(generation) is int else None,
+                checkout.get("request_id"), checkout.get("session_id"))
+
+    @staticmethod
+    def _limit_admission_binding(a: Attempt, gate: dict) -> tuple | None:
+        reservation, profile, backend = (gate.get(k) for k in ("RES_ID", "RES_PROFILE", "RES_BACKEND"))
+        generation, request, session = AgentRunner._limit_checkout(a)
+        if (backend != "server" or gate.get("RES_ADMITTED") != "1" or gate.get("RES_CONSUMED") != "1"
+                or generation is None or generation < 1 or gate.get("RES_GENERATION") != str(generation)
+                or any(not isinstance(value, str) or not value for value in (reservation, profile, request, session))):
+            return None
+        return (reservation, profile, backend, generation, request, session)
+
+    def _limit_writer_stopped(self, a: Attempt, proof: _LimitRelease | None) -> bool:
         """Strictly re-read local writers; absence of a gate is not proof of release.
 
         Unknown inventory, corrupt marks and a superseding attempt all hold. The
@@ -5587,7 +5648,7 @@ class AgentRunner:
         try:
             if proof is None or self._limit_released.get(a.id) is not proof:
                 return False
-            scope, _reservation = proof
+            scope = proof.scope
             current = self.store.get(a.id)
             if (current is None or self._limit_scope(current) != scope
                     or self._limit_scope(a) != scope or a.agent != self.agent.name):
@@ -5626,11 +5687,16 @@ class AgentRunner:
 
         switched = False
         try:
-            if stopped():
+            if proof is not None and stopped():
                 request = LimitRequest(self.agent.name, a.task_id, a.id, a.turns,
-                                       a.harness, a.mode, evidence, stopped)
+                                       a.harness, a.mode, evidence, stopped, admission=proof.admission)
                 switched = self._limit_router(request) is True and stopped()
+                if (switched and a.mode == "work" and proof.work_intake_key
+                        and proof.admission and proof.admission.work_intake):
+                    # Ordinary reserve and admit still run after a route change.
+                    self.store.mark(self.agent.name, a.task_id, f"limit_routed_work:{a.id}", proof.work_intake_key)
         except Exception as exc:
+            switched = False
             log.warning("%s: in-process limit router held (%s)", self.agent.name, type(exc).__name__)
         finally:
             active = False
@@ -6391,9 +6457,9 @@ class AgentRunner:
         parts = []
         for path in sorted(a.workspaces or []):
             try:
-                head = git(Path(path), "rev-parse", "HEAD", timeout=20)
-                diff = git(Path(path), "diff", "HEAD", timeout=20) + "\0" + \
-                    git(Path(path), "status", "--porcelain", "-uall", timeout=20)   # untracked files too
+                head = self.pool.run_git(Path(path), "rev-parse", "HEAD", timeout=20)
+                diff = self.pool.run_git(Path(path), "diff", "HEAD", timeout=20) + "\0" + \
+                    self.pool.run_git(Path(path), "status", "--porcelain", "-uall", timeout=20)
             except (WorkspaceError, OSError, subprocess.SubprocessError):
                 return ""
             parts.append(f"{path}:{head}:{hashlib.sha1(diff.encode(errors='surrogateescape')).hexdigest()}")
@@ -7284,14 +7350,15 @@ class AgentRunner:
             "session_missing": NEUROHUB_SESSION_MISSING,
         }.get(result.provider_status, "")
 
-    def _headless_verdict(self, a: Attempt, intent: dict) -> tuple[str, str]:
+    def _headless_verdict(self, a: Attempt, intent: dict, *, require_provider_ok=False) -> tuple[str, str]:
         """What the native evidence of an ended headless turn says about its prompt, read only:
         ``("completed", <evidence>)`` when it acknowledges this exact input (``_recover_headless_prompt``
         then writes the ack), else the unresolved reason and ``""``."""
         journal = interactive.read_delivery(interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id)
         if journal.get("token") != intent.get("token") or journal.get("sha256") != intent.get("sha256"):
             return "identity-mismatch", ""
-        if journal.get("phase") in ("reserved", "received", "native-exec-error", "launch-probe-denied"):
+        if journal.get("phase") in ("reserved", "received", "native-exec-error", "launch-probe-denied",
+                                    "lane-policy-refused"):
             return "unsent", ""                 # native Popen has not succeeded
         if journal.get("phase") not in ("native-exec-confirmed", "native-exited"):
             return "headless-exec-unconfirmed", ""
@@ -7322,6 +7389,8 @@ class AgentRunner:
             if (journal.get("phase") != "native-exited" or type(code) is not int
                     or code < 0 or (result.provider_status == "ok") != (code == 0)):
                 return "headless-native-exit-mismatch", ""
+            if require_provider_ok and result.provider_status != "ok":
+                return "headless-native-provider-failed", ""
             return "completed", "headless.bound-terminal"
         accepted = (headless_acceptance.accepted(
             interactive.agent_dir(self.cfg.state_dir, self.agent.name), a.id, intent)
@@ -7371,6 +7440,17 @@ class AgentRunner:
         return OutcomeRead(outcome, at, "typed")
 
     def _consume_prompt_intent(self, a: Attempt, intent: dict, *, native_ack: bool = True) -> bool:
+        if native_ack and intent.get("kind") == "headless" and a.harness in neurohub.HARNESSES:
+            try:
+                if self._headless_verdict(a, intent, require_provider_ok=True)[0] == "completed":
+                    spend_attribution.confirm_settle(self.cfg.state_dir / "spend-attribution.sqlite", intent["token"],
+                                                     self.agent.name, self.agent_id, a.task_id)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                log.warning("%s: #%s spend settlement unavailable: %s", self.agent.name, a.task8, type(exc).__name__)
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    # The next settle pass can use the same durable token, even after restart.
+                    return False
         wait = dict(a.wait)
         marks = {}
         for key in ("ci_delivery", "ci_action_delivery", "queue_delivery"):
@@ -8798,7 +8878,7 @@ class AgentRunner:
         # The lock every capture, restore, lease and free of this repository takes: while it is held no
         # operation is in flight (also none that has not yet written its journal), and the hold row
         # committed under it is seen by the next one, which checks the barrier after acquiring it.
-        lock = maintenance_lock(repo.base)
+        lock = maintenance_lock(repo.base, write_policy=self._lane_write_policy)
         if not lock.acquire(blocking=False):
             return done('rejected_operation_in_flight', 'none')
         try:
@@ -8819,6 +8899,8 @@ class AgentRunner:
             rendezvous_requests.validate(request, self.agent.name)
         except (ValueError, KeyError, TypeError):
             return "rejected_schema"
+        if self._lane_write_policy is not None:
+            return "rejected_lane_write_boundary"
         a = self.store.get(request['attempt'])
         if a is None or a.agent != self.agent.name or a.task_id != request['task']:
             return "rejected_identity"
@@ -10735,7 +10817,7 @@ class AgentRunner:
         m["runs"], m["last_run"] = runs + 1, iso()
         m.setdefault("first_run", m["last_run"])
         m["obs"] = self._merge_obs(mr, m.get("pipeline"), m.get("obs"))
-        argv = self._merge_argv(wait["target"], m["sha"])
+        argv = render_argv(self.cfg.merge_command, wait["target"], m["sha"])
         job = {"result": None, "target": wait["target"], "sha": m["sha"]}
 
         def work() -> None:
@@ -10880,46 +10962,10 @@ class AgentRunner:
             return f"merge-only identity check failed ({e}); not merging"
         return ""
 
-    def _merge_argv(self, target: str, sha: str) -> list[str]:
-        project, iid = target.rsplit("!", 1)
-        values = {"{target}": target, "{project}": project, "{iid}": iid, "{sha}": sha}
-        argv = []
-        for part in self.cfg.merge_command:
-            for key, value in values.items():
-                part = part.replace(key, value)
-            argv.append(part)
-        return argv
-
     def _run_merge_command(self, argv: list[str], env: dict) -> tuple[int, str]:
-        """(exit code, last lines of stdout+stderr in order); -1 = could not run or timed out.
-        No shell, no stdin, own process group killed whole on timeout."""
-        try:
-            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, bufsize=0, env=env,
-                                    cwd=self.cfg.merge_command_cwd, start_new_session=True)
-        except (OSError, ValueError) as e:
-            return -1, f"could not run the merge command: {type(e).__name__}: {getattr(e, 'strerror', '') or e}"[:300]
-        tail: collections.deque = collections.deque(maxlen=MERGE_TAIL_LINES)
-        reader = threading.Thread(target=_drain_tail, args=(proc.stdout, tail), daemon=True,
-                                  name="merge-output")
-        reader.start()
-        minutes = self.cfg.merge_timeout_minutes
-        try:
-            proc.wait(timeout=minutes * 60)
-        except subprocess.TimeoutExpired:
-            interrupt_group(proc.pid, signal.SIGKILL)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            reader.join(5)
-            if not reader.is_alive():
-                proc.stdout.close()
-            return -1, _clip(tail) + f"\n[the merge command was killed after {minutes:g} min]"
-        reader.join(5)             # a descendant that left the group may hold the pipe: take what we have
-        if not reader.is_alive():
-            proc.stdout.close()
-        return proc.returncode, _clip(tail)
+        return run_merge_command(argv, env, cwd=self.cfg.merge_command_cwd,
+                                 timeout_minutes=self.cfg.merge_timeout_minutes,
+                                 write_policy=self._lane_write_policy)
 
     def _wait_cycle(self, a: Attempt, wait: dict) -> str:
         """A ``card`` wait whose target card is itself waiting on this agent (a decision from
@@ -11124,7 +11170,7 @@ class AgentRunner:
     def _resume_one(self, a: Attempt) -> None:
         record = rendezvous_requests.active(self.store, a)
         metadata = bool(record and record.get("metadata_only"))
-        if metadata and (record['phase'] != 'armed'
+        if metadata and (self._lane_write_policy is not None or record['phase'] != 'armed'
                          or rendezvous_requests.eligible(a, record['request'], self.agent.name)):
             self._settle_rendezvous(a, cancelled=True)
             return
@@ -12030,159 +12076,33 @@ class AgentRunner:
             path = Path(paths[row['path']])
             receipt.append({'pool': spec.name, 'pool_alias_of': spec.pool_alias_of,
                             'project': spec.project._asdict(), 'workspace': str(path),
-                            'head': git(path, 'rev-parse', 'HEAD', env=self.pool.env),
-                            'branch': git(path, 'rev-parse', '--symbolic-full-name', 'HEAD', env=self.pool.env)})
+                            'head': self.pool.run_git(path, 'rev-parse', 'HEAD', env=self.pool.env),
+                            'branch': self.pool.run_git(path, 'rev-parse', '--symbolic-full-name', 'HEAD',
+                                                        env=self.pool.env)})
         if not receipt:
             return ''
         return '\n' + prefix + json.dumps({
             'workspaces': receipt, 'instruction': 'These are separate workspaces of the same admitted project. '
             'Preserve each HEAD and WIP separately.'}, sort_keys=True) + '\n'
 
+    FRESH_START_REASONS = first_start.FRESH_START_REASONS
+
     def _first_prompt(self, task: dict, mode: str, paths: list[str], changed: dict | None = None,
                       attempt_id: str = "") -> str:
-        if attempt_id:
-            paths = self._issued_paths(attempt_id, paths)
-        if not str(task.get("description") or "").strip():
-            # K5: the prompt carries the description; a listing row may hold it empty, so read the card once
-            try:
-                full = self._task(task["id"]) or {}
-            except MeshError:
-                full = {}
-            task = {**task, **{k: full[k] for k in ("description", "open_dependency_count") if k in full}}
-        comments = self._comments(task["id"])
-        if mode == "review":
-            protocol = prompts.load_preamble(self.agent.review_prompt_file) if self.agent.review_prompt_file else ""
-            changed = changed or {}
-            news, fresh = "", []
-            since = parse_time(changed.get("since"))
-            if since:
-                fresh = foreign_comments(comments, self.agent_id, since)
-                news = prompts.new_comments_block(fresh)
-            out = prompts.review_prompt(task, self.agent.name, paths, comments, self.preamble, protocol,
-                                        changed=changed.get("event", ""), news=news, news_comments=fresh,
-                                        unreviewed_hours=changed.get("unreviewed_hours"),
-                                        harness=self._routed_harness)
-            pre_digest = str(getattr(self, "_prechange_digest", "") or "").strip()
-            if pre_digest:
-                out += (
-                    "\n[runner] PRE-CHANGE v2 review: to SHIP, the first line of your verdict comment must be "
-                    "`Verify: SHIP @<40-hex head_sha>` and the body must include `artifact_id=<uuid>`, "
-                    "`artifact_sha256=<64-hex>`, and `prechange_digest="
-                    f"{pre_digest}`.\n"
-                )
-            return out
-        stopped = self._where_you_stopped(task, paths, comments, attempt_id) if attempt_id else ""
-        return prompts.start_prompt(task, self.agent.name, paths, comments, self.preamble,
-                                    merge=self.merge_enabled, harness=self._routed_harness, stopped=stopped,
-                                    evidence=self._evidence_edges(task["id"], task["id"][:8]),
-                                    named_result=self.cfg.named_result_wait_prompts,
-                                    **shared_result_resume.prompt_capabilities(self))
-
-    # Why a fresh session started on a card this lane worked on, in the words the agent reads. Keys are the
-    # restart reasons the launch records (``_record_launch``: restore_session, ownership_return,
-    # harness_switch, session_missing, session_restart).
-    FRESH_START_REASONS = {
-        "harness_switch": "this lane now runs on another harness ({detail}) and a session cannot move between "
-                          "harnesses",
-        "session_missing": "your previous session could not be found under the account this lane runs on now",
-        "session_unverified": "the restored checkpoint could not prove that it belongs to your previous session",
-        "resume_unsupported": "the harness refused to resume your previous session",
-        "path_changed": "your working copies moved to other paths and this launch cannot guard the old ones",
-        "cwd_or_harness_changed": "this lane's harness or profile directory changed since your previous session",
-        "ownership_return": "the card was closed (done or cancelled) and reopened since your previous session",
-        "turn_cap": "your previous attempt stopped at the turn cap ({detail})",
-        "context_rotation": "one call of your previous session carried more context than this lane's limit, so "
-                            "the runner rotated it; the card, its comments and your working copies hold the "
-                            "state",
-        "gave_up": "the runner gave up on your previous session ({detail}) and nobody above you can take the "
-                   "card, so it started again in this fresh session; end every turn with exactly one Mesh "
-                   "turn command",
-    }
-
-    def _where_you_stopped(self, task: dict, paths: list[str], comments: list[dict], attempt_id: str) -> str:
-        """The "where you stopped" block of a fresh session's first prompt on a card this lane already worked
-        on: this attempt ran turns and lost its session, or an earlier attempt of this lane on the card ran
-        at least one turn. '' for a card the lane never worked on, for review turns, and when the earlier
-        session is about to be kept (an ownership return resumes it)."""
-        a = self.store.get(attempt_id)
-        if a is None or a.mode != "work":
-            return ""
-        prev = None if a.turns else self.store.previous_work(self.agent.name, a.task_id, a.id)
-        if not a.turns and prev is None:
-            return ""
-        reason = self._fresh_start_reason(a, task, prev)
-        if reason is None:
-            return ""
-        mine = [c for c in comments if (c.get("author_id") or (c.get("author") or {}).get("id")) == self.agent_id
-                and not (c.get("body") or "").startswith("[runner")]
-        closing = mine[-1] if mine else None
-        line = ((prev or a).wait or {}).get("line") or ""
-        return prompts.where_you_stopped_block(reason, closing, line, self._linked_merge_requests(task),
-                                               [(p, self._git_status(p)) for p in paths])
-
-    def _fresh_start_reason(self, a: Attempt, task: dict, prev: Attempt | None) -> str | None:
-        """Why this session is new, in plain words; None when the earlier session will be kept."""
-        words = self.FRESH_START_REASONS
-        if a.turns:
-            code, detail = "session_missing", ""
-            for _, kind, raw in self.store.events(a.id):       # the latest recorded cause wins
-                if kind == "restore_session":
-                    try:
-                        info = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if info.get("intent") == "start":
-                        code = info.get("reason") or code
-                elif kind == "harness_switch":
-                    code, detail = kind, raw
-                elif kind == "session_missing":
-                    code = kind
-                elif kind == "session_restart":
-                    code = raw or "session_missing"
-            return words.get(code, "your previous session ended ({code})").format(detail=detail, code=code)
-        keep, why, _ = self._ownership_return_verdict(a, task)
-        if keep:
-            return None
-        if why in words:
-            return words[why].format(detail="")
-        note = (prev.note if prev else "") or ""
-        if note.startswith(GAVE_UP_REFED_NOTE):
-            return words["gave_up"].format(detail=note[len(GAVE_UP_REFED_NOTE) + 2:][:200])
-        if cap := re.search(r"stopped after (\d+) turns", note):
-            return words["turn_cap"].format(detail=f"{cap[1]} turns")
-        if note.startswith(LEFT_WHILE_IDLE) or note.startswith("task left the agent"):
-            return "the card left this lane and came back since your previous attempt ended"
-        return ("your previous attempt on this card ended" + (f" ({note[:200]})" if note else "")
-                + " and a new attempt started")
-
-    def _linked_merge_requests(self, task: dict) -> list[str]:
-        """The card's merge request links, when the task data has them (``vcs_links``) or says it has some
-        (``vcs_link_count``); an unreadable list is left out."""
-        links = task.get("vcs_links")
-        if not isinstance(links, list):
-            if not task.get("vcs_link_count"):
-                return []
-            try:
-                links = self.mesh.vcs_links(task["id"])
-            except (MeshError, OSError):
-                return []
-        out = []
-        for link in links:
-            if not isinstance(link, dict) or link.get("link_type") not in ("pr", "mr", "merge_request"):
-                continue
-            state = ", ".join(str(v) for v in (link.get("status"), link.get("pipeline_status")
-                                                and f"pipeline {link['pipeline_status']}") if v)
-            out.append(f"{link.get('url') or link.get('title') or link.get('external_id')}"
-                       + (f" ({state})" if state else ""))
-        return out[:10]
+        return first_start.build_prompt(self, task, mode, paths, changed, attempt_id)
 
     @staticmethod
-    def _git_status(path: str) -> list[str] | None:
+    def _git_status(path: str, *, write_policy: LaneWritePolicy | None = None) -> list[str] | None:
         """``git status --short`` of a working copy: its lines, or None when it cannot be read."""
         try:
-            done = subprocess.run(["git", "-C", path, "status", "--short"], capture_output=True, text=True,
-                                  timeout=15)
-        except (OSError, subprocess.SubprocessError):
+            if write_policy is not None:
+                # Git's short format has significant leading spaces on the first line.
+                done = run_workspace_git(["git", "-C", path, "status", "--short"], env=dict(os.environ),
+                                         timeout=15, write_policy=write_policy)
+            else:
+                done = subprocess.run(["git", "-C", path, "status", "--short"], capture_output=True, text=True,
+                                      timeout=15)
+        except (OSError, WorkspaceError, subprocess.SubprocessError):
             return None
         if done.returncode != 0:
             return None
@@ -13995,7 +13915,7 @@ class AgentRunner:
                 sys.executable, str(Path(gate_owner.__file__).resolve())])
         if phase in ("reserve", "admit") and self._neurohub_rule_eligible(task_id, mode):
             env[neurohub.TEXT_ELIGIBLE_VAR] = "1"
-        if phase == 'reserve' and self._neurohub_work_rule_eligible(task_id, mode):
+        if phase == 'reserve' and self._neurohub_work_rule_eligible(task_id, mode, attempt):
             env[neurohub.WORK_ELIGIBLE_VAR] = '1'
         if phase in ("reserve", "admit", "paid-recheck") and neurohub_work.native_qa_eligible(
                 self, task_id, mode, attempt if (gate or {}).get("RES_NATIVE_QA") == "1" else None):
@@ -14014,7 +13934,8 @@ class AgentRunner:
                        MESH_RUNNER_CHECKOUT_GENERATION=str(co.get("generation") or ""),
                        MESH_RUNNER_CHECKOUT_SESSION=str(co.get("session_id") or ""))
         for k, v in (gate or {}).items():
-            env[f"MESH_RUNNER_GATE_{k}"] = v
+            if k != start_gate.LIMIT_WORK_INTAKE:
+                env[f"MESH_RUNNER_GATE_{k}"] = v
         if phase == "end":
             att = dict(attestation) if isinstance(attestation, dict) else {}
             if not any(att.values()) and attempt is not None:
@@ -14074,7 +13995,7 @@ class AgentRunner:
             return cached[2]
         obs = launch_probe.observe(launch_probe.helper_command(self.agent.launch_probe_command,
                                                             self.agent.launch_probe_version), context,
-                                   version=self.agent.launch_probe_version)
+                                   version=self.agent.launch_probe_version, write_policy=self._lane_write_policy)
         self._launch_obs[task_id] = (key, time.monotonic(), obs)
         return obs
 
@@ -14246,6 +14167,9 @@ class AgentRunner:
         if router is not None:
             self._limit_released.pop(a.id, None)
             release_scope = self._limit_scope(a)
+            admitted = self._limit_admits.pop(a.id, None)
+            binding = self._limit_admission_binding(a, gate)
+            admission = admitted[2] if admitted and admitted[:2] == (a.turns, binding) else None
         res = str(gate.get("RES_ID") or "")
         att = {k: str(v) for k, v in (getattr(self, "_prechange_end_meta", {}).get(a.id) or {}).items()
                if isinstance(v, str) and v}
@@ -14264,7 +14188,11 @@ class AgentRunner:
         if need_confirm and confirmed:
             self._drop_pending(a.task_id, res)
             if router is not None and outcome in ("turn-end", "pre-send-quota"):
-                self._limit_released[a.id] = (release_scope, res)
+                # A pre-send quota retry restores the prior turn count. Its
+                # work intake follows the exact pending prompt through that rollback.
+                work_intake_key = str(a.turns) if outcome == "turn-end" else self._limit_prompt_retry_key(
+                    a.wait.get("interactive_prompt_intent"), a.turns)
+                self._limit_released[a.id] = _LimitRelease(release_scope, admission, work_intake_key)
         if not need_confirm or confirmed:
             if outcome == "turn-end":
                 self._ship_handed_back(a)      # the writer slot is free: the author may take the card now
@@ -16062,16 +15990,7 @@ class AgentRunner:
         if not self.access.mesh:
             return
         lane = self.lane_repos
-        with_rows = {r["pool"].split("/", 1)[1] for r in self.pool.rows()}
-        for spec in self.cfg.host_repositories:
-            if spec not in lane and spec.name not in with_rows:
-                continue
-            have = self.pool.repos.get(spec.name)
-            if have is None or (have != spec and spec.name not in with_rows):
-                self.pool.repos[spec.name] = spec
-            elif have != spec:
-                log.warning("%s: inventory repository %s differs from the registered one while it has "
-                            "slots; the registered clone stays until they are freed", self.agent.name, spec.name)
+        repo_access.sync_pool_inventory(self.pool, self.cfg.host_repositories, lane)
         self.access.note_legacy_drift(self.agent.repos, lane)
 
     def keep_chat(self) -> None:
@@ -16136,6 +16055,10 @@ class AgentRunner:
                                      lane=self.agent.name, reason=why)
 
     def tick(self) -> dict:
+        with workspace_execution_policy(getattr(self, "_lane_write_policy", None)):
+            return self._tick()
+
+    def _tick(self) -> dict:
         self._check_lane_admission()
         # progress.step names each phase: a lane bound by the runner republishes its row from
         # inside a long phase, and a slow tick is logged with the phases that took its time
@@ -16438,10 +16361,18 @@ class ShipDue:
 
 
 class Runner:
-    def __init__(self, cfg: RunnerConfig, lock: bool = True, *, startup_lock=None):
+    def __init__(self, cfg: RunnerConfig, lock: bool = True, *, startup_lock=None,
+                 limit_routers: Mapping[str, LimitRouter] | None = None):
+        """Wire trusted, in-process limit consumers for explicitly named lanes."""
+        routers = dict(limit_routers or {})
+        configured_lanes = {agent.name for agent in cfg.agents}
+        for lane, router in routers.items():
+            if lane not in configured_lanes or not callable(router):
+                raise ValueError(f"invalid limit router for lane {lane!r}")
         runtime_identity.check(cfg.runtime_identity, os.environ)
         self.cfg = cfg
         native_result_config.state(cfg)
+        self.config_reload = config_reload.Reload(cfg)
         os.umask(0o077)                    # stream logs and the registry hold task content and tokens
         cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = None
@@ -16468,7 +16399,8 @@ class Runner:
         github = GitHub(cfg.github_token, cfg.github_api_url, cfg.github_orgs) if (cfg.github_orgs or cfg.github_token) else None
         gitlab = GitLab(cfg.gitlab_url, cfg.gitlab_token, github) if (cfg.gitlab_url or github) else None
         # one sqlite connection per agent: each agent ticks in its own thread (run_forever)
-        self.agents = [AgentRunner(cfg, a, Store(cfg.state_dir / "runner.sqlite"), gitlab=gitlab)
+        self.agents = [AgentRunner(cfg, a, Store(cfg.state_dir / "runner.sqlite"), gitlab=gitlab,
+                                   limit_router=routers.get(a.name))
                        for a in cfg.agents]
         if self.agents:                    # one host, one memory and one load gate for every agent thread
             for ar in self.agents[1:]:
@@ -16549,9 +16481,11 @@ class Runner:
                 return
 
     def tick(self) -> list[dict]:
+        config_reload.poll_runner(self)
         out = []
         for ar in self.agents:
             try:
+                config_reload.sync_lane(self, ar)
                 out.append(ar.tick())
             except Exception as e:     # one agent's failure must not stop the others
                 log.exception("%s: tick failed: %s", ar.agent.name, e)
@@ -16586,6 +16520,7 @@ class Runner:
                 self.answer_desk.annotate(out)
             status = {"at": iso(), "unix": stamp, "agents": out, "pool": pool,
                       "outcome_sources": self.outcome_sources()}
+            config_reload.add_status(self, status)
             try:                # runner-wide, once: holds of the logins some lane uses now
                 in_use = set()
                 for ar in getattr(self, "agents", ()):
@@ -16646,7 +16581,10 @@ class Runner:
             for state in ("running", "starting", "waiting", "ready", "unknown"):
                 lines.append(f'mesh_runner_attempts{{agent="{name}",state="{state}"}} {counts.get(state, 0)}')
         try:                                    # chats and cards share interactive_max_sessions
-            listed = interactive.Tmux(self.cfg.tmux_binary).all_windows()
+            boundary = getattr(self.cfg, 'lane_write_boundary', None)
+            tmux = (interactive.Tmux(self.cfg.tmux_binary, socket_path=boundary.tmux_socket)
+                    if boundary else interactive.Tmux(self.cfg.tmux_binary))
+            listed = tmux.all_windows()
             chats = sum(1 for _, w in listed if w.startswith(interactive.CHAT_PREFIX))
             lines += ["# TYPE mesh_runner_interactive_windows gauge",
                       f'mesh_runner_interactive_windows{{kind="card"}} {len(listed) - chats}',
@@ -16757,6 +16695,7 @@ class Runner:
         progress.bind((lambda: self._pulse(ar, status, started_wall)) if callable(status) else None,
                       PULSE_SECONDS, eager=eager)
         try:
+            config_reload.sync_lane(self, ar)
             out = ar.tick()
         except Exception as e:         # one agent's failure must not stop the others
             log.exception("%s: tick failed: %s", ar.agent.name, e)
@@ -16800,11 +16739,12 @@ class Runner:
                 try:
                     waiting = [a for a in store.by_state(ar.agent.name, ("waiting",)) if merge_job.active(a.wait)]
                     if waiting and observer is None:
-                        observer = AgentRunner(self.cfg, ar.agent, store, gitlab=ar.gitlab)
+                        observer = AgentRunner(ar.cfg, ar.agent, store, gitlab=ar.gitlab)
                         observer.legacy_pause = ar.legacy_pause
                         observer.lanes = self.agents
                         observer.owners = self._task_owner
                     if waiting:
+                        config_reload.sync_lane(self, observer)
                         # Identity only: a source observer must never refresh repo
                         # grants or otherwise operate the lane's workspace pool.
                         me = observer.mesh.me()
@@ -16984,6 +16924,7 @@ class Runner:
         try:
             self._await_first_rows(stop)
             while not stop.is_set():
+                config_reload.poll_runner(self)
                 self._prune_ignored_if_due()
                 self.roots.refresh_if_due()
                 self.write_status(self.snapshot())

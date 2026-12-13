@@ -1,6 +1,7 @@
 import contextlib
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -8,6 +9,7 @@ import uuid
 from pathlib import Path
 
 from mesh_runner import chat as chat_mod
+from mesh_runner import lane_write_policy
 from mesh_runner.chat import ChatConfigError, ChatKeeper, ChatSpec, env_digest
 from tmux_support import TMUX, needs_tmux
 
@@ -92,6 +94,44 @@ class Chat(unittest.TestCase):
         self.idle.write_text("1")
         self.assertEqual(self.keeper.check(self.env_of(self.env)), "restarted")
         self.assertEqual(self.keeper.option("@mr_owner"), "agent")
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires Darwin Seatbelt')
+    def test_confined_standing_chat_starts_reuses_and_refuses_adoption(self):
+        root = self.root.resolve()
+        state = root / 'state'
+        state.mkdir()
+        sentinel = state / 'sentinel'
+        sentinel.write_text('fixture')
+        endpoint = state / 'protected.sock'
+        policy = lane_write_policy.LaneWritePolicy(
+            lane_write_policy.profile([state], control_sockets=[endpoint]), sentinel)
+        argv = [TMUX, '-S', str(endpoint), '-f', '/dev/null']
+        self.addCleanup(subprocess.run, [*argv, 'kill-server'], capture_output=True)
+        command = [sys.executable, '-c',
+                   'import os, pathlib, sys\n'
+                   'try: pathlib.Path(sys.argv[1]).write_text("unexpected")\n'
+                   'except PermissionError: pathlib.Path(sys.argv[2]).write_text(os.environ["LANE_ACCOUNT"])\n'
+                   'os.execl("/bin/sleep", "sleep", "120")', str(sentinel), str(self.out)]
+        spec = ChatSpec('agentchat', command, idle_command=[TMUX, 'has-session', '-t', '=agentchat'],
+                        adopt=True, tmux=[TMUX])
+        keeper = ChatKeeper(spec, 'agent', root, state, write_policy=policy, tmux_socket=endpoint)
+        self.assertEqual('started', keeper.check(self.env_of(self.env)))
+        self.assertEqual(['a'], self.seen(1))
+        self.assertEqual('fixture', sentinel.read_text())
+        self.assertFalse(keeper.env_file.exists())
+        self.assertTrue(keeper.idle())
+        restarted = ChatKeeper(spec, 'agent', root, state, write_policy=policy, tmux_socket=endpoint)
+        self.assertEqual('kept', restarted.check(self.env_of(self.env)))
+        self.assertEqual(0, subprocess.run([*argv, 'new-session', '-d', '-s', 'foreign',
+                                            '/bin/sleep', '120'], capture_output=True).returncode)
+        foreign = ChatKeeper(ChatSpec('foreign', command, adopt=True, tmux=[TMUX]), 'agent', root, state,
+                             write_policy=policy, tmux_socket=endpoint)
+        self.assertEqual('unverified', foreign.check(lambda: self.fail('unexpected environment read')))
+        self.assertEqual('lane-write-boundary-standing-pane-unverified', foreign.error)
+        self.assertEqual(0, subprocess.run([*argv, 'has-session', '-t', '=foreign'],
+                                            capture_output=True).returncode)
+        with self.assertRaisesRegex(ChatConfigError, 'lane-write-boundary-standing-tmux-unverified'):
+            ChatKeeper(self.spec, 'agent', root, state, write_policy=policy, tmux_socket=endpoint)
 
     def test_crash_loop_backs_off(self):
         spec = ChatSpec(session="dies", command=["/bin/sh", "-c", "exit 3"], tmux=self.tmux)

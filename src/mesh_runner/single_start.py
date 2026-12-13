@@ -342,8 +342,8 @@ def launch(store, a, *, resume=False):
 
 def command(argv=None):
     from . import codex_single_start
-    from .config import load
-    from .workspace import WorkspaceError
+    from .config import bind_lane_write_policy, load
+    from .workspace import WorkspaceError, workspace_execution_policy
     parser = argparse.ArgumentParser(prog="mesh-runner single-start")
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
@@ -392,8 +392,9 @@ def command(argv=None):
                 raise Denied("checkpoint plan requires a canonical repository")
             store = Store(db_path, initialize=False, readonly=True)
             agent = next(agent for agent in cfg.agents if agent.name == args.agent)
-            out = plan(store, cfg.pool_root / args.agent, args.agent, args.task, args.checkpoint_generation,
-                       [*cfg.host_repositories, *agent.repos], cfg.gitlab_url, args.repository, replay=True)
+            with workspace_execution_policy(bind_lane_write_policy(cfg, agent.name)):
+                out = plan(store, cfg.pool_root / agent.name, agent.name, args.task, args.checkpoint_generation,
+                           [*cfg.host_repositories, *agent.repos], cfg.gitlab_url, args.repository, replay=True)
         elif args.request_id:
             if codex is not None:
                 codex_single_start.validate_scope(args.task, args.agent, codex)

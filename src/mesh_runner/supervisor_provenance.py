@@ -126,6 +126,8 @@ def _check_state(state: Path):
 
 
 def _plan(state, source, binding):
+    from . import lane_write_policy, launch_guard
+
     value = _json(state / PLAN)
     release = str(source.parents[1])
     _require(_keys(value, _PLAN_FIELDS | {"runtime", "operator"})
@@ -133,6 +135,8 @@ def _plan(state, source, binding):
              and value["release"] == binding["release"] == release
              and value["tree"] == binding["tree"] and _sha(value["tree"])
              and _sha(value["install_plan_sha256"]) and binding["state"] == str(state))
+    if lane_write_policy.VERIFIED_PROFILE in binding:
+        _require(value["install_plan_sha256"] == binding.get(launch_guard.DISPATCH_PLAN_SHA256))
     runtime = value["runtime"]
     _require(_keys(runtime, _RUNTIME_FIELDS) and type(runtime["service_uid"]) is int
              and runtime["service_uid"] >= 0 and _sha(runtime["argv_sha256"])
@@ -285,7 +289,7 @@ def publish(recorder, runner) -> dict | None:
 
 
 def _observe(recorder, runner, receipt, observer_uid) -> dict:
-    from . import launch_guard, native_result_process
+    from . import lane_write_policy, launch_guard, native_result_process
     from .adapters.base import precise_stamp
 
     state, source, plan = recorder.state, recorder.source, recorder.plan
@@ -310,18 +314,32 @@ def _observe(recorder, runner, receipt, observer_uid) -> dict:
         _recheck(runner.cfg.source_preparation_enabled is receipt["source_preparation_enabled"] is False,
                  "startup_flag_mismatch")
 
+    def check_activation(binding):
+        _recheck(_plan(state, source, binding) == plan, "activation_mismatch")
+        if runner.cfg.lane_write_boundary is not None:
+            try:
+                config = Path(runner.cfg.config_path).resolve(strict=True)
+                current = launch_guard.configured_state(config)
+                launch_guard.verify_dispatch_admission(source.parents[1], binding)
+            except (OSError, ValueError, KeyError, launch_guard.GuardRefused) as exc:
+                raise ObservationRefused("activation_mismatch") from exc
+            _recheck(lane_write_policy.VERIFIED_PROFILE in binding
+                     and binding.get("config") == str(config)
+                     and binding.get("config_sha256") == runner.cfg.native_config_preimage
+                     and current == (state, runner.cfg.native_config_preimage), "activation_mismatch")
+
     check_runtime()
     _check_state(state)
     binding = _json(state / launch_guard.MARKER)
-    _recheck(_plan(state, source, binding) == plan, "activation_mismatch")
+    check_activation(binding)
     _recheck(encode(_json(state / RECEIPT)) == encode(receipt), "receipt_mismatch")
     _recheck(launch_guard.target_identity(source.parents[1]) == plan["tree"], "release_mismatch")
     _recheck(str(Path(sys.executable).resolve()) == plan["interpreter"]["path"], "interpreter_mismatch")
     _artifact(plan["interpreter"], executable=True)
     _artifact(plan["git"], executable=True)
     _recheck(recorder.artifacts() == receipt["modules"], "modules_mismatch")
-    _recheck(_json(state / launch_guard.MARKER) == binding
-             and _plan(state, source, binding) == plan, "activation_mismatch")
+    _recheck(_json(state / launch_guard.MARKER) == binding, "activation_mismatch")
+    check_activation(binding)
     _recheck(encode(_json(state / RECEIPT)) == encode(receipt), "receipt_mismatch")
     check_runtime()
     return {"version": 1, "ok": True, "operation": OPERATION, "startup": receipt,
@@ -344,14 +362,16 @@ def operator_reply(conn, operator_uid, observe, *, identify_peer) -> dict:
 def start_operator(recorder, runner, stop: threading.Event) -> threading.Thread:
     from . import rendezvous
 
-    receipt = publish(recorder, runner)
-    _require(receipt is not None)
     operator = recorder.plan["operator"]
     directory = _path(operator["directory"])
+    endpoint = directory / SOCKET
+    boundary = runner.cfg.lane_write_boundary
+    _require(boundary is None or endpoint == boundary.provenance_socket)
+    receipt = publish(recorder, runner)
+    _require(receipt is not None)
     info = directory.stat()
     _require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_gid == operator["gid"]
              and stat.S_IMODE(info.st_mode) == 0o710)
-    endpoint = directory / SOCKET
     _require(len(os.fsencode(endpoint)) <= 103)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     bound = None

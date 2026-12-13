@@ -1,3 +1,24 @@
+## 0.2.224 — 2026-12-13
+
+- **Limit router admission context.** In-process limit routers can identify the released turn's admitted server profile and work-intake decision.
+- **Catalog packaging.** Keep the Runner source within the signed catalog's per-file limit.
+- Record pending and correlated work dispatches from the ordinary Gemini bridge
+  in a private, read-only-queryable journal keyed by lane, card, and exact QA HEAD.
+- **Recover a native pre-change request refused before account reservation.**
+  The source owner can use `ops-prechange release` to verify an account-switch
+  refusal against the gate log and reservation journals. If the gate has changed,
+  `--historical-gate` accepts its exact prior source as evidence.
+
+## 0.2.223 — 2026-12-13
+
+- Reload lane settings and additive repository changes from `runner.toml` on `SIGHUP` while active
+  attempts continue. Report rejected files and restart-required changes in `status.json`.
+- Allow an embedded Runner to supply a limit router for a named lane. Other
+  lanes keep their configured limit commands.
+- Allow the installed Runner to load a release-pinned private limit router for
+  one lane after verifying the inherited singleton.
+- **Guard supervisor paths on macOS.** Confine lane writes and bind interactive artifact admission to a verified tmux pane and active workspace lease.
+
 ## 0.2.222 — 2026-12-12
 
 - **Cumulative release.** Carries forward the worktree-pool, dispatch, and scoped launch fixes from the unpublished 0.2.220 and 0.2.221 builds.

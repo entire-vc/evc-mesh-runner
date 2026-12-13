@@ -4,6 +4,14 @@ from typing import Callable
 
 
 @dataclass(frozen=True)
+class ReleasedAdmission:
+    """Profile and eligibility observed at reserve/admit for the released turn."""
+
+    profile_id: str
+    work_intake: bool
+
+
+@dataclass(frozen=True)
 class LimitRequest:
     """Original turn scope and a short-lived check of stopped/released writer state.
 
@@ -20,6 +28,7 @@ class LimitRequest:
     mode: str
     evidence: tuple[tuple[str, str], ...]
     writer_stopped: Callable[[], bool]
+    admission: ReleasedAdmission | None = None
 
 
 LimitRouter = Callable[[LimitRequest], bool]

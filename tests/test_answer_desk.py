@@ -342,6 +342,29 @@ class Answered(Desk):
                                                                          "thread_id": thread_of(task(3)["id"])})
         self.assertNotIn("--disallowedTools", full)
 
+    def test_native_desk_route_is_refused_under_the_interactive_write_boundary(self):
+        from mesh_runner.adapters.claude import ClaudeAdapter
+        from mesh_runner.chat_host import ChatRefused
+        from test_chat_host import runner
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            ar = runner(state, ClaudeAdapter())
+            ar.agent.name = "lead"
+            ar._read_env = lambda: {"HOME": str(state)}
+            card = task(1)["id"]
+            turn = {"turn_id": "turn", "thread_id": thread_of(card)}
+            plan = desk_plan(ar, card, "question")
+            argv, *_ = plan(turn)
+            self.assertEqual(argv[0], "claude")
+            self.assertIn("--session-id", argv)
+
+            ar._lane_write_policy = object()
+            ar.cfg.lane_write_boundary = SimpleNamespace(tmux_socket=state / "private-tmux")
+            with self.assertRaises(ChatRefused) as refused:
+                plan(turn)
+            self.assertEqual(refused.exception.code, "lane_write_boundary_unverified")
+
     def test_only_the_confined_addressees_answer_without_commands(self):
         """A request card confines the addressees of ``decision_request_metadata_only_recipients`` and gives
         everybody else the lane's tools; the desk keeps that split, in the session and in the prompt."""

@@ -16,8 +16,8 @@ The session carries its own facts as tmux user options (@mr_owner, @mr_digest,
 that name that the runner did not create is left alone unless `adopt` is set;
 an adopted one counts as stale (restarted on the first idle moment).
 
-Secrets never appear on a command line: they go through a 0600 file that the
-session's shell reads and deletes before it execs the agent.
+Secrets go through a 0600 environment file. With the write boundary, the
+supervisor removes it after the confined pane reads it.
 """
 from __future__ import annotations
 
@@ -28,9 +28,12 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .lane_write_policy import LaneWritePolicy
 
 log = logging.getLogger("mesh_runner")
 
@@ -44,6 +47,9 @@ CRASH_WINDOW = 300.0          # a session gone within this after its start count
 CRASH_BACKOFF = 600.0
 COMPARE_EVERY = 300.0         # how often a live session's routing is compared (builds the env)
 HOLD_ALERT_SECONDS = 1800.0   # a restart held this long is an operator signal (the runner raises it)
+PANE_POLICY_OPTION = '@mr_lane_write_policy'
+PANE_FORMAT = '#{pane_dead} #{pane_id} #{pane_pid}'
+UNVERIFIED_PANE = 'lane-write-boundary-standing-pane-unverified'
 
 
 class ChatConfigError(ValueError):
@@ -73,8 +79,14 @@ def env_digest(env: dict[str, str]) -> str:
 
 
 class ChatKeeper:
-    def __init__(self, spec: ChatSpec, agent: str, profile_dir: Path, state_dir: Path, clock=time.time):
+    def __init__(self, spec: ChatSpec, agent: str, profile_dir: Path, state_dir: Path, clock=time.time,
+                 *, write_policy: LaneWritePolicy | None = None, tmux_socket: Path | None = None):
+        if (write_policy is None) != (tmux_socket is None) or (write_policy is not None and len(spec.tmux) != 1):
+            raise ChatConfigError('lane-write-boundary-standing-tmux-unverified')
+        if tmux_socket is not None and ',' in str(tmux_socket):
+            raise ChatConfigError('lane-write-boundary-standing-tmux-unverified')
         self.spec, self.agent, self.cwd = spec, agent, profile_dir
+        self.write_policy, self.tmux_socket = write_policy, tmux_socket
         self.dir = state_dir / "chat"
         self.env_file = self.dir / f"{agent}.env"
         self.clock = clock
@@ -114,16 +126,22 @@ class ChatKeeper:
 
     # ------------------------------------------------------------------ tmux
     def _tmux(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run([*self.spec.tmux, *args], capture_output=True, text=True, timeout=15,
+        override = [] if self.tmux_socket is None else ['-S', str(self.tmux_socket), '-f', '/dev/null']
+        return subprocess.run([*self.spec.tmux, *override, *args], capture_output=True, text=True, timeout=15,
                               stdin=subprocess.DEVNULL)
 
     def _target(self) -> str:
         return f"={self.spec.session}:"      # exact name, accepted by every tmux command
 
     def state(self) -> str:
-        """gone / dead (pane exited but kept) / ours / foreign."""
+        """gone / dead (pane exited but kept) / ours / foreign / unverified."""
         if self._tmux("has-session", "-t", self._target()).returncode != 0:
             return "gone"
+        if self.write_policy is not None:
+            stamp = self._pane_policy_stamp(self._target())
+            if not stamp or stamp != self.option(PANE_POLICY_OPTION) or self.option('@mr_owner') != self.agent:
+                return 'unverified'
+            return 'ours'
         panes = self._tmux("list-panes", "-s", "-t", self._target(), "-F", "#{pane_dead}")
         if panes.returncode == 0 and "1" in panes.stdout.split():
             return "dead"
@@ -140,14 +158,21 @@ class ChatKeeper:
     def _set(self, name: str, value: str) -> None:
         self._tmux("set-option", "-q", "-t", self._target(), name, value)
 
+    def _pane_policy_stamp(self, target: str) -> str:
+        listing = self._tmux('list-panes', '-s', '-t', target, '-F', PANE_FORMAT)
+        identity = self.write_policy.pane_identity(listing)
+        return ' '.join([self.write_policy.digest, *identity]) if identity else ''
+
     # ------------------------------------------------------------------ actions
     def idle(self) -> bool:
         if not self.spec.idle_command:
             return False                           # without an idle probe: restart only when gone
+        env = {**os.environ, "MESH_RUNNER_CHAT_SESSION": self.spec.session}
+        if self.tmux_socket is not None:
+            env["TMUX"] = f"{self.tmux_socket},0,0"
         try:
             return subprocess.run(self.spec.idle_command, capture_output=True, timeout=30,
-                                  stdin=subprocess.DEVNULL,
-                                  env={**os.environ, "MESH_RUNNER_CHAT_SESSION": self.spec.session}
+                                  stdin=subprocess.DEVNULL, env=env
                                   ).returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
@@ -162,19 +187,51 @@ class ChatKeeper:
                 if ENV_KEY.fullmatch(k):
                     fh.write(f"export {k}={shlex.quote(v)}\n")
 
+    def _start_confined(self, env_file: str, command: list[str]) -> bool:
+        with tempfile.TemporaryDirectory(dir=self.dir, prefix='pane-') as path:
+            ready = Path(path) / 'ready'
+            os.close(os.open(ready, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            inner = f'. {env_file} && printf ready >> {shlex.quote(str(ready))} && exec {shlex.join(command)}'
+            argv = self.write_policy.command(['/usr/bin/env', '-i', '/bin/sh', '-c', inner], event_file=ready)
+            res = self._tmux('new-session', '-d', '-P', '-F', '#{session_id}', '-s', self.spec.session,
+                             '-c', str(self.cwd), *argv)
+            target = res.stdout.strip()
+            if res.returncode == 0 and re.fullmatch(r'\$[0-9]+', target):
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline:
+                    stamp = self._pane_policy_stamp(target)
+                    with ready.open('rb') as receipt:
+                        env_read = receipt.read(6) == b'ready'
+                    if stamp and env_read:
+                        res = self._tmux('set-option', '-q', '-t', target, PANE_POLICY_OPTION, stamp)
+                        if res.returncode == 0:
+                            return True
+                        break
+                    time.sleep(0.05)
+                self._tmux('kill-session', '-t', target)
+        self.error = UNVERIFIED_PANE
+        return False
+
     def start(self, env: dict[str, str], digest: str, command: list[str] | None = None) -> bool:
         env = dict(env)
         command = list(command or self.spec.command)
         env.setdefault("TERM", "xterm-256color")    # env -i drops what tmux would have set
         self._write_env(env)
         f = shlex.quote(str(self.env_file))
-        inner = f". {f}; rm -f {f}; exec {' '.join(shlex.quote(x) for x in command)}"
-        res = self._tmux("new-session", "-d", "-s", self.spec.session, "-c", str(self.cwd),
-                         "/usr/bin/env", "-i", "/bin/sh", "-c", inner)
-        if res.returncode != 0:
-            self.env_file.unlink(missing_ok=True)
-            self.error = f"chat session does not start: {res.stderr.strip()[:160]}"
-            return False
+        if self.write_policy is not None:
+            try:
+                if not self._start_confined(f, command):
+                    return False
+            finally:
+                self.env_file.unlink(missing_ok=True)
+        else:
+            inner = f". {f}; rm -f {f}; exec {shlex.join(command)}"
+            res = self._tmux("new-session", "-d", "-s", self.spec.session, "-c", str(self.cwd),
+                             "/usr/bin/env", "-i", "/bin/sh", "-c", inner)
+            if res.returncode != 0:
+                self.env_file.unlink(missing_ok=True)
+                self.error = f"chat session does not start: {res.stderr.strip()[:160]}"
+                return False
         self.last_start = self.clock()
         self._set("@mr_owner", self.agent)
         self._set("@mr_digest", digest)
@@ -214,6 +271,9 @@ class ChatKeeper:
         configured one. Returns started / restarted / kept / held / foreign / backoff / failed."""
         now = self.clock()
         state = self.state()
+        if state == 'unverified':
+            self.error = UNVERIFIED_PANE
+            return 'unverified'
         if state in ("gone", "dead"):
             if self.last_start is not None and now - self.last_start < CRASH_WINDOW:
                 self.backoff_until = now + CRASH_BACKOFF

@@ -27,6 +27,8 @@ import sys
 import time
 from pathlib import Path
 
+from .lane_write_policy import LaneWritePolicy, PolicyNotApplied
+
 VERSION = 1                     # default protocol
 VERSIONS = (1, 2)               # v2 (opt-in) adds primary/secondary used percent to the reply
 MAX_REQUEST = 131072
@@ -183,7 +185,7 @@ def _kill_group(proc: subprocess.Popen) -> bool:
 
 
 def observe(helper: list[str], context: dict, *, deadline: float = DEADLINE_SECONDS,
-            version: int = VERSION) -> Observation:
+            version: int = VERSION, write_policy: LaneWritePolicy | None = None) -> Observation:
     """One bounded helper run. Never raises; the context never leaves the pipe."""
     if version not in VERSIONS:
         return unknown(LOCAL["invalid"])
@@ -198,10 +200,15 @@ def observe(helper: list[str], context: dict, *, deadline: float = DEADLINE_SECO
         return unknown(LOCAL["invalid"], fp)
     end = time.monotonic() + deadline
     try:
-        proc = subprocess.Popen(helper, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, start_new_session=True,
-                                env=_helper_env(), close_fds=True)
-    except (OSError, ValueError):
+        if write_policy is None:
+            proc = subprocess.Popen(helper, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, start_new_session=True,
+                                    env=_helper_env(), close_fds=True)
+        else:
+            proc = write_policy.spawn(helper, _helper_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, start_new_session=True,
+                                      timeout=deadline - CLEANUP_SECONDS)
+    except (OSError, ValueError, PolicyNotApplied):
         return unknown(LOCAL["error"], fp)
     assert proc.stdin is not None and proc.stdout is not None
     reason, reply = "", b""
