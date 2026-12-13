@@ -62,6 +62,76 @@ class OrderDelivery(Desk):
         self.assertEqual(len(mesh.comment_log.get(c["id"], [])), 1)
         self.assertEqual((mesh.created, a.wait.get("cardless")), ([], None))
 
+    def test_a_no_runner_card_routes_the_original_request_to_a_request_card(self):
+        t = task(1)
+        c = task(2, cat="in_progress", assignee_id=LEAD, labels=["no-runner"])
+        mesh = FakeMeshWith([t, c])
+        held = {"id": "w-c", "kind": "decision"}
+        r, desk = self.park(mesh, t, f"GO on #{c['id'][:8]}")
+        mesh.waits[c["id"]] = held
+        a = self.finish_turn(r)
+        self.assertEqual(mesh.comment_log.get(c["id"], []), [])
+        self.assertNotIn("delivered", a.wait)
+        self.assertEqual(desk.state("lead", REQUEST), "")
+        self.assertEqual(len(mesh.created), 1)
+        request_card = mesh.tasks[a.wait["request"]["id"]]
+        self.assertEqual(request_card["assignee_id"], LEAD)
+        self.assertIn(f"#{c['id'][:8]}", request_card["description"])
+        self.assertIn(REQUEST, request_card["description"])
+        self.assertIn("answer_decision", request_card["description"])
+
+        self.clock.advance(30)
+        r.tick()
+        desk.step()
+        self.assertEqual(len(mesh.created), 1)
+        self.assert_original_answer_resumes(mesh, r, a, t)
+        self.assertEqual(mesh.waits[c["id"]], held)
+        self.assertEqual(mesh.tasks[c["id"]]["labels"], ["no-runner"])
+
+    def test_an_existing_delivery_can_be_answered_from_the_recipients_inbox(self):
+        t = task(1)
+        c = task(2, cat="in_progress", assignee_id=LEAD)
+        mesh = FakeMeshWith([t, c])
+        held = {"id": "w-c", "kind": "decision"}
+        r, desk = self.park(mesh, t, f"GO on #{c['id'][:8]}")
+        mesh.waits[c["id"]] = held
+        a = self.finish_turn(r)
+        self.assertEqual(a.wait["delivered"]["card"], c["id"])
+
+        # A delivery already committed by an older runner has the same persisted fields.
+        mesh.tasks[c["id"]]["labels"] = ["no-runner"]
+        self.assert_original_answer_resumes(mesh, r, a, t)
+        self.assertEqual(desk.state("lead", REQUEST), "")
+        self.assertEqual(mesh.created, [])
+        self.assertEqual(len(mesh.comment_log[c["id"]]), 1)
+        self.assertEqual(mesh.waits[c["id"]], held)
+        self.assertEqual(mesh.tasks[c["id"]]["labels"], ["no-runner"])
+
+    def test_a_held_card_does_not_hide_the_next_available_card(self):
+        t = task(1)
+        held = task(2, cat="in_progress", assignee_id=LEAD, labels=["no-runner"])
+        available = task(3, cat="in_progress", assignee_id=LEAD)
+        mesh = FakeMeshWith([t, held, available])
+        r, _ = self.park(mesh, t, f"GO after #{held['id'][:8]} on #{available['id'][:8]}")
+        a = self.finish_turn(r)
+        self.assertEqual(a.wait["delivered"]["card"], available["id"])
+        self.assertEqual(mesh.comment_log.get(held["id"], []), [])
+        self.assertEqual(mesh.created, [])
+
+    def assert_original_answer_resumes(self, mesh, r, a, t):
+        recipient = lead_lane(mesh).mesh
+        inbox = recipient.decision_requests()
+        self.assertEqual([(item["id"], item["task_id"]) for item in inbox.items], [(REQUEST, t["id"])])
+        receipt = recipient.answer_decision(REQUEST, "GO")
+        self.assertEqual(receipt["decision_request"]["id"], REQUEST)
+        self.assertEqual(receipt["decision_request"]["state"], "answered")
+        answer = mesh.comment_log[t["id"]][-1]
+        answer["created_at"] = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=30)).isoformat()
+        mesh.waits.pop(t["id"], None)                        # Mesh resolves the typed wait on the answer
+        r.tick()
+        self.assertNotEqual(r.store.get(a.id).state, "waiting")
+        self.assertIn(("mesh_wait_resolved", "w-1:met"), [(k, d) for _, k, d in r.store.events(a.id)])
+
     def test_a_question_naming_no_card_still_goes_to_the_desk(self):
         t = task(1)
         mesh = FakeMeshWith([t])

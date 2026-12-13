@@ -1,3 +1,20 @@
+## 0.2.222 — 2026-12-12
+
+- **Cumulative release.** Carries forward the worktree-pool, dispatch, and scoped launch fixes from the unpublished 0.2.220 and 0.2.221 builds.
+
+## 0.2.221 — 2026-12-12
+
+- Reissue the worktree-pool fix from the unpublished 0.2.220 build. Waiting tasks release clean worktrees and lease fresh slots when they resume.
+- Retire unsent attempts held on a stale pilot route when the current lane configuration
+  selects a different harness or provider. Clean worktrees return to the pool and the
+  card re-enters normal dispatch. Attempts with unresolved prompt delivery stay held.
+- Route decisions naming a card held by `no-runner` through the recipient's request card when no named card is available, preserving the original Mesh request ID for the answer.
+- **Scoped Codex single start.** Pin the subscription profile and repository, and verify the live Mesh checkout at admission and before native launch.
+
+## 0.2.220 — 2026-12-12
+
+- **Return clean worktrees to the pool when a task waits.** The next turn leases fresh worktrees as needed. Uncommitted changes and unpublished commits continue to use the existing lease and checkpoint protections.
+
 ## 0.2.219 — 2026-12-12
 
 - **CI test isolation.** Run the process-wide Git lock recovery tests after the parallel CI parts to avoid interference from unrelated UID children. Preserve fail-closed runtime lock-holder detection.

@@ -70,7 +70,9 @@ class WorkspaceRequests(Bench):
         self.assertEqual(self.receipt(r, a, submitted), 'suspended')
         self.assertEqual(r.store.get(a.id).state, 'waiting')
         self.assertEqual(r.pool.leased_to(a.id), [])
-        self.assertEqual(len(r.store.by_state('builder', ('running', 'starting'))), 1)
+        running_repair, = r.store.by_state('builder', ('running', 'starting'))
+        self.assertEqual(running_repair.task_id, repair['id'])
+        (Path(running_repair.workspaces[0]) / 'README').write_text('repair work before wait\n')
         for other in attempts[1:]:
             self.assertEqual(r.pool.leased_to(other.id), before[other.id])
         self.settle_all(r)

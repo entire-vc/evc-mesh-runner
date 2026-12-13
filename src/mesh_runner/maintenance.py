@@ -53,7 +53,8 @@ def ensure(store) -> None:
 
 def held(store, *, attempt: str = '', path: str = '') -> dict | None:
     """The open window that closes this attempt (every slot of it) or this slot path, if any."""
-    ensure(store)
+    if not store.db.in_transaction:
+        ensure(store)              # executescript would commit an active inventory transaction
     row = store.db.execute(
         "SELECT * FROM maintenance_windows WHERE state='held' AND (attempt=? OR slot=?)",
         (attempt or '-', path or '-')).fetchone()

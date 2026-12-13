@@ -21,12 +21,13 @@ class MergeScopeRefused(WorkspaceError):
     """Keep the ready attempt and its workspace state until scope can be proved."""
 
 
-def _refresh_access(runner) -> bool:
+def _refresh_access(runner, *, expected_name=None) -> bool:
     """Require a current authenticated response for this lane and workspace."""
     try:
         response = runner.mesh.me()
         me = response.get("agent", response) if isinstance(response, dict) else None
         if (not isinstance(me, dict) or me.get("id") != runner.agent_id
+                or (expected_name is not None and me.get("name") != expected_name)
                 or not me.get("workspace_id") or me["workspace_id"] != runner.me.get("workspace_id")):
             return False
         raw = me.get(repo_access.FIELD)

@@ -729,9 +729,11 @@ class AuthRouting(Bench):
         write_replies(self.replies, {t["id"][:8]: wait_time(why="soak")})
         r._resume_hold.clear()
         r.tick()
-        self.settle_all(r)
         kept = r.store.get(a.id)
         self.assertEqual((kept.task_id, kept.workspaces, kept.harness), (a.task_id, a.workspaces, "codex"))
+        self.assertEqual(r.pool.leased_to(a.id), a.workspaces)
+        self.settle_all(r)
+        self.assertEqual(r.pool.leased_to(a.id), [])
         self.assertIn("existing task after a harness switch", calls(self.calls)[-1]["prompt"])
 
     def test_network_error_cannot_request_auth_route(self):

@@ -2039,8 +2039,13 @@ class Effects:
             if category in ("done", "cancelled"):
                 wait.setdefault("names_addressee_card", ref)
                 continue
-            if "auto-incident" in (card.get("labels") or []) and self._existing_answer(a, {}, wait, me, card):
+            labels = card.get("labels") or []
+            if "auto-incident" in labels and self._existing_answer(a, {}, wait, me, card):
                 return True
+            if "no-runner" in labels:
+                wait.setdefault("names_addressee_card", ref)
+                passed.append(f"#{ref} held by label no-runner")
+                continue
             held = self._addressee_wait(card["id"], addressee["id"])
             if held is None:
                 wait.setdefault("names_addressee_card", ref)
@@ -2367,29 +2372,36 @@ class Effects:
         """The question as the addressee reads it: in a new request's body, or (``again``) in
         a comment on the request it already has."""
         note = (wait.get("note") or "").strip()
+        # A redirected recipient cannot answer the original recipient's typed request.
+        rid = str(wait.get("decision_request_id") or "") if not wait.get("asked_handle") else ""
+        typed_reply = (f"Use `answer_decision` with request_id `{rid}` to answer on #{a.task8} "
+                       f"and resume {self.lane}. " if rid else "")
         if self._access_request(wait, addressee):
+            reply = (f"Include the operation, its probe and the next step in your answer. {typed_reply}" if rid else
+                     f"Report the operation, its probe and the next step ON TASK #{a.task8}; "
+                     f"that comment resumes {self.lane}. "
+                     + (f"Start it with `Answer:` (or @-mention {self.lane}). " if self.answer_marker else ""))
             return (f"@{addressee.get('name')}, {self.lane} requests an operation for task "
                     f"#{a.task8} «{task.get('title', '')}» ({a.task_id}).\n\n"
                     f"Operation (verbatim):\n> {note}\n\n"
                     "Execute it under your normal permissions and approval requirements. "
                     "This request grants no additional access or approval. "
-                    f"Report the operation, its probe and the next step ON TASK #{a.task8}; "
-                    f"that comment resumes {self.lane}. "
-                    + (f"Start it with `Answer:` (or @-mention {self.lane}). " if self.answer_marker else "")
-                    + f"Keep ownership of #{a.task8} with {self.lane}. This request closes automatically "
+                    f"{reply}"
+                    f"Keep ownership of #{a.task8} with {self.lane}. This request closes automatically "
                     "when the answer arrives.")
         head = (f"@{addressee.get('name')}, {self.lane} asks again on task #{a.task8} "
                 f"«{task.get('title', '')}» ({a.task_id}).\n" if again else
                 f"@{addressee.get('name')}, {self.lane} is waiting for your decision on task "
                 f"#{a.task8} «{task.get('title', '')}» ({a.task_id}).\n")
+        reply = (typed_reply or f"Answer with a comment ON TASK #{a.task8}: that comment resumes {self.lane}. "
+                 + (f"Start it with `Answer:` (or @-mention {self.lane}): a progress note without either "
+                    f"does not resume {self.lane}. " if self.answer_marker else ""))
         return (head
                 + (f"It was put to @{wait['asked_handle']} and comes to you instead: {wait['redirected']}.\n"
                    if wait.get("asked_handle") else "") + "\n"
                 f"Question (verbatim):\n> {wait.get('line') or note}\n\n"
-                f"Answer with a comment ON TASK #{a.task8}: that comment resumes {self.lane}. "
-                + (f"Start it with `Answer:` (or @-mention {self.lane}): a progress note without either "
-                   f"does not resume {self.lane}. " if self.answer_marker else "")
-                + f"Do not take #{a.task8} yourself. This request is closed automatically "
+                f"{reply}"
+                f"Do not take #{a.task8} yourself. This request is closed automatically "
                 f"once the answer arrives.")
 
     def _decision_fields(self, a: Attempt, task: dict, wait: dict, addressee: dict, key: str,

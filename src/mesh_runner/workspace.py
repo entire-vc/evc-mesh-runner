@@ -17,7 +17,8 @@ Safety rules:
 - a held slot whose work can no longer resume (see ``archive_and_free``) is
   freed only after its uncommitted state is committed onto a never-pushed ref
   under ``refs/mesh-runner/archive/``;
-- a returned slot is detached at the remote branch tip, so it pins nothing;
+- a returned slot is detached, so it pins no branch; an idle WAIT slot keeps its verified
+  published commit until the next lease resets it to the remote branch tip;
 - two open attempts never share a slot; slots belong to one agent's pool;
 - a slot is used only while its ``.git`` file leads to its own admin dir under the base clone's
   ``worktrees/`` (checked before any git command runs in it); new slots get an owner-prefixed admin
@@ -51,7 +52,7 @@ from urllib.parse import urlsplit
 
 from . import progress
 from . import lane_transfer
-from .store import OPEN, Store, iso
+from .store import OPEN, Attempt, Store, iso
 
 log = logging.getLogger("mesh_runner")
 
@@ -1208,7 +1209,7 @@ class WorkspacePool:
         for (value,) in rows:
             try:
                 note = json.loads(value)
-                paths = note.get("workspaces") or []
+                paths = note.get("session_workspaces", note.get("workspaces")) or []
                 status = note.get("observed_status")
                 closed = (status in ("done", "cancelled")
                           and not (status == "done" and note.get("decision_request") is True))
@@ -1401,6 +1402,70 @@ class WorkspacePool:
                     self._set(path, repo_name, "held", attempt_id, reason)
             kept.append((str(path), reason))
         return kept
+
+    def release_clean(self, a: Attempt, key: str | None = None, *,
+                      pinned: frozenset[str] | set[str] = frozenset(), paths: set[str] | None = None) -> None:
+        """Return clean slots with no writer, atomically forgetting each lease in the attempt."""
+        if a.state not in ("waiting", "ready") or (a.state == "ready" and (a.pid or not paths)):
+            return
+        self._maintenance_guard(a.id)
+        journal = self._checkpoint_rows(a.id)
+        if any(row["phase"] != "active" for row in journal):
+            return                       # let the checkpoint protocol finish its own release
+        saved = self.store.mark(a.agent, a.task_id, key) if key else None
+        previous = json.loads(saved[0]) if saved and saved[0] else {}
+        rows = [dict(row) for row in self.store.db.execute(
+            "SELECT * FROM slots WHERE attempt=? AND state='leased' AND pool LIKE ? ORDER BY path",
+            (a.id, f"{self.owner}/%"))]
+        for row in rows:
+            path = Path(row["path"])
+            name = row["pool"].split("/", 1)[1]
+            repo = self.repos.get(name)
+            if (repo is None or name in pinned or str(path) not in a.workspaces
+                    or paths is not None and str(path) not in paths):
+                continue
+            with base_lock(repo.base):
+                self._maintenance_guard(a.id, str(path))
+                try:
+                    why, admin = self._admin_check(path, repo, timeout=30)
+                    if why or self.index_flags_reason(path, timeout=30):
+                        continue
+                    if any(os.path.lexists(Path(admin) / entry) for entry in (
+                            "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
+                            "rebase-merge", "sequencer", "BISECT_START")):
+                        continue
+                    if git(path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none",
+                           timeout=30, env=self.env):
+                        continue
+                    if git(path, "rev-list", "-n1", "HEAD", "--not", "--remotes", timeout=30, env=self.env):
+                        continue
+                except (WorkspaceError, OSError, UnicodeError) as exc:
+                    log.info("%s: worktree %s kept: %s", self.owner, path, exc)
+                    continue
+
+                def release():
+                    # Check the lease again inside the same commit that removes it from the attempt.
+                    self._maintenance_guard(a.id, str(path))
+                    slot = self.store.db.execute(
+                        "SELECT 1 FROM slots WHERE path=? AND pool=? AND attempt=? AND state='leased'",
+                        (str(path), row["pool"], a.id)).fetchone()
+                    if slot is None:
+                        return False
+                    # Preserve the verified tree and free its branch. The next lease gets the remote tip.
+                    if (Path(admin) / "HEAD").read_bytes().startswith(b"ref:"):
+                        git(path, "checkout", "--quiet", "--detach", "HEAD", timeout=30, env=self.env)
+                    (Path(admin) / RESTORE_MARKER).unlink(missing_ok=True)
+                    self._set(path, name, "free")
+                    self.store.db.execute(
+                        "DELETE FROM workspace_checkpoints WHERE owner=? AND attempt=? AND repo=? AND phase='active'",
+                        (self.owner, a.id, name))
+                    return True
+
+                previous[name] = str(path)
+                if not self.store.update_with_marks(
+                        a, {key: json.dumps(previous)} if key else {}, expect=a.state, expect_wait=a.wait, validate=release,
+                        workspaces=[p for p in a.workspaces if p != str(path)]):
+                    return
 
     def suspend(self, attempt_id: str, metadata: dict, *, writer_stopped: bool = False,
                 capture_revoked=None) -> list[str]:

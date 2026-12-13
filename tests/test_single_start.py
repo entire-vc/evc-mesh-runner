@@ -51,6 +51,51 @@ class DurableFence(unittest.TestCase):
         self.s = Store(self.path)
         self.addCleanup(self.s.db.close)
 
+    def test_scoped_codex_requires_live_admit_and_rechecks_before_exec(self):
+        from mesh_runner import codex_single_start
+        from mesh_runner.selection import parse_time
+
+        scope = {"role": "tester", "profile": "codex/example/subscription",
+                 "repository": "g/app", "token": "maintenance"}
+        # Substitute the policy data for this fixture's task and lane.
+        with mock.patch.object(codex_single_start, "AUTHORIZED_SCOPE",
+                               codex_single_start.scope_digest(TASK, "builder", scope)):
+            original = arm(self.s)["record"]
+            rec = arm(self.s, previous=original["id"], codex=scope)["record"]
+            ticket = single_start.claim(self.s, "builder", TASK, codex_id=rec["id"])
+            a = self.s.create("builder", TASK, "codex")
+            single_start.bind(self.s, a, ticket)
+            co = dict(request_id=str(uuid4()), generation=8, session_id=a.id, token="fixture")
+            self.s.update(a, checkout=co, workspaces=["/tmp/leased"])
+            live = dict(id=TASK, assignee_id="owner", assignee_type="agent", status_category="in_progress",
+                        checked_out_by="owner", checkout_generation=8,
+                        checkout_request_id=co["request_id"], checkout_session_id=a.id,
+                        checkout_expires="2100-01-01T00:00:00Z")
+
+            def observation(**change):
+                return dict(owner="owner", task=live, profile=scope["profile"],
+                            repository="g/app", workspace="/tmp/leased",
+                            at=parse_time("2099-12-31T23:59:00Z")) | change
+
+            with self.assertRaises(single_start.Denied):
+                codex_single_start.confirm(self.s, a, **observation())
+            codex_single_start.admit(self.s, a, **observation())
+            single_start.launch(self.s, a)
+            codex_single_start.confirm(self.s, a, **observation())
+            for change in (dict(task=dict(live, assignee_id="different")),
+                           dict(profile="codex/alternate/subscription"),
+                           dict(repository="another/app"),
+                           dict(task=dict(live, checkout_generation=9)),
+                           dict(task=dict(live, checkout_request_id=str(uuid4()))),
+                           dict(task=dict(live, checkout_session_id=str(uuid4()))),
+                           dict(task=dict(live, checkout_expires="2099-12-31T23:58:00Z"))):
+                with self.subTest(change=change), self.assertRaises(single_start.Denied):
+                    codex_single_start.confirm(self.s, a, **observation(**change))
+            with self.assertRaises(single_start.Denied):
+                single_start.claim(self.s, "builder", TASK, codex_id=rec["id"])
+            with self.assertRaises(single_start.Denied):
+                single_start.launch(self.s, a, resume=True)
+
     def test_preview_idempotency_and_explicit_replacement(self):
         rid = str(uuid4())
         args = (self.s, "builder", TASK, rid, AUTH)
@@ -309,6 +354,117 @@ class RunnerFence(Bench):
         r.tick()
         self.settle_all(r)
         self.assertEqual(len(calls(self.calls)), 1)
+
+
+class CodexFence(Bench):
+    def setup_start(self):
+        from mesh_runner import codex_single_start
+        from mesh_runner.adapters.codex import CodexAdapter
+
+        target = task(1, assignee_type="agent", status_category="todo")
+        tid = target["id"]
+        mesh = FakeMesh([target], max_concurrent=1)
+        self.cfg.gitlab_url = "https://git.example"
+        self.agent.harness = "codex"
+        self.agent.codex_profile = "builder"
+        self.agent.env_command = [sys.executable, "-c",
+                                  "print('CODEX_HOME=' + __import__('os').path.expanduser("
+                                  "'~/.codex-accounts/fixture'))"]
+        project = ("gitlab", "git.example", "g/app")
+        self.adapter = CodexAdapter(sys.executable, profile="builder")
+        # mock: external boundary — the fixture uses a local clone in place of GitLab.
+        clone = mock.patch("mesh_runner.checkpoint_admission.clone_identity", return_value=project)
+        clone.start()
+        self.addCleanup(clone.stop)
+        r = self.runner(mesh, FakeGitLab())
+        r.me = mesh.me()
+        original = arm(r.store, tid=tid)["record"]
+        scope = dict(role="tester", profile="codex/fixture/subscription", repository="g/app", token="maintenance")
+        # Substitute the policy data for this fixture's task and lane.
+        for field, value in (("AUTHORIZED_SCOPE", codex_single_start.scope_digest(tid, "builder", scope)),
+                             ("PROTECTED_TASK", codex_single_start._digest(tid))):
+            patcher = mock.patch.object(codex_single_start, field, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.assertTrue(single_start.hold(r.store, "builder", tid))
+        self.assertFalse(r._start_one(dict(target)))
+        self.assertEqual(single_start.read(r.store, tid), original)
+        op_pause.take(self.cfg.state_dir, "builder", "maintenance")
+        rec = arm(r.store, tid=tid, previous=original["id"], codex=scope)["record"]
+        checkout = mesh.checkout
+
+        def live_checkout(*args):
+            co = checkout(*args)
+            target.update(checked_out_by=r.agent_id, checkout_request_id=co.request_id,
+                          checkout_session_id=co.session_id, checkout_generation=co.generation,
+                          checkout_expires="2100-01-01T00:00:00Z")
+            return co
+
+        mesh.checkout = live_checkout
+        return r, target, rec
+
+    def test_scoped_codex_tick_reaches_native_adapter_with_fresh_checkout(self):
+        from mesh_runner.adapters.base import LaunchProbeDenied
+
+        r, target, rec = self.setup_start()
+        # mock: external boundary — observe native process launch without starting Codex.
+        with mock.patch.object(self.adapter, "spawn", side_effect=LaunchProbeDenied("fixture")) as spawn:
+            r.tick()
+        spawn.assert_called_once()
+        launch = spawn.call_args.args[0]
+        attempt, = r.store.on_task(target["id"])
+        self.assertEqual(launch.env["MESH_RUNNER_CHECKOUT_SESSION"], attempt.id)
+        self.assertEqual(len(attempt.workspaces), 1)
+        self.assertEqual(single_start.read(r.store, target["id"])["id"], rec["id"])
+        self.assertTrue(single_start.read(r.store, target["id"])["launched"])
+
+    def test_scoped_codex_checkout_change_after_admit_blocks_native_adapter(self):
+        r, target, _ = self.setup_start()
+        observe = r.mesh.task
+
+        def move_checkout(task_id):
+            live = observe(task_id)
+            if task_id == target["id"] and single_start.read(r.store, task_id)["launched"]:
+                return dict(live, checkout_generation=live["checkout_generation"] + 1)
+            return live
+
+        # mock: external boundary — Mesh reports a newer generation before native launch.
+        with (mock.patch.object(r.mesh, "task", side_effect=move_checkout),
+              mock.patch.object(self.adapter, "spawn") as spawn):  # mock: external boundary — native process.
+            r.tick()
+        spawn.assert_not_called()
+        attempt, = r.store.on_task(target["id"])
+        self.assertEqual((attempt.state, attempt.turns), ("aborted", 0))
+        record = single_start.read(r.store, target["id"])
+        self.assertEqual(record["admitted"]["generation"], target["checkout_generation"])
+        self.assertTrue(record["launched"])
+        self.assertIn(("launch_probe_denied", "Codex checkout is stale or differs"),
+                      [event[1:] for event in r.store.events(attempt.id)])
+
+    def test_scoped_codex_reserve_refusal_spends_permission_without_checkout(self):
+        r, target, _ = self.setup_start()
+        phases = self.root / "codex-phases"
+        gate = (
+            "import json,os,pathlib,sqlite3,sys\n"
+            "phase=os.environ['MESH_RUNNER_PHASE']\n"
+            "tid=os.environ['MESH_RUNNER_TASK']\n"
+            f"with sqlite3.connect({str(self.root / 'state' / 'r.sqlite')!r}) as db:\n"
+            " record=db.execute('SELECT value FROM marks WHERE agent=? AND task_id=? AND key=?', "
+            f"({single_start.OWNER!r}, tid, {single_start.KEY!r})).fetchone()\n"
+            " assert json.loads(record[0])['state']=='claimed'\n"
+            f"pathlib.Path({str(phases)!r}).open('a').write(phase+' '+tid+'\\n')\n"
+            "print('capacity refused')\n"
+            "sys.exit(75)\n"
+        )
+        self.agent.start_gate_command = [sys.executable, "-c", gate]
+        # mock: external boundary — catch any checkout request after the gate refuses.
+        with mock.patch.object(r.mesh, "checkout") as checkout:
+            r.tick()
+            r.tick()
+        self.assertEqual(phases.read_text().splitlines(), ["reserve " + target["id"]])
+        checkout.assert_not_called()
+        self.assertEqual(r.store.on_task(target["id"]), [])
+        self.assertFalse(single_start.read(r.store, target["id"])["launched"])
 
 
 class RecoveryFence(Bench):

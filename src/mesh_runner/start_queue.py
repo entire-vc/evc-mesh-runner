@@ -20,7 +20,7 @@ def start_new(runner, room: int) -> int:
         permissions = [
             (tid, permission)
             for tid, permission in single_start.recovery_requests(runner.store, runner.agent.name)
-            if single_start.pause_matches(runner, permission["recovery"])
+            if single_start.pause_matches(runner, single_start.pause_scope(permission))
         ]
         if not permissions:
             return room
@@ -41,7 +41,7 @@ def start_new(runner, room: int) -> int:
     candidates = (single_start.recovery_candidates(runner, permissions) if paused
                   else ((task, None) for task in runner.candidates()))
     for task, permission in candidates:
-        pause_blocks = single_start.pause_blocks(runner, permission["recovery"] if permission else None)
+        pause_blocks = single_start.pause_blocks(runner, single_start.pause_scope(permission))
         if (room <= 0 or time.monotonic() < runner._starts_paused_until or pause_blocks
                 or not runner.ramp.open()):
             runner._break_review_streaks()

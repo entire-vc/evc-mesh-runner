@@ -1116,8 +1116,8 @@ class ReviewFindings(Bench):
         self.assertIn("worktree pool full: app", r.status()["pool_hold"])
         # The real child writes its prompt ACK under state; settle it before temp cleanup.
         self.settle_all(r)
-        self.assertEqual(self.states(r), {t1["id"][:8]: "waiting"})
-        self.assertEqual(len(calls(self.calls)), 1)
+        self.assertEqual(self.states(r), {t1["id"][:8]: "waiting", t2["id"][:8]: "waiting"})
+        self.assertEqual(len(calls(self.calls)), 2)
 
     def test_full_pool_frees_when_a_waiting_task_returns_its_slot(self):
         t1, t2 = task(1), task(2)
@@ -1126,13 +1126,18 @@ class ReviewFindings(Bench):
         write_replies(self.replies, {t1["id"][:8]: wait_time(why="soak window"), t2["id"][:8]: wait_time(why="soak window")})
         r = self.runner(mesh)
         r.tick()
+        running = r.store.by_state(self.agent.name, ("running",))[0]
+        readme = Path(running.workspaces[0]) / "README"
+        original = readme.read_bytes()
+        readme.write_text("unfinished work")
         self.settle_all(r)
         self.assertEqual(self.states(r)[t1["id"][:8]], "waiting")
         mesh.tasks[t2["id"]] = t2
         r.tick()
         self.assertNotIn(t2["id"][:8], self.states(r))
         self.assertIn("pool_hold", r.status())
-        r.pool.release(r.store.by_state(self.agent.name, ("waiting",))[0].id)
+        readme.write_bytes(original)
+        r.pool.release(running.id)
         r.tick()
         self.settle_all(r)
         self.assertEqual(self.states(r)[t2["id"][:8]], "waiting")    # started into the returned slot
@@ -2892,6 +2897,62 @@ class Hardening(Bench):
         r.tick()
         self.assertEqual(len(calls(self.calls)), 1)                   # no session on an unknown identity
         self.assertNotIn(t2["id"][:8], {k for k, v in self.states(r).items() if v == "running"})
+
+    def test_env_held_unsent_pi_attempt_restarts_on_configured_harness(self):
+        card = task(1)
+        mesh = FakeMesh([card], max_concurrent=1)
+        self.agent.harness = "pi"
+        self.agent.env_command = [sys.executable, "-c",
+                                  "import sys; print('TASK_ENV_HOLD=neurohub_pilot_not_admitted'); sys.exit(76)"]
+        old = self.runner(mesh)
+        old.tick()
+        held, = old.store.on_task(card["id"])
+        self.assertEqual((held.state, held.turns, held.harness), ("ready", 0, "pi"))
+        self.assertIn("the card is no longer admitted", held.note)
+        path = old.pool.lease(held.id, "app")
+        old.store.update(held, workspaces=[str(path)])
+        old.tick()
+        self.assertEqual(len(old.store.on_task(card["id"])), 1)
+        self.assertEqual(old.store.get(held.id).state, "ready")
+
+        self.agent.harness = "claude"
+        self.agent.env_command = [sys.executable, "-c", "print('MESH_RUNNER_HARNESS=claude')"]
+        restarted = self.runner(mesh)
+        restarted.tick()
+        retired = restarted.store.get(held.id)
+        self.assertEqual(retired.state, "aborted", retired.note)
+        self.assertIn("config_drift_unsent_retired", retired.note)
+        self.assertEqual(restarted.pool.leased_to(held.id), [])
+        current, = restarted.store.by_state(self.agent.name, ("running",))
+        self.assertEqual((current.task_id, current.turns, current.harness), (card["id"], 1, "claude"))
+        self.assertNotEqual(current.id, held.id)
+
+    def test_env_held_drift_preserves_used_attempt_and_zero_turn_delivery_intent(self):
+        used_card, pending_card = task(1), task(2)
+        mesh = FakeMesh([used_card, pending_card])
+        self.agent.harness = "pi"
+        self.agent.env_command = [sys.executable, "-c",
+                                  "import sys; print('TASK_ENV_HOLD=neurohub_pilot_not_admitted'); sys.exit(76)"]
+        old = self.runner(mesh)
+        old.refresh_me()
+        for card in (used_card, pending_card):
+            self.assertFalse(old._start_one(card))
+        used, = old.store.on_task(used_card["id"])
+        pending, = old.store.on_task(pending_card["id"])
+        old.store.update(used, turns=1)
+        wait = {"interactive_prompt_intent": {"resolution": "headless-native-delivery-unknown"}}
+        old.store.update(pending, wait=wait)
+
+        self.agent.harness = "claude"
+        self.agent.env_command = [sys.executable, "-c", "print('MESH_RUNNER_HARNESS=claude')"]
+        restarted = self.runner(mesh)
+        restarted.tick()
+        for attempt in (used, pending):
+            with self.subTest(attempt=attempt.task_id):
+                live, = restarted.store.on_task(attempt.task_id)
+                self.assertEqual((live.id, live.state, live.turns, live.harness, live.wait),
+                                 (attempt.id, "ready", attempt.turns, "pi", attempt.wait))
+        self.assertEqual(restarted.procs, {})
 
     def test_env_command_sees_the_card_it_starts(self):
         # per-card overflow: an operator route can pin one card to its own account only if the
@@ -4692,20 +4753,23 @@ class RetiredOpsReviewWait(Bench):
 
 
 class WaitWorkspaceCheckpoint(Bench):
+    def make_checkpoint_work(self, r):
+        running = r.store.by_state(self.agent.name, ("running",))[0]
+        (Path(running.workspaces[0]) / "README").write_text("checkpoint work")
+
     def test_wait_returns_workspace_and_wake_resumes_session_on_same_path(self):
         t = task(71)
         self.cfg.workspace_wait_release_minutes = 30
         write_replies(self.replies, {t['id'][:8]: wait_time(why="external work")})
         r = self.runner(FakeMesh([t]))
         r.tick()
+        self.make_checkpoint_work(r)
         self.settle_all(r)
         a = r.store.by_state('builder', ('waiting',))[0]
         # A real turn ended; pin a long-standing wait, then capture dirty data too.
         wait = dict(a.wait)
         wait['started'] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).isoformat()
         r.store.update(a, wait=wait)
-        p = Path(a.workspaces[0])
-        (p / 'README').write_text('checkpoint work')
         old_sid = a.session_id
         r._suspend_waiting(a)
         self.assertEqual(r.pool.leased_to(a.id), [])
@@ -4724,6 +4788,7 @@ class WaitWorkspaceCheckpoint(Bench):
         write_replies(self.replies, {t['id'][:8]: wait_time(why="external work")})
         r = self.runner(FakeMesh([t]))
         r.tick()
+        self.make_checkpoint_work(r)
         self.settle_all(r)
         a = r.store.by_state('builder', ('waiting',))[0]
         wait = dict(a.wait)
@@ -4746,6 +4811,7 @@ class WaitWorkspaceCheckpoint(Bench):
         write_replies(self.replies, {t['id'][:8]: wait_time(why="external work")})
         r = self.runner(FakeMesh([t]))
         r.tick()
+        self.make_checkpoint_work(r)
         self.settle_all(r)
         a = r.store.by_state('builder', ('waiting',))[0]
         wait = dict(a.wait)
@@ -4813,7 +4879,7 @@ class WaitWorkspaceCheckpoint(Bench):
     def test_card_given_back_into_other_paths_starts_fresh(self):
         def other_paths(r):
             note = json.loads(r.store.mark('builder', task(87)['id'], 'ownership_loss')[0])
-            note['workspaces'] = ['/elsewhere']
+            note['session_workspaces'] = ['/elsewhere']
             r.store.mark('builder', task(87)['id'], 'ownership_loss', json.dumps(note))
         r, first, later, ret, launches = self._return_roundtrip(87, holder='agent-lead', mutate=other_paths)
         self.assertEqual((ret[0]['intent'], ret[0]['reason']), ('start', 'path_changed'))
@@ -4823,7 +4889,7 @@ class WaitWorkspaceCheckpoint(Bench):
         (previously it started fresh with path_changed) and is told what is new."""
         def fewer_then(r):
             note = json.loads(r.store.mark('builder', task(88)['id'], 'ownership_loss')[0])
-            note['workspaces'] = []
+            note['session_workspaces'] = []
             r.store.mark('builder', task(88)['id'], 'ownership_loss', json.dumps(note))
         r, first, later, ret, launches = self._return_roundtrip(88, holder='', mutate=fewer_then)
         self.assertEqual(later.session_id, first.session_id)
@@ -4833,7 +4899,7 @@ class WaitWorkspaceCheckpoint(Bench):
     def test_card_given_back_without_a_path_the_session_knew_starts_fresh(self):
         def one_lost(r):
             note = json.loads(r.store.mark('builder', task(89)['id'], 'ownership_loss')[0])
-            note['workspaces'] = list(note['workspaces']) + ['/elsewhere/slot-9']
+            note['session_workspaces'].append('/elsewhere/slot-9')
             r.store.mark('builder', task(89)['id'], 'ownership_loss', json.dumps(note))
         r, first, later, ret, launches = self._return_roundtrip(89, holder='', mutate=one_lost)
         self.assertNotEqual(later.session_id, first.session_id)
@@ -4884,7 +4950,7 @@ class WaitWorkspaceCheckpoint(Bench):
 
         def other_paths(r):
             note = json.loads(r.store.mark('builder', first_task, 'ownership_loss')[0])
-            note['workspaces'] = ['/elsewhere']
+            note['session_workspaces'] = ['/elsewhere']
             r.store.mark('builder', first_task, 'ownership_loss', json.dumps(note))
         first_task = task(78)['id']
         r, first, later, ret, launches = self._return_roundtrip(78, holder='', mutate=other_paths)
@@ -5042,11 +5108,13 @@ class WaitWorkspaceCheckpoint(Bench):
         self.assertIs(note['decision_request'], True)
         note['observed_status'] = 'done'                                  # answered: the request closed
         r.store.mark('builder', t['id'], 'ownership_loss', json.dumps(note))
+        old_path, = note['session_workspaces']
         other = r.pool.lease('another-card', 'app')                        # the lane's next card
-        self.assertNotIn(str(other), first.workspaces)
+        self.assertNotEqual(str(other), old_path)
         r.mesh.tasks[t['id']]['assignee_id'] = AGENT_ID                    # reopened with the next question
         r.mesh.tasks[t['id']]['updated_at'] = '2026-11-01T00:00:00Z'
         r.tick()
+        self.assertEqual(r.store.by_state('builder', ('running',))[0].workspaces, [old_path])
         self.settle_all(r)
         later = [x for x in r.store.by_state('builder', ('waiting', 'running', 'starting', 'ready', 'completed'))
                  if x.task_id == t['id'] and x.id != first.id][0]
@@ -5072,19 +5140,20 @@ class WaitWorkspaceCheckpoint(Bench):
         note = json.loads(r.store.mark('builder', t['id'], 'ownership_loss')[0])
         note['observed_status'] = 'done'
         r.store.mark('builder', t['id'], 'ownership_loss', json.dumps(note))
+        old_path, = note['session_workspaces']
         # other work fills the pool (max_slots=4); at the maximum the kept-aside slot is handed out too
         holders = {str(r.pool.lease(f'other-{i}', 'app')): f'other-{i}' for i in range(4)}
-        self.assertIn(first.workspaces[0], holders)
+        self.assertIn(old_path, holders)
         for path, holder in holders.items():
-            if path != first.workspaces[0]:
+            if path != old_path:
                 r.pool.release(holder)                 # every other slot is free; the old one stays leased
         r.mesh.tasks[t['id']]['assignee_id'] = AGENT_ID
         r.mesh.tasks[t['id']]['updated_at'] = '2026-11-01T00:00:00Z'
         r.tick()
+        self.assertNotIn(old_path, r.store.by_state('builder', ('running',))[0].workspaces)
         self.settle_all(r)
         later = [x for x in r.store.by_state('builder', ('waiting', 'running', 'starting', 'ready', 'completed'))
                  if x.task_id == t['id'] and x.id != first.id][0]
-        self.assertNotEqual(later.workspaces, first.workspaces)
         self.assertNotEqual(later.session_id, first.session_id)
         ret = [json.loads(d) for _, k, d in r.store.events(later.id) if k == 'ownership_return']
         self.assertEqual((ret[0]['intent'], ret[0]['reason']), ('start', 'path_changed'))

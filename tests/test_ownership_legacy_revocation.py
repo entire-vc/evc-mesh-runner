@@ -53,7 +53,7 @@ fetch_url_overrides.origin = {q(remote)}
         self.agent.repos.append(RepoSpec('side', base))
         r, task, previous, *_ = self.departed(dirty=True)
         if dirty or advance_base:
-            previous = self.give_back(r, task)
+            previous = self.give_back(r, task, live=True)
             if dirty:
                 path = next(Path(p) for p in previous.workspaces if Path(p).parent.name == 'side')
                 (path / 'README').write_text('local edit\n')
@@ -62,7 +62,7 @@ fetch_url_overrides.origin = {q(remote)}
                 git(base, 'commit', '-qam', 'advance main')
                 git(base, 'push', '-q', 'origin', 'HEAD:main')
             r.mesh.tasks[task['id']]['assignee_id'] = 'agent-lead'
-            r.tick()
+            self.finish_turn(r)
         side_spec = next(spec for spec in self.agent.repos if spec.name == 'side')
         remote = 'https://git.example/group/side.git'
         git(side_spec.base, 'remote', 'set-url', 'origin', remote)

@@ -28,7 +28,9 @@ class OwnershipPoolAlias(Bench):
 
     def departed(self, **kwargs):
         self.agent.repos = [replace(spec, max_slots=1) for spec in self.agent.repos]
-        result = ownership.OwnershipWorkspaceReturn.departed(self, **kwargs)
+        # Capture clean ancillary worktrees as well, by losing ownership before
+        # the turn can enter WAIT and release them.
+        result = ownership.OwnershipWorkspaceReturn.departed(self, ownership_during_turn=True, **kwargs)
         r = result[0]
         for index, spec in enumerate(self.agent.repos[1:], 1):
             self.agent.repos[index] = replace(spec, max_slots=2)
@@ -84,7 +86,7 @@ class OwnershipPoolAlias(Bench):
         self.agent.repos.append(RepoSpec('side', make_repo(side)))
         r, original, first, holder, branch, head = self.departed(dirty=True)
         # Recapture a complete staged/unstaged/untracked generation through an ordinary return.
-        returned = self.give_back(r, original)
+        returned = self.give_back(r, original, live=True)
         path = Path(returned.workspaces[0])
         (path / 'README').write_text('staged work\n')
         git(path, 'add', 'README')
@@ -98,7 +100,7 @@ class OwnershipPoolAlias(Bench):
         (side_path / 'README').write_text('side uncommitted work\n')
         side_expected = fingerprint(side_path)
         r.mesh.tasks[original['id']]['assignee_id'] = 'agent-lead'
-        r.tick()
+        self.finish_turn(r)
         before = self.snapshots(r, returned)
         earlier = self.snapshots(r, first)
         self.assertEqual(len(before), 2)
@@ -172,14 +174,16 @@ class OwnershipPoolAlias(Bench):
 
         self.agent.repos.append(side_spec)
         restarted.pool.repos[side_spec.name] = side_spec
-        self.settle_all(restarted)
+        restarted.tick()
         self.assertEqual(aborted(restarted), 1)
         started = [a for a in restarted.store.on_task(task_id) if a.id != first.id and a.turns]
-        self.assertEqual([(a.state, a.turns) for a in started], [('waiting', 1)])
+        self.assertEqual([(a.state, a.turns) for a in started], [('running', 1)])
         paths = {Path(p).parent.name: Path(p) for p in started[0].workspaces}
         self.assertEqual(set(paths), {'app', 'side', 'unrelated'})
         self.assertEqual(git(paths['app'], 'rev-parse', 'HEAD'), head)
         self.assertEqual((paths['app'] / 'README').read_text(), self.expected_tree)
+        waiting = self.finish_turn(restarted)
+        self.assertEqual((waiting.state, waiting.workspaces), ('waiting', [str(paths['app'])]))
         self.assertEqual(restarted.store.get(holder.id).state, 'waiting')
 
     def test_refusal_keeps_all_snapshots_and_journals_without_a_lease(self):
@@ -229,7 +233,7 @@ class OwnershipPoolAlias(Bench):
         git(base, 'config', 'user.email', 't@example.com')
         self.agent.repos.append(RepoSpec('renamed', base))
         r, original, first, holder, branch, head = self.departed(dirty=True)
-        returned = self.give_back(r, original)
+        returned = self.give_back(r, original, live=True)
         expected = {}
         branches = {}
         for index, workspace in enumerate(returned.workspaces):
@@ -246,7 +250,7 @@ class OwnershipPoolAlias(Bench):
             branches[path.parent.name] = git(path, 'symbolic-ref', 'HEAD')
         self.assertNotEqual(expected['app']['head'], expected['renamed']['head'])
         r.mesh.tasks[original['id']]['assignee_id'] = 'agent-lead'
-        r.tick()
+        self.finish_turn(r)
         before = self.snapshots(r, returned)
         previous = r.pool._checkpoint_rows(returned.id)
         self.assertEqual(len(before), 2)

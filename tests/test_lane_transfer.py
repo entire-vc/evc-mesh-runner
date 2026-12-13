@@ -123,8 +123,10 @@ class SourceFence(Bench):
         write_replies(self.replies, {t['id'][:8]: wait_time(why='external fixture')})
         r = self.runner(FakeMesh([t]))
         r.tick()
-        self.settle_all(r)
-        a = r.store.by_state('builder', ('waiting',))[0]
+        running = r.store.by_state('builder', ('running',))[0]
+        (Path(running.workspaces[0]) / 'README').write_text('uncommitted source work')
+        a = self.finish_turn(r)
+        self.assertEqual(a.state, 'waiting')
         return r, a
 
     def test_fence_blocks_cached_and_reconstructed_ordinary_paths(self):

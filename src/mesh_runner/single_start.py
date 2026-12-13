@@ -90,7 +90,7 @@ def read(store, task):
         return None
     try:
         rec = json.loads(row[0])
-        if (type(rec["version"]) is int and rec["version"] in (1, 2, 3, 4) and _uuid(rec["id"])
+        if (type(rec["version"]) is int and rec["version"] in (1, 2, 3, 4, 5) and _uuid(rec["id"])
                 and isinstance(rec["agent"], str) and rec["agent"]
                 and _authorization(rec["authorization"]) and isinstance(rec["reason"], str)
                 and rec["state"] in ("armed", "claimed")
@@ -110,13 +110,19 @@ def read(store, task):
                 validate_scope(rec["neurohub"], task, rec["agent"], rec["id"])
             elif "neurohub" in rec:
                 raise Denied("invalid NeuroHub recovery permission version")
+            if rec["version"] == 5:
+                from . import codex_single_start
+                codex_single_start.validate_scope(task, rec["agent"], rec["codex"])
+                codex_single_start.validate_record(rec)
+            elif "codex" in rec or "admitted" in rec:
+                raise Denied("invalid Codex permission version")
             if rec["state"] == "armed" and not rec["attempt"] and not rec["launched"]:
                 return rec
             if (rec["state"] == "claimed" and _uuid(rec["claim"])
                     and (not rec["attempt"] or _uuid(rec["attempt"]))
                     and (not rec["launched"] or rec["attempt"])):
                 return rec
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, AttributeError):
         pass
     raise Denied("single-start record unreadable; operator recovery required")
 
@@ -155,7 +161,7 @@ def _archive_pin(generation, digest):
 
 def request(store, agent, task, request_id, authorization, *, reason, previous=None, apply=False,
             role=None, pause_token=None, repository=None, neurohub=None,
-            checkpoint_generation=None, checkpoint_digest=None):
+            checkpoint_generation=None, checkpoint_digest=None, codex=None):
     """Preview or arm while no attempt owns the task; replacement is explicit."""
     _uuid(task)
     _uuid(request_id)
@@ -164,6 +170,11 @@ def request(store, agent, task, request_id, authorization, *, reason, previous=N
         raise Denied("agent and a reason of 1..1000 characters required")
     recovery = (_recovery_scope(role, pause_token, repository)
                 if any(value is not None for value in (role, pause_token, repository)) else None)
+    from . import codex_single_start
+    if codex is not None:
+        if recovery is not None or neurohub is not None:
+            raise Denied("Codex and other recovery permissions are distinct")
+        codex_single_start.validate_scope(task, agent, codex)
     if neurohub is not None:
         from .neurohub_recovery import validate_scope
         if recovery is not None:
@@ -180,9 +191,14 @@ def request(store, agent, task, request_id, authorization, *, reason, previous=N
         if old and old["id"] == request_id:
             if (old["agent"] != agent or old["authorization"] != authorization
                     or old["reason"] != reason.strip() or old.get("recovery") != recovery
-                    or old.get("neurohub") != neurohub):
+                    or old.get("neurohub") != neurohub or old.get("codex") != codex):
                 raise Denied("request already bound to different authorization")
             return {"applied": False, "record": old}
+        if codex is not None and (not old or old["version"] != 1 or old["state"] != "armed"
+                                  or old["agent"] != agent):
+            raise Denied("Codex requires the original unspent permission")
+        if codex is None and ((old and old.get("codex")) or (codex_single_start.protected(task) and apply)):
+            raise Denied("this task requires a scoped Codex permission")
         if (old["id"] if old else None) != previous:
             raise Denied("previous fence changed; read before replacing")
         if store.mark(OWNER, task, KEY + ":" + request_id) is not None:
@@ -201,6 +217,8 @@ def request(store, agent, task, request_id, authorization, *, reason, previous=N
             rec.update(version=4 if "archive" in recovery else 2, recovery=recovery)
         if neurohub is not None:
             rec.update(version=3, neurohub=neurohub)
+        if codex is not None:
+            rec.update(version=5, codex=codex)
         if apply:
             _save(store, task, rec)
         return {"applied": apply, "record": rec, "normal_admission_required": True}
@@ -208,16 +226,23 @@ def request(store, agent, task, request_id, authorization, *, reason, previous=N
 
 def hold(store, agent, task, *, resume=False):
     try:
+        from . import codex_single_start
         rec = read(store, task)
+        if codex_single_start.protected(task) and not (rec and rec.get("codex")):
+            return codex_single_start.HOLD
         if rec is None:
             return ""
         if rec["agent"] != agent:
-            return HOLD if rec.get("neurohub") else ""
+            return HOLD if rec.get("neurohub") or rec.get("codex") else ""
         if not resume and rec["agent"] == agent and rec["state"] == "armed":
             return ""
         return HOLD
     except Denied as exc:
         return str(exc)
+
+
+def pause_scope(permission):
+    return (permission.get("recovery") or permission.get("codex")) if permission else None
 
 
 def pause_matches(runner, scope: dict) -> bool:
@@ -240,20 +265,26 @@ def recovery_candidates(runner, permissions):
 
 
 def recovery_requests(store, agent):
-    """Find armed, exact-task author permissions without selecting other work."""
+    """Find armed, exact-task paused-lane permissions without selecting other work."""
     for task in store.marked(OWNER, KEY):
         try:
             _uuid(task)
             rec = read(store, task)
         except Denied:
             continue
-        if rec and rec.get("recovery") and rec["agent"] == agent and rec["state"] == "armed":
+        if pause_scope(rec) and rec["agent"] == agent and rec["state"] == "armed":
             yield task, rec
 
 
-def claim(store, agent, task, *, recovery_id=None, neurohub_id=None):
+def claim(store, agent, task, *, recovery_id=None, neurohub_id=None, codex_id=None):
+    from . import codex_single_start
+
     with _transaction(store):
         rec = read(store, task)
+        if codex_single_start.protected(task) or codex_id or (rec and rec.get("codex")):
+            if (not rec or not rec.get("codex") or rec["id"] != codex_id
+                    or rec["agent"] != agent or _open_attempt(store, task)):
+                raise Denied(codex_single_start.HOLD)
         if rec is None or rec["agent"] != agent:
             if recovery_id or neurohub_id or (rec and rec.get("neurohub")):
                 raise Denied("recovery permission changed")
@@ -287,23 +318,30 @@ def bind(store, a, ticket):
 
 def launch(store, a, *, resume=False):
     """Irrevocably claim the sole exec and return its recovery scope, if any."""
+    from . import codex_single_start
+
     with _transaction(store):
         rec = read(store, a.task_id)
-        if rec is None or (rec["agent"] != a.agent and not rec.get("neurohub")):
+        if codex_single_start.protected(a.task_id) and not (rec and rec.get("codex")):
+            raise Denied(codex_single_start.HOLD)
+        if rec is None or (rec["agent"] != a.agent and not (rec.get("neurohub") or rec.get("codex"))):
             return
         if (rec["agent"] != a.agent or rec["state"] != "claimed"
                 or rec["attempt"] != a.id or rec["launched"]):
             raise Denied(HOLD)
-        recovery = rec.get("recovery")
+        recovery = pause_scope(rec)
         if (recovery or rec.get("neurohub")) and (
                 resume or a.mode != "work" or a.state != "starting" or a.turns or a.session_id):
             raise Denied("recovery permission requires a fresh launch")
+        if rec.get("codex") and not rec.get("admitted"):
+            raise Denied("Codex admit confirmation missing")
         rec.update(launched=True, launch_claimed_at=iso())
         _save(store, a.task_id, rec)
         return recovery
 
 
 def command(argv=None):
+    from . import codex_single_start
     from .config import load
     from .workspace import WorkspaceError
     parser = argparse.ArgumentParser(prog="mesh-runner single-start")
@@ -314,7 +352,10 @@ def command(argv=None):
     parser.add_argument("--authorization")
     parser.add_argument("--reason")
     parser.add_argument("--previous")
-    parser.add_argument("--role", choices=["author"])
+    parser.add_argument("--role", choices=["author", "tester"])
+    parser.add_argument("--codex-profile-ref", help="exact subscription account reference")
+    parser.add_argument("--check-codex", action="store_true",
+                        help="read-only installed controls using synthetic checkout observations")
     parser.add_argument("--pause-token", help="exact lane-local operation token basename")
     parser.add_argument("--repository", help="canonical GitLab group/project used by the task")
     parser.add_argument("--checkpoint-plan", action="store_true", help="replay and pin the original generation")
@@ -329,12 +370,22 @@ def command(argv=None):
         if args.agent not in {a.name for a in cfg.agents}:
             raise Denied("agent not configured")
         db_path = (cfg.state_dir / "runner.sqlite").resolve(strict=True)
-        if args.checkpoint_plan:
+        codex = None
+        if args.codex_profile_ref or args.role == "tester":
+            codex = dict(role=args.role, profile=args.codex_profile_ref,
+                         repository=args.repository, token=args.pause_token)
+        if args.check_codex:
+            if (not codex or any((args.request_id, args.apply, args.previous, args.authorization, args.reason,
+                                  args.checkpoint_plan, args.checkpoint_generation, args.checkpoint_digest))):
+                raise Denied("Codex check requires role, profile, repository and pause token only")
+            store = Store(db_path, initialize=False, readonly=True)
+            out = codex_single_start.control(cfg, store, args.agent, args.task, codex)
+        elif args.checkpoint_plan:
             from .checkpoint_archive import plan
 
             if (not args.checkpoint_generation or not args.repository
                     or any((args.request_id, args.apply, args.previous, args.authorization, args.reason,
-                            args.role, args.pause_token, args.checkpoint_digest))):
+                            args.role, args.pause_token, args.checkpoint_digest, codex))):
                 raise Denied("checkpoint plan requires a generation and repository only")
             _uuid(args.checkpoint_generation)
             if repo_access.normalize_path(args.repository) != args.repository:
@@ -344,16 +395,20 @@ def command(argv=None):
             out = plan(store, cfg.pool_root / args.agent, args.agent, args.task, args.checkpoint_generation,
                        [*cfg.host_repositories, *agent.repos], cfg.gitlab_url, args.repository, replay=True)
         elif args.request_id:
+            if codex is not None:
+                codex_single_start.validate_scope(args.task, args.agent, codex)
+                codex_single_start.check_config(cfg, args.agent, codex)
             store = Store(db_path)
             out = request(store, args.agent, args.task, args.request_id, args.authorization or "",
                           reason=args.reason, previous=args.previous, apply=args.apply,
-                          role=args.role, pause_token=args.pause_token, repository=args.repository,
+                          role=None if codex else args.role, pause_token=None if codex else args.pause_token,
+                          repository=None if codex else args.repository, codex=codex,
                           checkpoint_generation=args.checkpoint_generation, checkpoint_digest=args.checkpoint_digest)
         elif any((args.apply, args.previous, args.authorization, args.reason,
-                  args.role, args.pause_token, args.repository, args.checkpoint_generation, args.checkpoint_digest)):
+                  args.role, args.pause_token, args.repository, args.checkpoint_generation, args.checkpoint_digest, codex)):
             raise Denied("request-id required to arm or replace")
         else:
-            store = Store(db_path)
+            store = Store(db_path, initialize=False, readonly=True)
             out = {"record": read(store, args.task)}
         print(json.dumps(out, sort_keys=True))
         return 0

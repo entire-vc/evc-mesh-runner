@@ -336,6 +336,18 @@ class NeuroHubDelivery(Bench):
         comments = [c["body"] for c in self.mesh.comment_log[a.task_id]]
         self.assertTrue(any("delivery evidence or operator resolution" in c for c in comments))
 
+        self.agent.harness = "claude"
+        self.agent.repos = self.configured_repos
+        self.agent.start_gate_command = self.agent.turn_end_command = []
+        self.agent.inline_env = self.ordinary_env
+        self.adapter = self.ordinary_adapter
+        restarted = self.runner(self.mesh)
+        restarted.tick()
+        still_held, = restarted.store.on_task(a.task_id)
+        self.assertEqual((still_held.id, still_held.state, still_held.wait["interactive_prompt_intent"]),
+                         (a.id, "unknown", pending))
+        self.assertEqual(restarted.procs, {})
+
     def test_nonscoped_route_never_spawns_native(self):
         self.agent.inline_env.pop(neurohub.PILOT_VAR)
         self.r._resume_one(self.current())
@@ -720,6 +732,57 @@ class NeuroHubDelivery(Bench):
         running, = self.r.store.by_state(self.agent.name, ("running",))
         self.assertEqual((running.task_id, running.harness), (ordinary["id"], "claude"))
         self.assertEqual(len(running.workspaces), 1)
+
+    def test_env_hold_retires_when_pilot_flag_changes_with_same_base_harness(self):
+        self.assert_pilot_hold_retires(
+            "TASK_ENV_HOLD=neurohub_pilot_not_admitted", 76, "the card is no longer admitted",
+        )
+
+    def test_work_scope_hold_retires_when_pilot_flag_changes_with_same_base_harness(self):
+        self.assert_pilot_hold_retires(
+            "\n".join(("MESH_RUNNER_HARNESS=pi", f"{neurohub.ACCOUNT_VAR}=neurohub/gemini",
+                       f"{neurohub.PILOT_VAR}=1", f"{neurohub.WORK_VAR}=1",
+                       f"{neurohub.ROUTE_GENERATION_VAR}=1234.6")),
+            0, "NeuroHub working scope no longer admitted",
+        )
+
+    def assert_pilot_hold_retires(self, pilot_env, exit_code, hold_reason):
+        self.r.store.update(self.current(), state="aborted")
+        card = self.mesh.tasks[self.a.task_id]
+        pilot = self.root / "pilot-enabled"
+        pilot.touch()
+        self.agent.harness = "claude"
+        self.agent.alt = {"pi": {"binary": self.agent.binary, "args": self.agent.args}}
+        self.agent.repos = self.configured_repos
+        self.agent.inline_env = self.ordinary_env
+        self.agent.env_command = [
+            sys.executable, "-c",
+            "import pathlib, sys\n"
+            "if pathlib.Path(sys.argv[1]).exists():\n"
+            "    print(sys.argv[2])\n"
+            "    sys.exit(int(sys.argv[3]))\n"
+            "print('MESH_RUNNER_HARNESS=claude')\n",
+            str(pilot), pilot_env, str(exit_code),
+        ]
+        self.route.write_text("pi")
+        self.gate_variant.write_text("pi:neurohub/gemini")
+        self.adapter = self.ordinary_adapter
+        runner = self.runner(self.mesh)
+        self.addCleanup(runner.store.db.close)
+        runner.refresh_me()
+        self.assertFalse(runner._start_one(card))
+        held, = runner.store.by_state(self.agent.name, ("ready",))
+        self.assertEqual((held.harness, held.turns), ("claude", 0))
+        self.assertIn(hold_reason, held.note)
+        self.assertEqual((self.root / "releases").read_text().splitlines(), ["neurohub/gemini/api"])
+
+        pilot.unlink()
+        (self.root / "ordinary-card").write_text(card["id"])
+        runner.tick()
+        self.assertEqual(runner.store.get(held.id).note, "config_drift_unsent_retired")
+        running, = runner.store.by_state(self.agent.name, ("running",))
+        self.assertEqual((running.task_id, running.harness), (card["id"], "claude"))
+        self.assertNotEqual(running.id, held.id)
 
     def test_regular_env_failure_preserves_lane_pause(self):
         self.r.store.update(self.current(), state="aborted")
