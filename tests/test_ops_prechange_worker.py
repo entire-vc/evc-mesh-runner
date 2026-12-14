@@ -83,7 +83,7 @@ class HostAdmissionTests(Repository):
 
 
 class DeliveryTests(HTTPRepository):
-    def interrupted_native(self, is_error=False, environment=None, heartbeat=False):
+    def interrupted_native(self, is_error=False, environment=None, heartbeat=False, *, assign=True):
         family = "codex" if heartbeat else "claude"
         if heartbeat:
             selector = self.selector.read_text()
@@ -92,7 +92,7 @@ class DeliveryTests(HTTPRepository):
                                      .replace("claude/subscription", "codex/subscription"))
         self.ledger = review.Ledger(self.root / "ops-prechange.sqlite3")
         self.addCleanup(self.ledger.close)
-        row = self.dispatch()
+        row = self.dispatch() if assign else None
         binary = self.root / "provider"
         binary.write_text(f"#!{sys.executable}\n" + '''
 import json,sys,time
@@ -128,6 +128,10 @@ class Gate:
         self.api=API
         self.tid=os.environ['MESH_RUNNER_TASK']
         self.name='reviewer'
+    def writer(self):
+        assert 'MESH_RUNNER_CHECKOUT_GENERATION' not in os.environ
+        return {'session_id': os.environ['MESH_RUNNER_CHECKOUT_SESSION'], 'task_id': self.tid,
+                'api_url': self.api, 'lane_id': self.name}
 def main():
     writer=Gate().writer()
     assert writer['session_id']==os.environ['MESH_RUNNER_ATTEMPT']
@@ -152,6 +156,8 @@ def main():
             return 75
         print('RELEASE_CONFIRMED=1')
     return 0
+if __name__=='__main__':
+    raise SystemExit(main())
 '''.replace('FAMILY/subscription', family + '/subscription')
                 .replace('FAMILY', repr(family)).replace('API', repr(self.cfg.mesh_url)))
         key = self.root / "reviewer.key"
@@ -179,6 +185,69 @@ def main():
         store = Store(self.root / "runner.sqlite")
         self.addCleanup(store.close)
         return cfg, config, row
+
+    def test_cli_blocked_retry_receipt_and_readback(self, cli=None, read_only=None):
+        _, config, _ = self.interrupted_native(assign=False)
+        references = self.set_evidence()
+        owner_key = self.root / "owner.key"
+        owner_key.write_text("fixture-owner-key")
+        owner_key.chmod(0o600)
+        config.write_text(config.read_text().replace("[[agents]]", "reviewer_select_command="
+            + json.dumps(self.cfg.reviewer_select_command) + "\n[[agents]]", 1)
+            + '\n[[agents]]\nname="owner"\nharness="codex"\nkey_file=' + json.dumps(str(owner_key))
+            + "\nprofile_dir=" + json.dumps(str(self.root)))
+        (self.root / "account-gate.ends").write_text("1")
+        binary = self.root / "provider"
+        binary.write_text(f"#!{sys.executable}\n" + """
+import json, sys
+from pathlib import Path
+count = Path(__file__).with_suffix('.calls')
+count.write_text(str(int(count.read_text()) + 1 if count.exists() else 1))
+payload = json.loads(sys.stdin.read().split('\\n', 1)[1])
+assert payload['criteria'] == 'Check disabled behavior.'
+if 'evidence' in payload:
+    artifact, comment = payload['evidence']
+    assert artifact['content'] == 'Фикстура\\n'
+    assert comment['author_name'] == 'original reviewer' and comment['content'] == 'Протокол'
+    assert len(payload['evidence_sha256']) == 64
+    verdict = 'SHIP'
+else:
+    verdict = 'BLOCKED'
+sid = sys.argv[sys.argv.index('--session-id') + 1]
+print(json.dumps(dict(type='result', subtype='success', is_error=False,
+                     session_id=sid, result=verdict)))
+""")
+        cli = cli or [sys.executable, "-m", "mesh_runner.cli", "ops-prechange"]
+        auth = ["--config", str(config), "--agent", "owner"]
+        pins = ["--task", fixtures.TASK, "--repository", str(self.repo), "--commit", self.commit,
+                "--file", "install.py=" + self.files["install.py"], "--criteria", "Check disabled behavior."]
+
+        def call(command, expected=0):
+            proc = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)
+
+        first = call([*cli, "dispatch", *auth, *pins])
+        self.assertEqual(first["verdict"], "BLOCKED")
+        self.assertNotIn("evidence_sha256", first["unit"])
+        second = call([*cli, "dispatch", *auth, *pins,
+                       "--evidence", references[0], "--evidence", references[1]])
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(second["verdict"], "SHIP")
+        self.assertEqual(second["native"]["released"], 1)
+        self.assertEqual(second["native"]["phase"], "end-done")
+        self.assertEqual(call([*cli, "dispatch", *auth, *pins,
+                               "--evidence", references[1], "--evidence", references[0]]), second)
+        self.assertEqual(call([*cli, "dispatch", *auth, *pins, "--evidence", references[0]], 3)["reason"],
+                         "subject-already-reviewed")
+        self.assertEqual(call([*cli, "receipt", *auth, "--request", second["id"]]), second)
+        if read_only:
+            legacy = read_only(config, second["id"], self.comments[-1]["body"])
+            self.assertEqual(legacy, second)
+        self.assertEqual((self.root / "provider.calls").read_text(), "2")
+        self.assertEqual(sum(c["body"].startswith("Verify:") for c in self.comments), 2)
+        self.assertTrue(self.comments[-1]["body"].startswith(f"Verify: SHIP @{self.commit}\n"))
+        self.assertFalse(any(method != "GET" and not path.endswith("/comments") for method, path in self.calls))
 
     def test_successful_end_retry_keeps_terminal_result_collectable_without_relaunch(self):
         cfg, config, row = self.interrupted_native(environment=

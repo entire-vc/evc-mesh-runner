@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
@@ -126,6 +127,9 @@ def ownership_version(ar, task: dict, required=None, *, read_links: bool = False
     binding = [note.get(k) for k in ("attempt", "task", "lane")] + [sorted(note.get("workspaces", []))]
     local_grants = local_canon.pending_handbacks(ar, task['id']) if note else {}
     scope = [local_grants] if local_grants else []
+    if local_grants or names & {source.spec.name for source in ar.cfg.local_canon_repositories}:
+        # A local handback can depend on configuration outside its own repository grant.
+        scope.append(ar.cfg.native_config_preimage)
     if not ar.access.mesh:
         admitted = names & {r.name for r in ar.lane_repos}
         withdrawn_specs = [r for r in ar.cfg.host_repositories if r.name in names - admitted and r.project]
@@ -193,9 +197,14 @@ class Holds:
 
     def quota_snapshot(self) -> QuotaSnapshot:
         checked_at = now()
-        # The fleet gate inherits HOME and still reads its controller when the
-        # lane specifies a different observation file.
-        controller = Path.home() / ".fiddler" / "runtime-controller" / "pools.json"
+        # The external controller may publish a shared observation cache; override
+        # with MESH_RUNNER_CONTROLLER_POOLS_FILE when a custom path is used.
+        override = (os.environ.get("MESH_RUNNER_CONTROLLER_POOLS_FILE") or "").strip()
+        controller = (
+            Path(override).expanduser()
+            if override
+            else Path.home() / ".config" / "mesh-runner" / "runtime-controller" / "pools.json"
+        )
         configured = self.ar.agent.quota_observations_file
         paths = {"local": configured or controller}
         sources = {}

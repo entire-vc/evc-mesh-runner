@@ -390,7 +390,7 @@ class AdmitHoldScope(Bench):
         write_replies(self.replies, {
             t["id"][:8]: wait_time(why="working turn") for t in (queued, independent)
         })
-        pool_file = self.root / ".fiddler" / "runtime-controller" / "pools.json"
+        pool_file = self.root / ".config" / "mesh-runner" / "runtime-controller" / "pools.json"
         pool_file.parent.mkdir(parents=True)
         r, mesh, hook_log = self._setup_two_routes(
             [queued, independent], task_local_ids={independent["id"]}, pool_file=pool_file,
@@ -432,7 +432,7 @@ class AdmitHoldScope(Bench):
         queued = task(1, "high")
         task_id = queued["id"]
         write_replies(self.replies, {task_id[:8]: wait_time(why="working turn")})
-        controller = self.root / ".fiddler" / "runtime-controller" / "pools.json"
+        controller = self.root / ".config" / "mesh-runner" / "runtime-controller" / "pools.json"
         controller.parent.mkdir(parents=True)
         configured = self.root / "configured-pools.json"
         self.agent.quota_observations_file = configured
@@ -477,7 +477,7 @@ class AdmitHoldScope(Bench):
         queued = task(1, "high")
         task_id = queued["id"]
         write_replies(self.replies, {task_id[:8]: wait_time(why="working turn")})
-        pool_file = self.root / ".fiddler" / "runtime-controller" / "pools.json"
+        pool_file = self.root / ".config" / "mesh-runner" / "runtime-controller" / "pools.json"
         pool_file.parent.mkdir(parents=True)
         self.cfg.catalog.enabled = True
         r, mesh, hook_log = self._setup_two_routes([queued], pool_file=pool_file)
@@ -544,7 +544,7 @@ class AdmitHoldScope(Bench):
         queued = task(1, "high")
         task_id = queued["id"]
         write_replies(self.replies, {task_id[:8]: wait_time(why="working turn")})
-        pool_file = self.root / ".fiddler" / "runtime-controller" / "pools.json"
+        pool_file = self.root / ".config" / "mesh-runner" / "runtime-controller" / "pools.json"
         pool_file.parent.mkdir(parents=True)
         self.cfg.catalog.enabled = True
         r, mesh, hook_log = self._setup_two_routes([queued], pool_file=pool_file)
@@ -602,7 +602,7 @@ class AdmitHoldScope(Bench):
         queued = task(1, "high")
         task_id = queued["id"]
         write_replies(self.replies, {task_id[:8]: wait_time(why="working turn")})
-        pool_file = self.root / ".fiddler" / "runtime-controller" / "pools.json"
+        pool_file = self.root / ".config" / "mesh-runner" / "runtime-controller" / "pools.json"
         pool_file.parent.mkdir(parents=True)
         block = {
             "state": "exhausted", "verified": True, "window": "month",

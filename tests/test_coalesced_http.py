@@ -167,5 +167,29 @@ class CoalescedWrite(unittest.TestCase):
         self.assertEqual(MeshClient("https://m", "k")._open, ch.urlopen)
 
 
+class OriginParsingTests(unittest.TestCase):
+    def test_origin_of_uses_default_ports_and_returns_minus_one_on_invalid_port(self):
+        self.assertEqual(ch._origin_of("https://Example.COM/a"), ("https", "example.com", 443))
+        self.assertEqual(ch._origin_of("http://Example.COM/a"), ("http", "example.com", 80))
+        self.assertEqual(ch._origin_of("https://example.com:8443/a"), ("https", "example.com", 8443))
+        self.assertEqual(ch._origin_of("https://example.com:99999/a"), ("https", "example.com", -1))
+        self.assertEqual(ch._origin_of("http://example.com:bad/a"), ("http", "example.com", -1))
+
+    def test_invalid_port_redirect_does_not_match_default_https_origin(self):
+        import http.client
+        import io
+        handler = ch.SafeRedirectHandler()
+        req = urllib.request.Request(
+            "https://example.com/start",
+            headers={"X-Runner-Token": "runner-secret", "X-Keep": "ok"},
+        )
+        redirected = handler.redirect_request(
+            req, io.BytesIO(b""), 302, "Found", http.client.HTTPMessage(), "https://example.com:99999/leak"
+        )
+        self.assertIsNotNone(redirected)
+        self.assertNotIn("x-runner-token", {k.lower() for k in redirected.headers})
+        self.assertEqual(redirected.get_header("X-keep"), "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

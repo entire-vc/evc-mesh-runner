@@ -15,11 +15,14 @@ import errno
 import functools
 import json
 import os
+import re
+import selectors
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -66,10 +69,51 @@ class TurnResult:
     cost_is_turn: bool = False     # the provider reported this turn, rather than a cumulative session cost
     provider_status: str = ""      # terminal status reported by a structured print-mode bridge
     retry_after_seconds: int | None = None
+    quota_limited: bool = False
+    quota_reason: str = ""
     # Validated native events keyed by execution id; local evidence, never sent as wire fields.
     usage_receipts: dict = field(default_factory=dict, repr=False)
     # When native receipts are present, keep old-format usage separate from their exact counters.
     unreceipted_usage: dict = field(default_factory=dict, repr=False)
+
+
+STATUS_HANDOFF_TIMEOUT = 30.0
+MAX_EVENT_LINE_BYTES = 4 * 1024 * 1024
+_QUOTA_HINT_RE = re.compile(r"quota|rate.?limit", re.I)
+
+
+def classify_quota(detail: str, *, pattern: re.Pattern | None = None,
+                   matched: bool = False, reason: str = "") -> tuple[bool, str]:
+    """Structured quota classification across adapters without mutating error strings."""
+    text = (detail or "").strip()
+    is_quota = bool(matched or (pattern is not None and pattern.search(text)) or _QUOTA_HINT_RE.search(text))
+    if not is_quota:
+        return False, ""
+    return True, (reason or text or "quota").strip()
+
+
+def _read_status_line(fd: int, timeout: float = STATUS_HANDOFF_TIMEOUT, max_bytes: int = 4096) -> bytes:
+    """Read one JSON status line from ``fd`` with a bounded wall-clock timeout."""
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        while len(buf) < max_bytes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("native-exec-handoff-timeout")
+            events = sel.select(remaining)
+            if not events:
+                raise TimeoutError("native-exec-handoff-timeout")
+            chunk = os.read(fd, max_bytes - len(buf))
+            if not chunk:
+                break
+            nl = chunk.find(b"\n")
+            if nl >= 0:
+                buf.extend(chunk[:nl + 1])
+                break
+            buf.extend(chunk)
+    return bytes(buf)
 
 
 @dataclass
@@ -255,8 +299,6 @@ class Adapter:
                 raise LaunchProbeDenied('lane_write_policy_requires_supervisor')
             if launch.rendezvous is not None:
                 raise LaunchProbeDenied('lane_write_policy_rendezvous_unavailable')
-            if launch.wrapper_pin is not None:
-                raise LaunchProbeDenied('lane_write_policy_pinned_wrapper_unsupported')
         rendezvous_spec = None
         if launch.rendezvous is not None:
             from mesh_runner.rendezvous import validate
@@ -366,22 +408,43 @@ class Adapter:
 
             threading.Thread(target=close_after_exit, daemon=True).start()
         assert proc.stdin is not None
+        feeder = None
         try:
-            try:
-                if launch.on_created is not None:
-                    launch.on_created(proc)  # no native work before registration and complete input
-                proc.stdin.write(launch.prompt.encode())
-            except BrokenPipeError:
-                pass
-            finally:
+            prompt_bytes = launch.prompt.encode()
+            if launch.on_created is not None:
+                launch.on_created(proc)  # no native work before registration and complete input
+            stdin_pipe = proc.stdin
+
+            def _feed_stdin() -> None:
                 try:
-                    proc.stdin.close()
-                except BrokenPipeError:
+                    view = memoryview(prompt_bytes)
+                    while view:
+                        written = stdin_pipe.write(view)
+                        if not written:
+                            break
+                        view = view[written:]
+                    stdin_pipe.flush()
+                except (BrokenPipeError, OSError, ValueError):
                     pass
+                finally:
+                    try:
+                        stdin_pipe.close()
+                    except (BrokenPipeError, OSError, ValueError):
+                        pass
+
+            feeder = threading.Thread(target=_feed_stdin, name="adapter-stdin", daemon=True)
+            feeder.start()
             if status_read is not None:
-                with os.fdopen(status_read, 'rb') as status:
+                try:
+                    result = _read_status_line(status_read)
+                except TimeoutError:
+                    raise RuntimeError('native-exec-handoff-timeout') from None
+                finally:
+                    try:
+                        os.close(status_read)
+                    except OSError:
+                        pass
                     status_read = None
-                    result = status.readline(4096)
                 try:
                     result = json.loads(result)
                 except ValueError:
@@ -394,6 +457,9 @@ class Adapter:
                     raise LaunchExecError(OSError(result['errno'], 'native-exec-denied'))
                 if result != {'exec_confirmed': True}:
                     raise RuntimeError('native-exec-handoff-unconfirmed')
+                feeder.join(timeout=1.0)
+            else:
+                feeder.join(timeout=0.05)
         except BaseException:
             cancel_rendezvous()
             raise
@@ -403,11 +469,22 @@ class Adapter:
         return proc
 
 
-def read_events(log_path: Path, *, decoder=json.loads) -> list[dict]:
+def read_events(log_path: Path, *, decoder=json.loads,
+                max_line_bytes: int = MAX_EVENT_LINE_BYTES) -> list[dict]:
     events = []
     try:
         with open(log_path, "rb") as fh:
-            for raw in fh:
+            while True:
+                raw = fh.readline(max_line_bytes + 1)
+                if not raw:
+                    break
+                if len(raw) > max_line_bytes:
+                    if not raw.endswith(b"\n"):
+                        while True:
+                            tail = fh.readline(65536)
+                            if not tail or tail.endswith(b"\n"):
+                                break
+                    continue
                 raw = raw.strip()
                 if not raw.startswith(b"{"):
                     continue

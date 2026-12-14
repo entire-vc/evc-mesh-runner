@@ -229,6 +229,7 @@ if os.environ.get('MESH_RUNNER_REQUIRE_ACCOUNT_CAPACITY') == '1':
         self.capacity.touch()
         env_file = self.root / 'account.env'
         env_file.write_text('PROBE=old-account\n')
+        env_file.chmod(0o600)
         self.agent.env_file = env_file
         operator = Path(self.agent.start_gate_command[1])
         operator.write_text('import os\nfrom pathlib import Path\n'

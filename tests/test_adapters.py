@@ -186,3 +186,59 @@ class EffortAndModel(unittest.TestCase):
         argv = a.with_effort(a.start_argv("s", Path("/w"), []), "low")
         self.assertEqual(argv.count("--effort"), 1)
         self.assertEqual(argv[-2:], ["--effort", "low"])
+
+
+class BaseAdapterReliabilityTests(unittest.TestCase):
+    def test_read_events_skips_oversized_lines_without_dropping_neighbors(self):
+        from mesh_runner.adapters.base import read_events
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "events.jsonl"
+            big = json.dumps({"type": "huge", "blob": "x" * 512}).encode() + b"\n"
+            good1 = json.dumps({"type": "first", "n": 1}).encode() + b"\n"
+            good2 = json.dumps({"type": "second", "n": 2}).encode() + b"\n"
+            log_path.write_bytes(good1 + big + good2)
+            events = read_events(log_path, max_line_bytes=128)
+            self.assertEqual(events, [{"type": "first", "n": 1}, {"type": "second", "n": 2}])
+
+    def test_spawn_writes_large_prompt_above_pipe_buffer_without_deadlock(self):
+        import sys
+        from mesh_runner.adapters.base import Adapter, Launch
+
+        class EchoAdapter(Adapter):
+            def start_argv(self, session_id, cwd, add_dirs):
+                return []
+
+            def resume_argv(self, session_id, cwd, add_dirs):
+                return []
+
+            def parse(self, log_path):
+                raise NotImplementedError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            log = cwd / "out.jsonl"
+            out_file = cwd / "received.txt"
+            prompt = "A" * (160 * 1024)
+            script = (
+                "import sys, time; time.sleep(0.05); "
+                f"data = sys.stdin.read(); open({str(out_file)!r}, 'w').write(str(len(data)))"
+            )
+            proc = EchoAdapter("python3").spawn(
+                Launch([sys.executable, "-c", script], cwd, {}, prompt),
+                log,
+            )
+            self.assertEqual(proc.wait(timeout=10), 0)
+            self.assertEqual(out_file.read_text(), str(len(prompt)))
+
+    def test_status_pipe_read_times_out_when_unresponsive(self):
+        import os
+        from mesh_runner.adapters.base import _read_status_line
+
+        r_fd, w_fd = os.pipe()
+        try:
+            with self.assertRaisesRegex(TimeoutError, "native-exec-handoff-timeout"):
+                _read_status_line(r_fd, timeout=0.1)
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)

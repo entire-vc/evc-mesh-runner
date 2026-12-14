@@ -60,10 +60,10 @@ class ReleasePackage(unittest.TestCase):
 
 
 class SelectReviewerFailsClosed(unittest.TestCase):
-    """No router or state location -> `unknown: inputs`, lane null, exit 1; flags and env are read."""
+    """Missing/unreadable policy -> `unknown: inputs`, lane null, exit 1; flags and env select a cross-family reviewer."""
 
     def run_adapter(self, *args, **env):
-        base = {k: v for k, v in os.environ.items() if not k.startswith("MESH_ROUTER_")}
+        base = {k: v for k, v in os.environ.items() if not k.startswith(("MESH_ROUTER_", "MESH_RUNNER_REVIEWER_"))}
         res = subprocess.run([sys.executable, str(ROOT / "scripts" / "select-reviewer.py"), *args],
                              capture_output=True, text=True, env={**base, **env})
         return res.returncode, json.loads(res.stdout)
@@ -79,11 +79,25 @@ class SelectReviewerFailsClosed(unittest.TestCase):
         rc, out = self.run_adapter("proj", "lane", MESH_ROUTER_STATE_DIR="/nonexistent")
         self.assertEqual((rc, out["lane"]), (1, None))
 
-    def test_flags_and_env_reach_the_router_import(self):             # positive control: both set -> import fails, not the guard
+    def test_flags_and_env_reach_the_policy_loader(self):
         for args, env in ((("--router-home", "/nonexistent", "--state-dir=/nonexistent"), {}),
-                          ((), {"MESH_ROUTER_HOME": "/nonexistent", "MESH_ROUTER_STATE_DIR": "/nonexistent"})):
+                          ((), {"MESH_ROUTER_HOME": "/nonexistent", "MESH_ROUTER_STATE_DIR": "/nonexistent"}),
+                          ((), {"MESH_RUNNER_REVIEWER_POLICY": "/nonexistent/reviewers.json"})):
             rc, out = self.run_adapter("proj", "lane", *args, **env)
-            self.assertEqual((rc, out["reason"]), (1, "unknown: inputs (ModuleNotFoundError)"))
+            self.assertEqual((rc, out["reason"]), (1, "unknown: inputs (FileNotFoundError)"))
+
+    def test_selects_cross_family_reviewer_from_json_policy(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            policy = Path(d) / "reviewers.json"
+            policy.write_text(json.dumps({
+                "lanes": {"alice": "codex", "bob": "claude"},
+                "projects": {"proj-1": {"reviewers": ["alice", "bob"]}},
+            }))
+            rc, out = self.run_adapter("proj-1", "alice", "--config", str(policy))
+            self.assertEqual((rc, out), (0, {"lane": "bob", "reason": "cross-family", "author_family": "codex"}))
+            rc, out = self.run_adapter("proj-1", "alice", MESH_ROUTER_STATE_DIR=d)
+            self.assertEqual((rc, out), (0, {"lane": "bob", "reason": "cross-family", "author_family": "codex"}))
 
     def test_usage(self):
         rc, out = self.run_adapter("only-one")

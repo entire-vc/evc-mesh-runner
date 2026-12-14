@@ -14,7 +14,7 @@ import uuid
 from mesh_runner import auth, lane_transfer
 from mesh_runner.runner import AgentRunner
 from mesh_runner.store import Store
-from mesh_runner import workspace, git_index_admission
+from mesh_runner import workspace
 from mesh_runner.workspace import WorkspacePool
 from mesh_runner.maintenance import lease_token
 from fakes import FakeMesh, calls, task, wait_time, write_replies
@@ -219,7 +219,12 @@ class ScopedSnapshot(unittest.TestCase):
         self.pool.mkdir()
         self.store = Store(self.state / 'runner.sqlite')
         self.addCleanup(self.store.close)
-        self.store.db.executescript(workspace.SCHEMA + git_index_admission.SCHEMA)
+        legacy_git_index_schema = (
+            'CREATE TABLE IF NOT EXISTS git_index_requests ('
+            'request_id TEXT PRIMARY KEY, '
+            'task TEXT NOT NULL, attempt TEXT NOT NULL, issued INTEGER NOT NULL);'
+        )
+        self.store.db.executescript(workspace.SCHEMA + legacy_git_index_schema)
         WorkspacePool(self.store, self.pool, [], owner='builder')._checkpoints()
         self.transfer = str(uuid.uuid4())
         self.profile = auth.codex_profile_id({'HOME': os.environ['HOME']})

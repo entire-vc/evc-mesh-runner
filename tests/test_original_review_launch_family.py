@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from fakes import FakeMesh
 from mesh_runner.adapters import neurohub
 from mesh_runner.config import RunnerConfig
 from mesh_runner.runner import AgentRunner
@@ -23,7 +24,7 @@ class ReviewLaunchFamilyTest(unittest.TestCase):
         runner._writer_lock = None
         runner._neurohub_admits = {}
         runner.alt_adapters = {"claude": object(), "agy": object(), "pi": object(), "zcode": object()}
-        runner.mesh = SimpleNamespace(comments=lambda task_id: [])
+        runner.mesh = FakeMesh([])
         runner.store = Store(state_dir / "runner.sqlite")
         self.addCleanup(runner.store.db.close)
         self.attempt = SimpleNamespace(id="review-attempt", task_id="review-card", task8="review-c",

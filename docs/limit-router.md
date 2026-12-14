@@ -68,5 +68,9 @@ route still requires ordinary fresh selection and admission before any launch.
 When the released reservation carried eligible work intake, a successful route
 preserves that eligibility for the same attempt and turn across a restart.
 
-The adapter owns the application-specific policy and the in-process call to its
-compare-and-set. Only the synchronous callback has the writer fence.
+Runner loads the verified adapter in a dedicated subprocess. The two processes
+exchange JSON messages over a private socket. Each synchronous writer check
+asks the supervisor for the current result. The adapter owns the
+application-specific policy and the call to its compare-and-set.
+A worker timeout or exit ends the current routing attempt. The next request
+can start a fresh worker from the same verified adapter.

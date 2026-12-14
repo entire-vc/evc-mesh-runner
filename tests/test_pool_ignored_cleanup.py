@@ -1,5 +1,6 @@
 """Regenerable ignored dirs are removed only from idle, clean, free slots."""
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,8 +53,9 @@ class IgnoredCleanup(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
     def test_pool_maintenance_git_is_confined_without_a_lane_tick(self):
         from mesh_runner.lane_write_policy import LaneWritePolicy, profile
-        from test_source_git import pinned_git
 
+        real_git = (subprocess.check_output(["xcrun", "--find", "git"], text=True).strip()
+                    if sys.platform == "darwin" else (shutil.which("git") or "git"))
         slot = self.slot(fill=("node_modules",))
         root = self.root.resolve()
         witness = root / "private"
@@ -70,7 +72,7 @@ class IgnoredCleanup(unittest.TestCase):
         )
         fixture_git.chmod(0o755)
         env = dict(os.environ, PATH=f"{fixture_bin}:{os.defpath}", FIXTURE_PRIVATE=str(witness),
-                   FIXTURE_LOG=str(log), FIXTURE_GIT=str(pinned_git().executable))
+                   FIXTURE_LOG=str(log), FIXTURE_GIT=real_git)
         subprocess.run(["git", "-C", str(slot), "check-ignore", "-q", "--", "node_modules"],
                        env=env, check=True)
         self.assertIn("check-ignore allowed", log.read_text())

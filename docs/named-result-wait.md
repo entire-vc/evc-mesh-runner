@@ -102,23 +102,36 @@ and legacy `met` never substitute for a manifest. Recovery after a lost response
 uses the stored manifest without rescanning later publications. Existing kinds
 continue to work with a legacy API; result delivery requires server seal support.
 
-Inspect the registered wait with:
+## Operator inspection and cancellation
 
-```text
-GET /api/v1/tasks/{receiver_task_id}/wait?wait_id={wait_id}
+Run these commands on the Runner host with access to its configuration and state.
+Use the configured lane that owns the receiver task.
+
+```sh
+mesh-runner result-wait inspect --config C --agent LANE --task RECEIVER_UUID
+mesh-runner result-wait cancel --config C --agent LANE --task RECEIVER_UUID \
+  --wait WAIT_ID --attempt ATTEMPT_UUID --reason "Source closed with a different revision"
 ```
 
-Cancel it with the existing endpoint:
+Inspect reports the source status category, exact binding, wait ID and attempt
+UUID. `exact_result=pending` with `exact_artifact_count=0` means Mesh found no
+matching result. A closed source can still show `pending` if it published a
+result for another SHA. Inspection leaves sealing to the ordinary observer.
 
-```text
-POST /api/v1/tasks/{receiver_task_id}/waits/{wait_id}/resolve
-{"resolution":"cancelled","cause":"operator cancelled named result wait"}
-```
+Cancel records an intent for the exact task, wait and attempt returned by
+inspect. `status=requested` means the request is durable and awaits the owning
+Runner's next observation. Mesh atomically accepts cancellation or preserves
+an already sealed result. After cancellation is confirmed, Runner removes the
+wait constraint and queues the same attempt with the operator's reason. An
+identical request is safe to repeat while it still addresses that attempt and
+wait. A replacement attempt, another wait or a changed checkout is refused.
+Inspect reports the server resolution and local attempt state while that wait
+is current. A replacement wait needs a fresh inspection and cancellation request.
 
 Deletion, access denial or an invalid source response persists a local
 `result_blocked` reason and emits `named_result_blocked` once. The observer stops
-reading that result until it is explicitly repaired and rearmed; it does not
-turn access failure into an approval or a retry storm.
+reading that result until it is repaired and rearmed. After access is restored,
+an operator can also submit a cancellation for the exact wait.
 
 ## Installed-module fixture
 

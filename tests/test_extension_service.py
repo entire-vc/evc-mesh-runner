@@ -115,6 +115,30 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.svc.events(headers(body, ts=NOW - 1000), body)[0], 401)
         self.assertEqual(self.wakes, [])
 
+    def test_events_replay_rejected_and_nonce_cache_bounded_by_tolerance(self):
+        self.install()
+        now = [NOW]
+        self.svc.clock = lambda: now[0]
+        self.svc.max_nonces = 3
+        body = json.dumps({"event": "task.assigned", "id": 1}).encode()
+        hdr = dict(headers(body, ts=now[0]), **{"X-Mesh-Nonce": "n-1"})
+        self.assertEqual(self.svc.events(hdr, body), (202, {"status": "wake"}))
+        self.assertEqual(self.svc.events(hdr, body), (401, {"error": "replayed request"}))
+        self.assertEqual(len(self.wakes), 1)
+        # Bound cap evicts oldest while preserving recent entries
+        for i in range(2, 6):
+            now[0] += 1
+            b = json.dumps({"event": "task.assigned", "id": i}).encode()
+            h = dict(headers(b, ts=now[0]), **{"X-Mesh-Nonce": f"n-{i}"})
+            self.assertEqual(self.svc.events(h, b), (202, {"status": "wake"}))
+        self.assertEqual(len(self.svc._nonces), 3)
+        # Advancing past tolerance evicts expired entries on next check
+        now[0] += 400
+        b_new = json.dumps({"event": "task.assigned", "id": 99}).encode()
+        h_new = dict(headers(b_new, ts=now[0]), **{"X-Mesh-Nonce": "n-99"})
+        self.assertEqual(self.svc.events(h_new, b_new), (202, {"status": "wake"}))
+        self.assertEqual(len(self.svc._nonces), 1)
+
     def test_events_wake_only_for_task_and_comment_events(self):
         self.install()
         for kind, woke in (("task.assigned", 1), ("task.updated", 1), ("comment.created", 1), ("project.created", 0)):
@@ -140,6 +164,14 @@ class ServiceTest(unittest.TestCase):
         hdr = dict(headers(body), **{"X-Mesh-Event": "project.created"})
         self.assertEqual(self.svc.events(hdr, body), (202, {"status": "ignored"}))
         self.assertEqual(self.wakes, [])
+
+    def test_events_replay_rejected_without_nonce_header(self):
+        self.install()
+        body = json.dumps({"event": "task.updated", "id": 42}).encode()
+        hdr = headers(body, ts=NOW)
+        self.assertEqual(self.svc.events(hdr, body), (202, {"status": "wake"}))
+        self.assertEqual(self.svc.events(hdr, body), (401, {"error": "replayed request"}))
+        self.assertEqual(len(self.wakes), 1)
 
     def test_secret_never_logged(self):
         with self.assertLogs("mesh_runner", level="DEBUG") as cm:
@@ -196,6 +228,48 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/mesh/events", ev, dict(headers(ev, ts=now), **{"x-mesh-event": "task.updated"})),
                          (202, {"status": "wake"}))
         self.assertEqual(len(self.wakes), 1)
+
+    def test_idle_connection_times_out_and_worker_limit_returns_503(self):
+        import socket
+        svc = ExtensionService(
+            Path(self.dir.name), lambda kind, payload: None, WS,
+            expected_secret=SECRET, max_workers=1, request_timeout=0.4,
+        )
+        srv = svc.serve("127.0.0.1", 0)
+        self.addCleanup(svc.shutdown)
+        port = srv.server_address[1]
+        # Occupy the sole worker with a stalled client until socket timeout
+        stalled = socket.create_connection(("127.0.0.1", port), timeout=2)
+        self.addCleanup(stalled.close)
+        stalled.sendall(b"POST /mesh/events HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if not srv._sema.acquire(blocking=False):
+                break
+            srv._sema.release()
+            time.sleep(0.01)
+        else:
+            self.fail("stalled connection did not occupy worker slot in time")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        conn.request("GET", "/healthz")
+        resp = conn.getresponse()
+        payload = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 503)
+        self.assertEqual(payload, {"error": "overloaded"})
+        # After the stalled socket times out (0.4s), worker capacity frees up cleanly
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if srv._sema.acquire(blocking=False):
+                srv._sema.release()
+                break
+            time.sleep(0.02)
+        ok_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        ok_conn.request("GET", "/healthz")
+        ok_resp = ok_conn.getresponse()
+        ok_resp.read()
+        ok_conn.close()
+        self.assertEqual(ok_resp.status, 200)
 
 
 class TokenTest(unittest.TestCase):

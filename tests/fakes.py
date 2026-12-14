@@ -322,6 +322,8 @@ class FakeMesh:
         return out
 
     def request(self, method, path, body=None, query=None):
+        if method == "GET" and path.endswith("/prechange-route"):
+            raise MeshError(404, "not found")
         if path.startswith("/tasks/by-short-id/"):
             short = path.rsplit("/", 1)[1]
             for t in self.tasks.values():

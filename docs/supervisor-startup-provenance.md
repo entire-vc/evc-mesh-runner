@@ -11,7 +11,10 @@ The host may enroll UID 0 when the supervisor runs as a non-root service.
 A host without this boundary keeps the operation disabled.
 With the lane write boundary enabled, live readback also verifies the loaded
 configuration's digest against its file and rechecks the root-owned dispatch
-admission. Configuration drift or withdrawal of the admission returns
+admission and the effective Seatbelt profiles. After a reload, it also verifies
+the accepted SHA pair against the
+[root-owned delta projection](mini-supervisor-write-boundary.md#guarded-live-toml-updates).
+Configuration drift or withdrawal of the relevant admission returns
 `activation_mismatch`.
 
 ## Plan projection
@@ -30,10 +33,12 @@ state directory with mode 0600. The object has exactly these fields.
 
 The directory is owned by the supervisor UID and enrolled group with mode 0710.
 The supervisor binds `observe.sock` with that group and mode 0660. The complete
-physical socket path must fit in 103 filesystem bytes. The socket never replaces
-an existing directory entry. After an unclean exit the authorized installer
-must reconcile any stale socket against the activation and process identity
-before restarting the opt-in. The normal stop removes the socket it bound.
+physical socket path must fit in 103 filesystem bytes. On a lane-boundary
+restart, the supervisor holds the singleton and can remove a stale socket
+whose UID, group, mode and inode match and whose listener refuses connections.
+For other opt-in launches, the authorized installer reconciles a stale socket
+against the activation and process identity. The normal stop removes the
+socket it bound.
 
 The argv digest hashes the canonical JSON of `sys.orig_argv`. The interpreter
 launcher pin and the kernel-observed executable digest are separate because a
@@ -64,7 +69,10 @@ object with LF, then the connection closes.
   precise kernel start, the digests of canonical argv and the named launch
   controls, effective Python optimization level, physical cwd, Runner version
   and effective startup flag. The observation carries host, time, observer UID
-  and service UID.
+  and service UID. With the lane write boundary enabled, it also carries
+  `loaded_config_sha256` for the currently loaded TOML. A live reload retains
+  the `startup` object. A restart publishes a fresh startup receipt for the
+  new process under the signed plan.
 - A refusal has exactly `version`, `ok: false` and a fixed `error` code. A
   missing socket, timeout, malformed reply or changed activation also fails the
   readback.

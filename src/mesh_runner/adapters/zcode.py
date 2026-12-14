@@ -27,7 +27,7 @@ import sqlite3
 from pathlib import Path
 from urllib.parse import quote
 
-from .base import Adapter, TurnResult, read_events
+from .base import Adapter, TurnResult, classify_quota, read_events
 
 _SHELL = 'prompt=$(/bin/cat); exec "$0" "$@" "--prompt=$prompt"'
 ERROR_RE = re.compile(r"^Error: (.*)$", re.M)
@@ -114,7 +114,9 @@ class ZCodeAdapter(Adapter):
                 err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
                 attr = err.get("attribution") if isinstance(err.get("attribution"), dict) else {}
                 r.finished = r.is_error = True
-                r.error_details = self._failure(err, attr, provider)
+                detail, is_quota = self._failure_info(err, attr, provider)
+                r.error_details = detail
+                r.quota_limited, r.quota_reason = classify_quota(detail, matched=is_quota)
                 r.auth_failed = attr.get("reason") == "auth_failed" or attr.get("statusCode") in (401, 403)
             elif kind == "result":
                 r.finished = True
@@ -203,13 +205,16 @@ class ZCodeAdapter(Adapter):
         }
 
     @staticmethod
-    def _failure(err: dict, attr: dict, provider: dict) -> str:
+    def _failure_info(err: dict, attr: dict, provider: dict) -> tuple[str, bool]:
         code = str(attr.get("providerErrorCode") or provider.get("providerErrorCode") or err.get("code") or "")
         status = attr.get("statusCode") or provider.get("statusCode")
         message = str(err.get("message") or provider.get("providerErrorMessage") or provider.get("message") or "")
         reason = str(attr.get("reason") or provider.get("reason") or "")
         text = " ".join(x for x in (f"[{code}]" if code else "", f"HTTP {status}" if status else "",
                                     reason, message) if x)
-        if code in LIMIT_CODES or status == 429 or "rate" in reason:
-            text = "quota: rate limit / usage limit of the plan: " + text   # the runner switches the account
-        return text or "turn failed"
+        is_quota = bool(code in LIMIT_CODES or status == 429 or "rate" in reason)
+        return (text or "turn failed"), is_quota
+
+    @classmethod
+    def _failure(cls, err: dict, attr: dict, provider: dict) -> str:
+        return cls._failure_info(err, attr, provider)[0]

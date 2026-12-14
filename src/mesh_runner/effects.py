@@ -71,6 +71,8 @@ DECISION_RECENT_MARK = "decision_recent"   # store mark: requests filed per sour
 CLOSE_BLOCKED_MARK = "close_blocked_human"  # store mark on a request: its close was refused by a human gate
 CLOSE_BLOCKED_RETRY = dt.timedelta(hours=6)  # a gate-refused close is retried this often unless the card changes
 SKIP_MARK = "skip_state"                # store mark: the skip state this agent published on a task
+REVIEW_ASSIGNMENT_REASON = "Ожидает назначения независимого ревьюера"
+SKIP_REVISION = "_task_updated_at"       # local deduplication metadata, never sent to Mesh
 SKIP_SEED_DAYS = 30                     # first run with a store: tasks of this age may carry stale states
 SKIP_CLEARS_PER_TICK = 10               # clears take at most this share of a pass's writes
 SKIP_CLEAR_TRIES = 3                    # a clear that fails this often is given up (logged)
@@ -367,6 +369,8 @@ def skip_state(reason: str, lane: str) -> dict | None:
     """The runtime_state a task the agent does not start shows for ``reason``
     (AgentRunner.hold_reason's vocabulary). None = show nothing."""
     r = reason or ""
+    if r == REVIEW_ASSIGNMENT_REASON:
+        return {"kind": "waiting", "reason_code": "awaiting_reviewer_assignment", "reason": r}
     if r.startswith(BACKLOG_BLOCKER):
         # nobody feeds backlog: without a word the task would wait forever, silently
         return {"kind": "waiting", "ref": f"card:#{r[len(BACKLOG_BLOCKER):].split(',')[0].strip()}",
@@ -640,6 +644,8 @@ class Effects:
             return
         changed, stale = [], []
         for task_id, desired in states.items():
+            if SKIP_REVISION in desired and self._skipped.get(task_id) == desired:
+                continue                       # unchanged task; this wait needs no heartbeat
             prev = self._published.get(task_id)
             failed = self._failed_put.get(task_id)
             if failed and current - failed < HEARTBEAT:
@@ -655,9 +661,10 @@ class Effects:
                 return
             budget -= 1
             try:
-                self._put(task_id, states[task_id])
-                self._published[task_id] = (states[task_id], current)
-                self._remember(task_id, states[task_id])
+                state = states[task_id]
+                self._put(task_id, {k: v for k, v in state.items() if k != SKIP_REVISION})
+                self._published[task_id] = (state, current)
+                self._remember(task_id, state)
                 self._failed_put.pop(task_id, None)
             except MeshError as e:
                 self._failed_put[task_id] = current

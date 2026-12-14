@@ -269,10 +269,25 @@ class StandingChatHarnesses(Bench):
         self.assertEqual(r.chat.start.call_args.args[1], digest)   # same profile, same digest: stable
 
     def test_a_failing_env_command_starts_nothing(self):
-        r = self.standing("sys.exit(3)\n")
-        r.keep_chat()
+        r = self.standing("print('synthetic diagnostic', file=sys.stderr); sys.exit(3)\n")
+        with self.assertLogs("mesh_runner") as log:
+            r.keep_chat()
         r.chat.start.assert_not_called()
         self.assertIn("env command failed (rc 3)", r._chat_error)
+        self.assertNotIn("synthetic diagnostic", "\n".join(log.output))
+
+    def test_env_command_receives_only_allowed_ambient_and_explicit_values(self):
+        r = self.standing(
+            "for name in ('PATH', 'LC_ALL', 'UNLISTED_FIXTURE', 'MESH_RUNNER_TASK'):\n"
+            "    print('SEEN_' + name + '=' + os.environ.get(name, 'missing'))\n"
+        )
+        with mock.patch.dict("os.environ", {"PATH": "/fixture/bin", "LC_ALL": "C",
+                                             "UNLISTED_FIXTURE": "fixture"}):
+            values = r._read_env(task_id="task-fixture")
+        self.assertEqual(values["SEEN_PATH"], "/fixture/bin")
+        self.assertEqual(values["SEEN_LC_ALL"], "C")
+        self.assertEqual(values["SEEN_UNLISTED_FIXTURE"], "missing")
+        self.assertEqual(values["SEEN_MESH_RUNNER_TASK"], "task-fixture")
 
     def test_a_raw_harness_outside_the_list_is_held_even_when_it_is_no_alt(self):
         # _route_env folds a harness outside alt_adapters into the base one: claude would start with agy's env

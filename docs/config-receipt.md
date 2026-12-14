@@ -24,7 +24,7 @@ the file on its next tick. To stage a change for the next process start, publish
 leave the running process unsignalled. Each affected lane applies the validated snapshot before
 a subsequent lane tick.
 An in-flight attempt continues, and new starts and resumes use the updated settings once their
-lane applies them. Hot reload supports the following changes:
+lane applies them. Without the lane write boundary, hot reload supports the following changes:
 
 - Adding a repository to `[[agents.repos]]` or `[[repositories]]` and changing `max_slots`.
   A lower limit constrains creation of further slots. Existing slots and access grants are retained.
@@ -52,3 +52,32 @@ file bytes and require empty `applying_lanes` and `pending_restart_fields` and a
 `config_reload.error`. Verify the live `receipt.pid` and the freshness of `status_unix` as well.
 The effective `receipt.cfg_sha256` remains a separate digest computed from the loaded
 configuration. The launch-time activation receipt describes process startup.
+
+## Guarded reload
+
+With `[runner.lane_write_boundary]` enabled, a changed file needs the
+[root-owned delta projection](mini-supervisor-write-boundary.md#guarded-live-toml-updates)
+bound to the active signed install plan and the current and candidate byte
+digests. The process can change `paused`, `max_parallel`, `args` and
+`alt.<harness>.args` for existing lanes. It can change existing repo
+`max_slots` and add repositories in `[[agents.repos]]` and
+`[[repositories]]` using existing local clones. New clones and any named
+host-inventory alias targets must be disjoint from protected paths and
+workspace alias targets. A repo addition cannot introduce fetch URL overrides.
+
+Every other field needs a new guarded activation, including `env_command`,
+`env_file`, inline environment, lane membership and order, harness and
+alternate route identities, observer enrollment, and repository removal or
+rebinding. An exact reversal of the preceding admitted change can remove
+repos added by that change. Changes to the effective common or routed
+Seatbelt policy also need a new activation.
+
+On refusal the loaded byte digest and configuration stay at the last accepted
+snapshot. A missing or mismatched admission sets `lane_write_boundary` in
+`pending_restart_fields`. A protected change includes that marker and the
+changed field paths. Invalid TOML reports a `config_reload.error`. The
+startup plan and binding stay anchored to the signed bytes. The operator
+readback confirms the current digest against the latest admitted transition.
+A subsequent guarded start can load that accepted digest with the same signed
+plan while the matching root projection and private acceptance record remain
+available.

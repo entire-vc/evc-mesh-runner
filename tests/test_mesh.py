@@ -1,12 +1,19 @@
 import base64
+import http.client
+import http.server
 import io
 import json
+import os
+import threading
 import unittest
 import unittest.mock
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
+import urllib.request
+import urllib.response
 
-from mesh_runner.mesh import MeshClient, MeshError
+from mesh_runner import coalesced_http
+from mesh_runner.mesh import MeshClient, MeshError, SafeRedirectHandler
 
 
 class Opener:
@@ -343,6 +350,235 @@ class CommentsSince(unittest.TestCase):
         got = MeshClient("https://m", "k", opener=op).comments_since("t1", op.comments[20]["created_at"])
         self.assertEqual([c["id"] for c in got], [f"c{i}" for i in range(20, 30)])
         self.assertEqual(op.pages, [1])
+
+
+class _CaptureServer:
+    def __init__(self, handler_cls):
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        self.port = self.server.server_port
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *args):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+class SafeRedirectTests(unittest.TestCase):
+    def setUp(self):
+        coalesced_http._default = None
+        self.env_patch = unittest.mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1,localhost"})
+        self.env_patch.start()
+
+    def tearDown(self):
+        self.env_patch.stop()
+        coalesced_http._default = None
+
+    def test_cross_origin_302_and_307_strip_sensitive_headers_but_same_origin_keeps_them(self):
+        target_hits = []
+        same_origin_hits = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                target_hits.append({k.lower(): v for k, v in self.headers.items()})
+                body = json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with _CaptureServer(TargetHandler) as target:
+            class SourceHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if "/r302" in self.path:
+                        self.send_response(302)
+                        self.send_header("Location", f"http://127.0.0.1:{target.port}/landed")
+                        self.end_headers()
+                    elif "/r307" in self.path:
+                        self.send_response(307)
+                        self.send_header("Location", f"http://127.0.0.1:{target.port}/landed")
+                        self.end_headers()
+                    elif "/same" in self.path:
+                        self.send_response(302)
+                        self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/final")
+                        self.end_headers()
+                    else:
+                        same_origin_hits.append({k.lower(): v for k, v in self.headers.items()})
+                        body = json.dumps({"ok": True}).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            with _CaptureServer(SourceHandler) as source:
+                client = MeshClient(f"http://127.0.0.1:{source.port}", "agent-secret")
+                for path in ("/r302", "/r307"):
+                    res = client.request(
+                        "GET",
+                        path,
+                        headers={
+                            "Private-Token": "glpat-secret",
+                            "X-Api-Key": "api-secret",
+                            "Cookie": "session=secret",
+                            "X-Custom-Keep": "visible",
+                        },
+                    )
+                    self.assertEqual(res, {"ok": True})
+
+                # Also verify unredirected_hdrs + Authorization header stripping directly via coalesced_http.urlopen
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{source.port}/r302",
+                    headers={
+                        "authorization": "Bearer top-secret",
+                        "x-agent-key": "agent-secret",
+                        "private-token": "glpat-secret",
+                        "x-api-key": "api-secret",
+                        "cookie": "c=1",
+                        "X-Keep": "ok",
+                    },
+                )
+                req.add_unredirected_header("X-Agent-Key", "unredirected-secret")
+                with coalesced_http.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(json.loads(resp.read()), {"ok": True})
+
+                same_res = client.request(
+                    "GET",
+                    "/same",
+                    headers={"Private-Token": "glpat-same", "Cookie": "c=same"},
+                )
+                self.assertEqual(same_res, {"ok": True})
+
+        self.assertEqual(len(target_hits), 3)
+        for hdrs in target_hits:
+            for sensitive in ("x-agent-key", "private-token", "authorization", "x-api-key", "cookie"):
+                self.assertNotIn(sensitive, hdrs)
+        self.assertEqual(target_hits[0]["x-custom-keep"], "visible")
+        self.assertEqual(target_hits[2]["x-keep"], "ok")
+
+        self.assertEqual(len(same_origin_hits), 1)
+        self.assertEqual(same_origin_hits[0]["x-agent-key"], "agent-secret")
+        self.assertEqual(same_origin_hits[0]["private-token"], "glpat-same")
+        self.assertEqual(same_origin_hits[0]["cookie"], "c=same")
+
+    def test_https_to_http_downgrade_refused_without_contacting_http_target(self):
+        downgrade_hits = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                downgrade_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with _CaptureServer(TargetHandler) as target:
+            hdrs = http.client.HTTPMessage()
+            hdrs["Location"] = f"http://127.0.0.1:{target.port}/leak"
+
+            class StubHTTPS(urllib.request.HTTPSHandler):
+                def https_open(self, req):
+                    resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=302)
+                    resp.msg = "Found"
+                    return resp
+
+            opener = coalesced_http.build_opener(urllib.request.ProxyHandler({}), StubHTTPS())
+            req = urllib.request.Request(
+                "https://mesh.example/start",
+                headers={"X-Agent-Key": "secret", "Private-Token": "tok"},
+            )
+            with self.assertRaises(HTTPError) as ctx:
+                opener.open(req, timeout=5)
+            ctx.exception.close()
+            self.assertEqual(ctx.exception.code, 302)
+
+            # Direct unit check on handler method as well.
+            direct_handler = SafeRedirectHandler()
+            with self.assertRaises(HTTPError) as ctx2:
+                direct_handler.redirect_request(
+                    req, io.BytesIO(b""), 307, "Temporary Redirect", hdrs, f"http://127.0.0.1:{target.port}/leak"
+                )
+            ctx2.exception.close()
+            with self.assertRaises(HTTPError) as ctx3:
+                direct_handler.redirect_request(
+                    urllib.request.Request("http://127.0.0.1:1/start"),
+                    io.BytesIO(b""),
+                    302,
+                    "Found",
+                    hdrs,
+                    "ftp://127.0.0.1/secret",
+                )
+            ctx3.exception.close()
+
+        self.assertEqual(downgrade_hits, [])
+
+    def test_https_cross_origin_redirect_strips_runner_and_checkout_tokens_while_same_origin_keeps_them(self):
+        seen_by_url = []
+
+        class StubHTTPS(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                seen_by_url.append((req.full_url, {k.lower(): v for k, v in req.header_items()}))
+                hdrs = http.client.HTTPMessage()
+                if req.full_url == "https://mesh.example/r302":
+                    hdrs["Location"] = "https://other.example/landed"
+                    resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=302)
+                    resp.msg = "Found"
+                    return resp
+                if req.full_url == "https://mesh.example/r307":
+                    hdrs["Location"] = "https://mesh.example:8443/landed"
+                    resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=307)
+                    resp.msg = "Temporary Redirect"
+                    return resp
+                if req.full_url == "https://mesh.example/same":
+                    hdrs["Location"] = "https://mesh.example:443/final"
+                    resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=302)
+                    resp.msg = "Found"
+                    return resp
+                body = json.dumps({"ok": True}).encode()
+                hdrs["Content-Type"] = "application/json"
+                hdrs["Content-Length"] = str(len(body))
+                resp = urllib.response.addinfourl(io.BytesIO(body), hdrs, req.full_url, code=200)
+                resp.msg = "OK"
+                return resp
+
+        opener = coalesced_http.build_opener(urllib.request.ProxyHandler({}), StubHTTPS())
+        base_headers = {
+            "X-Runner-Token": "runner-secret",
+            "X-Mesh-Checkout-Token": "checkout-secret",
+            "JOB-TOKEN": "job-secret",
+            "X-Native-Signature": "sig-secret",
+            "X-Keep": "ok",
+        }
+        for path in ("/r302", "/r307", "/same"):
+            req = urllib.request.Request(f"https://mesh.example{path}", headers=dict(base_headers))
+            with opener.open(req, timeout=5) as resp:
+                self.assertEqual(json.loads(resp.read()), {"ok": True})
+
+        by_url = dict(seen_by_url)
+        for cross_url in ("https://other.example/landed", "https://mesh.example:8443/landed"):
+            for sensitive in ("x-runner-token", "x-mesh-checkout-token", "job-token", "x-native-signature"):
+                self.assertNotIn(sensitive, by_url[cross_url])
+            self.assertEqual(by_url[cross_url]["x-keep"], "ok")
+
+        same_hdrs = by_url["https://mesh.example:443/final"]
+        self.assertEqual(same_hdrs["x-runner-token"], "runner-secret")
+        self.assertEqual(same_hdrs["x-mesh-checkout-token"], "checkout-secret")
+        self.assertEqual(same_hdrs["job-token"], "job-secret")
+        self.assertEqual(same_hdrs["x-native-signature"], "sig-secret")
+        self.assertEqual(same_hdrs["x-keep"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ import py_compile
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,8 +23,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from mesh_runner import launch_guard as guard
+from mesh_runner import config_receipt, headless_enrollment, launch_guard as guard
 from mesh_runner import supervisor_provenance as provenance
+from mesh_runner.config import load
 from mesh_runner.store import Store
 
 SOURCE = Path(guard.__file__).resolve().parents[2]
@@ -410,6 +412,90 @@ def build_limit_router(config_path, lane):
             'lane': 'pilot', 'sha256': guard.digest(bundle.read_bytes()),
         })
 
+    def test_limit_router_child_uses_safe_path_and_checks_live_writer(self):
+        from mesh_runner.limit_router_activation import verify
+        from mesh_runner.limit_routing import LimitRequest, ReleasedAdmission
+
+        bundle = self.limit_router_activation()
+        with zipfile.ZipFile(bundle, 'w') as archive:
+            archive.writestr('__init__.py', """
+import os
+import sys
+from mesh_runner.limit_routing import LimitRequest, ReleasedAdmission
+
+def build_limit_router(config_path, lane):
+    config_path.with_suffix('.safe-path').write_text(str(sys.flags.safe_path))
+    previous = []
+
+    def route(request):
+        assert isinstance(request, LimitRequest)
+        assert request.admission == ReleasedAdmission('profile', True)
+        assert request.evidence == (('kind', 'fixture'),)
+        if previous:
+            return not previous[0]()
+        previous.append(request.writer_stopped)
+        return (os.getpid() != int(request.attempt_id)
+                and request.writer_stopped() and not request.writer_stopped())
+    return route
+""")
+        pin = {'lane': 'pilot', 'sha256': guard.digest(bundle.read_bytes())}
+        with patch.dict(os.environ):
+            os.environ.pop('PYTHONSAFEPATH', None)
+            router = verify(self.release, pin, ['pilot']).build(self.config)
+        checks = iter((True, False))
+        request = LimitRequest('pilot', 'task', str(os.getpid()), 1, 'claude', 'work',
+                               (('kind', 'fixture'),), lambda: next(checks),
+                               ReleasedAdmission('profile', True))
+        try:
+            self.assertEqual(self.config.with_suffix('.safe-path').read_text(), 'True')
+            self.assertTrue(router(request))
+            self.assertTrue(router(request))
+        finally:
+            router.close()
+
+    def test_limit_router_recovers_after_timeout_and_worker_exit(self):
+        from mesh_runner import limit_router_activation as activation
+        from mesh_runner.limit_routing import LimitRequest
+
+        bundle = self.limit_router_activation()
+        with zipfile.ZipFile(bundle, 'w') as archive:
+            archive.writestr('__init__.py', r"""
+import sys
+import time
+
+def build_limit_router(config_path, lane):
+    log = config_path.with_suffix('.calls')
+
+    def route(request):
+        with log.open('a') as stream:
+            stream.write(request.attempt_id + '\n')
+        if request.attempt_id == 'timeout':
+            time.sleep(20)
+        if request.attempt_id == 'exit':
+            raise SystemExit(7)
+        return sys.flags.safe_path and request.writer_stopped() and not request.writer_stopped()
+    return route
+""")
+        pin = {'lane': 'pilot', 'sha256': guard.digest(bundle.read_bytes())}
+        router = activation.verify(self.release, pin, ['pilot']).build(self.config)
+        self.addCleanup(router.close)
+        bundle.unlink()
+
+        def request(attempt_id):
+            checks = iter((True, False))
+            return LimitRequest('pilot', 'task', attempt_id, 1, 'claude', 'work', (), lambda: next(checks))
+
+        self.assertTrue(router(request('initial')))
+        with patch.object(activation, '_TIMEOUT', 2):
+            self.assertFalse(router(request('timeout')))
+        self.assertTrue(router(request('after-timeout')))
+        self.assertFalse(router(request('exit')))
+        self.assertTrue(router(request('after-exit')))
+        router.close()
+        self.assertFalse(router(request('after-close')))
+        self.assertEqual(self.config.with_suffix('.calls').read_text().splitlines(),
+                         ['initial', 'timeout', 'after-timeout', 'exit', 'after-exit'])
+
     def test_limit_router_activation_refuses_mutated_package(self):
         bundle = self.limit_router_activation()
         with zipfile.ZipFile(bundle, 'a') as archive:
@@ -445,15 +531,60 @@ def build_limit_router(config_path, lane):
             self.rejected_handoff(value, lock.fileno())
         self.assertFalse(self.config.with_suffix('.observed').exists())
 
+    def test_limit_router_activation_routes_requests_over_subprocess_json(self):
+        from mesh_runner import limit_router_activation
+        from mesh_runner.limit_routing import LimitRequest, ReleasedAdmission
+
+        self.limit_router_activation()
+        bundle = self.release / 'activation/limit-router.zip'
+        with zipfile.ZipFile(bundle, 'w') as archive:
+            archive.writestr('__init__.py', 'from .adapter import build_limit_router\n')
+            archive.writestr('adapter.py', """import json
+
+def build_limit_router(config_path, lane):
+    def route(request):
+        print('diagnostic line must not corrupt json output')
+        config_path.with_suffix('.routed').write_text(json.dumps({
+            'agent': request.agent,
+            'task_id': request.task_id,
+            'stopped': request.writer_stopped(),
+            'profile': request.admission.profile_id if request.admission else '',
+        }))
+        return request.turn == 2 and request.writer_stopped()
+    return route
+""")
+        pin = {'lane': 'pilot', 'sha256': guard.digest(bundle.read_bytes())}
+        adapter = limit_router_activation.verify(self.release, pin, ['pilot', 'neighbor'])
+        router = adapter.build(self.config)
+        self.addCleanup(router.close)
+        req = LimitRequest(
+            agent='pilot', task_id='task-1', attempt_id='att-1', turn=2,
+            harness='claude', mode='work', evidence=(('source', 'rate_limit_event'),),
+            writer_stopped=lambda: True,
+            admission=ReleasedAdmission(profile_id='prof-1', work_intake=True),
+        )
+        self.assertTrue(router(req))
+        self.assertEqual(json.loads(self.config.with_suffix('.routed').read_text()), {
+            'agent': 'pilot', 'task_id': 'task-1', 'stopped': True, 'profile': 'prof-1',
+        })
+        self.assertFalse(router(LimitRequest(
+            agent='pilot', task_id='task-1', attempt_id='att-1', turn=1,
+            harness='claude', mode='work', evidence=(), writer_stopped=lambda: True,
+        )))
+        self.assertFalse(router(LimitRequest(
+            agent='pilot', task_id='task-1', attempt_id='att-1', turn=2,
+            harness='claude', mode='work', evidence=(), writer_stopped=lambda: False,
+        )))
+
     def start_operator_fixture(self, tweak=None, *, python_optimize=None, operator_uid=None,
-                               dispatch_admission=None):
+                               dispatch_admission=None, reload_admission=None, inventory=""):
         def artifact(path):
             path = path.resolve()
             return {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
 
         self.state.mkdir(mode=0o700)
         source = self.release.resolve() / 'src/mesh_runner'
-        module = source / 'source_authority.py'
+        module = source / 'workspace_requests.py'
         original = module.read_bytes()
         endpoint_dir = self.root.resolve() / 'p'
         endpoint_dir.mkdir(mode=0o710)
@@ -494,6 +625,15 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
                 'def _unique_pairs(pairs):',
                 f'def read_dispatch_admission():\n    return Path({str(dispatch_admission)!r}).read_bytes()\n\n'
                 'def _unique_pairs(pairs):', 1))
+            if reload_admission is not None:
+                self.program.write_text(self.program.read_text().replace(
+                    'def _unique_pairs(pairs):',
+                    f'def read_config_reload_admission():\n'
+                    f'    return Path({str(reload_admission)!r}).read_bytes()\n\n'
+                    'def _unique_pairs(pairs):', 1))
+            if inventory:
+                with self.config.open('a') as stream:
+                    stream.write(inventory)
             inspect = self.invoke(None, '--inspect-lane-boundary')
             self.assertEqual(inspect.returncode, 0, inspect.stderr)
             self.write_private(dispatch_admission, {'version': 1, 'install_plan_sha256': 'a' * 64,
@@ -525,22 +665,31 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
         if tweak:
             tweak(plan)
         self.write_private(pin, plan)
-        child = subprocess.Popen([interpreter['path'], *self.command()[1:]], cwd=self.release,
+        child = self.start_operator_process(endpoint, child_env)
+        return child, endpoint, approved, plan, source
+
+    def start_operator_process(self, endpoint, child_env=None):
+        if child_env is None:
+            child_env = {'PATH': os.defpath, 'HOME': str(self.root)}
+        child = subprocess.Popen([str(Path(sys.executable).resolve()), *self.command()[1:]], cwd=self.release,
                                  env=child_env,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.children.append(child)
         deadline = time.monotonic() + 10
-        while not endpoint.exists() and child.poll() is None and time.monotonic() < deadline:
-            time.sleep(.02)
-        if not endpoint.exists():
-            child.terminate()
-            _, errors = child.communicate(timeout=10)
-            receipt_exists = (self.state / provenance.RECEIPT).is_file()
-            self.fail(f'operator socket missing (receipt={receipt_exists}, '
-                      f'path_bytes={len(os.fsencode(endpoint))}, '
-                      f'parent_mode={endpoint_dir.stat().st_mode & 0o777:o}): '
-                      f'{errors.decode(errors="replace")}')
-        return child, endpoint, approved, plan, source
+        while child.poll() is None and time.monotonic() < deadline:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.connect(str(endpoint))
+                return child
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(.02)
+        child.terminate()
+        _, errors = child.communicate(timeout=10)
+        receipt_exists = (self.state / provenance.RECEIPT).is_file()
+        self.fail(f'operator socket missing (receipt={receipt_exists}, '
+                  f'path_bytes={len(os.fsencode(endpoint))}, '
+                  f'parent_mode={endpoint.parent.stat().st_mode & 0o777:o}): '
+                  f'{errors.decode(errors="replace")}')
 
     @staticmethod
     def write_private(path, value):
@@ -603,6 +752,175 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
         self.assertEqual(marker['config_sha256'], guard.digest(legacy_config))
         self.assertFalse(endpoint.exists())
 
+    def fixture_mesh_url(self):
+        class NoWork(BaseHTTPRequestHandler):
+            def do_GET(self):
+                reply = ({'agent': {'id': 'fixture', 'name': 'fixture'}}
+                         if self.path.endswith('/agents/me') else {'items': []})
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps(reply).encode())
+
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(('127.0.0.1', 0), NoWork)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        return f'http://{server.server_address[0]}:{server.server_port}'
+
+    @unittest.skipIf(0 in (os.getuid(), os.geteuid()), 'requires a non-root service UID')
+    def test_guarded_live_config_reload_and_reverse_cas(self):
+        mesh_url = self.fixture_mesh_url()
+        dispatch = self.root / 'dispatch-admission.json'
+        admission = self.root / 'config-reload-admission.json'
+        self.config.write_text(self.config.read_text().replace('http://invalid.local', mesh_url))
+        with self.config.open('a') as stream:
+            stream.write('poll_seconds=1\n')
+        clone = self.root.resolve() / 'extra'
+        subprocess.run(['git', 'init', '-q', str(clone)], check=True)
+        profile = self.root.resolve() / 'profile'
+        profile.mkdir()
+        key = self.root.resolve() / 'fixture.key'
+        key.write_text('fixture-key')
+        key.chmod(0o600)
+        child, endpoint, _, plan, _ = self.start_operator_fixture(
+            operator_uid=0, dispatch_admission=dispatch, reload_admission=admission,
+            inventory=f'\n[[repositories]]\nname="app"\nbase={json.dumps(str(clone))}\n'
+                      'host="git.example.com"\nproject_path="proj/app"\nmax_slots=4\n'
+                      '\n[[agents]]\nname="fixture"\nlaunch_mode="headless"\n'
+                      f'profile_dir={json.dumps(str(profile))}\nkey_file={json.dumps(str(key))}\n'
+                      'max_parallel=1\npaused=true\nargs=[]\n')
+        original = self.config.read_bytes()
+        another = self.root.resolve() / 'second'
+        subprocess.run(['git', 'init', '-q', str(another)], check=True)
+        changed = original.replace(b'max_slots=4', b'max_slots=7').replace(
+            b'max_parallel=1\npaused=true\nargs=[]',
+            b'max_parallel=2\npaused=false\nargs=["--disallowedTools", "Edit"]') + (
+            f'\n[[repositories]]\nname="second"\nbase={json.dumps(str(another))}\n'
+            'host="git.example.com"\nproject_path="proj/second"\n').encode()
+        before, after = guard.digest(original), guard.digest(changed)
+        startup = self.read_operator(endpoint)['startup']
+
+        def publish(raw, from_sha, **overrides):
+            value = {'version': 1, 'install_plan_sha256': plan['install_plan_sha256'],
+                     'from_config_sha256': from_sha, 'to_config_sha256': guard.digest(raw)}
+            self.write_private(admission, {**value, **overrides})
+            temporary = self.config.with_suffix('.next')
+            temporary.write_bytes(raw)
+            temporary.replace(self.config)
+            child.send_signal(signal.SIGHUP)
+
+        def loaded(expected, pending=(), *, rejected=None, error=None, lane_settings=None):
+            deadline = time.monotonic() + 8
+            observed = expected if rejected is None else guard.digest(rejected)
+            status = {}
+            while time.monotonic() < deadline:
+                path = self.state / 'status.json'
+                if path.exists():
+                    status = json.loads(path.read_text())
+                    details = status['config_reload']
+                    if details['observed_source_sha256'] == observed:
+                        self.assertEqual(details.get('error'), error)
+                        self.assertEqual(details['loaded_source_sha256'], expected)
+                        self.assertEqual(status['pending_restart_fields'], list(pending))
+                        lane = next((row for row in status['agents'] if row['agent'] == 'fixture'), {})
+                        if lane_settings is None or (lane.get('cap'), lane.get('paused')) == lane_settings:
+                            return
+                time.sleep(.025)
+            self.fail(f'No matching reload status for {observed}: '
+                      f'{status.get("config_reload")}, {status.get("agents")}')
+
+        publish(changed, before)
+        loaded(after, lane_settings=(2, False))
+        reply = self.read_operator(endpoint)
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['startup'], startup)
+        self.assertEqual(reply['observation']['loaded_config_sha256'], after)
+
+        binding = (self.state / guard.MARKER).read_bytes()
+        signed = dispatch.read_bytes()
+        accepted = admission.read_bytes()
+        child.kill()
+        child.wait(timeout=5)
+        self.assertTrue(endpoint.is_socket())
+        record = self.state / 'accepted-config-reload.json'
+        saved = record.read_bytes()
+        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+        staged = changed.replace(b'max_slots=7', b'max_slots=8')
+        self.config.write_bytes(staged)
+        self.write_private(admission, {**json.loads(accepted), 'from_config_sha256': after,
+                                       'to_config_sha256': guard.digest(staged)})
+        self.assertEqual(self.invoke(None, '--check').returncode, 2)
+        protected = changed.replace(mesh_url.encode(), b'http://[::1]:1')
+        self.config.write_bytes(protected)
+        protected_sha = guard.digest(protected)
+        self.write_private(admission, {**json.loads(accepted), 'to_config_sha256': protected_sha})
+        self.write_private(record, {**json.loads(saved), 'loaded_sha256': protected_sha})
+        self.assertEqual(self.invoke(None, '--check').returncode, 2)
+        record.write_bytes(saved)
+        self.config.write_bytes(changed)
+        admission.unlink()
+        self.assertEqual(self.invoke(None, '--check').returncode, 2)
+        admission.write_bytes(accepted)
+        child = self.start_operator_process(endpoint)
+        reply = self.read_operator(endpoint)
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['observation']['loaded_config_sha256'], after)
+        self.assertEqual(reply['startup']['process']['pid'], child.pid)
+        self.assertEqual((self.state / guard.MARKER).read_bytes(), binding)
+        self.assertEqual(dispatch.read_bytes(), signed)
+        startup = reply['startup']
+
+        malformed = changed + b'\n[broken\n'
+        publish(malformed, after)
+        loaded(after, rejected=malformed, error='TOMLDecodeError')
+
+        for protected, field in (
+            (protected, 'runner.mesh_url'),
+            (changed.replace(str(another).encode(), str(self.state.resolve()).encode()),
+             'host_repositories.second.base'),
+            (changed + (f'\n[[repositories]]\nname="private"\nbase={json.dumps(str(self.state.resolve()))}\n'
+                        'host="git.example.com"\nproject_path="proj/private"\n').encode(),
+             'host_repositories.private.base'),
+            (changed.replace(b'[runner.lane_write_boundary]\n',
+                             b'[runner.lane_write_boundary]\nsystem_dns=true\n'), 'runner.lane_write_boundary.system_dns'),
+        ):
+            with self.subTest(field=field):
+                publish(protected, after)
+                loaded(after, sorted(['lane_write_boundary', field]), rejected=protected)
+                self.assertEqual(self.read_operator(endpoint)['error'], 'activation_mismatch')
+
+        for raw, field, wrong in (
+            (changed + b'\n# wrong plan\n', 'install_plan_sha256', 'b' * 64),
+            (changed + b'\n# wrong from\n', 'from_config_sha256', before),
+            (changed + b'\n# wrong to\n', 'to_config_sha256', before),
+        ):
+            with self.subTest(field=field):
+                if field == 'from_config_sha256':
+                    publish(raw, wrong)
+                else:
+                    publish(raw, after, **{field: wrong})
+                loaded(after, ['lane_write_boundary'], rejected=raw)
+                self.assertEqual(self.read_operator(endpoint)['error'], 'activation_mismatch')
+
+        publish(original, after)
+        loaded(before, lane_settings=(1, True))
+        reply = self.read_operator(endpoint)
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['startup'], startup)
+        self.assertEqual(reply['observation']['loaded_config_sha256'], before)
+        self.assertEqual(startup['process']['pid'], child.pid)
+        self.assertFalse((self.state / 'pause.d/_all').exists())
+        admission.unlink()
+        self.assertEqual(self.read_operator(endpoint)['error'], 'activation_mismatch')
+
     def test_supervisor_startup_provenance_matches_imports_and_rejects_drift(self):
         child, endpoint, approved, plan, source = self.start_operator_fixture()
         receipt = self.state / provenance.RECEIPT
@@ -637,7 +955,7 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
         self.write_private(pin, {**plan, 'git': {**plan['git'], 'sha256': 'b' * 64}})
         self.assertEqual(self.read_operator(endpoint)['error'], 'activation_mismatch')
         self.write_private(pin, plan)
-        with (source / 'source_git.py').open('a') as stream:
+        with (source / 'workspace_requests.py').open('a') as stream:
             stream.write('\n# changed after import\n')
         self.assertEqual(self.read_operator(endpoint)['error'], 'release_mismatch')
         child.terminate()
@@ -905,11 +1223,12 @@ if "_MESH_RUNNER_GUARDED_LOCK" in os.environ:
         env, endpoint, trace, _, pins = self.headless_config()
         self.assert_verified_peer_query(env, endpoint, trace, {'codex': json.loads(pins.read_text())['review']})
 
-    def assert_verified_peer_query(self, env, endpoint, trace, routes):
-        checked = subprocess.run(self.command(None, '--check'), env=env, capture_output=True, text=True, timeout=15)
+    def assert_verified_peer_query(self, env, endpoint, trace, routes, *, command=None):
+        command = command or self.command()
+        checked = subprocess.run([*command, '--check'], env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertFalse((self.state / guard.MARKER).exists())
-        p = subprocess.Popen(self.command(), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.children.append(p)
         until = time.monotonic() + 8
         while p.poll() is None and not endpoint.is_socket() and time.monotonic() < until:
@@ -1010,21 +1329,165 @@ if "_MESH_RUNNER_GUARDED_LOCK" in os.environ:
         self.assertFalse((self.state / 'runner.sqlite').exists())
         self.assertFalse(endpoint.exists())
 
-    def test_headless_enrollment_conflicts_with_supervisor_write_boundary(self):
-        state = self.state.resolve()
+    def guarded_headless_config(self):
+        env, endpoint, trace, wrapper, pins = self.routed_headless_config(alternate=False)
+        state = endpoint.parent / 'state'
+        self.state = state
         state.mkdir(mode=0o700, exist_ok=True)
-        pool = state.parent / 'pool'
+        pool = self.root.resolve() / 'pool'
         pool.mkdir()
-        env, endpoint, trace, wrapper, _ = self.headless_config(
-            '\nworkspace_pool_root=' + json.dumps(str(pool)) + '\n')
-        with self.config.open('a') as out:
-            out.write('\n[runner.lane_write_boundary]\n'
-                      + 'protected_paths=' + json.dumps([str(wrapper)]) + '\n'
-                      + 'tmux_socket=' + json.dumps(str(state / 'tmux')) + '\n'
-                      + 'provenance_socket=' + json.dumps(str(state / 'operator')) + '\n')
-        self.assert_headless_refused(env, endpoint, 'lane-write-boundary-pinned-wrapper-unsupported')
-        self.assertFalse(trace.exists())
-        self.assertFalse((state / guard.MARKER).exists())
+        broker_dir = endpoint.parent / 'b'
+        broker_dir.mkdir(mode=0o700)
+        broker_path = broker_dir / 's'
+        broker = socket.socket(socket.AF_UNIX)
+        self.addCleanup(broker.close)
+        broker.bind(str(broker_path))
+        broker_path.chmod(0o600)
+        raw = self.config.read_text().replace('state_dir=', f'workspace_pool_root={json.dumps(str(pool))}\nstate_dir=')
+        raw = raw.replace(json.dumps(str(self.root / 'state')), json.dumps(str(state)))
+        raw = raw.replace(str(endpoint.with_name('broker')), str(broker_path))
+        raw = raw.replace(str(endpoint), str(state / 'query'))
+        self.config.write_text(raw + f'''
+[runner.lane_write_boundary]
+protected_paths = {json.dumps([str(broker_dir), str(wrapper), str(pins.resolve())])}
+tmux_socket = {json.dumps(str(state / 'tmux'))}
+provenance_socket = {json.dumps(str(state / 'operator' / 'read'))}
+[runner.lane_write_boundary.lane_unix_sockets]
+review = {json.dumps([str(broker_path)])}
+''')
+        (state / 'operator').mkdir(mode=0o700)
+        wrapper.write_bytes(b'#!/bin/sh\nexec /usr/bin/true "$@"\n')
+        route = {'path': str(wrapper), 'sha256': guard.digest(wrapper.read_bytes()), 'confinement': 'supervisor'}
+        pins.write_text(json.dumps({'review': {'routes': {'zcode': route}}}))
+        return env, state / 'query', trace, wrapper, pins
+
+    def guarded_headless_dispatch(self, env):
+        projection = self.root / 'dispatch.json'
+        delta = self.root / 'reload.json'
+        env.update(PYTHONPATH=str(self.release / 'src'), FIXTURE_DISPATCH=str(projection),
+                   FIXTURE_RELOAD=str(delta))
+        with (self.release / 'src/sitecustomize.py').open('a') as out:
+            out.write('''
+if "FIXTURE_DISPATCH" in os.environ:
+    from mesh_runner import launch_guard
+    launch_guard.read_dispatch_admission = Path(os.environ["FIXTURE_DISPATCH"]).read_bytes
+    launch_guard.read_config_reload_admission = Path(os.environ["FIXTURE_RELOAD"]).read_bytes
+''')
+        inspected = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(inspected.returncode, 0, inspected.stderr)
+        binding = json.loads(inspected.stdout)
+        projection.write_text(json.dumps({'version': 1, 'install_plan_sha256': 'a' * 64, 'binding': binding}))
+        command = [sys.executable, '-c', 'from mesh_runner.launch_guard import main; raise SystemExit(main())',
+                   *self.command()[2:]]
+        return command, binding, delta
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'real Darwin peer query listener')
+    def test_guarded_headless_uses_reviewed_pin_and_opens_query(self):
+        env, endpoint, trace, wrapper, pins = self.guarded_headless_config()
+        routes = json.loads(pins.read_text())['review']['routes']
+        command, binding, _ = self.guarded_headless_dispatch(env)
+        self.assertEqual(binding['verified_headless_routes'], {'review': routes})
+        original_wrapper = wrapper.read_bytes()
+        original_pins = pins.read_bytes()
+        wrapper.write_bytes(original_wrapper + b'\n# another enrollment\n')
+        repinned = {'zcode': {**routes['zcode'], 'sha256': guard.digest(wrapper.read_bytes())}}
+        pins.write_text(json.dumps({'review': {'routes': repinned}}))
+        refused = subprocess.run([*command, '--check'], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn(guard.DISPATCH_UNVERIFIED, refused.stderr)
+        self.assertFalse((self.state / guard.MARKER).exists())
+        wrapper.write_bytes(original_wrapper)
+        pins.write_bytes(original_pins)
+        self.assert_verified_peer_query(env, endpoint, trace, routes, command=command)
+        self.assertEqual(json.loads((self.state / guard.MARKER).read_text())[guard.DISPATCH_PLAN_SHA256], 'a' * 64)
+
+    def assert_headless_selector_inputs(self, config, status, signed_binding, expected_sha):
+        with patch.dict(os.environ, {'FIXTURE_MESH_KEY': 'fixture'}):
+            cfg = load(config)
+        marker = json.loads((self.state / guard.MARKER).read_text())
+        self.assertEqual(status['receipt']['cfg_sha256'], config_receipt.digest(cfg))
+        self.assertEqual(marker['config'], str(config.resolve()))
+        self.assertEqual(marker['release'], str(self.release.resolve()))
+        self.assertEqual(marker['config_sha256'], signed_binding['config_sha256'])
+        self.assertEqual(marker[headless_enrollment.VERIFIED_CONFIG], expected_sha)
+        self.assertEqual(marker[headless_enrollment.VERIFIED_ROUTES],
+                         signed_binding[headless_enrollment.VERIFIED_ROUTES])
+        self.assertEqual(headless_enrollment.verify_enrollment(config.read_bytes(), config),
+                         (expected_sha, marker[headless_enrollment.VERIFIED_ROUTES]))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'real Darwin peer query listener')
+    def test_guarded_headless_selector_binding_survives_reload_and_restart(self):
+        env, endpoint, _, _, _ = self.guarded_headless_config()
+        original = self.config.read_bytes().replace(b'paused = true', b'max_parallel = 1\npaused = true')
+        original = original.replace(b'[runner]\n', b'[runner]\npoll_seconds=1\n')
+        original = original.replace(b'http://[::1]:1', self.fixture_mesh_url().encode())
+        self.config.write_bytes(original)
+        command, binding, admission = self.guarded_headless_dispatch(env)
+        before = guard.digest(original)
+        candidate = original.replace(b'max_parallel = 1', b'max_parallel = 2')
+        after = guard.digest(candidate)
+
+        def start():
+            check = subprocess.run([*command, '--check'], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            child = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self.children.append(child)
+            return child
+
+        def loaded(child, digest, cap):
+            deadline = time.monotonic() + 20
+            status = {}
+            while child.poll() is None and time.monotonic() < deadline:
+                status_path = self.state / 'status.json'
+                if endpoint.is_socket() and status_path.exists():
+                    status = json.loads(status_path.read_text())
+                    if (status['receipt']['pid'] == child.pid
+                            and status['config_reload']['loaded_source_sha256'] == digest
+                            and any(row.get('cap') == cap for row in status['agents'])):
+                        return status
+                time.sleep(.025)
+            if child.poll() is None:
+                child.kill()
+            _, errors = child.communicate(timeout=5)
+            self.fail(f'Runner did not report the expected loaded configuration: {status!r}\n{errors.decode()}')
+
+        child = start()
+        self.assert_headless_selector_inputs(self.config, loaded(child, before, 1), binding, before)
+        self.write_private(admission, {'version': 1, 'install_plan_sha256': 'a' * 64,
+                                       'from_config_sha256': before, 'to_config_sha256': after})
+        replacement = self.config.with_suffix('.next')
+        replacement.write_bytes(candidate)
+        replacement.replace(self.config)
+        child.send_signal(signal.SIGHUP)
+        self.assert_headless_selector_inputs(self.config, loaded(child, after, 2), binding, after)
+        child.kill()
+        child.wait(timeout=5)
+        child = start()
+        self.assert_headless_selector_inputs(self.config, loaded(child, after, 2), binding, after)
+
+    def test_guarded_headless_refuses_wrapper_and_route_drift(self):
+        _, _, _, wrapper, pins = self.guarded_headless_config()
+        original = wrapper.read_bytes()
+        wrapper.write_bytes(original + b'\n# drift\n')
+        checked = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(checked.returncode, 2, checked.stderr)
+        self.assertIn('headless-wrapper-mismatch', checked.stderr)
+        wrapper.write_bytes(original)
+        raw = self.config.read_text()
+        for changed in (raw.replace('harness = "zcode"', 'harness = "claude"'),
+                        raw.replace(str(wrapper), str(Path('/usr/bin/true')), 1)):
+            self.config.write_text(changed)
+            checked = self.invoke(None, '--inspect-lane-boundary')
+            self.assertEqual(checked.returncode, 2, checked.stderr)
+            self.assertIn('headless-route-mismatch', checked.stderr)
+        self.config.write_text(raw)
+        legacy = json.loads(pins.read_text())
+        del legacy['review']['routes']['zcode']['confinement']
+        pins.write_text(json.dumps(legacy))
+        checked = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(checked.returncode, 2, checked.stderr)
+        self.assertIn('headless-enrollment-unverified', checked.stderr)
+        self.assertFalse((self.state / guard.MARKER).exists())
 
     def test_headless_guard_refuses_alternative_route(self):
         env, endpoint, trace, _, _ = self.headless_config()

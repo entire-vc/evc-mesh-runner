@@ -29,6 +29,38 @@ Status: actively developed, **0.2.x** release series. For the exact version of t
 checkout, see [package metadata](pyproject.toml). Python ≥ 3.11; the core uses the
 standard library, with optional dependencies for signed receipts.
 
+## Quick start
+
+```sh
+pip install .
+```
+
+Minimal `runner.toml`:
+
+```toml
+[runner]
+mesh_url = "https://mesh.example.com"
+state_dir = "~/.local/state/mesh-runner"
+
+[[agents]]
+name = "builder"
+key_file = "~/.config/mesh-runner/builder.key"   # Mesh agent key, chmod 600
+harness = "claude"                               # or "codex"
+profile_dir = "~/agents/builder"                 # rules, skills, MCP config
+
+  [[agents.repos]]
+  name = "app"
+  base = "~/src/app"
+```
+
+```sh
+mesh-runner once   --config runner.toml   # run one poll pass and print status
+mesh-runner run    --config runner.toml   # run the service loop
+mesh-runner status --config runner.toml   # inspect active attempts
+```
+
+See [Configuration](#configuration) below for all `[runner]`, `[chat]`, `[gitlab]`, and `[catalog]` options.
+
 ## How it works
 
 ```
@@ -520,7 +552,7 @@ question, the create is repeated once with the same marker. A card found for a l
 triggers a create. The Mesh API offers no server-side idempotency; this is
 search-before-retry, not exactly-once.
 
-## Quick start
+## Configuration
 
 ```toml
 # runner.toml
@@ -592,7 +624,7 @@ The Bob installation policy is described in [Operator-confirmed checkout scope](
 | Daily budgets and caps | `daily_start_cap`, `daily_next_budget`, `daily_wait_budget`, `daily_step_budget`, `max_compactions`, `context_rotate_tokens`, `agy_context_rotate_tokens` (below) |
 | Interactive sessions | `tmux_binary`, `interactive_idle_minutes`, `interactive_max_sessions`, `turn_first_output_minutes`, `turn_idle_minutes` ([turn watchdog](docs/turn-watchdog.md)) |
 | Waits and wakes | `comment_wake`, `comment_wake_always_from`, `hold_labels` (below), `time_wait_ignore_names`, `deploy_inventory` (below), `workspace_wait_release_minutes`, `gmail_watch_v1`, `gmail_watch_reader` ([Gmail watch](docs/gmail-watch.md)), `named_result_wait_prompts` ([named results](docs/named-result-wait.md)) |
-| Questions and reviews | `login_ask_check`, `repo_access_contacts` ([repository access](docs/repository-access.md)), `decision_request_metadata_only_recipients` ([metadata producer](docs/decision-metadata-producer.md)), `cardless_question_lanes` (answer desk, below), `review_own_hold_hours`, `reviewer_select_command` ([reviewer merge](docs/reviewer-merge.md)) |
+| Questions and reviews | `login_ask_check`, `repo_access_contacts` ([repository access](docs/repository-access.md)), `decision_request_metadata_only_recipients` ([metadata producer](docs/decision-metadata-producer.md)), `cardless_question_lanes` (answer desk, below), `review_own_hold_hours`, `review_label_prefix`, `review_verdict_pattern`, `reviewer_select_command` ([reviewer merge](docs/reviewer-merge.md)) |
 | Merge waits | `merge_command`, `merge_command_cwd`, `merge_rerun_minutes` |
 | Host gates | `min_free_gb`, `archive_root`, `archive_require_mount`, `memory_hold_free_pct`, `memory_release_free_pct`, `memory_hold_swap_mb`, `memory_release_swap_mb`, `load_hold_per_cpu`, `load_release_per_cpu`, `host_release_settle_seconds`, `host_ramp_seconds`, `host_ramp_start_interval_seconds` |
 
@@ -681,6 +713,27 @@ the original request and leave the held card's label in place.
 not ordinary options: the native-result adoption protocol checks them in the file itself
 ([native-result config](docs/native-result-config.md)).
 
+### Environment variables
+
+Optional runtime overrides and integration switches (all defaults are neutral; omit or leave empty unless needed by your deployment):
+
+| variable | purpose and default |
+|---|---|
+| `MESH_RUNNER_MAIN_HOST` | Primary Mesh hostname (e.g. `mesh.example.com`) used by `main_route` admission; empty/unset disables main-host matching. |
+| `MESH_RUNNER_GITLAB_HOST` | GitLab hostname (e.g. `gitlab.example.com`) for compact `org-a/app!123` pre-change MR references; empty/unset disables compact MR parsing. |
+| `MESH_RUNNER_COMPACT_MR_ORGS` | Optional comma-separated organization allowlist (e.g. `org-a,org-b`) for compact MR references when `MESH_RUNNER_GITLAB_HOST` is set. |
+| `MESH_RUNNER_RUNTIME_HOME`, `RUNTIME_ROUTE_HOME` | Directory containing `prechange-routes.json`; falls back to workspace catalog config, `<state_dir>/runtime-catalog`, or `~/.config/mesh-runner/runtime-catalog`. |
+| `MESH_RUNNER_ROUTER_PREFIXES` | Comma-separated extra automation comment prefixes ignored alongside built-in prefixes during pre-change verdict extraction. |
+| `MESH_RUNNER_CONTROLLER_POOLS_FILE` | Path to external controller quota pool observations; defaults to `~/.config/mesh-runner/runtime-controller/pools.json`. |
+| `MESH_RUNNER_LAUNCH_BINDINGS` | Path to runtime launch bindings JSON; defaults to `~/.config/mesh-runner/launch-bindings.json`. |
+| `MESH_RUNNER_LAUNCH_CACHE` | Path to runtime launch observation cache JSON; defaults to `~/.config/mesh-runner/launch-observations.json`. |
+| `MESH_RUNNER_CHECKOUT_POOL` | Checkout pool name used when `[runner.bob_checkout_scope].pool` is not set in `runner.toml`; empty/unset disables checkout-scope pinning. |
+| `MESH_RUNNER_QA_CHECK_BASE` | Custom base URL for requests to the QA check API (e.g. `https://mesh.example.com/api/v1`); defaults to `<mesh_url>/api/v1`. |
+| `MESH_RUNNER_LIFECYCLE_PROFILE` | Observer profile name enabling host lifecycle waits; empty/unset leaves lifecycle wait registration/scanning disabled. |
+| `MESH_RUNNER_REVIEWER_POLICY` | Path to reviewer selection policy JSON consumed by `scripts/select-reviewer.py`. |
+
+`[runner.bob_checkout_scope]` also accepts `pool = "<name>"` alongside `policy_file` to configure the admitted checkout pool directly in `runner.toml` (`MESH_RUNNER_CHECKOUT_POOL` acts as fallback).
+
 ### Container ACP lane
 
 `harness = "acp"` requires `launch_mode = "headless"`, `api_optin = true` and an absolute
@@ -748,8 +801,8 @@ and `review_own_verdict_pattern` in `[[agents]]` are not affected.
 `ops_review_wait_notifier_id`, `ops_review_wait_registry` ([retired ops review](docs/ops-review-wait.md)),
 `provider_outage_backoff_cap_seconds`, `provider_outage_backoff_seconds`, `provider_outage_giveup_minutes`,
 `provider_outage_lanes`, `receipt_wait_v1`, `recovery_supersede_authors`, `review_gate_hold_minutes`,
-`review_gate_hold_pattern`, `review_label_prefix`, `review_own_verdict_pattern`, `review_refeed_hours`,
-`review_starts_per_tick`, `review_unstartable_retry_minutes`, `review_verdict_pattern`, `session_reports`,
+`review_gate_hold_pattern`, `review_own_verdict_pattern`, `review_refeed_hours`,
+`review_starts_per_tick`, `review_unstartable_retry_minutes`, `session_reports`,
 `straggler_grace_minutes`, `turn_cap_progress_min`, `turn_external_wait_minutes`, `unanswerable_ask_to_lead`,
 `unanswerable_users`, `wait_first_recheck_hours`, `wake_budget_seconds`, `wake_poll_seconds`,
 `workspace_readiness_v1`.
@@ -788,9 +841,12 @@ per-attempt product turn cap; other budgets and real work remain counted.
 
 Optional hooks per agent:
 
+- `env_file` must point to a regular file with no group or other permission
+  bits. Runner reads it again before each spawn.
 - `env_command = ["..."]` runs before every spawn and prints `KEY=VALUE` lines
   for the session (identity, the account the agent is routed to now). A failure
-  stops the start. `MESH_RUNNER_PROFILE=<name>` is taken out of the env and
+  stops the start. The command receives the Runner's environment allowlist and
+  explicit routing inputs. `MESH_RUNNER_PROFILE=<name>` is taken out of the env and
   becomes the harness profile (`codex --profile`) for that spawn.
   `MESH_RUNNER_API_PROFILE=<account>/api` is taken out too: it routes the turn
   to API mode (below), never reaches the session env.
@@ -855,9 +911,10 @@ Optional hooks per agent:
   The lane workspace's catalog or the fleet gate's local file can confirm recovery with fresh
   verified availability newer than that source's saved observation and any verified block.
   A source absent from the snapshot can confirm recovery even if its measurement predates publication.
-  The fleet gate's file, `~/.fiddler/runtime-controller/pools.json`, also works
-  with `[catalog]` disabled. With `quota_observations_file` set to an absolute path, Runner reads
-  that file alongside the fleet gate's file and uses the configured file in place of the catalog.
+  The runtime controller pools file (`~/.config/mesh-runner/runtime-controller/pools.json`, overridable
+  via `MESH_RUNNER_CONTROLLER_POOLS_FILE`) also works with `[catalog]` disabled. With
+  `quota_observations_file` set to an absolute path, Runner reads that file alongside the pools file
+  and uses the configured file in place of the catalog.
   Records use `state`, `verified`, `observed_at`, and optional
   `window` / `reset_at`. A timestamp refresh, missing evidence, or elapsed backoff keeps the quota wait.
   An exit 76 may name a wake file: `HOLD_WAKE_FILE=<absolute path>` and
@@ -1266,11 +1323,20 @@ The permission is spent before the first reserve, even if admission fails or the
 and the bound attempt gets at most one process launch. Subsequent ticks, restarts, fallback and
 resume cannot launch it again. Refused prompts, delivery journals, usage, wakes and working
 changes remain available for recovery. Other tasks and other lanes, including independent
-review, keep their ordinary route. Repeating the same request is idempotent and never rearms it.
+review, keep their ordinary route. Repeating an ordinary request is idempotent and preserves its spent state.
 A separately authorized new intent needs a new request ID, `--previous OLD_REQUEST_UUID`, and
 no open attempt; the previous record remains in the audit history. Do not clear the fence or
 rewrite attempt state to retry. Keep an existing operator pause until this command and its
 enforcement are installed and preflight has confirmed the exact restriction.
+
+A spent scoped Codex permission can be replaced when its bound attempt reached a known
+terminal state before admit or launch. Use the same `--role tester`, `--codex-profile-ref`,
+`--repository` and `--pause-token`, the spent permission ID in `--previous`, a new request ID,
+and the approved decision's HTTPS link with `?comment=COMMENT_UUID` in `--authorization`.
+The preview opens the registry read-only. Applying saves one armed permission with its
+predecessor ID and retains the earlier permission and attempt records. The command refuses
+an open attempt or a previously used decision, including a repeated replacement request.
+The new permission still requires reserve, admit and a fresh checkout recheck before launch.
 
 A separate decision can authorize one fresh author start during a recovery pause. Include
 `--role author --pause-token TOKEN --repository GROUP/PROJECT` when previewing and applying

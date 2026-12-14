@@ -241,17 +241,20 @@ class Parse(unittest.TestCase):
         self.assertFalse(r.is_error)
         self.assertEqual(r.error_details, "headless permission denied: mcp")
 
-    def test_quota_is_a_limit_in_the_runners_words(self):
+    def test_quota_is_classified_structurally(self):
         r = self.ad.parse(write(QUOTA))
         self.assertTrue(r.is_error)
-        self.assertRegex(r.error, QUOTA_HINT)
-        self.assertTrue(r.error.startswith("quota: "))
+        self.assertTrue(r.quota_limited)
+        self.assertIn("RESOURCE_EXHAUSTED", r.quota_reason)
+        self.assertFalse(r.error.startswith("quota: "))
+        self.assertRegex(r.error, r"RESOURCE_EXHAUSTED")
         self.assertFalse(r.auth_failed)
         self.assertNotRegex(r.error, EGRESS_HINT)
 
     def test_authentication_required_is_an_auth_failure(self):
         r = self.ad.parse(write([], AUTH_STDERR))
         self.assertTrue(r.is_error and r.auth_failed and r.auth_only)
+        self.assertFalse(r.quota_limited)
         self.assertNotRegex(r.error, QUOTA_HINT)
 
     def test_exit_69_egress_refusal_is_egress_not_quota_or_auth(self):
@@ -259,6 +262,7 @@ class Parse(unittest.TestCase):
         self.assertTrue(r.finished and r.is_error)
         self.assertEqual(r.session_id, "")
         self.assertRegex(r.error, EGRESS_HINT)
+        self.assertFalse(r.quota_limited)
         self.assertNotRegex(r.error, QUOTA_HINT)
         self.assertNotRegex(r.error, PROVIDER_OUTAGE_HINT)
         self.assertFalse(r.auth_failed)

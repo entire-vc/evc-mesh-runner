@@ -1,4 +1,4 @@
-"""Read operator attestations for ordinary admission to the registered Bob pool."""
+"""Read operator attestations for ordinary admission to a configured local checkout pool."""
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -13,11 +13,16 @@ import uuid
 from . import lane_writer_lock, local_canon
 from .workspace import WorkspaceError
 
-POOL = 'riker-workspace'
+POOL = ''
 LIMIT = 256 * 1024
 # Branch and commit links cannot name a required MR checkout.
 NON_MR_TYPES = ('branch', 'commit')
 FIELDS = {'workspace', 'project', 'task', 'owner', 'stage', 'repo', 'source', 'revision', 'active'}
+
+
+def pool_name(cfg=None) -> str:
+    cfg_pool = getattr(cfg, 'bob_checkout_scope_pool', '') if cfg is not None else ''
+    return (cfg_pool or os.environ.get('MESH_RUNNER_CHECKOUT_POOL') or POOL).strip()
 
 
 def _inode(info: os.stat_result) -> tuple[int, int]:
@@ -70,7 +75,9 @@ def _object(pairs):
     return result
 
 
-def _binding(path: Path, task_id: str) -> dict | None:
+def _binding(path: Path, task_id: str, pool: str) -> dict | None:
+    if not pool:
+        return None
     policy = json.loads(_read_policy(path), object_pairs_hook=_object)
     if (not isinstance(policy, dict) or set(policy) != {'version', 'bindings'}
             or type(policy['version']) is not int or policy['version'] != 1
@@ -81,7 +88,7 @@ def _binding(path: Path, task_id: str) -> dict | None:
         if (not isinstance(row, dict) or set(row) != FIELDS
                 or any(not isinstance(row[k], str) or str(uuid.UUID(row[k])) != row[k]
                        for k in ('workspace', 'project', 'task', 'owner'))
-                or row['stage'] not in ('author', 'pre-change') or row['repo'] != POOL
+                or row['stage'] not in ('author', 'pre-change') or row['repo'] != pool
                 or not isinstance(row['source'], str) or not re.fullmatch(r'[0-9a-f]{64}', row['source'])
                 or type(row['revision']) is not int or row['revision'] < 1
                 or type(row['active']) is not bool):
@@ -93,13 +100,14 @@ def _binding(path: Path, task_id: str) -> dict | None:
 
 def pin(runner, task: dict, mode: str, links: list[dict]) -> str | None:
     path = runner.cfg.bob_checkout_scope
-    if (path is None or not runner._still_ours(task, mode)
+    pool = pool_name(runner.cfg)
+    if (path is None or not pool or not runner._still_ours(task, mode)
             or any(link.get('link_type') not in NON_MR_TYPES for link in links)):
         return None
     stage = {'work': 'author', 'review': 'pre-change'}.get(mode)
     workspace = runner.me.get('workspace_id')
     try:
-        row = _binding(path, task['id'])
+        row = _binding(path, task['id'], pool)
         if (not row or row['stage'] != stage or row['owner'] != runner.agent_id
                 or row['project'] != task.get('project_id') or row['workspace'] != workspace
                 or task.get('workspace_id', workspace) != workspace):
@@ -110,13 +118,13 @@ def pin(runner, task: dict, mode: str, links: list[dict]) -> str | None:
             if (not isinstance(author, str) or str(uuid.UUID(author)) != author or author == runner.agent_id
                     or runner._prechange_task_status(task['id'], mode, task=task)[0] != 'yes'):
                 return None
-        specs = [repo for repo in runner.lane_repos if repo.name == POOL]
+        specs = [repo for repo in runner.lane_repos if repo.name == pool]
         if len(specs) != 1:
             return None
         repo = specs[0]
-        source = local_canon.configured_source(runner.cfg, POOL)
+        source = local_canon.configured_source(runner.cfg, pool)
         registered = source.spec
-        if (runner.pool.repos.get(POOL) != repo or repo.base != registered.base
+        if (runner.pool.repos.get(pool) != repo or repo.base != registered.base
                 or repo.remote != registered.remote or repo.branch != registered.branch
                 or repo.fetch_url_overrides != registered.fetch_url_overrides
                 or local_canon.fingerprint(source, runner.pool.env) != row['source']):
@@ -132,5 +140,6 @@ def saved_pin(runner, attempt) -> str | None:
 
 
 def record(runner, attempt, pin: str) -> None:
+    pool = pool_name(runner.cfg)
     runner.store.mark(attempt.agent, attempt.task_id, f"bob_checkout_scope:{attempt.id}", pin)
-    runner.store.event(attempt.id, "bob_checkout_scope", json.dumps({"repo": POOL, "pin": pin}))
+    runner.store.event(attempt.id, "bob_checkout_scope", json.dumps({"repo": pool, "pin": pin}))

@@ -16,7 +16,7 @@ from mesh_runner import workspace_requests as requests
 from mesh_runner.checkpoint import manifest_digest
 from mesh_runner.store import iso, now
 from mesh_runner.workspace import RepoSpec, WorkspaceError
-from fakes import AGENT_ID, FakeGitLab, FakeMesh, calls, task, wait_time, write_replies
+from fakes import AGENT_ID, FakeGitLab, FakeMesh, calls, task, wait_card, wait_time, write_replies
 from test_runner import Bench, make_repo
 from test_workspace_requests import WorkspaceRequests as _Fixture
 
@@ -451,7 +451,7 @@ class LocalCanonAdmission(RealConfigFixture):
                                  / (result['request']['request_id'] + '.receipt.json'))
         return result['request'], receipt
 
-    def return_legacy_owner(self, mode):
+    def return_legacy_owner(self, mode, *, create_destination=True):
         from mesh_runner import local_canon
         from mesh_runner.workspace import git
 
@@ -475,7 +475,8 @@ class LocalCanonAdmission(RealConfigFixture):
         self.reload()
         r = self.runner(mesh)
         r.refresh_me()
-        new = r.store.create(self.agent.name, card['id'], self.agent.harness, mode=mode)
+        new = (r.store.create(self.agent.name, card['id'], self.agent.harness, mode=mode)
+               if create_destination else None)
         return r, card, old, new, head
 
     def assert_legacy_owner_restores(self, mode):
@@ -497,6 +498,53 @@ class LocalCanonAdmission(RealConfigFixture):
 
     def test_legacy_local_canon_review_uses_current_lane_admission(self):
         self.assert_legacy_owner_restores('review')
+
+    def test_legacy_local_handback_starts_on_first_tick_after_config_drift_restart(self):
+        from mesh_runner.workspace import git
+
+        r, card, old, _, head = self.return_legacy_owner('work', create_destination=False)
+        write_replies(self.replies, {old.task8: wait_time()})
+        with self.toml.open('a') as out:
+            out.write(f'\n[[agents]]\nname = "neighbor"\nkey_file = "{self.key}"\n'
+                      f'harness = "claude"\nprofile_dir = "{self.root / "neighbor"}"\n')
+        self.assertEqual(r._admission_drift('extra', local=True), ('agent config drift', None))
+
+        r.tick()
+        refused, = [a for a in r.store.on_task(card['id']) if a.state == 'aborted']
+        self.assertEqual((refused.turns, refused.pid), (0, 0))
+        self.assertEqual(r.pool._checkpoint_rows(old.id)[0]['phase'], 'released')
+        saved = r.store.mark(old.agent, old.task_id, 'prestart:work')
+
+        self.reload()
+        restarted = self.runner(r.mesh)
+        self.assertEqual(restarted._admission_drift('extra', local=True)[0], '')
+        restarted.tick()
+        active = restarted.store.open_for_task(old.agent, old.task_id)
+        self.assertIsNotNone(active, restarted.prestart.reason(card, 'work', reconcile=False))
+        self.assertEqual(active.turns, 1)
+        self.assertEqual(restarted.pool._checkpoint_rows(old.id)[0]['phase'], 'transferred')
+        restored, = [Path(p) for p in active.workspaces if Path(p).parent.name == 'extra']
+        self.assertEqual(git(restored, 'rev-parse', 'HEAD'), head)
+        self.assertEqual((restored / 'README').read_text(), 'legacy local work\n')
+        self.assertIn('config drift (restart required): agent config drift', refused.note)
+        self.assertFalse(saved and saved[0])
+
+    def test_loaded_config_change_rechecks_cached_local_handback(self):
+        from mesh_runner.workspace import OwnershipAdmissionRefused
+
+        r, card, old, _, _ = self.return_legacy_owner('work', create_destination=False)
+        refusal = OwnershipAdmissionRefused(
+            'ownership checkpoint: extra: local canonical handback requires a fresh exact admission',
+        )
+        r.prestart.save_ownership(card, 'work', refusal)
+        with self.toml.open('a') as out:
+            out.write('\n# Configuration installed on disk\n')
+        self.assertEqual(r.prestart.reason(card, 'work', reconcile=True), str(refusal))
+
+        self.reload()
+        restarted = self.runner(r.mesh)
+        self.assertEqual(restarted.prestart.reason(card, 'work', reconcile=True), '')
+        self.assertFalse(restarted.store.mark(old.agent, old.task_id, 'prestart:work')[0])
 
     def test_runner_upgrade_rechecks_cached_legacy_local_handback(self):
         from mesh_runner import prestart_hold
@@ -997,6 +1045,83 @@ class LocalCanonAdmission(RealConfigFixture):
         self.assertTrue(calls(self.calls)[-1]['resume'])
         self.assertIn(got.workspaces[-1], calls(self.calls)[-1]['prompt'])
         self.assertEqual([s.name for s in r.lane_repos], ['app'])
+
+    def test_clean_card_wait_admits_and_resumes_with_the_scoped_checkout(self):
+        from mesh_runner import local_canon, waiting_worktrees
+        from mesh_runner.workspace import git
+
+        card, blocker = task(1), task(2, cat='in_progress', assignee_id='someone-else')
+        mesh = FakeMesh([card, blocker], max_concurrent=1)
+        short = card['id'][:8]
+        write_replies(self.replies, {short: wait_card(blocker['id']), short + ':resume': wait_time()})
+        r = self.runner(mesh)
+        r.access.observe({'repository_access': {'revision': 2, 'repositories': [
+            {'provider': 'gitlab', 'host': 'git.example', 'project_path': 'g/app'}]}})
+        r._apply_access()
+        self.settle_all(r)
+        a, = r.store.by_state(self.agent.name, ('waiting',))
+        self.assertEqual(a.wait['kind'], 'card')
+        self.assertEqual(a.workspaces, [])
+        self.assertEqual(r.pool.leased_to(a.id), [])
+        self.assertEqual(r.pool._checkpoint_rows(a.id), [])
+        original = waiting_worktrees.released(r, a)
+        self.assertEqual(set(original), {'app'})
+        self.assertEqual([row['state'] for row in r.pool.rows()], ['free'])
+
+        r.pool.repos['extra'] = self.cfg.local_canon_repositories[0].spec
+        foreign = str(r.pool.lease('other-attempt', 'extra'))
+        foreign_rows = [row for row in r.pool.rows() if row['attempt'] == 'other-attempt']
+        request, receipt = self.local_request(r, a)
+        self.assertEqual(receipt['status'], 'admitted')
+        for field in ('agent', 'task', 'attempt', 'generation', 'repo', 'source', 'binding_id'):
+            self.assertEqual(receipt[field], request[field])
+        path = receipt['path']
+        self.assertNotEqual(path, foreign)
+        self.assertEqual(git(Path(path), 'remote', 'get-url', 'origin'), str(self.canonical))
+        waiting = r.store.get(a.id)
+        self.assertEqual((waiting.state, waiting.workspaces), ('waiting', [path]))
+        self.assertEqual(requests.generation(waiting), request['generation'])
+        self.assertEqual(waiting_worktrees.released(r, waiting), original)
+        local_canon.validate_paths(r, waiting)
+
+        mesh.set_category(blocker['id'], 'done')
+        r.tick()
+        resumed = r.store.get(a.id)
+        self.assertEqual((resumed.state, resumed.session_id), ('running', a.session_id))
+        self.assertCountEqual(resumed.workspaces, [original['app'], path])
+        self.assertCountEqual(r.pool.leased_paths(a.id), resumed.workspaces)
+        local_canon.validate_paths(r, resumed)
+        self.settle_all(r)
+        continued = calls(self.calls)[-1]
+        self.assertTrue(continued['resume'])
+        self.assertIn(path, continued['prompt'])
+        self.assertEqual([row for row in r.pool.rows() if row['attempt'] == 'other-attempt'], foreign_rows)
+        self.assertEqual([s.name for s in r.lane_repos], ['app'])
+
+    def test_empty_wait_requires_a_release_record_and_no_unlisted_lease(self):
+        from mesh_runner import local_canon, waiting_worktrees
+
+        r, (a,) = self.local_parked()
+        waiting_worktrees.release(r, a)
+        a = r.store.get(a.id)
+        self.assertEqual(a.workspaces, [])
+        key = waiting_worktrees.key(a)
+        saved = r.store.mark(a.agent, a.task_id, key)[0]
+        rows = r.pool.rows()
+        for release in ('', json.dumps({'app': '/wrong/pool/slot-1'})):
+            with self.subTest(release=release):
+                r.store.mark(a.agent, a.task_id, key, release)
+                _, receipt = self.local_request(r, a)
+                self.assertEqual(receipt['status'], 'rejected_inventory')
+                self.assertEqual(r.pool.rows(), rows)
+
+        r.store.mark(a.agent, a.task_id, key, saved)
+        r.pool.lease(a.id, 'app')
+        rows = r.pool.rows()
+        _, receipt = self.local_request(r, a)
+        self.assertEqual(receipt['status'], 'rejected_inventory')
+        self.assertEqual(r.pool.rows(), rows)
+        self.assertFalse(local_canon.bindings(r, a))
 
     def test_released_wait_denials_do_not_restore_or_lease(self):
         from mesh_runner import local_canon
@@ -1587,6 +1712,7 @@ class TaskRepositoryScope(AdmissionFixture):
         source = local_canon.Source(self.extra, canonical, identity)
         self.cfg.local_canon_repositories = [source]
         self.cfg.bob_checkout_scope = self.root / "checkout-scope.json"
+        self.cfg.bob_checkout_scope_pool = "riker-workspace"
         rows = [dict(workspace=card["workspace_id"], project=card["project_id"], task=card["id"],
                      owner=card["assignee_id"], stage="author", repo=self.extra.name,
                      source=local_canon.fingerprint(source), revision=1, active=True) for card in cards]

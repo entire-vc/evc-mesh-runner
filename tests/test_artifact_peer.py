@@ -260,13 +260,13 @@ class PeerFixture(Bench):
         self.runner.store.update(attempt, mode="work")
         self.assert_denied(conn, "binding_inactive")
 
-    def route_review(self, harness, *, outside=None):
+    def route_review(self, harness, *, outside=None, guarded=False):
         root = self.root.resolve()
         native = root / "review.py"
         native.write_text("""
 import os, socket, sys
 
-broker, outside, harness, *args = sys.argv[1:]
+broker, outside, harness, witness, query, *args = sys.argv[1:]
 if harness == "codex":
     assert "exec" in args
     sys.stdin.buffer.read()
@@ -275,6 +275,21 @@ else:
     prompt = next(arg.removeprefix("--prompt=") for arg in args if arg.startswith("--prompt="))
     checkout = next(line[4:] for line in prompt.splitlines() if line.startswith("  - /"))
 os.chdir(outside or checkout)
+if witness:
+    try:
+        with open(witness, "w"):
+            pass
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("supervisor witness was writable")
+    with socket.socket(socket.AF_UNIX) as probe:
+        try:
+            probe.connect(query)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("private query socket was reachable")
 with socket.socket(socket.AF_UNIX) as client:
     client.connect(broker)
     client.sendall(b"fixture")
@@ -286,13 +301,29 @@ with socket.socket(socket.AF_UNIX) as client:
                    f'(deny file-write* (subpath "{self.endpoint.parent}"))'
                    f'(deny file-write* (subpath "{self.cfg.state_dir.resolve()}"))')
         wrapper = root / f"{harness}-wrapper"
-        argv = ["/usr/bin/sandbox-exec", "-p", sandbox, sys.executable, str(native),
-                str(self.broker_paths["builder"]), str(outside or ""), harness]
+        witness = ""
+        if guarded:
+            state = self.cfg.state_dir.resolve()
+            pool = root / "worktrees"
+            pool.mkdir(mode=0o700)
+            self.cfg.workspace_pool_root = pool
+            self.runner.pool.root = pool / self.agent.name
+            witness = str(state / "witness")
+            Path(witness).write_text("supervisor")
+            broker = self.broker_paths["builder"]
+            rules = lane_write_policy.profile([state, self.endpoint.parent],
+                                              control_sockets=[broker, self.endpoint],
+                                              directory_anchors=[pool], unix_sockets=[broker])
+            self.runner._lane_write_policy = lane_write_policy.LaneWritePolicy(rules, Path(witness))
+        argv = [sys.executable, str(native), str(self.broker_paths["builder"]), str(outside or ""),
+                harness, witness, str(self.endpoint)]
+        if not guarded:
+            argv = ["/usr/bin/sandbox-exec", "-p", sandbox, *argv]
         wrapper.write_text("#!/bin/sh\nexec " + shlex.join(argv) + ' "$@"\n')
         wrapper.chmod(0o700)
         codex = wrapper if harness == "codex" else Path("/usr/bin/true")
         config = root / "runner.toml"
-        raw = f"""
+        raw = ('[runner.lane_write_boundary]\n' if guarded else '') + f"""
 [runner.artifact_peer_admission.broker_sockets]
 builder = {json.dumps(str(self.broker_paths["builder"]))}
 [[agents]]
@@ -310,6 +341,9 @@ binary = {json.dumps(str(wrapper))}
             routes["zcode"] = wrapper
         pins = {h: {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
                 for h, path in routes.items()}
+        if guarded:
+            for pin in pins.values():
+                pin["confinement"] = "supervisor"
         config.with_name(config.name + headless_enrollment.PINS_SUFFIX).write_text(
             json.dumps({"builder": {"routes": pins}}))
         _, self.cfg.headless_route_pins = headless_enrollment.verify_enrollment(raw.encode(), config)
@@ -331,16 +365,27 @@ binary = {json.dumps(str(wrapper))}
         self.assertEqual((attempt.mode, attempt.harness), ("review", "zcode"))
         self.assert_admitted(attempt, self.accept("builder"))
 
-    def assert_review_refuses_foreign_checkout(self, harness):
+    def assert_review_refuses_foreign_checkout(self, harness, *, guarded=False):
         foreign = self.root / "foreign-checkout"
         subprocess.run(["git", "-C", str(self.agent.repos[0].base), "worktree", "add",
                         "--detach", str(foreign)], check=True, capture_output=True, timeout=10)
-        self.route_review(harness, outside=foreign)
+        self.route_review(harness, outside=foreign, guarded=guarded)
         self.runner.tick()
         self.assert_denied(self.accept("builder"), "cwd_outside_checkout")
 
     def test_pinned_cross_family_review_refuses_foreign_checkout(self):
         self.assert_review_refuses_foreign_checkout("zcode")
+
+    def test_guarded_pinned_zcode_admits_own_checkout(self):
+        self.route_review("zcode", guarded=True)
+        self.runner.tick()
+        [attempt] = self.runner.store.by_state("builder", ("running",))
+        self.assertEqual((attempt.mode, attempt.harness), ("review", "zcode"))
+        self.assert_admitted(attempt, self.accept("builder"))
+        self.assertEqual((self.cfg.state_dir / "witness").read_text(), "supervisor")
+
+    def test_guarded_pinned_zcode_refuses_foreign_checkout(self):
+        self.assert_review_refuses_foreign_checkout("zcode", guarded=True)
 
     def test_pinned_codex_review_admits_own_checkout(self):
         self.route_review("codex")

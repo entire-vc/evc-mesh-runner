@@ -305,6 +305,15 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.runner._wake_gen, {})
         self.assertEqual(len(auth_recovery.pending(self.runner, self.ar)), 1)
 
+    def test_pending_and_acknowledge_reuse_existing_store_without_ddl(self):
+        auth_recovery.consume(self.runner, self.event())
+        with patch.object(auth_recovery, "Store", side_effect=AssertionError("unexpected Store()")) as mocked:
+            items = auth_recovery.pending(self.runner, self.ar)
+            self.assertEqual(len(items), 1)
+            auth_recovery.acknowledge(self.runner, self.ar, items)
+            mocked.assert_not_called()
+        self.assertEqual(auth_recovery.pending(self.runner, self.ar), {})
+
 
 if __name__ == '__main__':
     unittest.main()

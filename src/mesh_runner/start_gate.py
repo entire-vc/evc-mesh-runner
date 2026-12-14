@@ -3,7 +3,7 @@
 import logging
 import time
 
-from . import access_recovery, delivery_resolution, neurohub_recovery
+from . import access_recovery, delivery_resolution
 from .adapters.neurohub import WORK_ELIGIBLE_VAR
 from .limit_routing import ReleasedAdmission
 from .runner_messages import gate_hold_reason, pool_hold_ref, writer_hold, _quota_only_gate_refusal
@@ -31,8 +31,6 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
     work_intake = gate.pop(LIMIT_WORK_INTAKE, False) is True
     limit_router = getattr(self, "_limit_router", None)
     reserved = (gate.get("RES_ID"), gate.get("RES_PROFILE"), gate.get("RES_BACKEND"))
-    paid = (neurohub_recovery.bound_scope(self.store, attempt)
-            if attempt is not None and phase in ("reserve", "admit") else None)
     if phase == "admit" and attempt is not None:
         self._neurohub_admits.pop(attempt.id, None)
         if limit_router is not None:
@@ -42,8 +40,7 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
         self._gate_pool_held = ""
         self._gate_quota_refusal = None
     if phase in ("reserve", "admit") and (delivery_hold := delivery_resolution.pending_reason(
-            self.store, task_id, own_launch=attempt.id if attempt is not None else "",
-            preserved=paid["previous_attempt"] if paid else "")):
+            self.store, task_id, own_launch=attempt.id if attempt is not None else "")):
         self._gate_task_only = True
         return delivery_hold, gate
     if phase in ("reserve", "admit") and access_recovery.held(self.store, self.agent.name, task_id):
@@ -56,9 +53,6 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
         else ("no", "")
     )
     prechange_required = prechange_status == "yes"
-    if paid and (not self.agent.start_gate_command or prechange_status != "no"):
-        self._gate_task_only = True
-        return "NeuroHub recovery requires a capable gate and an ordinary work card", gate
     if not self.agent.start_gate_command:
         if prechange_status == "unknown":
             self._gate_task_only = True
@@ -69,8 +63,7 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
         return ("account capacity admission requires a capable start gate", gate) if quota_required else ("", gate)
     # A new working rule selects its task profile during reserve. Observing the
     # lane's base account first could deny a different, fully admitted route.
-    probe_after_route = phase == "reserve" and (
-        paid or self._neurohub_work_rule_eligible(task_id, mode, attempt))
+    probe_after_route = phase == "reserve" and self._neurohub_work_rule_eligible(task_id, mode, attempt)
     if phase in ("reserve", "admit") and self.agent.launch_probe_command and not probe_after_route:
         obs = self._capture_launch(task_id, attempt)
         if quota_required and obs is not None and not obs.available:
@@ -99,12 +92,6 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
             self._gate_implementations[task_id] = implementation
     if rc == 0:
         fresh = self._kv(out)
-        if paid and not recovery_confirmed(self, phase, attempt, paid, gate, fresh):
-            self._gate_task_only = True
-            if phase == "reserve" and fresh.get("RECOVERY_BINDING") == neurohub_recovery.digest(
-                    neurohub_recovery.encode(paid)):
-                gate.update(fresh)         # let the caller release only this intent's reservation
-            return f"NeuroHub recovery {phase} was not confirmed by the start gate", gate
         gate.update(fresh)
         if quota_required and post_route_obs is not None and not post_route_obs.available:
             return self._launch_hold_reason(post_route_obs), gate
@@ -141,13 +128,6 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
         if phase in ("reserve", "admit"):
             self._route_hold_seen = None
         return "", gate
-    if paid:
-        self._gate_task_only = True
-        fresh = self._kv(out)
-        if phase == "reserve" and fresh.get("RECOVERY_BINDING") == neurohub_recovery.digest(
-                neurohub_recovery.encode(paid)):
-            gate.update(fresh)
-        return gate_hold_reason(out) if rc in (GATE_HOLD, GATE_HOLD_TASK) else "NeuroHub recovery gate failed", gate
     if phase != "transport":
         self._gate_task_only = rc == GATE_HOLD_TASK
     if rc in (GATE_HOLD, GATE_HOLD_TASK):
@@ -180,15 +160,3 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
     log.warning("%s: start gate %s #%s rc=%s: %s", self.agent.name, phase, task_id[:8], rc,
                 (err or out).strip()[:200])
     return f"start gate failed ({phase}, rc {rc})", gate
-
-def recovery_confirmed(self, phase, attempt, scope, reserved, fresh):
-    if phase == "reserve":
-        return neurohub_recovery.reserve_confirmed(scope, fresh)
-    if not neurohub_recovery.reserve_confirmed(scope, reserved):
-        return False
-    expected = neurohub_recovery.writer_digest(scope, attempt, reserved["RES_ID"])
-    binding_keys = ("RECOVERY_BINDING", "RES_ID", "RES_PROFILE", "RES_HARNESS", "RES_BACKEND",
-                    "RES_TASK_ROUTE", "RES_TASK_ROUTE_GENERATION")
-    return (bool(expected) and fresh.get("RECOVERY_WRITER") == expected
-            and all(key not in fresh or fresh[key] == reserved[key] for key in binding_keys)
-            and bool(self._neurohub_reservation(attempt, {**reserved, **fresh})))

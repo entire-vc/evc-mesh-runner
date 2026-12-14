@@ -3,8 +3,7 @@
 A no-MR PRE-CHANGE card carries no linked GitLab MR heads, so plain SHA matching
 cannot verify that a ``Verify: SHIP`` verdict covers the exact private artifact,
 HEAD commit, assigned reviewer actor and native execution attestation recorded in
-``prechange-routes.json``. This module keeps that verification self-contained and
-independent of external fleet scripts.
+the Mesh route (or the local route store during migration).
 """
 from __future__ import annotations
 
@@ -13,13 +12,20 @@ import hashlib
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import prechange_authorization, turn_usage
+from .mesh import MeshClient, MeshError
 
-# The route writer still uses this fallback when RUNTIME_ROUTE_HOME is unset.
-DEFAULT_RUNTIME_HOME = Path("~/.fiddler/runtime-catalog")
+# Override with MESH_RUNNER_RUNTIME_HOME or RUNTIME_ROUTE_HOME; otherwise defaults cleanly.
+DEFAULT_RUNTIME_HOME: Path | None = None
 PRECHANGE_FILE = "prechange-routes.json"
+TERMINAL_ROUTE_STATES = frozenset({"signed", "superseded", "closed"})
+ROUTE_METADATA_FIELDS = (
+    "author_families", "same_family_authorization", "review_policy", "selected_binding_fingerprint",
+    "contract_sha256", "artifact_only", "lease", "execution",
+)
 
 PRECHANGE_OPS_RE = re.compile(r"^Prechange-ops-review: (\{[^\n]*\})[ \t]*$", re.MULTILINE)
 FINISH_REVIEW_RE = re.compile(r"^\s*\*{0,2}Result:\s*review\b", re.IGNORECASE)
@@ -28,15 +34,15 @@ UNREVIEWED_DELIVERY_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _UNREVIEWED_NONE = frozenset({"", "none", "no", "нет", "-", "—", "–", "n/a"})
-# Automation comments, including router messages that still use the [fiddler] prefix.
-_ROUTER_OWN = ("[fiddler]", "🤖 auto:", "[runner")
+# Automation comments (additional prefixes may be passed via MESH_RUNNER_ROUTER_PREFIXES).
+_ROUTER_OWN = ("🤖 auto:", "[runner")
 _UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _SHA1_RE = re.compile(r"[0-9a-f]{40}")
 _REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
-_COMPACT_MR_RE = re.compile(r"((?:venturecrew|entire-vc)/[\w.-]+)!([1-9][0-9]*)")
+_COMPACT_MR_RE = re.compile(r"([A-Za-z0-9_.-]+/[\w.-]+)!([1-9][0-9]*)")
 _URL_MR_RE = re.compile(
-    r"https?://(git\.entire\.host|github\.com)/([\w.-]+/[\w.-]+)/(-/merge_requests|pull)/([1-9][0-9]*)"
+    r"https?://([a-z0-9.-]+)/([\w.-]+/[\w.-]+)/(-/merge_requests|pull)/([1-9][0-9]*)"
 )
 _SHIP_FIRST_LINE_RE = re.compile(
     r"^(?:\*\*|__)?Verify:\s*(SHIP|DO-NOT-SHIP)\s*@([0-9a-f]{40})(?![0-9a-f])(?:\*\*|__)?",
@@ -134,14 +140,28 @@ def _iso_epoch(value) -> float | None:
     return parsed.timestamp() if parsed.tzinfo else None
 
 
+def _router_own_prefixes() -> tuple[str, ...]:
+    extra = [p.strip() for p in (os.environ.get("MESH_RUNNER_ROUTER_PREFIXES") or "").split(",") if p.strip()]
+    return _ROUTER_OWN + tuple(extra) if extra else _ROUTER_OWN
+
+
 def _source_mr_identity(ref):
     if not isinstance(ref, str):
         return None
     if m := _COMPACT_MR_RE.fullmatch(ref):
-        return ("git.entire.host", m.group(1), int(m.group(2)))
+        host = (os.environ.get("MESH_RUNNER_GITLAB_HOST") or "").strip().lower()
+        if not host:
+            return None
+        orgs_raw = (os.environ.get("MESH_RUNNER_COMPACT_MR_ORGS") or "").strip()
+        if orgs_raw:
+            allowed_orgs = {o.strip() for o in orgs_raw.split(",") if o.strip()}
+            if m.group(1).partition("/")[0] not in allowed_orgs:
+                return None
+        return (host, m.group(1), int(m.group(2)))
     if m := _URL_MR_RE.fullmatch(ref):
-        if (m.group(1) == "git.entire.host") == (m.group(3) == "-/merge_requests"):
-            return (m.group(1), m.group(2), int(m.group(4)))
+        host, project, kind, num = m.group(1), m.group(2), m.group(3), int(m.group(4))
+        if (host == "github.com") == (kind == "pull"):
+            return (host, project, num)
     return None
 
 
@@ -153,7 +173,7 @@ def resolve_home(cfg=None, task: dict | None = None, override=None) -> Path:
     """Resolve the directory holding ``prechange-routes.json``."""
     if override:
         return Path(override).expanduser()
-    env_home = (os.environ.get("RUNTIME_ROUTE_HOME") or "").strip()
+    env_home = (os.environ.get("MESH_RUNNER_RUNTIME_HOME") or os.environ.get("RUNTIME_ROUTE_HOME") or "").strip()
     if env_home:
         return Path(env_home).expanduser()
     workspaces = list(getattr(getattr(cfg, "catalog", None), "workspaces", ()) or ())
@@ -168,7 +188,12 @@ def resolve_home(cfg=None, task: dict | None = None, override=None) -> Path:
         loc = getattr(workspaces[0], "catalog_dir", None) or getattr(workspaces[0], "home", None)
         if loc:
             return Path(loc).expanduser()
-    return DEFAULT_RUNTIME_HOME.expanduser()
+    if DEFAULT_RUNTIME_HOME is not None:
+        return DEFAULT_RUNTIME_HOME.expanduser()
+    state_dir = getattr(cfg, "state_dir", None)
+    if state_dir:
+        return Path(state_dir) / "runtime-catalog"
+    return Path.home() / ".config" / "mesh-runner" / "runtime-catalog"
 
 
 def _read_route_store_doc(home: Path) -> tuple[dict | None, str]:
@@ -190,29 +215,64 @@ def _read_route_store_doc(home: Path) -> tuple[dict | None, str]:
     return doc, ""
 
 
-def load_route_record(task_id: str, home: Path) -> tuple[dict | None, str]:
-    """Fail-closed reader for ``prechange-routes.json``."""
-    doc, err = _read_route_store_doc(home)
-    if err or doc is None or not task_id:
-        return None, err
-    rec = doc["routes"].get(str(task_id))
-    if rec is None:
-        return None, ""
-    if not isinstance(rec, dict) or rec.get("kind") != "prechange_task_profile":
-        return None, "invalid prechange route record"
-    return rec, ""
+@dataclass(frozen=True)
+class RouteLookup:
+    record: dict | None = None
+    known: bool = False
+    error: str = ""
+
+    @property
+    def inactive(self) -> bool:
+        return bool(self.record and self.record.get("state") in TERMINAL_ROUTE_STATES)
+
+    @property
+    def closed_at(self) -> float | None:
+        return _iso_epoch(self.record.get("closed_at") or self.record.get("updated_at")) if self.inactive else None
+
+    def stage_comments(self, comments: list[dict], *, historical: bool = False,
+                       since: float | None = None) -> list[dict]:
+        """Keep comments on one side of the PRE-CHANGE stage boundary."""
+        closed_at = self.closed_at
+        if closed_at is None:
+            if since is None or historical:
+                return []
+            # An undated terminal route cannot prove a historical hand-back. A
+            # known review start still scopes comments for the current verdict.
+            return [c for c in comments if (at := _iso_epoch(c.get("created_at"))) is not None and at >= since]
+        return [c for c in comments if (at := _iso_epoch(c.get("created_at"))) is not None
+                and (at <= closed_at) == historical]
 
 
-def is_known_route_task(task_id: str, home: Path) -> tuple[bool, str]:
-    """True when ``prechange-routes.json`` records ``task_id`` as a PRE-CHANGE v2 task."""
+def lookup_route(task_id: str, home: Path, mesh: MeshClient | None = None) -> RouteLookup:
+    """Read the canonical route, falling back only when the endpoint is unavailable during migration."""
+    if not task_id:
+        return RouteLookup()
+    if mesh is not None:
+        try:
+            response = mesh.request("GET", f"/tasks/{task_id}/prechange-route")
+        except MeshError as exc:
+            if exc.status not in (404, 501):
+                return RouteLookup(error=f"prechange route API unavailable ({exc.status})")
+        else:
+            record = response.get("route", response) if isinstance(response, dict) else None
+            if (not isinstance(record, dict) or record.get("task_id") != task_id
+                    or record.get("state") not in ("active", "signed", "superseded", "closed")
+                    or record.get("version") != 2):
+                return RouteLookup(error="invalid Mesh prechange route record")
+            metadata = record.get("metadata")
+            if metadata is not None and not isinstance(metadata, dict):
+                return RouteLookup(error="invalid Mesh prechange route metadata")
+            fields = {k: metadata[k] for k in ROUTE_METADATA_FIELDS if metadata is not None and k in metadata}
+            return RouteLookup({**fields, **record, "lane": record.get("reviewer_lane"),
+                                "agent_id": record.get("reviewer_id")}, known=True)
+
     doc, err = _read_route_store_doc(home)
-    if err:
-        return False, err
-    if doc is None or not task_id:
-        return False, ""
-    tid = str(task_id)
-    known = doc.get("known_tasks") or {}
-    return (tid in doc["routes"] or tid in known), ""
+    if err or doc is None:
+        return RouteLookup(error=err)
+    record = doc["routes"].get(task_id)
+    if record is not None and (not isinstance(record, dict) or record.get("kind") != "prechange_task_profile"):
+        return RouteLookup(error="invalid prechange route record")
+    return RouteLookup(record, task_id in doc["routes"] or task_id in (doc.get("known_tasks") or {}))
 
 
 def has_prechange_marker(comments) -> bool:
@@ -221,7 +281,7 @@ def has_prechange_marker(comments) -> bool:
         if not isinstance(c, dict):
             continue
         body = str(c.get("body") or "")
-        if body.lstrip().startswith(_ROUTER_OWN):
+        if body.lstrip().startswith(_router_own_prefixes()):
             continue
         if PRECHANGE_OPS_RE.search(body):
             return True
@@ -327,7 +387,7 @@ def extract_contract_with_comment(comments, *, task: dict | None = None,
         if not isinstance(c, dict):
             continue
         body = str(c.get("body") or "")
-        if body.lstrip().startswith(_ROUTER_OWN):
+        if body.lstrip().startswith(_router_own_prefixes()):
             continue
         if c.get("author_id") != expected_author:
             continue

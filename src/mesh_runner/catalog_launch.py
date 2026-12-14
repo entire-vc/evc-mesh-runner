@@ -19,8 +19,12 @@ from pathlib import Path
 
 from . import launch_probe
 
-DEFAULT_BINDINGS = "~/.fiddler/runtime-catalog/codex-launch-bindings.json"
-DEFAULT_CACHE = "~/.fiddler/runtime-controller/codex-launch-observations.json"
+DEFAULT_BINDINGS = (
+    os.environ.get("MESH_RUNNER_LAUNCH_BINDINGS") or "~/.config/mesh-runner/launch-bindings.json"
+)
+DEFAULT_CACHE = (
+    os.environ.get("MESH_RUNNER_LAUNCH_CACHE") or "~/.config/mesh-runner/launch-observations.json"
+)
 MAX_FILE = 131072
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _REF = re.compile(r"codex/[a-zA-Z0-9_.-]{1,80}\Z")

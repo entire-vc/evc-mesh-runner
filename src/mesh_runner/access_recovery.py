@@ -175,8 +175,9 @@ def command(argv):
                                     headers={"X-Mesh-Timestamp":timestamp,
                                              "X-Mesh-Signature":sign(rec["signing_secret"], timestamp, body),
                                              "Content-Type":"application/json"})
+    from . import coalesced_http
     try:
-        with urllib.request.urlopen(request, timeout=130) as response:
+        with coalesced_http.safe_urlopen(request, timeout=130) as response:
             accepted = response.status == 202
     except (OSError, urllib.error.HTTPError):
         accepted = False

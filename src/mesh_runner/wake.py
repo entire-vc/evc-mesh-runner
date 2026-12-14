@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 from . import observation_budget as budget
 from . import progress
+from .coalesced_http import SafeRedirectHandler
 from .mesh import MeshClient, MeshError
 from .outcome import mr_merged_wait
 from .selection import AMBIGUOUS, CLOSED, StatusCategories, _read_unique_elsewhere, parse_time, satisfied
@@ -73,11 +74,15 @@ _vcs_opener: urllib.request.OpenerDirector | None = None
 
 
 def _vcs_open(req: urllib.request.Request, timeout: float):
-    """The stock ``urllib.request.urlopen`` (environment proxies, redirects, certificate checks) over
-    connections the observation watchdog can shut."""
+    """The stock ``urllib.request.urlopen`` (environment proxies, safe redirects, certificate checks)
+    over connections the observation watchdog can shut."""
     global _vcs_opener
     if _vcs_opener is None:
-        _vcs_opener = urllib.request.build_opener(budget.GuardedHTTPHandler(), budget.GuardedHTTPSHandler())
+        _vcs_opener = urllib.request.build_opener(
+            SafeRedirectHandler(),
+            budget.GuardedHTTPHandler(),
+            budget.GuardedHTTPSHandler(),
+        )
     return _vcs_opener.open(req, timeout=timeout)
 
 

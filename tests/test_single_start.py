@@ -1,10 +1,14 @@
 """One useful start cannot become a second reserve or exec after a restart."""
 import contextlib
+import fcntl
+import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -15,7 +19,7 @@ from unittest import mock
 from uuid import uuid4
 
 from fakes import FakeGitLab, FakeMesh, calls, task, wait_card, write_replies
-from mesh_runner import op_pause, single_start
+from mesh_runner import config, config_receipt, lifecycle, op_pause, single_start
 from mesh_runner.store import Store
 from mesh_runner.workspace import InventoryError, RepoSpec, git
 from test_runner import Bench
@@ -53,51 +57,6 @@ class DurableFence(unittest.TestCase):
         self.path = Path(self.tmp.name) / "runner.sqlite"
         self.s = Store(self.path)
         self.addCleanup(self.s.db.close)
-
-    def test_scoped_codex_requires_live_admit_and_rechecks_before_exec(self):
-        from mesh_runner import codex_single_start
-        from mesh_runner.selection import parse_time
-
-        scope = {"role": "tester", "profile": "codex/example/subscription",
-                 "repository": "g/app", "token": "maintenance"}
-        # Substitute the policy data for this fixture's task and lane.
-        with mock.patch.object(codex_single_start, "AUTHORIZED_SCOPE",
-                               codex_single_start.scope_digest(TASK, "builder", scope)):
-            original = arm(self.s)["record"]
-            rec = arm(self.s, previous=original["id"], codex=scope)["record"]
-            ticket = single_start.claim(self.s, "builder", TASK, codex_id=rec["id"])
-            a = self.s.create("builder", TASK, "codex")
-            single_start.bind(self.s, a, ticket)
-            co = dict(request_id=str(uuid4()), generation=8, session_id=a.id, token="fixture")
-            self.s.update(a, checkout=co, workspaces=["/tmp/leased"])
-            live = dict(id=TASK, assignee_id="owner", assignee_type="agent", status_category="in_progress",
-                        checked_out_by="owner", checkout_generation=8,
-                        checkout_request_id=co["request_id"], checkout_session_id=a.id,
-                        checkout_expires="2100-01-01T00:00:00Z")
-
-            def observation(**change):
-                return dict(owner="owner", task=live, profile=scope["profile"],
-                            repository="g/app", workspace="/tmp/leased",
-                            at=parse_time("2099-12-31T23:59:00Z")) | change
-
-            with self.assertRaises(single_start.Denied):
-                codex_single_start.confirm(self.s, a, **observation())
-            codex_single_start.admit(self.s, a, **observation())
-            single_start.launch(self.s, a)
-            codex_single_start.confirm(self.s, a, **observation())
-            for change in (dict(task=dict(live, assignee_id="different")),
-                           dict(profile="codex/alternate/subscription"),
-                           dict(repository="another/app"),
-                           dict(task=dict(live, checkout_generation=9)),
-                           dict(task=dict(live, checkout_request_id=str(uuid4()))),
-                           dict(task=dict(live, checkout_session_id=str(uuid4()))),
-                           dict(task=dict(live, checkout_expires="2099-12-31T23:58:00Z"))):
-                with self.subTest(change=change), self.assertRaises(single_start.Denied):
-                    codex_single_start.confirm(self.s, a, **observation(**change))
-            with self.assertRaises(single_start.Denied):
-                single_start.claim(self.s, "builder", TASK, codex_id=rec["id"])
-            with self.assertRaises(single_start.Denied):
-                single_start.launch(self.s, a, resume=True)
 
     def test_operator_archive_replay_inherits_lane_write_policy(self):
         from mesh_runner.workspace import workspace_write_policy
@@ -386,115 +345,265 @@ class RunnerFence(Bench):
         self.assertEqual(len(calls(self.calls)), 1)
 
 
-class CodexFence(Bench):
-    def setup_start(self):
-        from mesh_runner import codex_single_start
-        from mesh_runner.adapters.codex import CodexAdapter
+class ConfigOpsFence(Bench):
+    def runner(self, mesh, gitlab=None):
+        with mock.patch("test_runner.Store", side_effect=lambda _: Store(self.cfg.state_dir / "runner.sqlite")):
+            return super().runner(mesh, gitlab)
 
-        target = task(1, assignee_type="agent", status_category="todo")
-        tid = target["id"]
-        mesh = FakeMesh([target], max_concurrent=1)
-        self.cfg.gitlab_url = "https://git.example"
-        self.agent.harness = "codex"
-        self.agent.codex_profile = "builder"
-        self.agent.env_command = [sys.executable, "-c",
-                                  "print('CODEX_HOME=' + __import__('os').path.expanduser("
-                                  "'~/.codex-accounts/fixture'))"]
-        project = ("gitlab", "git.example", "g/app")
-        self.adapter = CodexAdapter(sys.executable, profile="builder")
-        # mock: external boundary — the fixture uses a local clone in place of GitLab.
-        clone = mock.patch("mesh_runner.checkpoint_admission.clone_identity", return_value=project)
-        clone.start()
-        self.addCleanup(clone.stop)
-        r = self.runner(mesh, FakeGitLab())
+    def setup_phase(self, *, start_gate_command=()):
+        state = self.cfg.state_dir
+        config_path = self.root / "runner.toml"
+        key_file = self.root / "fixture-key"
+        key_file.write_text("fixture")
+        key_file.chmod(0o600)
+        installed = self.root / "runner.toml.candidate"
+        installed.write_text(f"""[runner]
+mesh_url = "http://mesh.invalid"
+state_dir = {json.dumps(str(state))}
+load_hold_per_cpu = 0
+
+[[agents]]
+name = {json.dumps(self.agent.name)}
+key_file = {json.dumps(str(key_file))}
+profile_dir = {json.dumps(str(self.agent.profile_dir))}
+start_gate_command = {json.dumps(start_gate_command)}
+
+[[agents.repos]]
+name = "app"
+base = {json.dumps(str(self.agent.repos[0].base))}
+max_slots = 4
+
+[agents.env]
+""" + "".join(f"{key} = {json.dumps(value)}\n" for key, value in self.agent.env.items()) + f"""
+[[agents]]
+name = "foreign"
+key_file = {json.dumps(str(key_file))}
+profile_dir = {json.dumps(str(self.agent.profile_dir))}
+""")
+        installed.replace(config_path)
+        self.cfg = config.load(config_path)
+        self.agent = self.cfg.agents[0]
+        t = task(1, labels=["kind:ops"])
+        mesh = FakeMesh([t, task(2, labels=["kind:ops"])])
+        self.foreign = self.cfg.agents[1]
+        r = self.runner(mesh)
         r.me = mesh.me()
-        original = arm(r.store, tid=tid)["record"]
-        scope = dict(role="tester", profile="codex/fixture/subscription", repository="g/app", token="maintenance")
-        # Substitute the policy data for this fixture's task and lane.
-        for field, value in (("AUTHORIZED_SCOPE", codex_single_start.scope_digest(tid, "builder", scope)),
-                             ("PROTECTED_TASK", codex_single_start._digest(tid))):
-            patcher = mock.patch.object(codex_single_start, field, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.assertTrue(single_start.hold(r.store, "builder", tid))
-        self.assertFalse(r._start_one(dict(target)))
-        self.assertEqual(single_start.read(r.store, tid), original)
-        op_pause.take(self.cfg.state_dir, "builder", "maintenance")
-        rec = arm(r.store, tid=tid, previous=original["id"], codex=scope)["record"]
-        checkout = mesh.checkout
+        marker = state / "activated-release.json"
+        marker.write_bytes(b'{"fixture":true}')
+        self.operation = self.root / "fixture-operation"
+        self.operation.mkdir(mode=0o700)
+        (self.operation / "ops-start.lock").touch(mode=0o600)
+        token = state / "pause.d" / "_all" / "cfgop-fixture"
+        token.parent.mkdir(parents=True)
+        token_source = self.operation / ("token-" + token.name)
+        token_source.touch(mode=0o600)
+        token_source.write_text(json.dumps({"receipt_path": str(self.operation.resolve() / "receipt.json"),
+                                           "operator_pid": os.getpid()}))
+        token.hardlink_to(token_source)
+        identity = token.stat()
+        lock_path = self.root / "config-operation.lock"
+        lock_path.touch(mode=0o600)
+        self.owner_lock = lock_path.open("r+")
+        self.addCleanup(self.owner_lock.close)
+        fcntl.flock(self.owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        owner = {"pid": os.getpid(), "uid": os.getuid(), "op_dir": str(self.operation.resolve()),
+                 "mode": "scoped-apply", "lock": str(lock_path.resolve())}
+        json.dump(owner, self.owner_lock)
+        self.owner_lock.flush()
+        loaded = config_receipt.build(r.cfg, time.time())
+        self.receipt = {
+            "phase": "OPS_START_READY",
+            "operation": "fixture",
+            "operation_owner": owner,
+            "token": {"ns": "_all", "name": token.name, "dev": identity.st_dev, "ino": identity.st_ino,
+                      "ownership_journalled": True},
+            "ops_start": {
+                "schema": 1, "request_id": str(uuid4()), "task_id": t["id"],
+                "lane": r.agent.name, "assignee_id": r.agent_id, "authorization": AUTH,
+                "release": loaded["release"], "config_digest": loaded["cfg_sha256"],
+                "raw_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
+                "binding_sha256": hashlib.sha256(marker.read_bytes()).hexdigest(),
+                "runner_pid": loaded["pid"], "runner_started_unix": loaded["started_unix"],
+                "expires_at": time.time() + 120,
+            },
+        }
+        self.write_phase()
+        return mesh, r, t
 
-        def live_checkout(*args):
-            co = checkout(*args)
-            target.update(checked_out_by=r.agent_id, checkout_request_id=co.request_id,
-                          checkout_session_id=co.session_id, checkout_generation=co.generation,
-                          checkout_expires="2100-01-01T00:00:00Z")
-            return co
+    def write_phase(self):
+        receipt = self.operation / "receipt.json"
+        receipt.touch(mode=0o600)
+        receipt.write_text(json.dumps(self.receipt))
 
-        mesh.checkout = live_checkout
-        return r, target, rec
+    def arm_phase(self, r, t, *, code=0, authorization=AUTH, previous=None, apply=True):
+        args = ["--config", str(self.cfg.config_path), "--agent", r.agent.name, "--task", t["id"],
+                "--request-id", self.receipt["ops_start"]["request_id"], "--authorization", authorization,
+                "--reason", "one approved fixture turn", "--ops-receipt", str(self.operation)]
+        if apply:
+            args.append("--apply")
+        if previous:
+            args.extend(["--previous", previous])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(single_start.command(args), code, output.getvalue())
 
-    def test_scoped_codex_tick_reaches_native_adapter_with_fresh_checkout(self):
-        from mesh_runner.adapters.base import LaunchProbeDenied
+    def test_exact_ops_start_under_config_fence_without_mr(self):
+        mesh, r, t = self.setup_phase()
+        write_replies(self.replies, {t["id"]: ["task done"]})
+        r.tick()
+        self.assertEqual(calls(self.calls), [])
+        self.arm_phase(r, t, apply=False)
+        self.assertIsNone(single_start.read(r.store, t["id"]))
+        self.arm_phase(r, t)
+        self.settle_all(r)
+        self.assertEqual(len(calls(self.calls)), 1)
+        attempt = single_start.read(r.store, t["id"])["attempt"]
+        launches = [json.loads(detail) for _, kind, detail in r.store.events(attempt) if kind == "launch"]
+        self.assertEqual([(event["task"], event["lane"], event["attempt"], event["turn"]) for event in launches],
+                         [(t["id"], r.agent.name, attempt, 1)])
+        self.runner(mesh).tick()
+        self.assertEqual(len(calls(self.calls)), 1)
 
-        r, target, rec = self.setup_start()
-        # mock: external boundary — observe native process launch without starting Codex.
-        with mock.patch.object(self.adapter, "spawn", side_effect=LaunchProbeDenied("fixture")) as spawn:
+    def test_incomplete_or_wrong_binding_does_not_arm(self):
+        mesh, r, t = self.setup_phase()
+        self.arm_phase(r, mesh.tasks[task(2)["id"]], code=2)
+        self.arm_phase(r, t, code=2, authorization="")
+        self.arm_phase(r, t, code=2, authorization=AUTH + "-other")
+        for field in ("raw_sha256", "binding_sha256", "config_digest", "release", "lane"):
+            with self.subTest(field=field):
+                original = self.receipt["ops_start"][field]
+                self.receipt["ops_start"][field] = "0" * 64
+                self.write_phase()
+                self.arm_phase(r, t, code=2)
+                self.receipt["ops_start"][field] = original
+        self.write_phase()
+        self.assertIsNone(single_start.read(r.store, t["id"]))
+        r.tick()
+        self.assertEqual(calls(self.calls), [])
+        self.arm_phase(r, t)
+
+    def test_other_lane_card_and_role_cannot_use_phase(self):
+        mesh, r, t = self.setup_phase()
+        self.arm_phase(r, t)
+        permission = single_start.read(r.store, t["id"])
+        self.assertFalse(r._start_one(dict(task(2, labels=["kind:ops"]), _mode="work"),
+                                      recovery_permission=permission))
+        original = self.agent
+        self.agent = self.foreign
+        try:
+            foreign = self.runner(mesh)
+            foreign.tick()
+            self.assertEqual(foreign.agent.name, "foreign")
+            self.assertEqual(calls(self.calls), [])
+        finally:
+            self.agent = original
+        cases = ({"assignee_id": str(uuid4())}, {"labels": ["kind:change"]},
+                 {"status_id": task(1, cat="review")["status_id"]})
+        for change in cases:
+            with self.subTest(change=change):
+                mesh.tasks[t["id"]] = dict(t, **change)
+                r.tick()
+                self.assertEqual(calls(self.calls), [])
+                self.assertEqual(single_start.read(r.store, t["id"])["state"], "armed")
+        mesh.tasks[t["id"]] = t
+        write_replies(self.replies, {t["id"]: ["task done"]})
+        self.settle_all(r)
+        self.assertEqual(len(calls(self.calls)), 1)
+
+    def test_missing_owner_extra_pause_expiry_and_closed_phase_hold(self):
+        mesh, r, t = self.setup_phase()
+        self.arm_phase(r, t)
+        op_pause.take(r.cfg.state_dir, "builder", "extra-pause")
+        r.tick()
+        op_pause.release(r.cfg.state_dir, "builder", "extra-pause")
+        with mock.patch("mesh_runner.config_ops_start.time.time",
+                        return_value=self.receipt["ops_start"]["expires_at"]):
             r.tick()
-        spawn.assert_called_once()
-        launch = spawn.call_args.args[0]
-        attempt, = r.store.on_task(target["id"])
-        self.assertEqual(launch.env["MESH_RUNNER_CHECKOUT_SESSION"], attempt.id)
-        self.assertEqual(len(attempt.workspaces), 1)
-        self.assertEqual(single_start.read(r.store, target["id"])["id"], rec["id"])
-        self.assertTrue(single_start.read(r.store, target["id"])["launched"])
-
-    def test_scoped_codex_checkout_change_after_admit_blocks_native_adapter(self):
-        r, target, _ = self.setup_start()
-        observe = r.mesh.task
-
-        def move_checkout(task_id):
-            live = observe(task_id)
-            if task_id == target["id"] and single_start.read(r.store, task_id)["launched"]:
-                return dict(live, checkout_generation=live["checkout_generation"] + 1)
-            return live
-
-        # mock: external boundary — Mesh reports a newer generation before native launch.
-        with (mock.patch.object(r.mesh, "task", side_effect=move_checkout),
-              mock.patch.object(self.adapter, "spawn") as spawn):  # mock: external boundary — native process.
+        with (self.operation / "ops-start.lock").open("rb") as phase_lock:
+            fcntl.flock(phase_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             r.tick()
-        spawn.assert_not_called()
-        attempt, = r.store.on_task(target["id"])
-        self.assertEqual((attempt.state, attempt.turns), ("aborted", 0))
-        record = single_start.read(r.store, target["id"])
-        self.assertEqual(record["admitted"]["generation"], target["checkout_generation"])
-        self.assertTrue(record["launched"])
-        self.assertIn(("launch_probe_denied", "Codex checkout is stale or differs"),
-                      [event[1:] for event in r.store.events(attempt.id)])
+            self.receipt["phase"] = "OPS_START_CLOSED"
+            self.write_phase()
+        r.tick()
+        self.receipt["phase"] = "OPS_START_READY"
+        self.write_phase()
+        self.owner_lock.close()
+        r.tick()
+        self.assertEqual(calls(self.calls), [])
+        self.assertEqual(single_start.read(r.store, t["id"])["state"], "armed")
 
-    def test_scoped_codex_reserve_refusal_spends_permission_without_checkout(self):
-        r, target, _ = self.setup_start()
-        phases = self.root / "codex-phases"
-        gate = (
-            "import json,os,pathlib,sqlite3,sys\n"
-            "phase=os.environ['MESH_RUNNER_PHASE']\n"
-            "tid=os.environ['MESH_RUNNER_TASK']\n"
-            f"with sqlite3.connect({str(self.root / 'state' / 'r.sqlite')!r}) as db:\n"
-            " record=db.execute('SELECT value FROM marks WHERE agent=? AND task_id=? AND key=?', "
-            f"({single_start.OWNER!r}, tid, {single_start.KEY!r})).fetchone()\n"
-            " assert json.loads(record[0])['state']=='claimed'\n"
-            f"pathlib.Path({str(phases)!r}).open('a').write(phase+' '+tid+'\\n')\n"
-            "print('capacity refused')\n"
-            "sys.exit(75)\n"
-        )
-        self.agent.start_gate_command = [sys.executable, "-c", gate]
-        # mock: external boundary — catch any checkout request after the gate refuses.
-        with mock.patch.object(r.mesh, "checkout") as checkout:
+    def test_admit_refusal_spends_phase_without_an_exec(self):
+        gate = [
+            sys.executable, "-c", "import os,sys; sys.exit(75 if os.environ['MESH_RUNNER_PHASE']=='admit' else 0)"
+        ]
+        mesh, r, t = self.setup_phase(start_gate_command=gate)
+        self.arm_phase(r, t)
+        r.tick()
+        spent = single_start.read(r.store, t["id"])
+        self.assertEqual(spent["state"], "claimed")
+        self.assertFalse(spent["launched"])
+        self.assertTrue(spent["attempt"])
+        self.assertFalse(any(kind == "launch" for _, kind, _ in r.store.events(spent["attempt"])))
+        self.receipt["ops_start"]["request_id"] = str(uuid4())
+        self.write_phase()
+        self.arm_phase(r, t, previous=spent["id"], code=2)
+        self.runner(mesh).tick()
+        self.assertEqual(calls(self.calls), [])
+
+    def test_assignment_lost_at_admit_spends_phase_without_an_exec(self):
+        mesh, r, t = self.setup_phase()
+        self.arm_phase(r, t)
+        gate = r._gate
+
+        def reassign(phase, *args):
+            decision = gate(phase, *args)
+            if phase == "admit":
+                mesh.tasks[t["id"]]["assignee_id"] = str(uuid4())
+            return decision
+
+        with mock.patch.object(r, "_gate", side_effect=reassign):
             r.tick()
-            r.tick()
-        self.assertEqual(phases.read_text().splitlines(), ["reserve " + target["id"]])
-        checkout.assert_not_called()
-        self.assertEqual(r.store.on_task(target["id"]), [])
-        self.assertFalse(single_start.read(r.store, target["id"])["launched"])
+        spent = single_start.read(r.store, t["id"])
+        self.assertEqual(spent["state"], "claimed")
+        self.assertFalse(any(kind == "launch" for _, kind, _ in r.store.events(spent["attempt"])))
+        self.assertEqual(calls(self.calls), [])
+
+    def test_stale_pid_and_replaced_token_stay_held(self):
+        mesh, r, t = self.setup_phase()
+        loaded = self.receipt["ops_start"]
+        loaded["runner_pid"] += 1
+        self.write_phase()
+        self.arm_phase(r, t)
+        r.tick()
+        self.assertEqual(single_start.read(r.store, t["id"])["state"], "armed")
+        self.assertEqual(calls(self.calls), [])
+
+        # A plain pause token with the same basename has no journaled ownership.
+        op_pause.release(r.cfg.state_dir, "_all", "cfgop-fixture")
+        op_pause.take(r.cfg.state_dir, "_all", "cfgop-fixture")
+        self.arm_phase(r, t, code=2)
+        r.tick()
+        self.assertEqual(calls(self.calls), [])
+
+    def test_entire_admission_holds_phase_without_releasing_config_writer(self):
+        mesh, r, t = self.setup_phase()
+        self.arm_phase(r, t)
+        gate = r._gate
+        phases = []
+
+        def verify_locks(phase, *args):
+            if phase in ("reserve", "admit"):
+                phases.append(phase)
+                for path in (self.operation / "ops-start.lock", self.root / "config-operation.lock"):
+                    with path.open("rb") as contestant, self.assertRaises(BlockingIOError):
+                        fcntl.flock(contestant, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return gate(phase, *args)
+
+        write_replies(self.replies, {t["id"]: ["task done"]})
+        with mock.patch.object(r, "_gate", side_effect=verify_locks):
+            self.settle_all(r)
+        self.assertEqual(phases, ["reserve", "admit"])
+        self.assertEqual(len(calls(self.calls)), 1)
 
 
 class RecoveryFence(Bench):

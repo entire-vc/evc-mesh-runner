@@ -1,4 +1,4 @@
-"""Programmatic limit routing; no configuration or subprocess authority bridge."""
+"""Contract for the limit router and its synchronous writer-state check."""
 from dataclasses import dataclass
 from typing import Callable
 

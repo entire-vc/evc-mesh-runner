@@ -12,6 +12,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import unittest
 
 from mesh_runner import ops_prechange as review
@@ -59,9 +60,18 @@ class ConfiguredGateIntegration(Repository):
                       request=self.row["id"], phase=phase)
         spec = self.host / "native.json"
         spec.write_text(json.dumps(params))
-        # mock: external boundary — reuse the installed gate's HTTP fixture only.
+        boot_dir = self.host / "boot_py"
+        boot_dir.mkdir(exist_ok=True)
+        (boot_dir / "sitecustomize.py").write_text(
+            "import os\nif os.environ.get('HTTP_FIXTURE'):\n"
+            + textwrap.indent(self.fixture.BOOT.rsplit("runpy.run_path(", 1)[0], "    ")
+        )
+        # mock: external boundary — reuse the installed gate's HTTP fixture via sitecustomize.py
+        # so both the parent execute() call and the real gate subprocess use the isolated fixture.
         # The real gate, router, account catalog and both SQLite ledgers execute.
-        boot = self.fixture.BOOT.rsplit("runpy.run_path(", 1)[0] + '''
+        boot = '''
+import json, os
+from pathlib import Path
 from types import SimpleNamespace
 from mesh_runner import ops_prechange_gate as admission
 from mesh_runner.ops_prechange import Ledger
@@ -77,7 +87,7 @@ finally:
     ledger.close()
 '''
         env = dict(PATH=os.environ.get("PATH", ""), HOME=str(self.host),
-                   PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+                   PYTHONPATH=os.pathsep.join([str(boot_dir), str(Path(__file__).resolve().parents[1] / "src")]),
                    FIDDLER_CONFIG=str(config), FIDDLER_STATE_DIR=str(self.host / ".fiddler"),
                    RUNTIME_ROUTE_HOME=str(self.host / "catalog"),
                    MESH_LEASE_STATE_DIR=str(self.host / "leases"),

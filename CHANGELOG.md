@@ -1,3 +1,55 @@
+## 0.2.230 — 2026-12-14
+
+- **Pass Mesh evidence to native pre-change reviews.** Dispatch can pin a card's comments and
+  UTF-8 artifacts and allow one repeat native review after a completed BLOCKED result when the
+  evidence digest changes.
+- **Late stop notifications no longer interrupt the next configuration reload wait.**
+
+## 0.2.229 — 2026-12-13
+
+- Local canonical repository admission can issue a scoped checkout while a task is waiting
+  with all its clean worktrees returned to the pool. Ordinary wake still reissues the
+  task's released repository checkouts.
+- **Clean up archived tooling and harden Runner boundaries.** Retire archived
+  entry points and add a blocking check for internal markers in new production
+  changes. Index event lookups, restrict environment inputs and redirect
+  credentials, and isolate the prechange gate and limit router in subprocesses.
+- **Support pinned headless artifact routes with the supervisor write boundary.** The activation receipt binds the approved wrapper and configuration to the lane policy. A guarded Zcode wrapper inherits the supervisor's Seatbelt profile, and artifact admission checks both confinement and the leased checkout.
+- **Wait for independent reviewer assignment before starting review.** Read PRE-CHANGE routes from
+  Mesh, with a local fallback during API migration.
+- **Allow one receipt-bound ops start under a held configuration fence.**
+  The operator can verify the exact launch after applying and reading back the configuration.
+- Local canonical handbacks report configuration drift explicitly and retry automatically after a restart with the updated configuration.
+- Fix fenced ACP GitLab publication for legacy grants with an exact canonical host inventory binding.
+- **Native PRE-CHANGE recovery recognizes a later consumed checkout in a different
+  configured binding when the server journal corroborates its writer identity.**
+- **Recover a native pre-change request refused before reservation when the primary
+  profile has no sole quota trigger.** The owner can use the existing release
+  command when the paired gate messages and reservation journals prove the refusal.
+- Allow `workspace-maintenance acquire` on an assigned backlog task's waiting lease. After the repair window closes, the next tick retries the ownership checkpoint and returns the slot without starting the task.
+
+## 0.2.228 — 2026-12-13
+
+- **Give resumed Codex turns time to prepare their context.** The driver waits for the exact prompt before acknowledging delivery.
+
+## 0.2.227 — 2026-12-13
+
+- Inspect the source status and exact match of a named-result wait, or cancel that
+  specific wait and resume its existing attempt with an operator reason. An already
+  sealed result keeps its ordinary delivery path. See [named results](docs/named-result-wait.md).
+
+## 0.2.226 — 2026-12-13
+
+- Admit bounded live TOML updates under the lane write boundary with a
+  root-owned transition tied to the signed install plan and both config digests.
+
+## 0.2.225 — 2026-12-13
+
+- **Allow a separately authorized replacement for a spent scoped Codex permission.**
+  The original attempt must have ended before admit or launch. The operator can preview the
+  request read-only and apply it once with a new decision while preserving the original scope,
+  attempt history, and one-launch admission checks.
+
 ## 0.2.224 — 2026-12-13
 
 - **Limit router admission context.** In-process limit routers can identify the released turn's admitted server profile and work-intake decision.

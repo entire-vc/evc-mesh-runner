@@ -408,12 +408,25 @@ class UnsentOwnerPause(Bench):
         # Real child crosses the durable send fence when signalled, before owner kills it.
         self.p.terminate()
         self.p.wait(timeout=5)
-        code = ('import os,signal,time,pathlib; '
-                'signal.signal(signal.SIGUSR1, lambda *a: pathlib.Path(' + repr(str(interactive.delivery_path(
-                    self.directory, self.a.id))) + ').write_text(' + repr(json.dumps({
-                    'token': self.intent['token'], 'sha256': self.intent['sha256'], 'phase': 'send-intent'})) + ')); '
-                'print("ready",flush=True); time.sleep(120)')
-        child = subprocess.Popen([sys.executable, '-c', code], start_new_session=True, stdout=subprocess.PIPE, text=True)
+        code = '''
+import json
+import signal
+import sys
+import time
+from pathlib import Path
+from mesh_runner.interactive import write_delivery
+
+directory, key, raw_delivery = sys.argv[1:]
+delivery = json.loads(raw_delivery)
+signal.signal(signal.SIGUSR1, lambda *_: write_delivery(Path(directory), key, delivery))
+print("ready", flush=True)
+time.sleep(120)
+'''
+        delivery = dict(token=self.intent['token'], sha256=self.intent['sha256'], phase='send-intent')
+        child = subprocess.Popen(
+            [sys.executable, '-c', code, str(self.directory), self.a.id, json.dumps(delivery)],
+            start_new_session=True, stdout=subprocess.PIPE, text=True,
+        )
         self.children.append(child)
         self.assertEqual(child.stdout.readline().strip(), 'ready')
         self.r.procs[self.a.id] = child

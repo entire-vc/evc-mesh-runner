@@ -1,7 +1,7 @@
 """Gate output privacy and lane-wide retry regression coverage."""
 import unittest
 from unittest.mock import patch
-from fakes import FakeMesh, task
+from fakes import AGENT_ID, FakeMesh, task
 from test_runner import Bench
 from mesh_runner.runner import gate_hold_reason, GATE_HOLD_SECONDS, TASK_HOLD_SECONDS, HOLD_WAKE_GUARD_SECONDS
 
@@ -41,6 +41,93 @@ class PublicReason(unittest.TestCase):
 
 
 class SharedGateBackoff(Bench):
+    def test_self_assigned_review_skips_reserve_even_with_stale_feed(self):
+        current = task(1, cat="review", pre_review_assignee_id=AGENT_ID, updated_at="2026-12-13T09:00:00Z")
+        stale = dict(current, pre_review_assignee_id="another-author", updated_at="2026-12-13T08:59:00Z")
+        mesh = FakeMesh([current])
+        r = self.runner(mesh)
+        self.cfg.mesh_effects = r.effects.enabled = True
+        self.agent.start_gate_command = ["operator-gate"]
+        tid = current["id"]
+        # The Mesh list response predates the task detail throughout both ticks.
+        with (
+            patch.object(mesh, "my_tasks", return_value=[stale]),
+            patch.object(r, "_run_hook", return_value=(76, "route: qa_prechange_refused:awaiting_reviewer_assignment", "")) as gate,
+            patch.object(mesh, "put_runtime_state", wraps=mesh.put_runtime_state) as publish,
+        ):
+            r.tick()
+            self.assertEqual(mesh.runtime[tid], {
+                "kind": "waiting", "reason_code": "awaiting_reviewer_assignment",
+                "reason": "Ожидает назначения независимого ревьюера",
+            })
+            r._skips_due = 0
+            r.tick()
+            self.assertEqual(publish.call_count, 1)
+        self.assertEqual(gate.call_count, 0)
+        self.assertNotIn(tid, r._gate_hold)
+        self.assertFalse(r.store.mark("builder", tid, "review_gate_hold"))
+        self.assertNotIn(tid, mesh.checkouts)
+
+        current.update(pre_review_assignee_id="another-author", updated_at="2026-12-13T09:01:00Z")
+        r._skips_due = 0
+        r.publish_skips()
+        self.assertEqual(mesh.runtime[tid]["kind"], "queued")
+
+    def test_self_assigned_review_waits_without_asking_the_gate(self):
+        t = task(1, cat="review", pre_review_assignee_id=AGENT_ID, updated_at="before")
+        mesh = FakeMesh([t])
+        r = self.runner(mesh)
+        self.cfg.mesh_effects = r.effects.enabled = True
+        self.agent.start_gate_command = ["operator-gate"]
+        tid = t["id"]
+        # mock: external boundary — run the ordinary tick without invoking a real operator gate or Mesh.
+        with (
+            patch.object(r, "_run_hook", return_value=(76, "route: qa_prechange_refused:awaiting_reviewer_assignment", "")) as gate,
+            patch.object(mesh, "put_runtime_state", wraps=mesh.put_runtime_state) as publish,
+        ):
+            r.tick()
+            self.assertEqual(gate.call_count, 0)
+            self.assertNotIn(tid, r._gate_hold)
+            self.assertFalse(r.store.mark("builder", tid, "review_gate_hold"))
+            self.assertNotIn(tid, mesh.checkouts)
+            self.assertEqual(mesh.runtime[tid], {
+                "kind": "waiting", "reason_code": "awaiting_reviewer_assignment",
+                "reason": "Ожидает назначения независимого ревьюера",
+            })
+            r = self.runner(mesh)
+            r.refresh_me()
+            r.publish_skips()
+            self.assertEqual(publish.call_count, 1)
+            t["updated_at"] = "changed"
+            r._skips_due = 0
+            r.publish_skips()
+            self.assertEqual(publish.call_count, 2)
+
+        t["assignee_id"] = "agent-reviewer"
+        r._skips_due = 0
+        r.publish_skips()
+        self.assertNotIn(tid, mesh.runtime)
+        self.assertEqual(r.candidates(), [])
+
+    def test_self_assigned_review_can_start_after_leaving_review_or_changing_author(self):
+        changes = (("work", {"status_id": task(9, cat="in_progress")["status_id"]}),
+                   ("review", {"pre_review_assignee_id": "agent-reviewer"}))
+        for n, (mode, change) in enumerate(changes, start=2):
+            with self.subTest(mode=mode):
+                t = task(n, cat="review", pre_review_assignee_id=AGENT_ID, updated_at="before")
+                mesh = FakeMesh([t])
+                r = self.runner(mesh)
+                r.refresh_me()
+                self.agent.start_gate_command = ["operator-gate"]
+                # mock: external boundary — admit through the operator gate command.
+                with patch.object(r, "_run_hook", return_value=(0, "", "")) as gate:
+                    self.assertEqual(r.start_new(1), 1)
+                    self.assertEqual(gate.call_count, 0)
+                    t.update(change, updated_at="after")
+                    self.assertEqual(r.start_new(1), 0)
+                    self.assertEqual(r.store.open_for_task(self.agent.name, t["id"]).mode, mode)
+                    self.finish_turn(r)
+
     def test_other_tasks_and_ticks_do_not_reask_lane_hold(self):
         a,b=task(1,'urgent'),task(2,'low')
         r=self.runner(FakeMesh([a,b],max_concurrent=2))

@@ -14,7 +14,7 @@ from mesh_runner import maintenance
 from mesh_runner import repo_admission
 from mesh_runner import workspace_requests as requests
 from mesh_runner.adapters.base import proc_stamp
-from mesh_runner.workspace import WorkspaceError, base_lock
+from mesh_runner.workspace import WorkspaceError, base_lock, git
 from test_workspace_requests import WorkspaceRequests
 from fakes import write_replies, wait_time
 
@@ -91,6 +91,114 @@ class Maintenance(WorkspaceRequests):
 
     def answer_plain(self, r, a):
         return self.receipt(r, a, self.submit_and_tick(r, a))
+
+    def backlog_with_oversized_repo(self):
+        r, (a,) = self.parked()
+        r.store.update(a, turns=1)
+        r.mesh.set_category(a.task_id, 'backlog')
+        nested = Path(a.workspaces[0]) / 'nested'
+        nested.mkdir()
+        git(nested, 'init', '--quiet')
+        (nested / 'payload').write_bytes(b'x' * 32768)
+        return r, a, nested
+
+    def test_backlog_maintenance_retries_ownership_checkpoint_on_next_tick(self):
+        r, a, nested = self.backlog_with_oversized_repo()
+        # Exercise the real checkpoint refusal with a small fixture.
+        with patch('mesh_runner.checkpoint.MAX_NESTED_REPO_BYTES', 16384):
+            for _ in range(3):
+                r.tick()
+            events = r.store.events(a.id)
+            self.assertTrue(any(kind == 'quarantine:wake' and 'nested repository' in detail
+                                for _, kind, detail in events))
+            before = self.snapshot(r, a)
+            opened = self.answer(r, a, self.ask(r, a))
+            self.assertEqual((opened['status'], opened['barrier']), ('ready', 'held'))
+            self.assertEqual(self.snapshot(r, a)[:4], before[:4])
+
+            nested.rename(self.root / 'repaired-nested')
+            r._wake_one(r.store.get(a.id))  # prove the hold applies even outside the retry backoff
+            r.tick()
+            self.assertEqual(self.snapshot(r, a)[:4], before[:4])
+            r.cfg = replace(r.cfg, wake_poll_seconds=3600)
+            finished = self.answer(r, a, self.ask(r, a, 'finish', window_id=opened['window']))
+            self.assertEqual((finished['status'], finished['barrier']), ('finished', 'finished'))
+            self.assertEqual(self.snapshot(r, a)[:4], before[:4])
+            r.tick()
+
+        self.assert_backlog_checkpoint_released(r, a)
+
+    def test_backlog_maintenance_retries_checkpoint_in_separate_merge_job_observer(self):
+        r, a, nested = self.backlog_with_oversized_repo()
+        r.store.update(a, wait=dict(a.wait, kind='merge', target='gitlab:crew/app!12',
+                                  merge={'sha': 'b' * 40, 'job_trigger': {
+                                      'project': 'crew/app', 'pipeline': 5, 'job': 6, 'sha': 'a' * 40}}))
+        r._merge_job_service = True
+        observer = self.runner(r.mesh)
+        observer.refresh_me()
+        self.assertIsNot(observer.store.db, r.store.db)
+        self.assertEqual(observer.store.path, r.store.path)
+
+        with patch('mesh_runner.checkpoint.MAX_NESTED_REPO_BYTES', 16384):
+            for _ in range(3):
+                observer._guard(observer.store.get(a.id), 'merge-job-wake', observer._wake_budgeted)
+            self.assertTrue(any(kind == 'quarantine:merge-job-wake' and 'nested repository' in detail
+                                for _, kind, detail in r.store.events(a.id)))
+            before = self.snapshot(r, a)
+            opened = self.answer(r, a, self.ask(r, a))
+            self.assertEqual((opened['status'], opened['barrier']), ('ready', 'held'))
+            nested.rename(self.root / 'repaired-nested')
+            observer._guard(observer.store.get(a.id), 'merge-job-wake', observer._wake_budgeted)
+            self.assertEqual(self.snapshot(r, a)[:4], before[:4])
+
+            finished = self.answer(r, a, self.ask(r, a, 'finish', window_id=opened['window']))
+            self.assertEqual((finished['status'], finished['barrier']), ('finished', 'finished'))
+            self.assertEqual(self.snapshot(r, a)[:4], before[:4])
+            r.tick()
+            observer._guard(observer.store.get(a.id), 'merge-job-wake', observer._wake_budgeted)
+
+        self.assert_backlog_checkpoint_released(r, a)
+        self.assertFalse(observer.procs)
+
+    def assert_backlog_checkpoint_released(self, r, a):
+        self.assertEqual(r.store.get(a.id).state, 'completed')
+        self.assertEqual(r.pool.leased_to(a.id), [])
+        self.assertTrue(r.pool._checkpoint_rows(a.id))
+        self.assertEqual(r.cats.category(r.mesh.tasks[a.task_id]), 'backlog')
+        self.assertFalse(r.procs)
+        self.assertFalse(any(kind in ('wake', 'launch') for _, kind, _ in r.store.events(a.id)))
+        self.assertFalse(r.store.by_state(a.agent, ('ready', 'running', 'starting')))
+
+    def test_backlog_acquire_keeps_ownership_and_lease_fences(self):
+        r, (a,) = self.parked()
+        card = r.mesh.tasks[a.task_id]
+        before = self.snapshot(r, a)
+        for category, assignee, changes, status in (
+                ('backlog', 'foreign', {}, 'rejected_ownership'),
+                ('backlog', '', {}, 'rejected_ownership'),
+                ('done', r.agent_id, {}, 'rejected_ownership'),
+                ('cancelled', r.agent_id, {}, 'rejected_ownership'),
+                ('backlog', r.agent_id, {'lease': '1' * 64}, 'rejected_stale_lease'),
+                ('backlog', r.agent_id, {'token': '2' * 64}, 'rejected_wait_generation')):
+            with self.subTest(category=category, assignee=assignee, changes=changes):
+                card.update(status_category=category, assignee_id=assignee)
+                request = self.ask(r, a, **changes)['request']
+                receipt = r._maintenance_request(request)
+                self.assertEqual((receipt['status'], receipt['barrier']), (status, 'none'))
+                self.assertEqual(self.snapshot(r, a), before)
+
+    def test_backlog_live_writer_refused(self):
+        r, (a,) = self.parked()
+        r.mesh.set_category(a.task_id, 'backlog')
+        proc = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        try:
+            r.store.update(a, pid=proc.pid, stamp=proc_stamp(proc.pid), turns=1)
+            before = self.snapshot(r, a)
+            self.assertEqual(self.status(r, a), 'rejected_active_writer')
+            self.assertEqual(self.snapshot(r, a), before)
+        finally:
+            proc.kill()
+            proc.wait()
 
     def ready_window(self):
         r, (a,) = self.parked()

@@ -3,26 +3,70 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import selectors
 import signal
+import threading
+import time
+import weakref
 from dataclasses import fields, replace
 
-from . import config, headless_enrollment, interactive, lane_admission, native_result_config
+from . import (
+    config, config_reload_admission, headless_enrollment, interactive, lane_admission,
+    lane_write_policy, launch_guard, native_result_config,
+)
 from .workspace import WorkspaceError
 
 log = logging.getLogger(__name__)
 
+_SIGHUP_WAKE = b"\x01"
+_STOP_WAKE = b"\x02"
+
 _AGENT_FIELDS = frozenset({
     "args", "repos", "max_parallel", "paused", "env_file", "env_command",
     "inline_env", "declared_env",
+    "workspace_wait_release_minutes", "review_own_hold_hours",
+    "review_verdict_pattern", "review_own_verdict_pattern", "feed_review",
+    "lead", "review_prompt_file", "gitlab_username", "default_effort",
+    "escalate_effort", "queue_order_timeout_seconds",
+    "queue_order_cache_seconds", "source_review_timeout_seconds",
+    "policy", "quota_observations_file", "task_route_harnesses",
 })
 
 
-def _repo_changes_require_restart(active, candidate) -> bool:
+def _close_pipe(rfd: int, wfd: int) -> None:
+    for fd in (rfd, wfd):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _drain_pipe(rfd: int | None) -> bytes:
+    if rfd is None:
+        return b""
+    chunks: list[bytes] = []
+    while True:
+        try:
+            chunk = os.read(rfd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _repo_changes_require_restart(active, candidate, *, rollback: bool) -> bool:
     """A pool can gain a clone or change capacity. Existing slots pin its clone identity."""
     by_name = {repo.name: repo for repo in candidate}
     for old in active:
         new = by_name.get(old.name)
-        if new is None or replace(old, max_slots=new.max_slots) != new:
+        if new is None:
+            if rollback:
+                continue
+            return True
+        if replace(old, max_slots=new.max_slots) != new:
             return True
     return False
 
@@ -45,7 +89,8 @@ def same_agent_config(active: config.AgentConfig, candidate: config.AgentConfig)
                if f.name != "env")
 
 
-def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig) -> list[str]:
+def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig, *,
+                   rollback: bool = False) -> list[str]:
     """Fail closed for new options until the owner of their runtime state supports reload."""
     pending = []
     for field in fields(active):
@@ -57,7 +102,7 @@ def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig) 
             old, new = _token_source(old), _token_source(new)
         if old != new:
             pending.append(name)
-    if _repo_changes_require_restart(active.host_repositories, candidate.host_repositories):
+    if _repo_changes_require_restart(active.host_repositories, candidate.host_repositories, rollback=rollback):
         pending.append("host_repositories")
     if [agent.name for agent in active.agents] != [agent.name for agent in candidate.agents]:
         pending.append("agents")
@@ -72,11 +117,12 @@ def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig) 
             if name == "env" or getattr(old, name) == getattr(new, name):
                 continue
             if name == "repos":
-                needs_restart = _repo_changes_require_restart(old.repos, new.repos)
+                needs_restart = _repo_changes_require_restart(old.repos, new.repos, rollback=rollback)
             elif name == "alt":
                 needs_restart = not _alt_args_only(old.alt, new.alt)
             else:
-                needs_restart = name not in _AGENT_FIELDS
+                mutable = _AGENT_FIELDS if active.guarded_reload is None else config_reload_admission.AGENT_MUTABLE
+                needs_restart = name not in mutable
             if needs_restart:
                 pending.append(f"agents.{old.name}.{name}")
     return sorted(pending)
@@ -90,7 +136,23 @@ class Reload:
         self.pending_restart_fields: list[str] = []
         self.error = ""
         self.requested = False
+        rfd, wfd = os.pipe()
+        try:
+            os.set_blocking(rfd, False)
+            os.set_blocking(wfd, False)
+        except BaseException:
+            _close_pipe(rfd, wfd)
+            raise
+        self._wake_rfd: int | None = rfd
+        self._wake_wfd: int | None = wfd
+        self._wake_finalizer = weakref.finalize(self, _close_pipe, rfd, wfd)
+        self._relayed_stops: weakref.WeakSet[threading.Event] = weakref.WeakSet()
         self.signal_installed = False
+
+    def close(self) -> None:
+        self._wake_rfd = None
+        self._wake_wfd = None
+        self._wake_finalizer()
 
     def install_signal_handler(self):
         previous = signal.signal(signal.SIGHUP, self._request)
@@ -98,11 +160,58 @@ class Reload:
         return previous
 
     def _request(self, *_):
-        # Python runs signal handlers on the main thread. Avoid lock acquisition here.
+        # Python runs signal handlers on the main thread. Never acquire locks here.
         self.requested = True
+        wfd = self._wake_wfd
+        if wfd is not None:
+            try:
+                os.write(wfd, _SIGHUP_WAKE)
+            except OSError:
+                pass
+
+    def wait(self, stop: threading.Event, timeout: float) -> None:
+        if stop not in self._relayed_stops:
+            self._relayed_stops.add(stop)
+            self_ref = weakref.ref(self)
+
+            def _relay() -> None:
+                stop.wait()
+                reload = self_ref()
+                wfd = None if reload is None else reload._wake_wfd
+                if wfd is not None:
+                    try:
+                        os.write(wfd, _STOP_WAKE)
+                    except OSError:
+                        pass
+
+            threading.Thread(target=_relay, name="config-reload-stop-relay", daemon=True).start()
+        if stop.is_set() or self.requested:
+            return
+        rfd = self._wake_rfd
+        if rfd is None:
+            stop.wait(timeout)
+            return
+        deadline = time.monotonic() + max(0.0, timeout)
+        with selectors.DefaultSelector() as selector:
+            selector.register(rfd, selectors.EVENT_READ)
+            while not stop.is_set() and not self.requested:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if selector.select(remaining) and _SIGHUP_WAKE in _drain_pipe(rfd):
+                    # Preserve the signal for poll after consuming its byte. Stop bytes
+                    # only prompt a recheck of the current event.
+                    self.requested = True
+
+    def _restart_required(self, fields) -> None:
+        self.error = ""
+        self.pending_restart_fields = sorted(fields)
+        log.info("Config reload requires restart: %s", ", ".join(self.pending_restart_fields))
 
     def poll(self, active: config.RunnerConfig, store) -> config.RunnerConfig | None:
-        if self.path is None or not self.requested:
+        drained = _drain_pipe(self._wake_rfd)
+        saw_sighup = _SIGHUP_WAKE in drained
+        if self.path is None or not (self.requested or saw_sighup):
             return None
         self.requested = False
         try:
@@ -111,18 +220,46 @@ class Reload:
             if digest == self.loaded_sha256 and not (self.pending_restart_fields or self.error):
                 return None
             self.observed_sha256 = digest
+            guarded = active.guarded_reload
+            changed = digest != self.loaded_sha256
+            rollback = guarded is not None and digest == guarded.previous_sha256
+            if guarded is not None and changed:
+                protected = config_reload_admission.protected_changes(guarded.raw, raw, rollback=rollback)
+                if protected:
+                    return self._restart_required({"lane_write_boundary", *protected})
+                try:
+                    guarded.verify_delta(self.loaded_sha256, digest)
+                except launch_guard.GuardRefused:
+                    return self._restart_required({"lane_write_boundary"})
+
             candidate = config.load(self.path, source_raw=raw)
-            pending = restart_fields(active, candidate)
-            # Guarded activation admits exact TOML bytes, including otherwise reloadable fields.
-            if active.lane_write_boundary is not None and digest != self.loaded_sha256:
-                pending = sorted({*pending, "lane_write_boundary"})
-            if not pending and candidate.artifact_peer_admission is not None:
+            pending = restart_fields(active, candidate, rollback=rollback)
+            if active.lane_write_boundary is not None and changed:
+                if guarded is None or pending:
+                    return self._restart_required({"lane_write_boundary", *pending})
+                try:
+                    protected = guarded.changed_profiles(candidate)
+                except (OSError, ValueError, RuntimeError):
+                    protected = {lane_write_policy.VERIFIED_PROFILE, lane_write_policy.VERIFIED_ROUTED_PROFILES}
+                if not protected:
+                    protected = guarded.unsafe_repos(guarded.raw, candidate)
+                if protected:
+                    return self._restart_required({"lane_write_boundary", *protected})
+            admission = candidate.artifact_peer_admission
+            if not pending and admission is not None and admission.headless_lanes:
                 verified = headless_enrollment.verify_enrollment(raw, self.path)
                 if verified is None or verified[1] != active.headless_route_pins:
                     pending.append("headless_route_pins")
             if not pending:
                 for agent in candidate.agents:
                     lane_admission.preflight(store, candidate, agent)
+                if guarded is not None and changed:
+                    try:
+                        guarded.verify_delta(self.loaded_sha256, digest)
+                    except launch_guard.GuardRefused:
+                        return self._restart_required({"lane_write_boundary"})
+                    guarded.accept(digest)
+                    guarded = replace(guarded, raw=raw, loaded_sha256=digest, previous_sha256=self.loaded_sha256)
         except Exception as exc:
             # TOML and validator exception text can carry paths, helper argv and values.
             error = type(exc).__name__
@@ -132,13 +269,21 @@ class Reload:
             self.pending_restart_fields = []
             return None
 
-        self.error = ""
-        self.pending_restart_fields = pending
         if pending:
-            log.info("Config reload requires restart: %s", ", ".join(pending))
-            return None
+            return self._restart_required(pending)
+        self.error = ""
+        self.pending_restart_fields = []
         self.loaded_sha256 = digest
+        candidate.guarded_reload = guarded
         return candidate
+
+
+def wait_runner(runner, stop: threading.Event, timeout: float) -> None:
+    reload = getattr(runner, "config_reload", None)
+    if reload is None:
+        stop.wait(timeout)
+        return
+    reload.wait(stop, timeout)
 
 
 def poll_runner(runner) -> None:
@@ -152,6 +297,7 @@ def poll_runner(runner) -> None:
     # Keep state owned by the process and per-turn routing on unchanged lane objects.
     candidate._native_paths = native_result_config.state(previous)
     candidate.headless_route_pins = previous.headless_route_pins
+    candidate.guarded_limit_router = previous.guarded_limit_router
     candidate.native_config_preimage = previous.native_config_preimage
     candidate.native_config_unrelated = previous.native_config_unrelated
     candidate.extension_token = previous.extension_token
@@ -173,12 +319,18 @@ def _apply_lane(lane, cfg: config.RunnerConfig, agent: config.AgentConfig) -> No
     if agent is not old or lane.cfg.host_repositories != cfg.host_repositories:
         pool_repos = lane.pool.repos.copy()
         old_repos = {spec.name: spec for spec in lane.lane_repos}
-        for spec in lane.access.lane_repos(agent.repos, cfg.host_repositories):
+        new_repos = {spec.name: spec for spec in lane.access.lane_repos(agent.repos, cfg.host_repositories)}
+        with_rows = {row["pool"].split("/", 1)[1] for row in lane.pool.rows()}
+        for name in old_repos.keys() - new_repos.keys() - with_rows:
+            if pool_repos.get(name) == old_repos[name]:
+                del pool_repos[name]
+        for spec in new_repos.values():
             if spec == old_repos.get(spec.name):
                 continue
-            registered = pool_repos.get(spec.name)
-            if registered is not None and replace(registered, max_slots=spec.max_slots) != spec:
-                # An attempt-local clone can own this pool name. Keep its registry binding.
+            registered = lane.pool.registered_repo(spec.name)
+            if (registered is not None and spec.name in with_rows
+                    and replace(registered, max_slots=spec.max_slots) != spec):
+                # Slots keep their registered clone through rollback and cleanup.
                 raise WorkspaceError("config reload conflicts with a registered repository")
             pool_repos[spec.name] = spec
 
