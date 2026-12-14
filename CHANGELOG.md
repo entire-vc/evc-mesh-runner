@@ -1,3 +1,7 @@
+## 0.2.232 — 2026-12-14
+
+- Split the runner coordinator into smaller modules for merge, review, wake dispatch, gate handling, attempt lifecycle, and workspace management.
+
 ## 0.2.231 — 2026-12-14
 
 - Document the external NeuroHub bridge contract for OpenCode and verify typed turn outcomes and wallet freshness at the Runner boundary.

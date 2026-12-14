@@ -7,7 +7,7 @@ those come from the operator configuration only.
 What this module guarantees by itself, and what it only gates:
 
 * strict ``tgpeek-editor-bridge-v1`` envelope (exact keys, duplicate-key rejection, body <= 8 MiB), immutable hash
-  bindings, wire-compatible with the reviewed product client (venturecrew/tgpeek docs/codex-editor-bridge.md);
+  bindings, wire-compatible with the reviewed product client (docs/codex-editor-bridge.md);
 * caller auth is a GitLab ``CI_JOB_TOKEN`` checked server-side through ``GET /job`` against a fixed
   project/pipeline/job/SHA allowlist; the caller's claims are never trusted;
 * a durable ledger (SQLite, safe hashes and state only) keyed by an idempotency key, with an attempt
