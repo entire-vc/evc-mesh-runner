@@ -1,7 +1,7 @@
 """Side services the runner process hosts next to the task lifecycle.
 
 Agent Chat, the session-metadata receiver, the Mesh extension endpoint (with the editor-job bridge and
-native-result adoption), artifact peer admission, the controller announcement and extension token
+native-result adoption), artifact peer admission, isolated operations, the controller announcement and extension token
 rotation run as threads of the runner process because they share its agents, its host capacity and its
 state directory, but none of them is a step in the life of a task: nothing in `AgentRunner` starts them and
 the task loop does not wait for them. `Runner.run_forever` starts each through the function here.
@@ -42,6 +42,26 @@ def start_artifact_peer(runner, stop: threading.Event) -> threading.Thread | Non
         return None
     for ar in runner.agents:
         ar.artifact_peer = producer
+    return thread
+
+
+def start_isolated_operation(runner, stop: threading.Event) -> threading.Thread | None:
+    settings = runner.cfg.isolated_operation
+    if settings is None or runner._lock is None:
+        return None
+    from . import artifact_peer, isolated_operation
+
+    try:
+        service = isolated_operation.Service(
+            settings, runner.store.path, runner.cfg.state_dir.resolve() / "runner.lock",
+            runner._lock.fileno(), (ar.agent.name for ar in runner.agents), stop,
+        )
+        thread = service.start()
+    except (OSError, ValueError, RuntimeError, artifact_peer.Denied):
+        log.exception("isolated operation unavailable")
+        return None
+    for ar in runner.agents:
+        ar.isolated_operation = service
     return thread
 
 

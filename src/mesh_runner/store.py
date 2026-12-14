@@ -72,6 +72,18 @@ CREATE TABLE IF NOT EXISTS marks (
     agent TEXT NOT NULL, task_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, at TEXT NOT NULL,
     PRIMARY KEY (agent, task_id, key)
 );
+CREATE TABLE IF NOT EXISTS isolated_operation_grants (
+    grant_id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL,
+    lane TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    attempt TEXT NOT NULL,
+    turn INTEGER NOT NULL,
+    checkout_generation INTEGER NOT NULL,
+    expires_at_unix REAL NOT NULL,
+    operation TEXT NOT NULL,
+    consumed_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     at TEXT NOT NULL, attempt TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
 );

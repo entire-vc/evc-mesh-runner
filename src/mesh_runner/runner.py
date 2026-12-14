@@ -821,8 +821,11 @@ class AgentRunner:
 
     def _launch(self, base: Adapter) -> Adapter:
         admission = self.cfg.artifact_peer_admission
-        fresh_pane = (self._lane_write_policy is not None and admission is not None
-                      and self.agent.name in admission.broker_sockets)
+        isolated = self.cfg.isolated_operation
+        fresh_pane = self._lane_write_policy is not None and (
+            (admission is not None and self.agent.name in admission.broker_sockets)
+            or (isolated is not None and self.agent.name == isolated.lane)
+        )
         return interactive.wrap(base, self.agent.name, self.launch_mode, self.cfg.state_dir,
                                 self.cfg.tmux_binary, self.cfg.interactive_max_sessions,
                                 background_wait_minutes=self.cfg.background_wait_minutes,
@@ -2237,7 +2240,7 @@ class AgentRunner:
                                       "session_id": co.session_id, "request_id": co.request_id}, sort_keys=True)
             checkout = {"token": co.token, "generation": co.generation,
                         "session_id": co.session_id, "request_id": co.request_id}
-            if self._artifact_peer_producer() is not None:
+            if self._needs_peer_lease_expiry():
                 checkout["expires_at"] = co.expires_at
             self.store.update_with_marks(a, {named_result_wait.CHECKOUT_INCARNATION: incarnation},
                                          checkout=checkout)
@@ -2878,19 +2881,45 @@ class AgentRunner:
             route = prechange_verdict.lookup_route(task_id, home, mesh)
             if route.error:
                 return "unknown", route.error
-            if route.inactive:
-                if route.closed_at is None:
-                    return "no", ""
-                if comments is None:
-                    try:
-                        comments = mesh.comments(task_id)
-                    except MeshError:
-                        return "unknown", "prechange task state unavailable: Mesh comments unreadable"
-                if not isinstance(comments, list):
+            if route.inactive and route.closed_at is None:
+                return "no", ""
+            if comments is None:
+                if mesh is None:
+                    return "unknown", "prechange task state unavailable: Mesh client missing"
+                try:
+                    comments = mesh.comments(task_id)
+                    if isinstance(comments, list) and len(comments) >= 20 and hasattr(mesh, "comments_all") and (
+                        route.record is not None or not prechange_verdict.has_prechange_marker(comments)
+                    ):
+                        comments = mesh.comments_all(task_id)
+                except MeshError:
                     return "unknown", "prechange task state unavailable: Mesh comments unreadable"
+            if not isinstance(comments, list):
+                return "unknown", "prechange task state unavailable: Mesh comments unreadable"
+            if route.inactive:
                 if prechange_verdict.has_prechange_marker(route.stage_comments(comments)):
                     return "unknown", "prechange route has not been published for the new stage"
                 return "no", ""
+            has_marker = prechange_verdict.has_prechange_marker(comments)
+            durable_v2 = self._has_durable_prechange_mark(task_id) or route.known
+            if not has_marker and route.record is None and not durable_v2:
+                return "no", ""
+            if task is None and mesh is not None:
+                try:
+                    task = self._task(task_id)
+                except MeshError:
+                    return "unknown", "prechange task state unavailable: Mesh task unreadable"
+            if mesh is not None and task and prechange_verdict.has_mr_review_result(task, comments, route):
+                try:
+                    links = mesh.vcs_links(task_id)
+                except MeshError:
+                    return "unknown", "prechange task state unavailable: Mesh MR links unreadable"
+                if any(link.get("provider") == "gitlab"
+                       and link.get("link_type") in merge_order.PR_TYPES
+                       and link.get("status") in ("open", "opened")
+                       and GITLAB_MR_URL.fullmatch(str(link.get("url") or ""))
+                       for link in links if isinstance(link, dict)):
+                    return "no", ""
         if task_id in (getattr(self, "_prechange_tasks", None) or {}):
             return "yes", ""
         if getattr(self, "store", None) is not None and getattr(self, "agent", None) is not None:
@@ -2919,34 +2948,6 @@ class AgentRunner:
                     mode,
                 )
                 return "yes", ""
-        if comments is None:
-            if mesh is None:
-                return "unknown", "prechange task state unavailable: Mesh client missing"
-            try:
-                comments = mesh.comments(task_id)
-            except MeshError:
-                return "unknown", "prechange task state unavailable: Mesh comments unreadable"
-            if not isinstance(comments, list):
-                return "unknown", "prechange task state unavailable: Mesh comments unreadable"
-            if (not prechange_verdict.has_prechange_marker(comments)
-                    and len(comments) >= 20 and hasattr(mesh, "comments_all")):
-                try:
-                    full_comments = mesh.comments_all(task_id)
-                except MeshError:
-                    return "unknown", "prechange task state unavailable: Mesh comments unreadable"
-                if isinstance(full_comments, list):
-                    comments = full_comments
-        elif not isinstance(comments, list):
-            return "unknown", "prechange task state unavailable: Mesh comments unreadable"
-        has_marker = prechange_verdict.has_prechange_marker(comments)
-        durable_v2 = self._has_durable_prechange_mark(task_id) or route.known
-        if not has_marker and route_record is None and not durable_v2:
-            return "no", ""
-        if task is None and mesh is not None:
-            try:
-                task = self._task(task_id)
-            except MeshError:
-                return "unknown", "prechange task state unavailable: Mesh task unreadable"
         contract, result_comment, contract_err = prechange_verdict.extract_contract_with_comment(
             comments, task=task, route_record=route_record,
         )
@@ -3474,15 +3475,19 @@ class AgentRunner:
                 self.procs.pop(a.id, None)
                 raise RuntimeError("attempt state changed while starting; session stopped")
             producer = self._artifact_peer_producer()
-            if producer is not None:
-                if not interactive_driver and write_policy is None:
+            isolated = getattr(self, "isolated_operation", None)
+            if interactive_driver and adapter.fresh_pane and (producer is not None or isolated is not None):
+                pane = artifact_peer.PaneDelivery(interactive.delivery_path(delivery_directory, a.id),
+                                                  intent["token"], intent["sha256"], adapter.write_policy)
+                if producer is not None:
+                    producer.register(a, issued, pane=pane)
+                if isolated is not None and pane.policy is not None:
+                    isolated.register(a, issued, pane, self.agent_id)
+            elif producer is not None and not interactive_driver:
+                if write_policy is None:
                     producer.register(a, issued)
-                elif not interactive_driver and pinned_routes is not None:
+                elif pinned_routes is not None:
                     producer.register(a, issued, policy=write_policy)
-                elif interactive_driver and adapter.fresh_pane:
-                    producer.register(a, issued, pane=artifact_peer.PaneDelivery(
-                        interactive.delivery_path(delivery_directory, a.id), intent["token"], intent["sha256"],
-                        adapter.write_policy))
 
         launch_env = self._writer_launch_env(a, env, expect)
         if container_acp:
@@ -4319,10 +4324,18 @@ class AgentRunner:
         producer = getattr(self, "artifact_peer", None)
         return producer if producer is not None and self.agent.name in producer.settings.broker_sockets else None
 
+    def _needs_peer_lease_expiry(self) -> bool:
+        isolated = getattr(self, "isolated_operation", None)
+        return (self._artifact_peer_producer() is not None
+                or (isolated is not None and isolated.settings.lane == self.agent.name))
+
     def _revoke_artifact_peer(self, a: Attempt) -> None:
         producer = self._artifact_peer_producer()
         if producer is not None:
             producer.revoke(a.id)
+        isolated = getattr(self, "isolated_operation", None)
+        if isolated is not None:
+            isolated.revoke(a.id)
 
     def _kill(self, a: Attempt) -> None:
         self._revoke_artifact_peer(a)
@@ -7111,7 +7124,7 @@ class AgentRunner:
                 self._kill(a)
             else:
                 self._closed_seen.discard(a.id)
-                if expires_at and self._artifact_peer_producer() is not None:
+                if expires_at and self._needs_peer_lease_expiry():
                     self.store.update(a, checkout={**a.checkout, "expires_at": expires_at})
 
     def _card_closed(self, a: Attempt) -> bool | None:
@@ -16707,11 +16720,14 @@ class Runner:
                 threads.append(threading.Thread(target=self._merge_job_loop, args=(ar, stop),
                                                 name=f"merge-job-{ar.agent.name}", daemon=True))
         admission_thread = services.start_artifact_peer(self, stop)
+        isolated_thread = services.start_isolated_operation(self, stop)
         self._start_catalog(stop)
         for t in threads:
             t.start()
         if admission_thread is not None:
             threads.append(admission_thread)
+        if isolated_thread is not None:
+            threads.append(isolated_thread)
         self._start_announce(stop)
         self._start_chat(stop)
         self.answer_desk = answer_desk.build(self.cfg, self.agents)    # None unless cardless_question_lanes

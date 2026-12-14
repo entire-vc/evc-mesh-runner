@@ -4,6 +4,7 @@ import tempfile
 import textwrap
 import unittest
 import urllib.error
+from copy import deepcopy
 from pathlib import Path
 
 from mesh_runner import RUNNER_NAME, __version__
@@ -121,6 +122,50 @@ class CatalogPassTest(unittest.TestCase):
         self.assertEqual(read_applied(self.dir / "catalog"), {"revision": 7, "digest": D2})
         self.assertEqual(sorted(rep["profiles"]), ["claude/alpha/subscription"])
         self.assertEqual(sorted(rep["pools"]), ["claude/alpha/5h", "claude/alpha/7d"])
+
+    def test_publishes_neurohub_wallet_recovery_and_expiry(self):
+        account = "neurohub/gemini"
+        pool = f"{account}/budget"
+        profile = f"{account}/api"
+        credential = "cred:example/bridge"
+        manifest = deepcopy(MANIFEST)
+        manifest["controllers"][RUNNER_NAME]["capabilities"] = ["pi"]
+        manifest["accounts"] = {account: {
+            "credential_ref": credential, "harness": "pi", "model": "gemini-fixture",
+            "model_developer": "google", "model_family": "gemini", "capabilities": ["pi"],
+            "modes": {"api": {"pools": [pool]}}, "pools": {pool: {}},
+        }}
+        (self.dir / "accounts.json").write_text(json.dumps(manifest))
+        snapshot = desired(harness="pi", credential=credential, capabilities=("pi",), pools=(pool,))
+        catalog = snapshot["catalog"]
+        catalog["accounts"] = {account: {"provider": "google", "credential_ref": credential,
+                                           "quota_pools_by_mode": {"api": [pool]}}}
+        catalog["pools"][pool]["provider"] = "google"
+        catalog["profiles"][profile] = dict(catalog["profiles"].pop("claude/alpha/subscription"),
+                                            account_ref=account, execution_mode="api")
+        mesh = FakeMesh(snapshot)
+        path = self.dir / "observations.json"
+        controller = self.controller(mesh, PoolObserver(observations=path))
+
+        self.assertTrue(controller.tick(NOW)["recorded"])
+        self.assertEqual(mesh.reports[-1]["pools"][pool]["state"], "unknown")
+        self.assertFalse(mesh.reports[-1]["pools"][pool]["verified"])
+
+        observed_at = iso(NOW + 1)
+        record = {"provider": "google", "account_ref": account, "pool_id": pool, "catalog_pool": pool,
+                  "window": "budget", "unit": "usd", "status": "available", "remaining": 1,
+                  "used_fraction": None, "reset_at": None, "observed_at": observed_at,
+                  "source": "neurohub_admin_receipt", "confidence": "high", "max_age": 300, "error_kind": None}
+        path.write_text(json.dumps({"schema": "quota-observations/v1", "records": [record]}))
+        self.assertTrue(controller.tick(NOW + 61)["recorded"])
+        self.assertEqual(mesh.reports[-1]["pools"][pool],
+                         {"state": "available", "verified": True, "observed_at": observed_at})
+        local = read_json(self.dir / "home" / "pools.json")["pools"][pool]
+        self.assertEqual((local["source"], local["observed_at"]), ("neurohub_admin_receipt", observed_at))
+
+        self.assertTrue(controller.tick(NOW + 302)["recorded"])
+        self.assertEqual(mesh.reports[-1]["pools"][pool]["state"], "unknown")
+        self.assertFalse(mesh.reports[-1]["pools"][pool]["verified"])
 
     def test_malformed_digest_is_an_error_and_nothing_is_applied(self):
         mesh = FakeMesh(desired(revision=7, digest="not-a-digest"))

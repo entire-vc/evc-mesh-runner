@@ -29,6 +29,10 @@ class BoundarySettings:
     system_dns: bool = False
     workspace_pool_aliases: tuple[tuple[str, Path], ...] = ()
     lane_unix_sockets: tuple[tuple[str, tuple[Path, ...]], ...] = ()
+    # Set only by validated isolated_operation settings, never by the boundary table.
+    runner_ingress: Path | None = None
+    executor_socket: Path | None = None
+    readback_socket: Path | None = None
 
     def profile_digests(self, release: Path, config: Path, state: Path, pool_root: Path, *,
                         pool_owners: Iterable[str]) -> dict:
@@ -79,13 +83,20 @@ class BoundarySettings:
                     not any(endpoint.is_relative_to(path) and path.is_dir() for path in self.protected_paths)):
                 raise ValueError("lane write boundary requires a separate protected Unix socket directory")
             try:
-                info = _physical(endpoint).lstat()
+                info = _physical(endpoint, socket_path=endpoint == self.runner_ingress).lstat()
+            except FileNotFoundError:
+                if endpoint == self.runner_ingress:
+                    continue
+                raise ValueError("lane write boundary Unix socket is unavailable") from None
             except OSError as error:
                 raise ValueError("lane write boundary Unix socket is unavailable") from error
             if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
                 raise ValueError("lane write boundary requires a private Unix socket")
-        rules = profile(protected, control_sockets=(*sockets, *route_sockets), directory_anchors=anchors,
-                        system_dns=self.system_dns, unix_sockets=routes.get(lane, ()))
+        controls = (*sockets, *route_sockets)
+        controls += tuple(path for path in (self.executor_socket, self.readback_socket) if path is not None)
+        rules = profile(protected, control_sockets=controls, directory_anchors=anchors,
+                        system_dns=self.system_dns, unix_sockets=routes.get(lane, ()),
+                        runner_ingress=self.runner_ingress)
         return LaneWritePolicy(rules, config)
 
     def _workspace_alias_anchors(self, root: Path, protected: tuple[Path, ...],
@@ -203,7 +214,8 @@ def open_lane_output(path: Path):
 
 def profile(protected: Iterable[Path], *, control_sockets: Iterable[Path] = (),
             directory_anchors: Iterable[Path] = (),
-            system_dns: bool = False, unix_sockets: Iterable[Path] = ()) -> str:
+            system_dns: bool = False, unix_sockets: Iterable[Path] = (),
+            runner_ingress: Path | None = None) -> str:
     """Protect directory trees, exact files, and the directory entries above them.
 
     An ancestor rule is literal so writes to unrelated siblings still work.
@@ -214,7 +226,7 @@ def profile(protected: Iterable[Path], *, control_sockets: Iterable[Path] = (),
     """
     paths = {_physical(Path(path)) for path in protected}
     sockets = {_physical(Path(path), socket_path=True) for path in control_sockets}
-    allowed_unix = {_physical(Path(path)) for path in unix_sockets}
+    allowed_unix = {_physical(Path(path), socket_path=path == runner_ingress) for path in unix_sockets}
     if not allowed_unix <= sockets:
         raise ValueError("lane policy Unix socket grant requires a protected path")
     anchors = {_physical(Path(path)) for path in directory_anchors}

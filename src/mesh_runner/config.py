@@ -73,6 +73,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import artifact_peer, asks, catalog_launch, effort_policy, lane_write_policy
+from . import isolated_operation as isolated_operation_ipc
 from . import runtime_identity
 from .limit_router_activation import VerifiedAdapter
 from . import acp_bridge
@@ -789,6 +790,7 @@ class RunnerConfig:
     runtime_identity: runtime_identity.RuntimeIdentity | None = None
     workspace_pool_root: Path | None = None
     artifact_peer_admission: artifact_peer.Settings | None = None
+    isolated_operation: isolated_operation_ipc.Settings | None = None
     lane_write_boundary: lane_write_policy.BoundarySettings | None = None
     headless_route_pins: dict[str, dict[str, dict[str, str]]] = field(
         default_factory=dict, init=False, compare=False, repr=False)   # from the guarded singleton handoff
@@ -1384,13 +1386,18 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
     if len(set(names)) != len(names):
         raise ConfigError("agent names must be unique")
     state_dir = _path(r.get("state_dir") or _default_state_dir())
+    physical_state = state_dir.resolve() if lane_boundary is not None else None
     try:
         peer_admission = artifact_peer.parse_settings(
             r.get("artifact_peer_admission"),
             {agent.name: agent.launch_mode for agent in agents},
             boundary=lane_boundary,
-            state=state_dir.resolve() if lane_boundary is not None else None,
+            state=physical_state,
         )
+        isolated = isolated_operation_ipc.parse_settings(r.get("isolated_operation"), raw.get("agents", []),
+                                                         lane_boundary, artifact=peer_admission, state=physical_state)
+        if isolated is not None:
+            lane_boundary = isolated.protect(lane_boundary)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
     spend_turn_fields, spend_account_refs = _spend_report(raw.get("spend_report"))
@@ -1404,6 +1411,7 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         workspace_pool_root=_workspace_pool_root(r.get("workspace_pool_root")),
         agents=agents,
         artifact_peer_admission=peer_admission,
+        isolated_operation=isolated,
         lane_write_boundary=lane_boundary,
         host_repositories=_host_repositories(raw.get("repositories")),
         local_canon_repositories=_local_canon_repositories(raw.get("local_canon_repositories")),

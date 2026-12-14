@@ -1048,6 +1048,66 @@ class PrechangeBenchTests(Bench):
             })
             self.assertEqual(author_runner._gate("reserve", tid_pre, "review"), ("", {}))
 
+            # The next phase submits a regular linked GitLab MR on the same card.
+            t_pre["labels"] = ["kind:change"]
+            mr_url = "https://gitlab.example.test/example/ops/-/merge_requests/51"
+            mesh.links = {tid_pre: [{"provider": "gitlab", "link_type": "pr", "status": "open", "url": mr_url}]}
+            mr_result = {
+                **pre_result,
+                "id": "res-mr",
+                "created_at": "2026-12-14T06:43:11Z",
+                "metadata": {"command": "finish_task", "result_kind": "change", "to": "review"},
+                "body": "**Result: review** · result kind `change`\n\nMR: " + mr_url,
+            }
+            mesh.comment_log[tid_pre].append(mr_result)
+            route_path = route_home / "prechange-routes.json"
+            route_doc = json.loads(route_path.read_text())
+            route_doc["known_tasks"] = {tid_pre: 1}
+
+            # A change result cannot replace an unsigned legacy route.
+            signed = mesh.comment_log[tid_pre].pop(-2)
+            with mock.patch.object(fresh, "_run_hook", return_value=(0, "RES_ID=mr\n", "")):
+                self.assertIn("admission was not confirmed", fresh._gate("reserve", tid_pre, "review")[0])
+            mesh.comment_log[tid_pre].insert(-1, signed)
+
+            # A route with an explicit active state still requires PRE-CHANGE admission.
+            legacy_route = route_doc["routes"][tid_pre]
+            route_doc["routes"][tid_pre] = {**legacy_route, "state": "active"}
+            route_path.write_text(json.dumps(route_doc))
+            with mock.patch.object(fresh, "_run_hook", return_value=(0, "RES_ID=mr\n", "")):
+                self.assertIn("admission was not confirmed", fresh._gate("reserve", tid_pre, "review")[0])
+            route_doc["routes"][tid_pre] = legacy_route
+
+            for keep_route in (True, False):
+                with self.subTest(legacy_route_still_present=keep_route):
+                    if not keep_route:
+                        route_doc["routes"] = {}
+                    route_path.write_text(json.dumps(route_doc))
+                    self.assertEqual(fresh._prechange_task_status(tid_pre, "review"), ("no", ""))
+                    with mock.patch.object(fresh, "_run_hook", return_value=(0, "RES_ID=mr\n", "")):
+                        self.assertEqual(fresh._gate("reserve", tid_pre, "review"), ("", {"RES_ID": "mr"}))
+                        self.assertEqual(fresh._gate("admit", tid_pre, "review")[0], "")
+                    self.assertEqual(fresh._prechange_env_mismatch(
+                        {}, {}, "codex", task_id=tid_pre, mode="review"), "")
+
+            with mock.patch.object(fresh, "_run_hook", return_value=(0, "RES_ID=mr\n", "")):
+                for key, value in (("status", "closed"), ("provider", "github")):
+                    with self.subTest(key=key, value=value):
+                        link = mesh.links[tid_pre][0]
+                        mesh.links[tid_pre] = [{**link, key: value}]
+                        self.assertIn("admission was not confirmed", fresh._gate("reserve", tid_pre, "review")[0])
+                        mesh.links[tid_pre] = [link]
+                mesh.comment_log[tid_pre][-1] = {**mr_result, "metadata": {}}
+                self.assertIn("admission was not confirmed", fresh._gate("reserve", tid_pre, "review")[0])
+                mesh.comment_log[tid_pre][-1] = mr_result
+
+            # A new PRE-CHANGE result after the MR restores the requirement even with the MR still open.
+            mesh.comment_log[tid_pre].append({
+                **pre_result, "id": "res-pre-2", "created_at": "2026-12-15T08:00:00Z",
+            })
+            with mock.patch.object(fresh, "_run_hook", return_value=(0, "RES_ID=mr\n", "")):
+                self.assertIn("admission was not confirmed", fresh._gate("reserve", tid_pre, "review")[0])
+
     def test_first_observation_mesh_error_fails_closed_without_poisoning_ordinary_recovery(self):
         from mesh_runner.mesh import MeshError
 

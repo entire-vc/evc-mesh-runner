@@ -28,12 +28,13 @@ import tomllib
 from pathlib import Path
 
 if __package__:
-    from . import (artifact_peer, config_reload_admission, headless_enrollment, lane_write_policy, lane_writer_lock,
-                   limit_router_activation, runtime_identity)
+    from . import (artifact_peer, config_reload_admission, headless_enrollment, isolated_operation,
+                   lane_write_policy, lane_writer_lock, limit_router_activation, runtime_identity)
 else:  # the installed launcher is invoked by its absolute script path
     import artifact_peer
     import config_reload_admission
     import headless_enrollment
+    import isolated_operation
     import lane_write_policy
     import lane_writer_lock
     import limit_router_activation
@@ -273,13 +274,16 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
         raw = tomllib.loads(snapshot.decode())
         runner = raw['runner']
         settings = lane_write_policy.parse_settings(runner.get("lane_write_boundary"))
+        isolated = runner.get("isolated_operation")
+        if settings is None and isolated is not None:
+            isolated_operation.parse_settings(isolated, raw.get("agents", []), None)
         if settings is not None:
             pool_root = runner.get("workspace_pool_root")
             if not isinstance(pool_root, str) or Path(pool_root).as_posix() != pool_root:
                 raise ValueError("lane write boundary requires explicit workspace_pool_root")
             modes = {}
             admission = runner.get("artifact_peer_admission")
-            if settings.workspace_pool_aliases or settings.lane_unix_sockets or admission is not None:
+            if settings.workspace_pool_aliases or settings.lane_unix_sockets or admission is not None or isolated is not None:
                 agents = raw.get("agents", [])
                 if not isinstance(agents, list) or not all(
                     isinstance(agent, dict) and isinstance(agent.get("name"), str) for agent in agents
@@ -287,7 +291,11 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
                     raise ValueError("lane write boundary lane inventory is invalid")
                 modes = {agent["name"]: agent.get("launch_mode", "") for agent in agents}
             state = Path(binding["state"])
-            artifact_peer.parse_settings(admission, modes, boundary=settings, state=state)
+            artifact = artifact_peer.parse_settings(admission, modes, boundary=settings, state=state)
+            operation = isolated_operation.parse_settings(isolated, raw.get("agents", []), settings,
+                                                          artifact=artifact, state=state)
+            if operation is not None:
+                settings = operation.protect(settings)
             binding.update(settings.profile_digests(release, config, state, Path(pool_root), pool_owners=modes))
         verified = headless_enrollment.verify_enrollment(snapshot, config)
         if verified is not None:

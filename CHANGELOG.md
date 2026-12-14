@@ -1,3 +1,10 @@
+## 0.2.231 — 2026-12-14
+
+- Document the external NeuroHub bridge contract for OpenCode and verify typed turn outcomes and wallet freshness at the Runner boundary.
+- Post-merge resumes select the canonical repository pool when the inventory also declares pool aliases for the same project. Existing leases and checkpoints keep their pool identities.
+- **Isolated operation handoff.** Authorize a single Darwin handoff from an attested interactive lane using a durable grant ledger and mutual Unix peer verification.
+- Let a later GitLab merge request enter ordinary review on a task with PRE-CHANGE history, while keeping admission checks for active PRE-CHANGE reviews.
+
 ## 0.2.230 — 2026-12-14
 
 - **Pass Mesh evidence to native pre-change reviews.** Dispatch can pin a card's comments and
