@@ -50,7 +50,42 @@ operation succeeded; dispatch additionally requires a completed delivery. Exit 3
 means refusal or an incomplete dispatch. Diagnostics contain fixed reason codes,
 never HTTP bodies, provider diagnostics or credential values. Repeating the exact
 dispatch returns the existing assignment and cannot create another native launch.
-Changing criteria cannot obtain a second verdict for an already reviewed subject.
+Changing criteria alone cannot obtain a second verdict for an already reviewed subject.
+
+### Mesh evidence and a retry after BLOCKED
+
+Add one or more references to objects on the source card to the same dispatch:
+
+```sh
+  --evidence comment:COMMENT_UUID \
+  --evidence artifact:ARTIFACT_UUID=ARTIFACT_SHA256
+```
+
+The runner reads the comment and artifact from Mesh with the owner's identity.
+Supply the artifact SHA-256 if Mesh has no stored checksum. When both checksums
+are present they must agree. Artifacts must have UTF-8 bytes and must match
+Mesh's recorded byte length. Authorship is taken from the comment or artifact
+record. If an artifact record supplies only the uploader ID, the runner looks up
+the name in the Mesh workspace directory. Each dispatch accepts at most sixteen
+references, with a combined evidence limit of 64 KiB including JSON encoding and
+provenance. The reviewer receives the evidence in a separate field.
+
+The receipt records the evidence in `unit.evidence` with its object IDs, author
+IDs and names, creation timestamps and content SHA-256 values.
+`unit.evidence_sha256` hashes the compact canonical JSON array of those metadata
+records, sorted by kind and ID, with each record's keys sorted. The request ID
+includes that digest. The receipt also carries `unit.criteria_sha256` and the
+commit, diff digest and file pins under `unit.subject`. The verdict comment
+retains its format and binds the evidence through its request ID.
+
+After a completed `BLOCKED`, submit the same commit, file pins and criteria with
+new evidence to request one new native launch. An exact replay returns the
+existing request. Once the second native launch is attempted, additional
+evidence and the launched-refusal recovery flags cannot authorize another
+attempt on that card for those commit, diff and file pins. A proven refusal
+before a native launch can use the existing `--retry-request` recovery below.
+
+### Recovery from an environment failure
 
 If an environment failure prevented native launch, first repair its cause. Repeat
 the original dispatch with `--retry-request REQUEST_SHA256` to explicitly request a
@@ -61,8 +96,9 @@ Source context, subject pins and criteria must still match. The new immutable
 request records `retry_of`, runs selection again and uses its own native lease.
 Repeating that retry observes the same new request. The old receipt is retained.
 
-For a fleet gate `no_selection:no_available_route` or `account_switch_not_wired`
-hold, the owner can run `ops-prechange release` on the original host. The command
+For a fleet gate hold caused by `no_selection:no_available_route`,
+`no_selection:primary_has_no_sole_quota_trigger` or `account_switch_not_wired`,
+the owner can run `ops-prechange release` on the original host. The command
 correlates the configured gate digest, the gate log and both reservation
 journals. If they establish a refusal before reserve, the receipt shows
 `native.phase=reserve-refused`, `native.released=0` and a
@@ -77,8 +113,9 @@ the request. The historical file is used only as evidence. Reserve, admit and
 ordinary reservation release still use the configured gate.
 Missing or conflicting evidence returns `native-reservation-pointer-unknown`
 and keeps the original request blocked. The server journal can distinguish a
-settled reservation from another lane, or a reservation for an older consumed
-checkout with a complete writer identity in another configured binding. A
+settled reservation from another lane, or a consumed checkout with a complete
+writer identity in another configured binding. Such a checkout must predate
+the request's recorded second or start after the logged refusal second. A
 matching native lease always blocks pointerless recovery. Retain the original
 gate log and reservation journals until recovery.
 

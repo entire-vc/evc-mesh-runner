@@ -118,14 +118,15 @@ class ZCodeParse(unittest.TestCase):
         self.assertEqual(r.session_id, SID)
 
     def test_plan_limit_reads_as_a_quota_error(self):
-        from mesh_runner.runner import QUOTA_HINT
-        # the business code alone decides: no status, no reason, the provider's Chinese text
+        # the business code alone decides: no status, no reason, the provider's text
         for code in ("1308", "1310"):
             r = ZCodeAdapter().parse(write(failed(code, None, "",
                                                   f"[{code}][您的限额将在 2026-11-14 18:50:42 重置。][rid]"),
                                            "Error: Turn execution failed (traceId: x)\n"))
             self.assertTrue(r.finished and r.is_error)
-            self.assertRegex(r.error, QUOTA_HINT)
+            self.assertTrue(r.quota_limited)
+            self.assertIn(code, r.quota_reason)
+            self.assertFalse(r.error.startswith("quota: "))
             self.assertIn(code, r.error)
             self.assertFalse(r.auth_failed)
 
@@ -134,6 +135,8 @@ class ZCodeParse(unittest.TestCase):
         r = ZCodeAdapter().parse(write(failed("1211", 400, "invalid_request",
                                               "[1211][Unknown Model, please check the model code.][rid]")))
         self.assertTrue(r.is_error)
+        self.assertFalse(r.quota_limited)
+        self.assertEqual(r.quota_reason, "")
         self.assertNotRegex(r.error, QUOTA_HINT)
         self.assertIn("1211", r.error)
 

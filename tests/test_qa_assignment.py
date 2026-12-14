@@ -63,7 +63,7 @@ class Backend:
             return self._err(req, 401)
         body = json.loads(req.data) if req.data else None
         route = "/api/v1/runner/host-local-qa/v1"
-        if url.startswith(qa.CHECK_BASE + qa.ROUTE + "/deliveries/") and url.endswith("/check"):
+        if url.startswith(qa.check_base_for(BASE) + qa.ROUTE + "/deliveries/") and url.endswith("/check"):
             return self._check(req, url.rsplit("/", 2)[1], body)
         if not url.startswith(BASE + route):
             self.rejected.append(url)
@@ -244,7 +244,7 @@ class QATest(unittest.TestCase):
         self.assertEqual(set(body), set(qa.CHECK_FIELDS))
         self.assertNotIn(QA_KEY, json.dumps(body))
         self.assertNotIn("Host-local QA", json.dumps(body))
-        self.assertTrue(all(u.startswith(qa.CHECK_BASE) for m, u in self.backend.urls if u.endswith("/check")))
+        self.assertTrue(all(u.startswith(qa.check_base_for(BASE)) for m, u in self.backend.urls if u.endswith("/check")))
 
     # ------------------------------------------------------------------ legacy <-> QA
     def test_legacy_rejects_qa_payload_zero_paste(self):

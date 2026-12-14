@@ -75,6 +75,15 @@ host or provider is a different repository.
   admission intent adopts a lease created before an interrupted commit.
 - `status.json` per lane: `repository_access` = `{source: legacy|mesh, revision, repositories, lane_repos}`.
 
+For fenced Docker ACP GitLab publication on a legacy lane, keep the repository in
+`agents.repos` and declare its canonical project in `[[repositories]]`. The two entries
+must agree on pool name, base, remote, branch and fetch URL overrides. The registered
+clone's selected remote must identify that exact project on the configured GitLab host.
+ACP still requires one checkout leased to the current attempt and uses the lane's GitLab
+username. To remove the legacy publication binding, remove the inventory entry if it is
+dedicated to this binding, or disable ACP GitLab publication for the lane. The lane's
+repository permissions are independent of this binding.
+
 Operator-registered local bare canonical sources use a separate, attempt-scoped
 registry and `--local-canon` admission/revocation. They never enter the forge
 inventory or widen Mesh permissions; see [local canonical admission](local-canon-admission.md).

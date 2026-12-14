@@ -1,7 +1,7 @@
 """Resolve the repository scope used by ordinary workspace admission."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
 import re
@@ -51,12 +51,28 @@ def acp_gitlab_target(runner, attempt) -> acp_bridge.GitLabPublishTarget | None:
         return None
     lane, _, name = rows[0]["pool"].partition("/")
     spec = next((repo for repo in runner.lane_repos if repo.name == name), None)
-    if lane != runner.agent.name or spec is None or not spec.project:
+    if lane != runner.agent.name or spec is None:
         return None
-    provider, host, project = spec.project
-    if provider != "gitlab" or repo_access.card_identity(runner.cfg.gitlab_url, project) != spec.project:
+    identity = spec.project or _legacy_acp_gitlab_project(runner, spec)
+    if not identity:
+        return None
+    provider, host, project = identity
+    if provider != "gitlab" or repo_access.card_identity(runner.cfg.gitlab_url, project) != identity:
         return None
     return acp_bridge.GitLabPublishTarget(host, project, spec.remote, spec.branch, username)
+
+
+def _legacy_acp_gitlab_project(runner, spec: RepoSpec) -> tuple:
+    """Resolve the identity of an existing legacy grant without authorizing another pool."""
+    if runner.access.mesh:
+        return ()
+    inventory = next((repo for repo in runner.cfg.host_repositories if repo.name == spec.name), None)
+    if inventory is None or replace(inventory, project=(), pool_alias_of="", max_slots=spec.max_slots) != spec:
+        return ()
+    pinned = runner.pool.registered_repo(spec.name)
+    if pinned is None or replace(pinned, max_slots=spec.max_slots) != spec:
+        return ()
+    return inventory.project if checkpoint_admission.clone_identity(pinned) == inventory.project else ()
 
 
 def merge_commit(mr: dict) -> str:
@@ -265,7 +281,8 @@ class Scope:
     def targets(self, runner, repos: list[RepoSpec]) -> set[str] | None:
         """Resolve the whole scope to admitted pools, or keep the lane inventory."""
         if self.pin:
-            return {bob_checkout_scope.POOL}
+            pool = bob_checkout_scope.pool_name(getattr(runner, "cfg", None))
+            return {pool} if pool else None
         if not self.complete:
             return None
         try:

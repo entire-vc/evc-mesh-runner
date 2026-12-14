@@ -4,12 +4,13 @@ The route is switched on by a nonsecret activation file, separate from every cre
 ``~/.config/mesh-main-route.json``, at most 4096 bytes,
 ``{"version": 1, "enabled": true, "proxy_url": "http://127.0.0.1:<port>"}``.
 
-- Only ``https://mesh.entire.host`` on port 443 is routed. Every other origin (a partner instance, GitLab, a localhost
-  test server) is decided before the file is read and keeps the caller's proxy policy unchanged.
+- Only the configured ``MAIN_HOST`` (``MESH_RUNNER_MAIN_HOST`` env var or ``MAIN_HOST`` constant)
+  over ``https://`` on port 443 is routed. Every other origin (another instance, GitLab, a
+  localhost test server) is decided before the file is read and keeps the caller's proxy policy unchanged.
 - File missing or ``enabled: false``: the existing transport, exactly as before.
 - File present but invalid: a main request fails closed (``URLError``, nothing is sent), never falls back
   to the direct path.
-- Routed: a ``CONNECT mesh.entire.host:443`` tunnel through the loopback proxy. TLS, SNI and certificate
+- Routed: a ``CONNECT <main-host>:443`` tunnel through the loopback proxy. TLS, SNI and certificate
   verification stay end-to-end with the original host; the route overrides ``NO_PROXY`` and a caller's
   ``ProxyHandler({})`` for this origin only, and drops a ``Proxy-Authorization`` meant for another proxy.
   No retries, no redirect policy and no credential handling are added here.
@@ -19,13 +20,18 @@ The file is read on every main request, so turning the route on or off needs no 
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-MAIN_HOST = "mesh.entire.host"
+MAIN_HOST = ""
 ACTIVATION_MAX = 4096
+
+
+def main_host() -> str:
+    return (os.environ.get("MESH_RUNNER_MAIN_HOST") or MAIN_HOST).strip().lower()
 
 
 def activation_path() -> Path:
@@ -33,12 +39,15 @@ def activation_path() -> Path:
 
 
 def is_main(url: str) -> bool:
+    host = main_host()
+    if not host:
+        return False
     try:
         origin = urlsplit(url)
         port = origin.port
     except ValueError:
         return False
-    return (origin.scheme == "https" and origin.hostname == MAIN_HOST and port in (None, 443)
+    return (origin.scheme == "https" and origin.hostname == host and port in (None, 443)
             and origin.username is None and origin.password is None)
 
 

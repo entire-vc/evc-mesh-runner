@@ -49,7 +49,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -135,6 +135,13 @@ CREATE TABLE IF NOT EXISTS slots (
     state TEXT NOT NULL DEFAULT 'free',    -- free | leased | held
     note TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
+);
+"""
+
+_POOL_BINDINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pool_bindings.bindings (
+    pool TEXT PRIMARY KEY,
+    repo TEXT NOT NULL
 );
 """
 
@@ -720,6 +727,7 @@ class WorkspacePool:
         # gives back the capacity reservations of turns that ended meanwhile (``between_repos``)
         self.between: Callable[[], None] | None = None
         store.db.executescript(SCHEMA)
+        self._attach_bindings()
 
     def run_git(self, path: Path, *args: str, **kwargs) -> str:
         if self._write_policy is not None:
@@ -738,7 +746,19 @@ class WorkspacePool:
         compaction, ignored cleanup) works through its own."""
         view = copy.copy(self)
         view.store = store
+        view._attach_bindings()
         return view
+
+    def _attach_bindings(self) -> None:
+        if self._write_policy is None:
+            return
+        db = self.store.db
+        if any(row[1] == "pool_bindings" for row in db.execute("PRAGMA database_list")):
+            return
+        # Older binaries reject new populated tables in runner.sqlite when preparing a lane transfer.
+        path = self.store.path.with_name(f"{self.store.path.stem}-pool-bindings.sqlite")
+        db.execute("ATTACH DATABASE ? AS pool_bindings", (str(path),))
+        db.execute(_POOL_BINDINGS_SCHEMA)
 
     def disk_hold(self) -> str:
         """No mutation; OFF by default. Check the filesystem hosting the pool."""
@@ -760,6 +780,39 @@ class WorkspacePool:
 
     def _pool(self, repo: str) -> str:
         return f"{self.owner}/{repo}"
+
+    def registered_repo(self, name: str) -> RepoSpec | None:
+        """The clone pinned by existing slots, including cleanup after a guarded rollback."""
+        configured = self.repos.get(name)
+        if self._write_policy is None:
+            return configured
+        row = self.store.db.execute(
+            "SELECT repo FROM pool_bindings.bindings WHERE pool=? "
+            "AND EXISTS (SELECT 1 FROM main.slots WHERE slots.pool=bindings.pool)",
+            (self._pool(name),)).fetchone()
+        if row is None:
+            return configured
+        binding = json.loads(row[0])
+        binding["base"] = Path(binding["base"])
+        binding["project"] = tuple(binding["project"])
+        pinned = RepoSpec(**binding)
+        if (configured is not None
+                and replace(configured, max_slots=pinned.max_slots, fetch_url_overrides=()) == pinned):
+            return configured
+        return pinned
+
+    def _pin_repo(self, repo: RepoSpec) -> None:
+        registered = self.registered_repo(repo.name)
+        if registered is not None and replace(registered, max_slots=repo.max_slots) != repo:
+            raise WorkspaceError("existing slots pin a different repository binding")
+        # Record the clone before leasing. A binding without slots can be replaced after a failed
+        # lease or after the last slot is removed. An inverse config CAS can then retire the repo.
+        binding = {**asdict(repo), "base": str(repo.base)}
+        del binding["fetch_url_overrides"]  # cleanup never fetches through a child transport override
+        self.store.db.execute(
+            "INSERT INTO pool_bindings.bindings(pool,repo) VALUES(?,?) ON CONFLICT(pool) DO UPDATE "
+            "SET repo=excluded.repo WHERE NOT EXISTS (SELECT 1 FROM main.slots WHERE pool=excluded.pool)",
+            (self._pool(repo.name), json.dumps(binding)))
 
     # -- inspection ------------------------------------------------------------------
     def unsafe_reason(self, path: Path, repo: RepoSpec) -> str:
@@ -1070,7 +1123,7 @@ class WorkspacePool:
                 if attempt in open_attempts or a is None or a.state in OPEN \
                         or self.store.open_for_task(a.agent, a.task_id):
                     continue
-            repo = self.repos.get(row["pool"].split("/", 1)[1])
+            repo = self.registered_repo(row["pool"].split("/", 1)[1])
             if repo is None:
                 continue
             path = Path(row["path"])
@@ -1192,6 +1245,8 @@ class WorkspacePool:
         repo = self.repos[repo_name]
         with base_lock(repo.base, write_policy=self._write_policy):
             self._assert_admitted()
+            if self._write_policy is not None:
+                self._pin_repo(repo)
             inherited = self._inherit(attempt_id, repo_name, repo, preferred_path, inherit_from)
             if inherited is not None:
                 return inherited
@@ -1437,7 +1492,7 @@ class WorkspacePool:
             rows = [row for row in rows if str(Path(row["path"])) in allowed]
         for slot in rows:
             repo_name = slot["pool"].split("/", 1)[1]
-            path, repo = Path(slot["path"]), self.repos.get(repo_name)
+            path, repo = Path(slot["path"]), self.registered_repo(repo_name)
             reason = "repository no longer configured" if repo is None else self.unsafe_reason(path, repo)
             if not reason:
                 try:
@@ -1480,7 +1535,7 @@ class WorkspacePool:
         for row in rows:
             path = Path(row["path"])
             name = row["pool"].split("/", 1)[1]
-            repo = self.repos.get(name)
+            repo = self.registered_repo(name)
             if (repo is None or name in pinned or str(path) not in a.workspaces
                     or paths is not None and str(path) not in paths):
                 continue
@@ -1969,7 +2024,7 @@ class WorkspacePool:
                 continue
             if slot["attempt"] and slot["attempt"] in open_attempts:
                 continue
-            repo = self.repos.get(slot["pool"].split("/", 1)[1])
+            repo = self.registered_repo(slot["pool"].split("/", 1)[1])
             if repo is None:
                 continue
             with base_lock(repo.base, write_policy=self._write_policy):
@@ -2066,7 +2121,7 @@ class WorkspacePool:
         another attempt than ``expect_attempt``), has any other obstacle, or saving fails."""
         row = self._archive_candidate(path, expect_attempt)       # database only: no git, no lock
         self._maintenance_guard(row["attempt"], path)
-        repo = self.repos.get(row["pool"].split("/", 1)[1])
+        repo = self.registered_repo(row["pool"].split("/", 1)[1])
         if repo is None:
             raise WorkspaceError("repository not configured")
         with base_lock(repo.base, write_policy=self._write_policy):
@@ -2122,7 +2177,7 @@ class WorkspacePool:
             self._maintenance_guard(dict(row)["attempt"], path)
         except WorkspaceError as e:
             return f"still unsafe: {e}"
-        repo = self.repos.get(dict(row)["pool"].split("/", 1)[1])
+        repo = self.registered_repo(dict(row)["pool"].split("/", 1)[1])
         reason = self.unsafe_reason(Path(path), repo) if repo else "repository not configured"
         if reason == DIRTY_HOLD_NOTE and archive:
             attempt = dict(row)["attempt"]

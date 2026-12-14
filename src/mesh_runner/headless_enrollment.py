@@ -1,4 +1,4 @@
-"""Verify the approved Seatbelt wrapper for each enrolled headless route."""
+"""Verify the approved wrapper and confinement for each enrolled headless route."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -16,6 +16,7 @@ VERIFIED_CONFIG = 'verified_config_sha256'
 VERIFIED_ROUTES = 'verified_headless_routes'
 WRAPPER_HANDOFF = '_MESH_RUNNER_HEADLESS_WRAPPER'
 ENROLLABLE = frozenset({'codex', 'zcode'})
+SUPERVISOR = 'supervisor'
 
 
 class EnrollmentRefused(ValueError):
@@ -31,12 +32,32 @@ def verify(config_raw: bytes, config_path: Path) -> str | None:
 def verify_enrollment(config_raw: bytes, config_path: Path) -> tuple[str, dict] | None:
     """Verify all reachable routes and return their pins tied to the TOML snapshot."""
     data = tomllib.loads(config_raw.decode())
-    admission = data['runner'].get('artifact_peer_admission')
+    runner = data['runner']
+    admission = runner.get('artifact_peer_admission')
     if admission is None:
         return None
     brokers = admission.get('broker_sockets') if isinstance(admission, dict) else None
     if not isinstance(brokers, dict) or not brokers:
         raise EnrollmentRefused('headless-enrollment-invalid')
+    agents = data.get('agents')
+    if not isinstance(agents, list) or any(not isinstance(lane, dict) for lane in agents):
+        raise EnrollmentRefused('headless-enrollment-invalid')
+    guarded = 'lane_write_boundary' in runner
+    lanes = {}
+    for name in brokers:
+        matching = [lane for lane in agents if lane.get('name') == name]
+        if len(matching) != 1:
+            raise EnrollmentRefused('headless-route-mismatch')
+        lane = matching[0]
+        mode = lane.get('launch_mode', '')
+        if guarded and mode in ('', 'interactive'):
+            continue
+        if mode != 'headless':
+            raise EnrollmentRefused('headless-route-mismatch')
+        lanes[name] = lane
+    if not lanes:
+        return None
+
     pins_path = config_path.with_name(config_path.name + PINS_SUFFIX)
     if pins_path.is_symlink() or not pins_path.is_file():
         raise EnrollmentRefused('headless-enrollment-unverified')
@@ -44,21 +65,14 @@ def verify_enrollment(config_raw: bytes, config_path: Path) -> tuple[str, dict] 
         pins = json.loads(pins_path.read_bytes())
     except (OSError, ValueError):
         raise EnrollmentRefused('headless-enrollment-unverified') from None
-    if not isinstance(pins, dict) or not brokers.keys() <= pins.keys():
+    if not isinstance(pins, dict) or not lanes.keys() <= pins.keys():
         raise EnrollmentRefused('headless-enrollment-unverified')
 
-    agents = data.get('agents')
-    if not isinstance(agents, list) or any(not isinstance(lane, dict) for lane in agents):
-        raise EnrollmentRefused('headless-enrollment-invalid')
     enrolled = {}
-    for name in brokers:
+    for name, lane in lanes.items():
         pin = pins[name]
         if not isinstance(pin, dict):
             raise EnrollmentRefused('headless-enrollment-unverified')
-        lanes = [lane for lane in agents if lane.get('name') == name]
-        if len(lanes) != 1 or lanes[0].get('launch_mode') != 'headless':
-            raise EnrollmentRefused('headless-route-mismatch')
-        lane = lanes[0]
         alt = lane.get('alt', {})
         task_routes = lane.get('task_route_harnesses', [])
         primary = lane.get('harness')
@@ -80,13 +94,21 @@ def verify_enrollment(config_raw: bytes, config_path: Path) -> tuple[str, dict] 
             raise EnrollmentRefused('headless-route-mismatch')
         for harness, route_pin in routes.items():
             path = configured[harness]
-            if not isinstance(route_pin, dict) or route_pin.keys() != {'path', 'sha256'}:
+            if not _valid_pin(route_pin, guarded=guarded):
                 raise EnrollmentRefused('headless-enrollment-unverified')
             if path != route_pin['path']:
                 raise EnrollmentRefused('headless-route-mismatch')
             read_verified_wrapper(route_pin)
         enrolled[name] = routes
     return hashlib.sha256(config_raw).hexdigest(), enrolled
+
+
+def _valid_pin(pin: dict, *, guarded: bool) -> bool:
+    if not isinstance(pin, dict):
+        return False
+    if guarded:
+        return pin.keys() == {'path', 'sha256', 'confinement'} and pin['confinement'] == SUPERVISOR
+    return pin.keys() == {'path', 'sha256'}
 
 
 def read_verified_wrapper(pin: dict) -> bytes:
@@ -109,12 +131,12 @@ def read_verified_wrapper(pin: dict) -> bytes:
 
 
 @contextmanager
-def snapshot_argv(argv: list[str], handoff: str, directory: Path):
+def snapshot_argv(argv: list[str], handoff: str, directory: Path, *, guarded: bool = False):
     """Run the verified bytes from a private file under the protected delivery directory."""
     try:
         index, pin = json.loads(handoff)
         if (type(index) is not int or not 0 <= index < len(argv)
-                or not isinstance(pin, dict) or pin.keys() != {'path', 'sha256'}
+                or not _valid_pin(pin, guarded=guarded)
                 or argv[index] != pin['path']):
             raise ValueError()
     except (ValueError, TypeError):

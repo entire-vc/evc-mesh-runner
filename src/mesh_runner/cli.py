@@ -35,7 +35,6 @@ from . import maintenance
 from . import repo_admission
 from . import local_canon
 from . import workspace_requests
-from . import git_index_admission
 from .native_result_ledger import identity as native_wait_identity
 from . import auth
 from . import delivery_recovery
@@ -213,8 +212,9 @@ def _editor_control(argv: list[str]) -> int:
     # the editor process listens on its own port (config.editor_port); in the runner it is the extension port
     http_req = urllib.request.Request(f"http://{host}:{config_mod.editor_port(cfg)}{path}", data=body, method="POST", headers={
         "X-Mesh-Timestamp": ts, "X-Operator-Signature": ec.sign_request(secret, ts, path, body), "Content-Type": "application/json"})
+    from . import coalesced_http
     try:
-        with urllib.request.urlopen(http_req, timeout=60) as resp:
+        with coalesced_http.safe_urlopen(http_req, timeout=60) as resp:
             status, out = resp.status, resp.read()
     except urllib.error.HTTPError as e:
         status, out = e.code, e.read()
@@ -223,48 +223,6 @@ def _editor_control(argv: list[str]) -> int:
         return 2
     print(out.decode(errors="replace"))
     return 0 if 200 <= status < 300 else 1
-
-
-def _receipt_wait(argv: list[str]) -> int:
-    """`receipt-wait`: the operator's arm / inspect / disarm / rebaseline of one card's receipt
-    registration, written through Runner's own store API (never by hand into its database)."""
-    import time
-    from . import receipt_wait as rw
-    p = argparse.ArgumentParser(prog="mesh-runner receipt-wait")
-    p.add_argument("action", choices=["arm", "inspect", "disarm", "rebaseline"])
-    p.add_argument("--config", required=True)
-    p.add_argument("--agent", required=True, help="the lane that owns the source card")
-    p.add_argument("--task", required=True, help="full UUID of the source card (the card that will wait)")
-    p.add_argument("--owner-id", help="arm: Mesh agent id of that lane; must match at declaration and wake")
-    p.add_argument("--journal", action="append", default=[], metavar="NAME=/abs/path/telegram-receipts.jsonl",
-                   help="arm: repeatable; a journal that does not exist yet is registered as absent")
-    p.add_argument("--name", help="rebaseline: the registered journal name")
-    args = p.parse_args(argv)
-    cfg = config_mod.load(args.config)
-    if not cfg.receipt_wait_v1:
-        print(json.dumps({"error": "receipt_wait_v1 is off in this config"}))
-        return 2
-    if args.agent not in {a.name for a in cfg.agents}:
-        p.error("--agent must name an exact configured lane")
-    store = Store(cfg.state_dir / "runner.sqlite")
-    try:
-        if args.action == "arm":
-            journals = dict(j.split("=", 1) for j in args.journal if "=" in j)
-            if not args.owner_id or not journals or len(journals) != len(args.journal):
-                p.error("arm needs --owner-id and at least one NAME=PATH --journal")
-            rw.arm(store, args.agent, args.task, args.owner_id, journals, time.time())
-        elif args.action == "disarm":
-            rw.disarm(store, args.agent, args.task)
-        elif args.action == "rebaseline":
-            if not args.name:
-                p.error("rebaseline needs --name")
-            rw.rebaseline(store, args.agent, args.task, args.name)
-        out = rw.inspect(store, args.agent, args.task)
-    except (ValueError, OSError) as exc:
-        print(json.dumps({"error": str(exc)[:200]}))
-        return 1
-    print(json.dumps(out, sort_keys=True))
-    return 0
 
 
 def _watch(argv: list[str]) -> int:
@@ -430,10 +388,10 @@ def _lifecycle_wait(argv: list[str]) -> int:
     p.add_argument("--agent", required=True, help="the lane that owns the source card")
     p.add_argument("--task", required=True, help="full UUID of the source card (the card that will wait)")
     p.add_argument("--owner-id", help="arm: Mesh agent id of that lane")
-    p.add_argument("--profile", help="arm: Codex profile of the observed lane, e.g. khan")
+    p.add_argument("--profile", help="arm: Codex profile of the observed lane")
     p.add_argument("--manifest", help="arm: absolute path of the lane's lifecycle manifest.json")
     p.add_argument("--codex-home", help="arm: absolute CODEX_HOME holding sessions/")
-    p.add_argument("--journal", help="arm: absolute path of khan-lifecycle.jsonl (may not exist yet)")
+    p.add_argument("--journal", help="arm: absolute path of <profile>-lifecycle.jsonl (may not exist yet)")
     args = p.parse_args(argv)
     cfg = config_mod.load(args.config)
     if args.agent not in {a.name for a in cfg.agents}:
@@ -469,18 +427,9 @@ def main(argv: list[str] | None = None) -> int:
         from .lane_transfer_cli import command
 
         return command(args_in[1:])
-    if args_in and args_in[0] == "codex-launch-binding":
-        from .codex_launch_binding import command
-        return command(args_in[1:])
     if args_in and args_in[0] == "single-start":
         from .single_start import command
         return command(args_in[1:])
-    if args_in and args_in[0] == "neurohub-recovery-preflight":
-        from .neurohub_recovery import command
-        return command(args_in[1:])
-    if args_in and args_in[0] == "neurohub-recovery-arm":
-        from .neurohub_recovery import command
-        return command(args_in[1:], arm=True)
     if args_in and args_in[0] == "spend-attribution":
         from .spend_attribution import command
         return command(args_in[1:])
@@ -527,8 +476,9 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "native-rebind":
         from .native_result_rebind import command
         return command(args_in[1:])
-    if args_in and args_in[0] == "receipt-wait":
-        return _receipt_wait(args_in[1:])
+    if args_in and args_in[0] == "result-wait":
+        from .named_result_control import command
+        return command(args_in[1:])
     if args_in and args_in[0] == "watch":
         return _watch(args_in[1:])
     if args_in and args_in[0] == "stall-wait":
@@ -544,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "workspace-readiness":
         return _workspace_readiness(args_in[1:])
     p = argparse.ArgumentParser(prog="mesh-runner")
-    p.add_argument("command", choices=["run", "once", "status", "plan", "slots", "free-slot", "quarantine-list", "quarantine-restore", "pool", "suspend-wait-workspace", "admit-workspace-repo", "revoke-workspace-repo", "admit-workspace-handback", "admit-git-index", "workspace-maintenance", "clear-auth-hold", "rearm-cap", "rearm-review", "rearm-native-resume", "api-budget"])
+    p.add_argument("command", choices=["run", "once", "status", "plan", "slots", "free-slot", "quarantine-list", "quarantine-restore", "pool", "suspend-wait-workspace", "admit-workspace-repo", "revoke-workspace-repo", "admit-workspace-handback", "workspace-maintenance", "clear-auth-hold", "rearm-cap", "rearm-review", "rearm-native-resume", "api-budget"])
     p.add_argument("--config", required=True)
     p.add_argument("--path", help="slot path for free-slot / quarantine-list / quarantine-restore")
     p.add_argument("--run", help="quarantine-restore: quarantine run name (see quarantine-list)")
@@ -762,25 +712,6 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, sort_keys=True))
         return 0
 
-    if args.command == "admit-git-index":
-        # Request only: the owning Runner tick verifies the pinned policy and is the sole issuer.
-        cfg = config_mod.load(args.config)
-        if args.agent not in {a.name for a in cfg.agents}:
-            p.error("--agent must name a configured agent")
-        if not all((args.task, args.attempt, args.wait_generation, args.request_id)):
-            p.error("exact --task, --attempt, --wait-generation and --request-id required")
-        try:
-            result = git_index_admission.submit(cfg.state_dir, cfg.git_index_admission, args.agent, args.task,
-                                                args.attempt, args.wait_generation, args.request_id, args.ttl_seconds)
-        except git_index_admission.Unverifiable:
-            print("request rejected (reviewed policy is not verifiable)", file=sys.stderr)
-            return 2
-        except (ValueError, OSError):
-            print("request rejected (identity, deadline or private spool)", file=sys.stderr)
-            return 2
-        print(json.dumps(result, sort_keys=True))
-        return 0
-
     if args.command in ("admit-workspace-repo", "revoke-workspace-repo", "admit-workspace-handback"):
         cfg = config_mod.load(args.config)       # the fresh config is the source of the pinned spec
         agent = next((x for x in cfg.agents if x.name == args.agent), None)
@@ -917,6 +848,8 @@ def main(argv: list[str] | None = None) -> int:
             runner = Runner(cfg) if startup_lock is None else Runner(
                 cfg, startup_lock=startup_lock, limit_routers=limit_routers)
         except AlreadyRunning as e:
+            for router in limit_routers.values():
+                router.close()
             print(e, file=sys.stderr)
             return 2
     if args.command == "pool":
@@ -928,7 +861,15 @@ def main(argv: list[str] | None = None) -> int:
         json.dump(plans, sys.stdout, ensure_ascii=False, indent=2)
         print()
         return 0
-    if args.command == "once":
+    try:
+        return _run(runner, args.command)
+    finally:
+        for router in limit_routers.values():
+            router.close()
+
+
+def _run(runner, command):
+    if command == "once":
         json.dump(runner.tick(), sys.stdout, ensure_ascii=False, indent=2)
         print()
         return 0

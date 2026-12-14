@@ -39,7 +39,9 @@ RETIRED = ("mention_requests", "turn_cap_continue_on_progress", "queue_wait_fres
 # all default off until their API/MCP contracts and consent gates are installed.
 # 56: source_preparation_enabled independently disables the private source authority channel;
 # it defaults off and does not itself admit an operation (docs/source-preparation-authority.md).
-MAX_RUNNER_OPTIONS = 56
+# 57-58: review_verdict_pattern and review_label_prefix restored as configurable [runner] options
+# for generic OSS deployments without fleet hardcoding.
+MAX_RUNNER_OPTIONS = 58
 RUNNER_OPTIONS = frozenset("""
 agy_context_rotate_tokens announce_controllers archive_require_mount archive_root basic_auth_file cardless_question_lanes checkout_fence
 comment_wake completion_comment context_rotate_tokens
@@ -49,8 +51,8 @@ gmail_watch_reader gmail_watch_v1 hold_labels host_ramp_seconds host_ramp_start_
 host_release_settle_seconds idempotency_keys interactive_idle_minutes interactive_max_sessions load_hold_per_cpu
 load_release_per_cpu login_ask_check max_compactions memory_hold_free_pct memory_hold_swap_mb
 memory_release_free_pct memory_release_swap_mb merge_command merge_command_cwd merge_rerun_minutes mesh_url
-min_free_gb named_result_wait_prompts poll_seconds repo_access_contacts review_own_hold_hours
-reviewer_select_command state_dir time_wait_ignore_names tmux_binary turn_first_output_minutes turn_idle_minutes
+min_free_gb named_result_wait_prompts poll_seconds repo_access_contacts review_label_prefix review_own_hold_hours
+review_verdict_pattern reviewer_select_command state_dir time_wait_ignore_names tmux_binary turn_first_output_minutes turn_idle_minutes
 shared_result_waits shared_result_wait_prompts shared_result_native_readback shared_result_native_readback_prompts
 source_preparation_enabled
 workspace_pool_root workspace_wait_release_minutes
@@ -115,7 +117,9 @@ def _settable(tmp: str) -> dict:
         "named_result_wait_prompts": ("true", "named_result_wait_prompts", True),
         "workspace_pool_root": (f'"{tmp}/retained-pool"', "workspace_pool_root", Path(tmp) / "retained-pool"),
         "poll_seconds": ("21", "poll_seconds", 21),
+        "review_label_prefix": ('"reviewed-by:"', "review_label_prefix", "reviewed-by:"),
         "review_own_hold_hours": ("2.5", "review_own_hold_hours", 2.5),
+        "review_verdict_pattern": ('"\\\\b(?P<verdict>OK)\\\\b"', "review_verdict_pattern", "\\b(?P<verdict>OK)\\b"),
         "reviewer_select_command": ('["select", "{author}"]', "reviewer_select_command", ("select", "{author}")),
         "state_dir": (f'"{tmp}/state"', "state_dir", Path(tmp) / "state"),
         "shared_result_waits": ("true", "shared_result_waits", True),
@@ -204,11 +208,14 @@ class RunnerOptions(Base):
         self.assertIsNone(self.load().bob_checkout_scope)
         path = Path(self.tmp) / "scope.json"
         self.assertEqual(self.load(f'[runner.bob_checkout_scope]\npolicy_file = "{path}"').bob_checkout_scope, path)
+        pooled = self.load(f'[runner.bob_checkout_scope]\npolicy_file = "{path}"\npool = "ops-workspace"')
+        self.assertEqual((pooled.bob_checkout_scope, pooled.bob_checkout_scope_pool), (path, "ops-workspace"))
         for extra in (
             f'bob_checkout_scope = "{path}"',
             '[runner.bob_checkout_scope]',
             '[runner.bob_checkout_scope]\npolicy_file = "scope.json"',
             f'[runner.bob_checkout_scope]\npolicy_file = "{path.parent}/../scope.json"',
+            f'[runner.bob_checkout_scope]\npolicy_file = "{path}"\npool = ""',
             f'[runner.bob_checkout_scope]\npolicy_file = "{path}"\nextra = true',
         ):
             with self.subTest(extra=extra), self.assertRaises(config_mod.ConfigError):
@@ -259,16 +266,16 @@ class RunnerOptions(Base):
 
     def test_the_option_count_is_capped(self):
         self.assertLessEqual(len(RUNNER_OPTIONS), MAX_RUNNER_OPTIONS)
-        self.assertEqual(len(RUNNER_OPTIONS), 56)
+        self.assertEqual(len(RUNNER_OPTIONS), 58)
 
     def test_retired_and_settable_do_not_overlap(self):
         retired = set(config_mod.RETIRED_RUNNER_OPTIONS)
-        self.assertEqual(len(retired), 62)
+        self.assertEqual(len(retired), 60)
         self.assertEqual(retired & (RUNNER_OPTIONS | PROTOCOL_KEYS), set())
         fields = {f.name for f in dataclasses.fields(config_mod.RunnerConfig)}
         # Most retired keys keep fixed fields; removed observers have no runtime fields.
         self.assertEqual(retired - fields, {"basic_auth_env", "ops_review_wait_registry",
-                                          "ops_review_wait_notifier_id"})
+                                          "ops_review_wait_notifier_id", "receipt_wait_v1"})
 
 
 class RetiredRunnerOptions(Base):
@@ -291,7 +298,7 @@ class RetiredRunnerOptions(Base):
 
     def test_a_retired_key_with_a_value_its_old_validator_refused_still_loads(self):
         for line in ('loop_streak_limit = -1', 'dead_slot_hours = -1', 'launch_mode = "tui"',
-                     'checkpoint_exclude_names = [".git"]', 'review_verdict_pattern = "("',
+                     'checkpoint_exclude_names = [".git"]',
                      'merge_max_runs = 0', 'wake_budget_seconds = 0',
                      'ops_review_wait_registry = "relative"', 'ops_review_wait_notifier_id = false'):
             with self.subTest(line=line), self.assertLogs("mesh_runner", "WARNING"):

@@ -48,7 +48,7 @@ plan, and host admission. Keep registration disabled through that admission.
 | Container ACP task start and resume | The lane boundary refuses this route before native readiness checks or workspace issue. | Confirm `lane-write-boundary-unsupported-route` and an unchanged session and turn count for a disposable launch and resume. |
 | One-shot Ops PRE-CHANGE native reviewer | The worker refuses in boundary mode before claiming the native lease. | Verify `native-lane-write-boundary-unverified` and an unchanged assigned receipt. |
 | Answer Desk | The interactive driver uses the pinned pane route. The native branch refuses in boundary mode. | Exercise the configured interactive route and require a typed refusal before native dispatch. |
-| Existing pinned headless enrollment | Activation refuses the combined config with `lane-write-boundary-pinned-wrapper-unsupported`. Darwin refuses the inner Seatbelt application under the active filesystem rules. | Verify that the existing pinned wrapper runs by itself, the nested wrapper cannot reach its disposable payload, and the combined config opens no listener. |
+| Pinned headless artifact enrollment | The dispatch binding names the verified headless routes and their exact wrapper pins. The trusted launch gate executes the pinned wrapper inside the lane's confirmed Seatbelt profile. | Use a wrapper reviewed for supervisor confinement. Confirm broker admission from the leased checkout, denial from a foreign checkout, and refusal after changing the wrapper or its pin. |
 | Metadata rendezvous | The Unix join requires an exception to the closed local Unix transport. | New requests receive `rejected_lane_write_boundary`; an already armed request preserves the business wait and starts no native process. |
 | Workspace readiness producer | The shipped config loader fixes `workspace_readiness_v1` at false. | A config that supplies the retired key receives a warning and leaves the producer disabled. |
 | Standalone non-integrated chat and unsupported harnesses | Refuse boundary mode on these paths. | Check the refusal before a launch or fallback. |
@@ -129,7 +129,7 @@ The signed plan binds the release ID, physical release and source digest,
 loaded config and Seatbelt digests, launch and helper inventory, state root,
 tmux and provenance endpoints, the exact lane-to-socket map and reviewed
 service revisions, workspace alias targets, and observer enrollment. Compare
-the guarded start receipt with these bindings. Changed configuration bytes
+the guarded start receipt with these bindings. Protected configuration changes
 require a new guarded activation. The activation binding records
 the common policy digest in `lane_write_boundary_sha256` and the effective
 digest of each lane with a Unix route in `lane_write_boundary_routed_sha256`.
@@ -158,6 +158,61 @@ the opted-in release after withdrawal. The fixture then restores the previous
 release and config and verifies the activation marker and absence of the
 observer socket. Verify the actual root file and enrolled UID on the host during
 the signed PRE-CHANGE and live readback.
+
+## Guarded live TOML updates
+
+The authorized host installer publishes
+`/private/var/db/mesh-runner/config-reload-admission.json` atomically. Use the
+same UID 0 ownership and integrity rules as the startup dispatch projection.
+The delta projection is a regular file owned by UID 0 with mode `0444` and
+one link. Its ancestors are physical UID 0 directories without write access
+for group or others. Symlinks and extended ACLs fail verification.
+
+The JSON object has exactly these four keys:
+
+| Key | Value |
+|---|---|
+| `version` | Integer `1` |
+| `install_plan_sha256` | Lowercase SHA-256 of the current signed install plan, also present in the startup dispatch projection |
+| `from_config_sha256` | Lowercase SHA-256 of the TOML bytes currently loaded by the process, from `config_reload.loaded_source_sha256` |
+| `to_config_sha256` | Lowercase SHA-256 of the exact candidate TOML bytes |
+
+Keep the startup dispatch projection and the signed plan in place. Serialize
+updates on the host. Read the loaded digest from a fresh status and confirm it
+through the operator socket. Save the loaded TOML and current delta projection
+for rollback, publish the new projection and atomically replace the TOML, then
+send `SIGHUP` to the process identified by the status receipt. The process
+independently checks the allowed fields, verifies the active signed plan
+and both byte digests, and recomputes the common and routed Seatbelt digests.
+During publication the operator readback can return `activation_mismatch`.
+
+After the next tick, require the same live PID, the intended loaded digest,
+an empty `pending_restart_fields`, an empty `config_reload.applying_lanes`,
+and no `config_reload.error`. Require the operator readback to retain the
+startup receipt and report the intended `observation.loaded_config_sha256`.
+Keep the accepted projection published for subsequent readbacks and restarts.
+After the live checks pass, the supervisor saves a private acceptance record
+in its state directory. On restart the guard checks the current TOML against
+the retained signed bytes, the accepted predecessor, the root projection and
+the effective Seatbelt profiles. The signed startup binding stays anchored to
+its original bytes. A staged change without a matching acceptance record is
+refused at startup. Restore the exact signed bytes for fresh signed activation.
+
+To undo a successful update, publish a reverse projection from the current
+digest to the exact preceding bytes, restore those bytes atomically, and send
+`SIGHUP` again. The exact inverse may remove a repository added in the preceding
+transition. Existing worktree rows and their registered clone remain available
+to in-flight attempts and cleanup. Clone bindings are kept in the private
+state directory's `runner-pool-bindings.sqlite` and stay on that host. The
+shared `runner.sqlite` schema remains compatible with a release rollback.
+To recover from a refused update, restore the currently loaded bytes and
+their previous projection. Neither operation needs a global pause or process
+restart.
+
+See [the config receipt](config-receipt.md#guarded-reload) for the allowed fields
+and rejection status.
+
+## Release rollback
 
 Before any host change, record the installed release, loaded config, and
 release installer rollback receipt. On rollback, stop the admitted supervisor

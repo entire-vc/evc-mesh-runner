@@ -1,18 +1,23 @@
 """Reload through the runner's ordinary ticks and status receipt."""
 import hashlib
 import json
+import select
 import signal
 import sys
 import threading
 import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from mesh_runner import config, config_receipt, config_reload
+from mesh_runner import config, config_receipt, config_reload, guarded_config_reload, lane_snapshot, launch_guard
 from mesh_runner.runner import Runner
 from mesh_runner.selection import StatusCategories
 from mesh_runner.store import Store
 
 from test_repository_access import access
 from test_runner import Bench, FakeMesh, task, write_replies
+from test_workspace import make_repo
 
 
 class ConfigReload(Bench):
@@ -145,6 +150,38 @@ base = {json.dumps(str(self.root / "extra"))}
         self.assertEqual(restored.native_config_preimage, active.native_config_preimage)
         self.assertEqual(reload.pending_restart_fields, [])
 
+    def test_guarded_reload_refuses_environment_fields_even_with_an_admitted_sha_pair(self):
+        boundary = (
+            "[runner.lane_write_boundary]\n"
+            'protected_paths = ["/fixture/launch"]\n'
+            'tmux_socket = "/fixture/state/tmux"\n'
+            'provenance_socket = "/fixture/state/operator"\n'
+        )
+        key = self.root / "mesh-key"
+        key.write_text("fixture-key")
+        key.chmod(0o600)
+        original = self.toml(runner=boundary).encode()
+        self.path.write_bytes(original)
+        active = config.load(self.path)
+        before = active.native_config_preimage
+        plan = "a" * 64
+        active.guarded_reload = guarded_config_reload.GuardedConfig.start({
+            "release": "/fixture/launch", "config_sha256": before, launch_guard.DISPATCH_PLAN_SHA256: plan,
+        }, original)
+        reload = config_reload.Reload(active)
+        for field, value in (("env_file", '"/fixture/env"'), ("env_command", '["/fixture/helper"]')):
+            with self.subTest(field=field):
+                changed = original.replace(b"paused = false\n", f"paused = false\n{field} = {value}\n".encode())
+                admission = {"version": 1, "install_plan_sha256": plan, "from_config_sha256": before,
+                             "to_config_sha256": launch_guard.digest(changed)}
+                self.path.write_bytes(changed)
+                with (patch.object(launch_guard, 'verify_dispatch_admission'),
+                      patch.object(launch_guard, 'read_config_reload_admission', return_value=json.dumps(admission))):
+                    reload.requested = True
+                    self.assertIsNone(reload.poll(active, None))
+                self.assertEqual(reload.loaded_sha256, before)
+                self.assertEqual(reload.pending_restart_fields, [f"agents.other.{field}", "lane_write_boundary"])
+
     def test_reload_capacity_is_applied_when_mesh_restores_access(self):
         def inventory(max_slots, base=self.agent.repos[0].base):
             return self.toml() + f"""
@@ -188,6 +225,140 @@ max_slots = {max_slots}
         self.assertEqual(self.status()["pending_restart_fields"], ["host_repositories"])
         self.assertEqual(lane.pool.repos["deploy"].base, self.agent.repos[0].base)
         self.assertEqual(lane.pool.rows(), before)
+
+    def test_lane_readds_a_rolled_back_repo_when_its_pool_is_empty(self):
+        runner = self.idle_runner()
+        lane = runner.agents[1]
+        original = self.toml()
+        old_clone = self.root / "old-clone"
+        clone = self.agent.repos[0].base
+
+        def reconfigure(text):
+            self.path.write_text(text)
+            runner.cfg = config.load(self.path)
+            config_reload.sync_lane(runner, lane)
+
+        def with_repo(base):
+            return original + f'\n[[agents.repos]]\nname = "extra"\nbase = {json.dumps(str(base))}\n'
+
+        reconfigure(with_repo(old_clone))
+        self.assertEqual(lane.pool.repos["extra"].base, old_clone)
+        reconfigure(original)
+        self.assertEqual(lane.pool.rows(), [])
+        reconfigure(with_repo(clone))
+        self.assertTrue(lane.cfg is runner.cfg)
+        self.assertEqual(lane.pool.repos["extra"].base, clone)
+
+        slot = lane.pool.lease("fixture-attempt", "extra")
+        before = lane.pool.rows()
+        self.assertEqual([row["path"] for row in before], [str(slot)])
+        reconfigure(original)
+        self.assertEqual(lane.pool.repos["extra"].base, clone)
+        rolled_back = lane.cfg
+        reconfigure(with_repo(old_clone))
+        self.assertTrue(lane.cfg is rolled_back)
+        self.assertEqual(lane.pool.repos["extra"].base, clone)
+        self.assertEqual(lane.pool.rows(), before)
+
+    def guarded_toml(self):
+        root = self.root.resolve()
+        (root / "pool").mkdir()
+        (root / "operator").mkdir()
+        return self.toml(runner=f'''
+workspace_pool_root = {json.dumps(str(root / "pool"))}
+[runner.lane_write_boundary]
+protected_paths = {json.dumps([str(root / "operator")])}
+tmux_socket = {json.dumps(str(root / "state/tmux"))}
+provenance_socket = {json.dumps(str(root / "operator/sock"))}
+''')
+
+    @unittest.skipUnless(sys.platform == "darwin", "guarded Git requires Seatbelt")
+    def test_guarded_lease_preserves_rollback_registry_schema(self):
+        baseline = self.idle_runner()
+
+        def schema(store):
+            return [tuple(row) for row in store.db.execute(
+                "SELECT name, sql FROM main.sqlite_master ORDER BY name")]
+
+        before = schema(baseline.store)
+        for lane in baseline.agents:
+            lane.store.close()
+        baseline.store.close()
+
+        self.path.write_text(self.guarded_toml())
+        runner = self.idle_runner()
+        self.addCleanup(runner.store.close)
+        for lane in runner.agents:
+            self.addCleanup(lane.store.close)
+        pool = runner.agents[1].pool
+        slot = pool.lease("fixture-attempt", "app")
+        self.assertEqual(pool.release("fixture-attempt"), [])
+        runner.agents[0].store.mark("builder", "fixture-task", "fixture", "after-lease")
+
+        registry = Store(runner.store.path, initialize=False, readonly=True)
+        self.addCleanup(registry.close)
+        self.assertEqual(schema(registry), before)
+        self.assertEqual(registry.db.execute("SELECT state FROM slots WHERE path=?", (str(slot),)).fetchone()[0],
+                         "free")
+        snapshot = lane_snapshot.collect(registry, "builder", "fixture-transfer", runner.cfg.pool_root, set())
+        self.assertEqual([row["value"] for row in snapshot["tables"]["marks"]], ["after-lease"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "guarded Git requires Seatbelt")
+    def test_guarded_rollback_can_return_leased_repo_after_restart(self):
+        root = self.root.resolve()
+        original = self.guarded_toml().encode()
+        self.path.write_bytes(original)
+        runner = self.idle_runner()
+        lane = runner.agents[1]
+        cfg = runner.cfg
+        release = Path(launch_guard.__file__).resolve().parents[2]
+        plan = "a" * 64
+        binding = {
+            "release": str(release), "config": str(self.path.resolve()), "state": str(cfg.state_dir),
+            "config_sha256": launch_guard.digest(original), launch_guard.DISPATCH_PLAN_SHA256: plan,
+            **cfg.lane_write_boundary.profile_digests(release, self.path.resolve(), cfg.state_dir, cfg.pool_root,
+                                                       pool_owners=[agent.name for agent in cfg.agents]),
+        }
+        cfg.guarded_reload = guarded_config_reload.GuardedConfig.start(binding, original)
+        clone_root = root / "other-clone"
+        clone_root.mkdir()
+        clone = make_repo(clone_root)
+        changed = original.replace(b'args = []', b'args = ["--disallowedTools", "Edit"]')
+        changed += f'\n[[agents.repos]]\nname = "extra"\nbase = {json.dumps(str(clone))}\n'.encode()
+
+        def reconfigure(raw):
+            digest = launch_guard.digest(raw)
+            projection = {"version": 1, "install_plan_sha256": plan, "to_config_sha256": digest,
+                          "from_config_sha256": runner.config_reload.loaded_sha256}
+            self.path.write_bytes(raw)
+            with (patch.object(launch_guard, 'verify_dispatch_admission'),
+                  patch.object(launch_guard, 'read_config_reload_admission', return_value=json.dumps(projection))):
+                signal.raise_signal(signal.SIGHUP)
+                config_reload.poll_runner(runner)
+                config_reload.sync_lane(runner, lane)
+            self.assertEqual(runner.config_reload.error, "")
+            self.assertEqual(runner.config_reload.loaded_sha256, digest)
+
+        reconfigure(changed)
+        self.assertEqual(lane.adapter.extra_args, ["--disallowedTools", "Edit"])
+        self.assertIn("extra", {repo.name for repo in lane.lane_repos})
+        slot = lane.pool.lease("fixture-attempt", "extra")
+        reconfigure(original)
+        self.assertEqual(lane.adapter.extra_args, [])
+        self.assertNotIn("extra", {repo.name for repo in lane.lane_repos})
+        self.assertEqual(lane.pool.leased_to("fixture-attempt"), [str(slot)])
+        for old_lane in runner.agents:
+            old_lane.store.close()
+        runner.store.close()
+        resumed = self.idle_runner().agents[1]
+        self.assertNotIn("extra", {repo.name for repo in resumed.lane_repos})
+        self.assertNotIn("extra", resumed.pool.repos)
+        worker_store = Store(resumed.store.path)
+        self.addCleanup(worker_store.close)
+        worker_pool = resumed.pool.on_store(worker_store)
+        self.assertEqual(worker_pool.registered_repo("extra").base, clone)
+        self.assertEqual(resumed.pool.release("fixture-attempt"), [])
+        self.assertEqual([(row["path"], row["state"]) for row in resumed.pool.rows()], [(str(slot), "free")])
 
     def test_running_attempt_survives_reload_on_another_lane(self):
         card = task(1)
@@ -279,3 +450,124 @@ max_slots = {max_slots}
         self.assertNotIn("error", status["config_reload"])
         self.assertEqual(status["receipt"]["cfg_sha256"], config_receipt.digest(config.load(self.path)))
         self.assertEqual(runner.agents[1].pool.repos["app"].max_slots, 7)
+
+    def test_late_stop_notification_does_not_wake_next_wait(self):
+        runner = self.idle_runner()
+        reload = runner.config_reload
+        self.addCleanup(reload.close)
+        previous_stop = threading.Event()
+        self.addCleanup(previous_stop.set)
+        reload.wait(previous_stop, 0)
+        self.assertIsNone(reload.poll(runner.cfg, runner.store))
+
+        previous_stop.set()
+        readable, _, _ = select.select([reload._wake_rfd], [], [], 2)
+        self.assertEqual(readable, [reload._wake_rfd], "previous stop did not notify the pipe")
+
+        current_stop = threading.Event()
+        self.addCleanup(current_stop.set)
+        timeout = 0.1
+        started = time.monotonic()
+        config_reload.wait_runner(runner, current_stop, timeout)
+        self.assertGreaterEqual(
+            time.monotonic() - started, timeout, "stale stop woke the current wait"
+        )
+
+    def test_wait_preserves_sighup_from_the_pipe_for_poll(self):
+        runner = self.idle_runner()
+        reload = runner.config_reload
+        self.addCleanup(reload.close)
+        self.path.write_text(self.toml(changed=True))
+        signal.raise_signal(signal.SIGHUP)
+        # If SIGHUP arrives between poll's drain and flag reset, only its byte remains.
+        reload.requested = False
+
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        config_reload.wait_runner(runner, stop, 0.1)
+        self.tick_ok(runner)
+        self.assertEqual(runner.agents[1].pool.repos["app"].max_slots, 7)
+
+    def test_sighup_wakes_wait_runner_immediately_and_hot_reloads_expanded_fields(self):
+        self.path.write_text(self.toml().replace("poll_seconds = 1", "poll_seconds = 30"))
+        runner = self.idle_runner()
+        self.addCleanup(runner.config_reload.close)
+        stop = threading.Event()
+        woke = threading.Event()
+
+        def waiter():
+            config_reload.wait_runner(runner, stop, runner.cfg.poll_seconds)
+            woke.set()
+
+        t = threading.Thread(target=waiter, daemon=True)
+        t.start()
+        try:
+            time.sleep(0.05)
+            self.assertFalse(woke.is_set())
+            signal.raise_signal(signal.SIGHUP)
+            self.assertTrue(woke.wait(timeout=1.5), "wait_runner slept instead of waking on SIGHUP")
+            self.assertTrue(runner.config_reload.requested)
+        finally:
+            stop.set()
+            t.join(timeout=2)
+
+        # Repeated SIGHUPs before poll must remain lock-free and never deadlock
+        for _ in range(5):
+            signal.raise_signal(signal.SIGHUP)
+
+        updated = (
+            self.toml()
+            .replace("poll_seconds = 1", "poll_seconds = 30")
+            .replace("paused = false\n", 'paused = false\nlead = "alice"\nfeed_review = false\n')
+        )
+        self.path.write_text(updated)
+        signal.raise_signal(signal.SIGHUP)
+        self.tick_ok(runner)
+        self.assertEqual(runner.agents[1].agent.lead, "alice")
+        self.assertFalse(runner.agents[1].agent.feed_review)
+        self.assertEqual(self.status()["pending_restart_fields"], [])
+
+        # stop.set() must also wake wait_runner immediately without sleeping poll_seconds
+        stop_woke = threading.Event()
+        stop2 = threading.Event()
+
+        def stop_waiter():
+            config_reload.wait_runner(runner, stop2, runner.cfg.poll_seconds)
+            stop_woke.set()
+
+        t2 = threading.Thread(target=stop_waiter, daemon=True)
+        t2.start()
+        try:
+            time.sleep(0.05)
+            self.assertFalse(stop_woke.is_set())
+            stop2.set()
+            self.assertTrue(stop_woke.wait(timeout=1.5), "wait_runner slept instead of waking on stop")
+        finally:
+            stop2.set()
+            t2.join(timeout=2)
+
+        # Fields cached on AgentRunner/adapters or exec commands require restart
+        preamble = self.root / "preamble.txt"
+        preamble.write_text("cached preamble\n")
+        unreloadable = updated.replace(
+            'feed_review = false\n',
+            f'feed_review = false\npreamble_file = {json.dumps(str(preamble))}\ndecision_wake = "any"\nstart_gate_command = ["true"]\n',
+        )
+        self.path.write_text(unreloadable)
+        signal.raise_signal(signal.SIGHUP)
+        self.tick_ok(runner)
+        self.assertEqual(
+            self.status()["pending_restart_fields"],
+            ["agents.other.decision_wake", "agents.other.preamble_file", "agents.other.start_gate_command"],
+        )
+        # Verify agy-only mcp_allow also triggers restart_fields
+        from dataclasses import replace as dc_replace
+        agy_a = dc_replace(runner.cfg.agents[1], harness="agy", mcp_allow=[])
+        agy_b = dc_replace(agy_a, mcp_allow=["playwright"])
+        self.assertEqual(
+            config_reload.restart_fields(
+                dc_replace(runner.cfg, agents=[runner.cfg.agents[0], agy_a]),
+                dc_replace(runner.cfg, agents=[runner.cfg.agents[0], agy_b]),
+            ),
+            ["agents.other.mcp_allow"],
+        )

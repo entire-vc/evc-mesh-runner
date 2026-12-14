@@ -63,7 +63,8 @@ def main(argv: list[str]) -> int:
     with ExitStack() as stack:
         if wrapper is not None:
             try:
-                native = stack.enter_context(headless_enrollment.snapshot_argv(native, wrapper, directory))
+                native = stack.enter_context(headless_enrollment.snapshot_argv(
+                    native, wrapper, directory, guarded=write_policy is not None))
             except headless_enrollment.EnrollmentRefused as exc:
                 reason = str(exc)
                 phase('launch-probe-denied', launch_status='denied', launch_reason=reason)

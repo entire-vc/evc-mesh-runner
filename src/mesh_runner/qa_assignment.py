@@ -50,7 +50,7 @@ DATA: Path | None = None            # the PRIVATE frozen bundle: never packaged,
 PINS = {"brief.txt": "5422e262a6833b506e33203ed8212cc828e2393993ecd45da91ced5d7df0a96f",
         "policy.json": "3d3f06d516c5b4268e01342cb79c58f1be90ba1775de20e1ff5dc13e69f8e9cc",
         "schema.json": "eb3dc20f9d25ebd95bbd8f831ccd5c334d4bafd6b7b3e52c81942b05b48d9850"}
-CHECK_BASE = "https://mesh.entire.host/api/v1"          # fixed: never payload data, never configuration
+CHECK_BASE = ""                                         # optional MESH_RUNNER_QA_CHECK_BASE override; defaults to base_url/api/v1
 ROUTE = "/runner/host-local-qa/v1"
 MAX_EXPIRY_SECONDS = 28800
 CLOCK_SKEW_SECONDS = 120                                 # a /check answer older or newer than this is not "now"
@@ -343,6 +343,11 @@ def default_open(req, timeout=TIMEOUT):
     return opener.open(req, timeout=timeout)
 
 
+def check_base_for(base_url: str) -> str:
+    override = (os.environ.get("MESH_RUNNER_QA_CHECK_BASE") or CHECK_BASE).strip().rstrip("/")
+    return override if override else base_url.rstrip("/") + "/api/v1"
+
+
 class QAClient:
     """Receiver side of the QA routes and the host-local check. The scoped credential travels ONLY in ``Authorization``;
     the registered runner's token in ``X-Runner-Token``; no body ever carries a text or a token."""
@@ -356,7 +361,7 @@ class QAClient:
             raise ValueError("a QA credential and a registered runner token are required")
         self._credential, self._token = credential, runner_token
         self.base = base_url.rstrip("/") + "/api/v1" + ROUTE
-        self.check_base = CHECK_BASE + ROUTE
+        self.check_base = check_base_for(base_url) + ROUTE
         self.ident, self.root, self.clock, self._open, self.stop = ident, Path(ledger_root), clock, opener or default_open, stop
         self.admission_revision: int | None = None
         self.receiver_id: str | None = None

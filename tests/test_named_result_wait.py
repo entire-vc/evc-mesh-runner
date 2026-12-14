@@ -48,6 +48,8 @@ class ResultMesh(FakeMesh):
         self.receipt = {}
         self.error = None
         self.cancel_on_resolve = False
+        self.lose_cancel_reply = False
+        self.before_cancel = None
         self.lose_resolve_reply = False
         self.fail_before_resolve = False
         self.observing = False
@@ -109,7 +111,22 @@ class ResultMesh(FakeMesh):
         return co
 
     def resolve_wait(self, tid, wid, resolution, cause):
-        raise AssertionError("legacy met/cause must not deliver named results")
+        if resolution != "cancelled":
+            raise AssertionError("legacy met/cause must not deliver named results")
+        if tid != self.receipt["task_id"] or wid != self.receipt["id"]:
+            raise MeshError(404, "unknown wait")
+        self.resolves.append((wid, resolution, cause))
+        if self.before_cancel:
+            self.before_cancel()
+        if self.receipt.get("resolved_at"):
+            if self.receipt["resolution"] != resolution:
+                raise MeshError(409, "wait already ended")
+        else:
+            self.receipt.update(resolved_at=iso(), resolution=resolution, resolve_cause=cause)
+        if self.lose_cancel_reply:
+            self.lose_cancel_reply = False
+            raise MeshError(503, "lost cancellation reply")
+        return {"wait": copy.deepcopy(self.receipt)}
 
     def cancel_wait(self):
         if self.receipt.get("result_manifest"):
@@ -379,6 +396,147 @@ class ResultFlow(TypedTurn):
         self.assertEqual(a.wait["result_delivery"]["outcome"], "rejected")
         self.assertEqual(mesh.resolves[0][1:], ("met", "named result claimed"))
         self.assertNotIn("outcome=approved", a.wake_text)
+
+    def test_operator_inspect_closed_source_and_wrong_sha(self):
+        from mesh_runner.named_result_control import inspect_wait
+
+        r, mesh, a, _ = self.flow()
+        mesh.tasks[TARGET] = task(2, cat="done", assignee_id=PUBLISHER)
+        mesh.tasks[TARGET]["id"] = TARGET
+        wrong_head = artifact()
+        wrong_head["metadata"]["mesh_named_result"]["head_sha"] = "cd" * 20
+        mesh.items = [wrong_head]
+        view = inspect_wait(r.store, mesh, a.agent, a.task_id)
+        self.assertEqual((view["task_id"], view["wait_id"], view["attempt_id"]),
+                         (a.task_id, a.wait["mesh_wait_id"], a.id))
+        self.assertEqual(view["source"], {"task_id": TARGET, "status_category": "done"})
+        self.assertEqual(view["binding"], BINDING)
+        self.assertEqual((view["exact_result"], view["exact_artifact_count"]), ("pending", 0))
+        self.assertEqual(self.observe(r, a).state, "waiting")
+        self.assertFalse(mesh.resolves)
+        mesh.items.append(artifact(event=OTHER))
+        view = inspect_wait(r.store, mesh, a.agent, a.task_id)
+        self.assertEqual((view["exact_result"], view["exact_artifact_count"]), ("approved", 1))
+        a = self.observe(r, a)
+        self.assertEqual(a.state, "ready")
+        self.assertEqual(a.wait["result_delivery"]["artifacts"][0]["artifact_id"], OTHER)
+
+    def test_operator_cancel_exact_wait_and_resume_after_restart(self):
+        from mesh_runner.named_result_control import request_cancel
+
+        r, mesh, a, _ = self.flow()
+        wid = a.wait["mesh_wait_id"]
+        session_id = a.session_id
+        reason = "Source closed with a different revision"
+        with self.assertRaises(ValueError):
+            request_cancel(r.store, mesh, "other-lane", a.task_id, wid, a.id, reason)
+        for task_id, wait_id, attempt_id in ((OTHER, wid, a.id), (a.task_id, "old-wait", a.id),
+                                             (a.task_id, wid, OTHER)):
+            with self.assertRaises(ValueError):
+                request_cancel(r.store, mesh, a.agent, task_id, wait_id, attempt_id, reason)
+        operator_store = Store(r.store.path, initialize=False)
+        try:
+            args = (operator_store, mesh, a.agent, a.task_id, wid, a.id, reason)
+            self.assertEqual(request_cancel(*args)["status"], "requested")
+            self.assertEqual(request_cancel(*args)["status"], "requested")
+            with self.assertRaises(ValueError):
+                request_cancel(*args[:-1], "A different reason")
+            self.assertFalse(mesh.resolves)
+            self.assertEqual(r.store.get(a.id).state, "waiting")
+            mesh.lose_cancel_reply = True
+            r.WAKE_READ_FAILURES = 1
+            r.WAKE_READ_FAILURE_SPAN = dt.timedelta(0)
+            r._wake_budgeted(r.store.get(a.id))
+            self.assertEqual(mesh.receipt["resolution"], "cancelled")
+            self.assertEqual(r.store.get(a.id).state, "waiting")
+            self.assertEqual(request_cancel(*args)["status"], "requested")
+            r.store.close()
+            r.store = Store(operator_store.path)
+            r._wake_budgeted(r.store.get(a.id))
+            a = r.store.get(a.id)
+            self.assertEqual((a.id, a.state, a.session_id), (args[5], "ready", session_id))
+            self.assertEqual(runtime_state(a, a.agent), {"kind": "queued", "lane": a.agent})
+            self.assertIn(reason, a.wake_text)
+            self.assertIn("cancelled", a.wake_text)
+            self.assertNotIn("result_delivery", a.wait)
+            self.assertEqual(request_cancel(*args)["status"], "cancelled")
+            self.assertEqual(mesh.resolves, [(wid, "cancelled", reason)])
+            r.store.update(a, turns=a.turns + 1)
+            with self.assertRaises(ValueError):
+                request_cancel(*args)
+        finally:
+            operator_store.close()
+
+    def test_operator_cancel_retry_after_lost_reply_and_temporary_forbidden(self):
+        from mesh_runner.named_result_control import request_cancel
+
+        r, mesh, a, _ = self.flow()
+        wid = a.wait["mesh_wait_id"]
+        reason = "Source closed with a different revision"
+        args = (r.store, mesh, a.agent, a.task_id, wid, a.id, reason)
+        self.assertEqual(request_cancel(*args)["status"], "requested")
+        mesh.lose_cancel_reply = True
+        with self.assertRaises(MeshError) as lost_reply:
+            self.observe(r, r.store.get(a.id))
+        self.assertEqual(lost_reply.exception.status, 503)
+        self.assertEqual(mesh.receipt["resolution"], "cancelled")
+
+        def forbidden():
+            raise MeshError(403, "receipt temporarily forbidden")
+
+        mesh.on_receipt = forbidden
+        blocked = self.observe(r, r.store.get(a.id))
+        self.assertEqual(blocked.state, "waiting")
+        self.assertIn("HTTP 403", blocked.wait["result_blocked"])
+
+        mesh.on_receipt = None
+        self.assertEqual(request_cancel(*args)["status"], "requested")
+        ready = self.observe(r, r.store.get(a.id))
+        self.assertEqual((ready.state, ready.id, ready.session_id), ("ready", a.id, a.session_id))
+        self.assertNotIn("result_blocked", ready.wait)
+        self.assertIn(reason, ready.wake_text)
+        self.assertEqual(request_cancel(*args)["status"], "cancelled")
+        self.assertEqual(mesh.resolves, [(wid, "cancelled", reason)])
+
+    def test_operator_cancel_refuses_cancellation_without_matching_local_request(self):
+        from mesh_runner.named_result_control import request_cancel
+
+        for staged_reason in (None, "A different operator reason"):
+            with self.subTest(staged_reason=staged_reason):
+                r, mesh, a, _ = self.flow()
+                args = (r.store, mesh, a.agent, a.task_id, a.wait["mesh_wait_id"], a.id)
+                if staged_reason is not None:
+                    self.assertEqual(request_cancel(*args, staged_reason)["status"], "requested")
+                mesh.cancel_wait()
+                blocked = self.observe(r, r.store.get(a.id))
+                self.assertIn("result_blocked", blocked.wait)
+                with self.assertRaisesRegex(ValueError, "already resolved on Mesh"):
+                    request_cancel(*args, staged_reason or "operator cancel")
+                self.assertEqual(r.store.get(a.id).wait, blocked.wait)
+                self.assertFalse(mesh.resolves)
+
+    def test_operator_cancel_preserves_parallel_seal(self):
+        from mesh_runner.named_result_control import request_cancel
+
+        r, mesh, a, _ = self.flow()
+        mesh.items = [artifact()]
+        # Persist an ordinary seal intent, then simulate that request reaching Mesh
+        # between the cancellation observer's receipt read and cancellation write.
+        mesh.fail_before_resolve = True
+        with self.assertRaises(MeshError):
+            self.observe(r, a)
+        a = r.store.get(a.id)
+        wait_id = a.wait["mesh_wait_id"]
+        args = (r.store, mesh, a.agent, a.task_id, wait_id, a.id, "Cancel this wait")
+        self.assertEqual(request_cancel(*args)["status"], "requested")
+        mesh.before_cancel = lambda: mesh.resolve_named_result(a.task_id, wait_id, a.wait["result_intent"])
+        a = self.observe(r, r.store.get(a.id))
+        self.assertEqual(a.state, "ready")
+        self.assertEqual(mesh.receipt["resolution"], "met")
+        self.assertEqual(a.wait["result_delivery"], mesh.receipt["result_manifest"])
+        self.assertEqual(a.wait["result_delivery"]["artifacts"][0]["artifact_id"], EVENT)
+        with self.assertRaises(ValueError):
+            request_cancel(*args)
 
     def test_registration_race_and_source_closure_do_not_decide(self):
         r, mesh, a, _ = self.flow()

@@ -36,6 +36,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS maintenance_one_held_per_attempt
     ON maintenance_windows(attempt) WHERE state='held';
 CREATE UNIQUE INDEX IF NOT EXISTS maintenance_one_held_per_slot
     ON maintenance_windows(slot) WHERE state='held';
+CREATE INDEX IF NOT EXISTS maintenance_finished_by_attempt
+    ON maintenance_windows(attempt, generation) WHERE state='finished';
 """
 
 
@@ -65,6 +67,14 @@ def window(store, window_id: str) -> dict | None:
     ensure(store)
     row = store.db.execute("SELECT * FROM maintenance_windows WHERE window=?", (window_id,)).fetchone()
     return dict(row) if row else None
+
+
+def latest_finished(store, attempt: str, generation: str) -> str:
+    """The latest committed repair for this wait, visible to every observer."""
+    row = store.db.execute(
+        "SELECT window FROM maintenance_windows WHERE attempt=? AND generation=? AND state='finished' "
+        "ORDER BY rowid DESC LIMIT 1", (attempt, generation)).fetchone()
+    return row['window'] if row else ''
 
 
 def validate(r: dict, agent: str) -> None:

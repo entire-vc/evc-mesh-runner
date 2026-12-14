@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 import time
 import uuid
 from pathlib import Path
@@ -23,6 +24,10 @@ PREFIX = 'local_canon:'
 HANDBACK = 'local_canon_handback:'
 REVIEW_HANDBACK = 'local_canon_review_handback:'
 FIELDS = spool.FIELDS | {'operation', 'repo', 'source', 'binding_id'}
+
+
+class HandbackConfigDrift(WorkspaceError):
+    """The running configuration cannot currently validate a handback."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -297,6 +302,15 @@ def _review_handback(r, a, task, source, row):
     return {'request': request, 'review': True}
 
 
+def _handback_config_source(r, repo):
+    reason, source = r._admission_drift(repo, local=True)
+    if reason in ('agent config drift', 'runner config drift', 'repository config drift', 'config unreadable'):
+        raise HandbackConfigDrift(f'ownership checkpoint: {repo}: config drift (restart required): {reason}')
+    if reason:
+        raise ValueError('registered local source changed')
+    return source
+
+
 def _handback_source(r, request, task, *, destination=''):
     """Prove the old writer, original grant, registered clone and exact saved snapshot."""
     task_id, repo = request['task'], request['repo']
@@ -318,9 +332,8 @@ def _handback_source(r, request, task, *, destination=''):
     if (not binding or binding['phase'] != 'active' or binding['binding_id'] != request['binding_id']
             or binding['source'] != request['source']):
         raise ValueError('historic admission does not match')
-    drift, source = r._admission_drift(repo, local=True)
-    if (drift or any(s.name == repo or s.base.resolve() == source.spec.base.resolve()
-                     for s in r.lane_repos)
+    source = _handback_config_source(r, repo)
+    if (any(s.name == repo or s.base.resolve() == source.spec.base.resolve() for s in r.lane_repos)
             or r.pool.repos.get(repo, source.spec) != source.spec
             or fingerprint(source, r.env) != request['source']):
         raise ValueError('registered local source changed')
@@ -380,8 +393,7 @@ def _legacy_lane_source(r, a, task, old, row, registered):
             or row['phase'] not in ('released', 'transferred')
             or Path(row['source']).parent != r.pool.root / repo):
         raise ValueError('legacy checkpoint owner or source differs')
-    drift, current = r._admission_drift(repo, local=True)
-    if drift or current != registered:
+    if _handback_config_source(r, repo) != registered:
         raise ValueError('registered local source changed')
     _source_manifest(r, old, row)
     return fingerprint(registered, r.pool.env)
@@ -423,6 +435,8 @@ def prepare_handback(r, a, task, source, rows):
             spec, current = _handback_source(r, request, task, destination=a.id)
             if current != row:
                 raise ValueError('source row changed')
+        except HandbackConfigDrift:
+            raise
         except (AttributeError, KeyError, TypeError, ValueError, OSError, WorkspaceError) as exc:
             raise OwnershipAdmissionRefused(
                 f'ownership checkpoint: {repo}: local canonical handback requires a fresh exact admission') from exc
@@ -561,6 +575,24 @@ def _restore_waiting(r, a, request: dict):
     return r.store.get(a.id)
 
 
+def _clean_wait_inventory(r, a) -> dict[str, str] | None:
+    from . import waiting_worktrees
+
+    # These are preferred paths for ordinary wake, where they may be reissued
+    # or replaced. Admission must neither reclaim nor inspect their checkouts.
+    released = waiting_worktrees.released(r, a)
+    if (not isinstance(released, dict) or not released or r.pool._checkpoint_rows(a.id)
+            or released.keys() - {spec.name for spec in r.lane_repos}):
+        return None
+    for repo, path in released.items():
+        if not isinstance(path, str):
+            return None
+        slot = Path(path)
+        if slot.parent != r.pool.root / repo or not re.fullmatch(r'slot-[1-9]\d*', slot.name):
+            return None
+    return released
+
+
 def _handle(r, request: dict, receipt: dict) -> str:
     a = r.store.get(request['attempt'])
     if (a is None or request['agent'] != r.agent.name or a.agent != r.agent.name
@@ -581,7 +613,8 @@ def _handle(r, request: dict, receipt: dict) -> str:
     repo = request['repo']
     if any(s.name == repo for s in r.lane_repos):
         return 'rejected_inventory'
-    if not a.workspaces or len(set(a.workspaces)) != len(a.workspaces):
+    released = None if a.workspaces else _clean_wait_inventory(r, a)
+    if (not a.workspaces and released is None) or len(set(a.workspaces)) != len(a.workspaces):
         return 'rejected_inventory'
     reason, source = r._admission_drift(repo, local=True)
     if reason:
@@ -688,8 +721,16 @@ def _handle(r, request: dict, receipt: dict) -> str:
         return 'rejected_pool'
     binding.update(phase='active', path=path)
     notice = json.dumps({'attempt': a.id, 'repo': repo, 'path': path})
+
+    def validate_lease():
+        owned = [(row['path'], row['pool'], row['state']) for row in r.pool.rows() if row['attempt'] == a.id]
+        expected = [(row['path'], row['pool'], 'leased') for row in others]
+        expected.append((path, r.pool._pool(repo), 'leased'))
+        return sorted(owned) == sorted(expected) and (
+            released is None or released == _clean_wait_inventory(r, a))
+
     ok = _commit(r, a, request, {binding_key: json.dumps(binding), r.ADMISSION_NOTICE: notice},
-                 [*a.workspaces, path])
+                 [*a.workspaces, path], validate=validate_lease)
     receipt['path'] = path
     return 'admitted' if ok else 'failed_preserved'
 

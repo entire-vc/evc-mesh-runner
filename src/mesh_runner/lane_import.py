@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from . import auth, git_index_admission, workspace
+from . import auth, workspace
 from .lane_snapshot import _COLUMNS, _LOCAL_TABLES, _marks, collect
 from .lane_transfer import Refused, _SCHEMA, fence_record
 from .store import iso
@@ -26,8 +26,13 @@ _PK = dict(attempts=['id'], marks=['agent', 'task_id', 'key'], slots=['path'],
 _RECEIPT = '_lane_transfer_import:'
 # Optional tables normally created lazily by pool operations. Never accept DDL
 # from a capsule, and never construct a WorkspacePool through the admission fence.
+_GIT_INDEX_REQUESTS_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS git_index_requests ("
+    "request_id TEXT PRIMARY KEY, "
+    "task TEXT NOT NULL, attempt TEXT NOT NULL, issued INTEGER NOT NULL)"
+)
 _OPTIONAL = (
-    workspace.SCHEMA, git_index_admission.SCHEMA,
+    workspace.SCHEMA, _GIT_INDEX_REQUESTS_SCHEMA,
     'CREATE TABLE IF NOT EXISTS workspace_checkpoints ('
     'owner TEXT, attempt TEXT, repo TEXT, checkpoint TEXT, source TEXT, phase TEXT, target TEXT, '
     'PRIMARY KEY(owner,attempt,repo))',

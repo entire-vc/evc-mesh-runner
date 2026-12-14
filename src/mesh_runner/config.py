@@ -61,13 +61,16 @@ written inline: ``key_file`` / ``key_env`` for the Mesh agent key and
 """
 from __future__ import annotations
 
+import errno
 import logging
 import math
 import os
 import re
+import stat
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import artifact_peer, asks, catalog_launch, effort_policy, lane_write_policy
 from . import runtime_identity
@@ -78,6 +81,9 @@ from . import pricing as _pricing
 from .adapters.neurohub import HARNESSES as NEUROHUB_HARNESSES
 from .selection import Policy
 from .workspace import RepoSpec
+
+if TYPE_CHECKING:
+    from .guarded_config_reload import GuardedConfig
 
 log = logging.getLogger("mesh_runner")
 
@@ -182,14 +188,11 @@ RETIRED_RUNNER_OPTIONS: dict[str, str] = {
     "recovery_supersede_authors": "its value is fixed at an empty list",
     "review_gate_hold_minutes": "its value is fixed at 30.0",
     "review_gate_hold_pattern": "its value is fixed at the built-in pattern",
-    "review_label_prefix": 'its value is fixed at "verified-by:"',
     "review_own_verdict_pattern": "its value is fixed at the built-in pattern; the per-agent "
                                   "review_own_verdict_pattern still applies",
     "review_refeed_hours": "its value is fixed at 4.0",
     "review_starts_per_tick": "its value is fixed at 1",
     "review_unstartable_retry_minutes": "its value is fixed at 60.0",
-    "review_verdict_pattern": "its value is fixed at the built-in pattern; the per-agent review_verdict_pattern "
-                              "still applies",
     "session_reports": "its value is fixed at true",
     "straggler_grace_minutes": "its value is fixed at 30",
     "turn_cap_progress_min": "its value is fixed at 3",
@@ -235,16 +238,28 @@ def _workspace_pool_root(value) -> Path | None:
     return Path(raw)
 
 
-def _bob_checkout_scope(value) -> Path | None:
+def _bob_checkout_scope(value) -> tuple[Path | None, str]:
     if value is None:
-        return None
+        return None, ""
     key = "[runner.bob_checkout_scope].policy_file"
-    if not isinstance(value, dict) or set(value) != {"policy_file"} or not isinstance(value["policy_file"], str):
-        raise ConfigError(f"{key} is required as the sole field in the installation table")
+    if (not isinstance(value, dict) or not (set(value) <= {"policy_file", "pool"})
+            or not isinstance(value.get("policy_file"), str)):
+        raise ConfigError(f"{key} is required in the installation table (optional: pool)")
+    pool = value.get("pool", "")
+    if not isinstance(pool, str) or ("pool" in value and not pool.strip()):
+        raise ConfigError("[runner.bob_checkout_scope].pool must be a non-empty string")
     try:
-        return _workspace_pool_root(value["policy_file"])
+        return _workspace_pool_root(value["policy_file"]), pool.strip()
     except ConfigError:
         raise ConfigError(f"{key} must be an explicit normalized absolute path") from None
+
+
+def _label_prefix(value) -> str:
+    if value is None:
+        return "verified-by:"
+    if not isinstance(value, str):
+        raise ConfigError("[runner] review_label_prefix must be a string")
+    return value
 
 
 def _writer_lock(value) -> Path | None:
@@ -291,7 +306,25 @@ def read_env_file(path: Path | None) -> dict[str, str]:
     out: dict[str, str] = {}
     if not path:
         return out
-    for line in path.read_text().splitlines():
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise ConfigError(f"env_file {path} must not be a symlink") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError(f"env_file {path} must be a regular file")
+        if st.st_mode & 0o077:
+            raise ConfigError(f"env_file {path} is readable by group/others; chmod 600")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -390,27 +423,6 @@ class CatalogWorkspace:
     home: Path = Path()
     catalog_dir: Path = Path()
     manifest: Path | None = None
-
-
-@dataclass
-class GitIndexAdmissionConfig:
-    """`[git_index_admission]`: reviewed pin of the one narrow Git-index admission policy
-    (git_index_admission.py). Absent = the operation is refused."""
-    policy: Path | None = None
-    policy_sha256: str = ""
-    revocations: Path | None = None
-
-
-def _git_index_admission(raw) -> "GitIndexAdmissionConfig | None":
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ConfigError("[git_index_admission] must be a table")
-    pin = str(raw.get("policy_sha256", "")).lower()
-    policy, revocations = _path(raw.get("policy")), _path(raw.get("revocations"))
-    if not (policy and revocations and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)):
-        raise ConfigError("[git_index_admission] needs policy, a 64-hex policy_sha256 and revocations")
-    return GitIndexAdmissionConfig(policy=policy, policy_sha256=pin, revocations=revocations)
 
 
 @dataclass
@@ -551,7 +563,6 @@ class RunnerConfig:
     # Directory names a WAIT snapshot leaves out (when nothing under them is tracked): build caches.
     checkpoint_exclude_names: tuple = (".gocache", "node_modules", "target", ".venv", "__pycache__", "var")
     recovery_supersede_authors: tuple = ()   # Mesh agent ids besides the receipt author whose comment may supersede a recovery gate
-    receipt_wait_v1: bool = False      # `WAIT receipt:#<card8>` on an operator-armed Telegram receipt registration
     gmail_watch_v1: bool = False       # `WAIT gmail:<id>` on an operator-registered read-only Gmail observation (docs/gmail-watch.md)
     gmail_watch_reader: tuple = ()     # fixed argv of the read-only wrapper (JSON on stdin/stdout); never a shell string
     gmail_watch_interval_seconds: float = 120.0
@@ -718,7 +729,6 @@ class RunnerConfig:
     background_wait_minutes: float = 45.0
     catalog: CatalogConfig = field(default_factory=CatalogConfig)
     api: object = None                  # api_mode.ApiConfig: [api] spend pools and key carriers
-    git_index_admission: "GitIndexAdmissionConfig | None" = None
     mesh_basic_auth: str = field(default="", repr=False)   # "user:pass" for a Mesh behind HTTP basic auth
     # Mesh extension: the service endpoint (/healthz, /mesh/install, /mesh/events) and the extension
     # actor token that replaces basic auth + agent key. Off unless `[extension]` says so.
@@ -784,7 +794,10 @@ class RunnerConfig:
         default_factory=dict, init=False, compare=False, repr=False)   # from the guarded singleton handoff
     guarded_limit_router: VerifiedAdapter | None = field(
         default=None, init=False, compare=False, repr=False)   # from the guarded singleton handoff
+    guarded_reload: GuardedConfig | None = field(
+        default=None, init=False, compare=False, repr=False)   # from the guarded singleton handoff
     bob_checkout_scope: Path | None = None
+    bob_checkout_scope_pool: str = ""
 
     @property
     def pool_root(self) -> Path:
@@ -1381,10 +1394,12 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
     spend_turn_fields, spend_account_refs = _spend_report(raw.get("spend_report"))
+    scope_policy_file, scope_pool = _bob_checkout_scope(r.get("bob_checkout_scope"))
     cfg = RunnerConfig(
         mesh_url=r["mesh_url"],
         runtime_identity=identity_pin,
-        bob_checkout_scope=_bob_checkout_scope(r.get("bob_checkout_scope")),
+        bob_checkout_scope=scope_policy_file,
+        bob_checkout_scope_pool=scope_pool,
         state_dir=state_dir,
         workspace_pool_root=_workspace_pool_root(r.get("workspace_pool_root")),
         agents=agents,
@@ -1420,6 +1435,8 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         cardless_question_lanes=[v.strip() for v in cardless],
         hold_labels=tuple(hold),
         review_own_hold_hours=float(r.get("review_own_hold_hours", 1.0)),
+        review_verdict_pattern=_pattern(r.get("review_verdict_pattern", DEFAULT_VERDICT_PATTERN), "[runner]"),
+        review_label_prefix=_label_prefix(r.get("review_label_prefix")),
         daily_next_budget=int(r.get("daily_next_budget", 6)),
         project_leads={str(k): str(v) for k, v in (raw.get("project_leads") or {}).items()},
         daily_wait_budget=int(r.get("daily_wait_budget", 8)),
@@ -1432,7 +1449,6 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         catalog=_catalog(raw.get("catalog"), _path(r.get("state_dir") or _default_state_dir())),
         api=_api_mode.parse_config(raw.get("api"), _path(r.get("state_dir") or _default_state_dir()),
                                    _path((raw.get("catalog") or {}).get("manifest")), ConfigError),
-        git_index_admission=_git_index_admission(raw.get("git_index_admission")),
         extension_enabled=ext.get("enabled", False) is True,
         extension_host=str(ext.get("host", "127.0.0.1")),
         extension_port=_positive(ext.get("port", 8787), "[extension] port", integer=True),

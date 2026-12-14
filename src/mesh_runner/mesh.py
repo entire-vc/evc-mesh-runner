@@ -24,6 +24,7 @@ from typing import Any
 
 from . import checkout_fence, coalesced_http, progress
 from . import observation_budget as budget
+from .coalesced_http import SafeRedirectHandler
 
 log = logging.getLogger("mesh_runner")
 
@@ -417,13 +418,15 @@ class MeshClient:
         return sorted((c for c in items if _stamp(c.get("created_at") or "") >= cutoff),
                       key=lambda c: c.get("created_at") or "")
 
-    def comments_all(self, task_id: str, page_size: int = 100, max_pages: int = 100) -> list[dict]:
+    def comments_all(self, task_id: str, page_size: int = 100, max_pages: int = 100,
+                     *, max_bytes: int | None = None) -> list[dict]:
         """EVERY comment of the card, oldest first (a receipt must be found however old it is)."""
         items: list[dict] = []
         page = 1
         while page <= max_pages:
             res = self.request("GET", f"/tasks/{task_id}/comments",
-                               query={"limit": page_size, "page_size": page_size, "page": page})
+                               query={"limit": page_size, "page_size": page_size, "page": page},
+                               **({} if max_bytes is None else {"max_bytes": max_bytes}))
             res = res if isinstance(res, dict) else {"items": res or []}
             items += _items(res)
             if page >= int(res.get("total_pages") or 1):

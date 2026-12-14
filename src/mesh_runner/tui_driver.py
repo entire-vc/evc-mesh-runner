@@ -24,6 +24,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 if __package__ in (None, ""):                         # run as a file by the runner
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -368,6 +369,12 @@ class HostBusy(DriverError):
 
 class Cancelled(Exception):
     pass
+
+
+class CodexPromptStart(NamedTuple):
+    offset: int
+    turn_id: str
+    matched: bool
 
 
 class Driver:
@@ -1255,7 +1262,7 @@ class Driver:
     def accepted(self, base: int, busy_before: bool) -> bool:
         """Non-Codex uptake: Claude's UserPromptSubmit identifies its Stop.
 
-        Codex acceptance requires rollout_acceptance(); notify and busy alone cannot bind a root/turn.
+        Codex acceptance requires a matched rollout prompt; notify and busy alone cannot bind a root/turn.
         """
         if self.harness == "codex":
             return False
@@ -1277,9 +1284,10 @@ class Driver:
         except (KeyError, TypeError, ValueError, OverflowError):
             return 0
 
-    def rollout_acceptance(self, thread: str, bound_path: str, cursor: int | None,
-                           prefix: str, sent_at: float) -> tuple[str, int, str] | None:
-        """Return the sole current root, its task start byte and native turn id."""
+    def rollout_prompt(self, thread: str, bound_path: str, cursor: int | None,
+                       prefix: str, sent_at: float, *,
+                       allow_pending: bool) -> tuple[str, CodexPromptStart] | None:
+        """Find a matched prompt or an open task awaiting input in the bound root."""
         home = self.env.get("CODEX_HOME") or os.path.join(self.env.get("HOME") or os.path.expanduser("~"), ".codex")
         sessions = Path(home).resolve() / "sessions"
         if thread:
@@ -1326,7 +1334,10 @@ class Driver:
                     chunk = fh.read(ROLLOUT_HEAD + 1)
                     if len(chunk) > ROLLOUT_HEAD:
                         continue
-                    candidate = self.rollout_prompt_start(chunk, start_at, sent_at if not thread else None)
+                    candidate = self.rollout_prompt_start(
+                        chunk, start_at, sent_at if not thread else None,
+                        allow_pending=bool(thread) and allow_pending,
+                    )
                     if candidate and thread:
                         fh.seek(0)
                         if hashlib.sha256(fh.read(cursor)).hexdigest() != prefix:
@@ -1336,12 +1347,12 @@ class Driver:
             if candidate:
                 if found:
                     return None
-                found = (path, *candidate)
+                found = (path, candidate)
         return found
 
-    def rollout_prompt_start(self, chunk: bytes, offset: int,
-                             since: float | None) -> tuple[int, str] | None:
-        """Bind exact user input to the native start that precedes it in this root."""
+    def rollout_prompt_start(self, chunk: bytes, offset: int, since: float | None, *,
+                             allow_pending: bool) -> CodexPromptStart | None:
+        """Bind exact input to its native start. A resumed root may show the start first."""
         # A partial final record may hide another request. Retry after the writer completes it.
         if not chunk.endswith(b"\n"):
             return None
@@ -1390,7 +1401,11 @@ class Driver:
             if active and said == expected and item.get("turn_id") in (None, active[1]):
                 found = active
             active = None
-        return found
+        if found:
+            return CodexPromptStart(*found, matched=True)
+        if allow_pending and active and not user_seen:
+            return CodexPromptStart(*active, matched=False)
+        return None
 
     def done(self, base: int) -> dict | None:
         """The last end-of-turn event of OUR prompt. Claude: Stop/StopFailure carrying our
@@ -1617,13 +1632,20 @@ class Driver:
         deadline = self.clock() + self.t["accept"]
         extra_wait = False
         starting_since = None                            # Codex: since when its start-up marker is on screen
-        receipt = None
+        native_deadline = None
         while True:
             if self.harness == "codex":
-                receipt = self.rollout_acceptance(thread, bound_path, cursor, rollout_prefix, sent_at)
-                if receipt:
-                    self.rollout, cursor, self.turn_id = receipt
-                    break
+                observation = self.rollout_prompt(
+                    thread, bound_path, cursor, rollout_prefix, sent_at, allow_pending=native_deadline is None,
+                )
+                if observation:
+                    path, start = observation
+                    if start.matched:
+                        self.rollout, cursor, self.turn_id = path, start.offset, start.turn_id
+                        break
+                    # Codex can compact a resumed thread after task_started and before recording
+                    # the prompt. Give native preparation a bounded window without acknowledging it.
+                    native_deadline = self.clock() + self.t["startup_wait"]
             if self.accepted(base, busy_before):
                 break
             self.beat()
@@ -1631,6 +1653,13 @@ class Driver:
                 self.interrupt(base)
             if self.window_state() != "alive":
                 raise DriverError("interactive session exited: " + self.tail(), close=True)
+            if native_deadline is not None:
+                # Keep the deadline if a record is partially written or the screen goes quiet.
+                if self.clock() > native_deadline:
+                    raise DriverError("the session did not take the prompt after the native turn started: "
+                                      + self.tail(), close=True)
+                self.sleep(self.t["poll"])
+                continue
             if self.busy():                              # queued behind running work: not refused
                 deadline = max(deadline, self.clock() + self.t["accept"])
             if self.starting():
@@ -1658,7 +1687,7 @@ class Driver:
         self.prompt_taken = True                         # from here a retry could deliver it twice
         self.sent_size = self.progress_size()
         self.scan_from = self.sent_size if cursor is None else cursor
-        if receipt and not thread and self.prompt_intent:
+        if self.harness == "codex" and not thread and self.prompt_intent:
             with open(self.rollout, "rb") as fh:
                 facts = dict(session_id=self.rollout_thread(), rollout=self.rollout, rollout_cursor=self.scan_from,
                              rollout_prefix=hashlib.sha256(fh.read(self.scan_from)).hexdigest())

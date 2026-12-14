@@ -49,7 +49,8 @@ class Caller(unittest.TestCase):
         write_delivery(self.driver.dir, self.driver.key, {
             "token": self.driver.prompt_intent, "sha256": self.driver.prompt_sha256, "phase": "received"
         })
-        self.driver.t.update(poll=0.1, accept=0.3, settle=0.1, first_settle=0.1, beat=0.05, scan=10)
+        self.driver.t.update(poll=0.1, accept=0.3, settle=0.1, first_settle=0.1, beat=0.05, scan=10,
+                             startup_wait=1.5)
         self.now = self.fixture.now.timestamp()
         self.driver.progress["started"] = self.fixture.now.timestamp() - 0.1
         self.driver.clock = lambda: self.now
@@ -102,6 +103,12 @@ class Caller(unittest.TestCase):
             self.path.write_text(text)
         if self.case == "delayed-native":
             return
+        if self.case in ("preparing", "preparing-refused", "preparing-unknown", "preparing-wrong-prompt"):
+            append_jsonl(self.path, [
+                self.event("event_msg", {"type": "thread_settings_applied", "thread_id": THREAD}),
+                self.event("event_msg", {"type": "task_started", "turn_id": NATIVE_TURN}),
+            ])
+            return
         if self.case == "duplicate":
             self.native_turn(self.root(9))
         if self.case in ("tool-only", "foreign-notify", "busy-only"):
@@ -141,15 +148,22 @@ class Caller(unittest.TestCase):
             if not getattr(self, "native_published", False):
                 self.native_turn(self.path)
                 self.native_published = True
+        if self.sent_at is not None and self.case in ("preparing", "preparing-refused", "preparing-wrong-prompt"):
+            if self.now - self.sent_at >= 1.05 and not getattr(self, "native_published", False):
+                self.assertEqual(read_delivery(self.driver.dir, self.driver.key)["phase"], "send-intent")
+                text = PROMPT + " other input" if self.case == "preparing-wrong-prompt" else PROMPT
+                self.native_turn(self.path, text, start=False)
+                self.native_published = True
         if self.sent_at is None or self.now - self.sent_at < 0.8:
             return
-        if self.case in ("fresh", "bound", "normalized", "typed-error", "busy-first", "delayed-native", "incomplete") and self.driver.prompt_taken:
+        if self.case in ("fresh", "bound", "normalized", "typed-error", "busy-first", "delayed-native",
+                         "incomplete", "preparing", "preparing-refused") and self.driver.prompt_taken:
             self.hold_polls += 1
             self.assertIsNone(self.driver.done(0), "title notify must not end the accepted task")
             if self.hold_polls == 1:
                 self.fixture.notify(PROMPT, NATIVE_TURN)
                 self.assertIsNone(self.driver.done(0), "wrong-thread notify must not end the accepted task")
-                if self.case == "typed-error":
+                if self.case in ("typed-error", "preparing-refused"):
                     append_jsonl(self.path, [self.event("event_msg", {
                         "type": "task_complete", "turn_id": NATIVE_TURN,
                         "error": {"codex_error_info": "provider", "message": "synthetic failure"},
@@ -224,6 +238,31 @@ class Caller(unittest.TestCase):
     def test_typed_terminal_error_is_preserved(self):
         result = self.positive("typed-error")
         self.assertIn("provider: synthetic failure", result["event"]["no-reply"])
+
+    def test_resume_waits_for_exact_input_during_preturn_compaction(self):
+        self.bind_existing()
+        result = self.positive("preparing")
+        self.assertEqual(result["event"]["last-assistant-message"], "Synthetic completion")
+
+    def test_resume_reports_typed_refusal_after_matching_input(self):
+        self.bind_existing()
+        result = self.positive("preparing-refused")
+        self.assertIn("provider: synthetic failure", result["event"]["no-reply"])
+
+    def test_resume_with_only_a_task_start_remains_unproven(self):
+        self.bind_existing()
+        self.refused("preparing-unknown")
+        self.assertGreaterEqual(self.now - self.sent_at, self.driver.t["startup_wait"])
+        self.assertLess(self.now - self.sent_at, self.driver.t["startup_wait"] + 0.5)
+        self.assertEqual(read_delivery(self.driver.dir, self.driver.key)["phase"], "send-intent")
+        self.assertEqual(self.terminal.enters, 1)
+
+    def test_resume_does_not_accept_different_input_after_preparation(self):
+        self.bind_existing()
+        self.refused("preparing-wrong-prompt")
+        self.assertTrue(self.native_published)
+        self.assertEqual(read_delivery(self.driver.dir, self.driver.key)["phase"], "send-intent")
+        self.assertEqual(self.terminal.enters, 1)
 
     def refused(self, case):
         self.case = case

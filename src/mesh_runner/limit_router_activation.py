@@ -2,25 +2,31 @@
 from __future__ import annotations
 
 import ast
+import base64
 import builtins
 import hashlib
 import importlib
 import importlib.abc
 import importlib.util
 import io
+import json
 import os
 import re
+import socket
 import stat
+import subprocess
 import sys
+import threading
+import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
-from types import CodeType
-
 PIN_FILE = '_limit_router_pin.py'
 RECEIPT = 'limit_router_adapter'
 _PACKAGE = '_mesh_runner_limit_adapter'
 _MAX_BYTES = 8 * 1024 * 1024
+_MAX_FRAME = 2 * _MAX_BYTES
+_TIMEOUT = 30
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -76,25 +82,20 @@ def _read_bundle(release: Path) -> bytes:
 @dataclass(frozen=True)
 class VerifiedAdapter:
     lane: str
-    sources: dict[str, CodeType]
+    sources: dict[str, bytes]
 
     def build(self, config: Path):
-        if any(name == _PACKAGE or name.startswith(_PACKAGE + '.') for name in sys.modules):
-            raise AdapterRefused('limit-router-adapter-already-loaded')
-        loader = _PinnedPackage(self.sources)
-        sys.meta_path.insert(0, loader)
+        router = _Router({
+            "lane": self.lane, "config": str(config),
+            "sources": {name: base64.b64encode(code).decode("ascii")
+                        for name, code in self.sources.items()},
+        })
         try:
-            package = importlib.import_module(_PACKAGE)
-            router = package.build_limit_router(config, self.lane)
-            if not callable(router):
-                raise TypeError()
-            return router
-        except Exception:
-            sys.meta_path.remove(loader)
-            for name in tuple(sys.modules):
-                if name == _PACKAGE or name.startswith(_PACKAGE + '.'):
-                    del sys.modules[name]
+            router._start_worker(time.monotonic() + _TIMEOUT)
+        except (OSError, ValueError, EOFError):
+            router.close()
             raise AdapterRefused('limit-router-adapter-load-failed') from None
+        return router
 
 
 def verify(release: Path, pin: dict[str, str], lanes: list[str]) -> VerifiedAdapter:
@@ -118,7 +119,9 @@ def verify(release: Path, pin: dict[str, str], lanes: list[str]) -> VerifiedAdap
                 if name in sources:
                     raise ValueError()
                 path = release / 'activation' / 'limit-router.zip' / entry.filename
-                sources[name] = compile(archive.read(entry), str(path), 'exec', dont_inherit=True)
+                code = archive.read(entry)
+                compile(code, str(path), 'exec', dont_inherit=True)
+                sources[name] = code
             if _PACKAGE not in sources:
                 raise ValueError()
     except (OSError, EOFError, ValueError, SyntaxError, RuntimeError, zipfile.BadZipFile):
@@ -134,9 +137,10 @@ def _package_import(name, globals=None, locals=None, fromlist=(), level=0):
     return builtins.__import__(name, globals, locals, fromlist, level)
 
 
-class _PinnedPackage(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    def __init__(self, sources: dict[str, CodeType]):
+class _PinnedPackage(importlib.abc.MetaPathFinder, importlib.abc.SourceLoader):
+    def __init__(self, sources: dict[str, bytes]):
         self.sources = sources
+        self.files = {self.get_filename(name): code for name, code in sources.items()}
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname in self.sources:
@@ -145,9 +149,169 @@ class _PinnedPackage(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             raise ModuleNotFoundError(fullname)
         return None
 
-    def create_module(self, spec):
-        return None
+    def get_filename(self, fullname):
+        suffix = '__init__' if fullname == _PACKAGE else fullname.rpartition('.')[2]
+        return f'{_PACKAGE}/{suffix}.py'
+
+    def get_data(self, path):
+        if path not in self.files:
+            raise OSError("unavailable adapter source")
+        return self.files[path]
 
     def exec_module(self, module):
         module.__dict__['__builtins__'] = {**vars(builtins), '__import__': _package_import}
-        exec(self.sources[module.__name__], module.__dict__)
+        super().exec_module(module)
+
+
+def _timeout(channel, deadline):
+    channel.settimeout(None if deadline is None else max(0.001, deadline - time.monotonic()))
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError()
+
+
+def _send(channel, value, deadline=None):
+    raw = json.dumps(value).encode("utf-8")
+    if len(raw) > _MAX_FRAME:
+        raise ValueError("adapter frame too large")
+    _timeout(channel, deadline)
+    channel.sendall(len(raw).to_bytes(4, "big") + raw)
+
+
+def _read(channel, size, deadline):
+    data = bytearray()
+    while len(data) < size:
+        _timeout(channel, deadline)
+        chunk = channel.recv(size - len(data))
+        if not chunk:
+            raise EOFError()
+        data.extend(chunk)
+    return data
+
+
+def _receive(channel, deadline=None):
+    size = int.from_bytes(_read(channel, 4, deadline), "big")
+    if size > _MAX_FRAME:
+        raise ValueError("adapter frame too large")
+    return json.loads(_read(channel, size, deadline))
+
+
+class _Router:
+    def __init__(self, setup):
+        self.setup = setup
+        self.channel = None
+        self.process = None
+        self.closed = False
+        self.lock = threading.Lock()
+
+    def _start_worker(self, deadline):
+        self.channel, child = socket.socketpair()
+        with child:
+            self.process = subprocess.Popen(
+                [sys.executable, "-P", "-m", "mesh_runner.limit_router_activation", str(child.fileno())],
+                pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        _send(self.channel, self.setup, deadline)
+        if _receive(self.channel, deadline) != {"ready": True}:
+            raise ValueError("adapter worker did not report readiness")
+
+    def __call__(self, request):
+        from .limit_routing import LimitRequest
+
+        payload = {field.name: getattr(request, field.name) for field in fields(LimitRequest)
+                   if field.name not in {"admission", "writer_stopped"}}
+        if request.admission is not None:
+            payload["admission"] = {"profile_id": request.admission.profile_id,
+                                    "work_intake": request.admission.work_intake}
+        with self.lock:
+            if self.closed:
+                return False
+            deadline = time.monotonic() + _TIMEOUT
+            completed = False
+            try:
+                if self.process is not None and self.process.poll() is not None:
+                    self._stop_worker()
+                if self.channel is None:
+                    self._start_worker(deadline)
+                _send(self.channel, payload, deadline)
+                while True:
+                    message = _receive(self.channel, deadline)
+                    if message == {"writer": True}:
+                        _send(self.channel, {"stopped": request.writer_stopped() is True}, deadline)
+                    elif isinstance(message, dict) and type(message.get("result")) is bool:
+                        completed = True
+                        return message["result"]
+                    else:
+                        raise ValueError()
+            except (OSError, ValueError, EOFError):
+                return False
+            finally:
+                if not completed:
+                    # The adapter may have committed before losing its reply.
+                    # A later request can start a worker without replaying this one.
+                    self._stop_worker()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._stop_worker()
+
+    def _stop_worker(self):
+        channel, process = self.channel, self.process
+        self.channel = self.process = None
+        if channel is not None:
+            channel.close()
+        if process is None:
+            return
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def _serve(channel):
+    setup = _receive(channel)
+    sources = {name: base64.b64decode(raw, validate=True) for name, raw in setup["sources"].items()}
+    sys.meta_path.insert(0, _PinnedPackage(sources))
+    package = importlib.import_module(_PACKAGE)
+    router = package.build_limit_router(Path(setup["config"]), setup["lane"])
+    if not callable(router):
+        raise TypeError()
+    _send(channel, {"ready": True})
+
+    while True:
+        try:
+            payload = _receive(channel)
+        except EOFError:
+            return
+        _route(channel, router, payload)
+
+
+def _route(channel, router, payload):
+    from .limit_routing import LimitRequest, ReleasedAdmission
+
+    payload["evidence"] = tuple(tuple(item) for item in payload["evidence"])
+    if "admission" in payload:
+        payload["admission"] = ReleasedAdmission(**payload["admission"])
+    owner = threading.get_ident()
+    active = True
+
+    def writer_stopped():
+        if not active or threading.get_ident() != owner:
+            return False
+        _send(channel, {"writer": True})
+        return _receive(channel) == {"stopped": True}
+
+    try:
+        result = router(LimitRequest(**payload, writer_stopped=writer_stopped)) is True
+    except Exception:
+        result = False
+    finally:
+        active = False
+    _send(channel, {"result": result})
+
+
+if __name__ == "__main__":
+    with socket.socket(fileno=int(sys.argv[1])) as channel:
+        _serve(channel)

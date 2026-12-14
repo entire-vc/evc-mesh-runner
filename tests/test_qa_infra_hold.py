@@ -61,9 +61,10 @@ class QAInfraHold(Bench):
         )):
             with self.subTest(reason=reason):
                 prior_calls = len(calls(self.calls))
-                t = task(index + 1)
+                t = task(index + 1, cat='review')
                 mesh = FakeMesh([t])
                 r = self.runner(mesh)
+                r.refresh_me()
                 self.agent.start_gate_command = [sys.executable, '-c', 'import sys; print(' + repr(reason) + '); sys.exit(76)']
                 review = lambda: dict(mesh.tasks[t['id']], _mode='review')
                 with mock.patch.object(mod, 'now', return_value=first), mock.patch.object(clock, 'now', return_value=first):
@@ -120,7 +121,7 @@ class QAInfraHold(Bench):
                 with mock.patch.object(mod, 'now', return_value=same_day_retry + dt.timedelta(minutes=61)), mock.patch.object(clock, 'now', return_value=same_day_retry + dt.timedelta(minutes=61)):
                     r._gate_hold.clear(); r._hold_cache.clear()
                     r._start_one(review())
-                self.settle_all(r)
+                    self.settle_all(r)
                 self.assertEqual(len(calls(self.calls)), prior_calls + 1)
                 # the runner's notices stay as they were; the agent's wait_for wrote its own comment
                 bodies = [c['body'] for c in mesh.comment_log[t['id']]]
@@ -130,7 +131,8 @@ class QAInfraHold(Bench):
 
     def test_reviewer_absence_hold_still_waits_for_a_card_change(self):
         # Positive control: a qa_no_selection that is not a route/quota refusal keeps the old rule.
-        t = task(5); mesh = FakeMesh([t]); r = self.runner(mesh)
+        t = task(5, cat='review'); mesh = FakeMesh([t]); r = self.runner(mesh)
+        r.refresh_me()
         self.cfg.review_unstartable_retry_minutes = 60
         reason = 'route: qa_no_selection:attempt_limit trace=PRIVATE'
         self.agent.start_gate_command = [sys.executable, '-c', 'import sys; print(' + repr(reason) + '); sys.exit(76)']

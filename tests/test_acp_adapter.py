@@ -2,6 +2,7 @@ import datetime as dt
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from mesh_runner import lane_write_policy
 from mesh_runner.adapters.base import TurnResult
 from mesh_runner.config import AgentConfig, ConfigError, load
 from mesh_runner.runner import AgentRunner, make_adapter
-from mesh_runner.workspace import RepoSpec
+from mesh_runner.workspace import RepoSpec, git
 from test_runner import Bench
 
 SESSION = "b5a24f06-770d-4c48-b860-e3c035501339"
@@ -25,6 +26,47 @@ REVIEWER = "0ea934c5-a0c8-4a2d-a8af-bfa0cf6b94ee"
 
 
 class ACPBoundaryTests(Bench):
+    def test_legacy_gitlab_publication_requires_exact_inventory_and_lease(self):
+        source = task(1)
+        mesh = FakeMesh([source])
+        self.cfg.gitlab_url = "https://forge.example.test"
+        self.agent.gitlab_username = "publisher"
+        legacy = self.agent.repos[0]
+        project = repo_access.card_identity(self.cfg.gitlab_url, "pilot/app")
+        canonical = replace(legacy, project=project)
+        self.cfg.host_repositories = [canonical]
+        runner = self.runner(mesh)
+        self.addCleanup(runner.store.db.close)
+        runner.refresh_me()
+        attempt = runner.store.create(self.agent.name, source["id"], "acp")
+        slot = runner.pool.lease(attempt.id, legacy.name)
+        runner.store.update(attempt, workspaces=[str(slot)])
+        remote = "ssh://git@forge.example.test:2222/pilot/app.git"
+        git(legacy.base, "remote", "set-url", legacy.remote, remote)
+
+        self.assertEqual(runner.access.describe(), {"source": "legacy"})
+        self.assertEqual(runner.lane_repos, [legacy])
+        target = acp_gitlab_target(runner, attempt)
+        self.assertIsNotNone(target)
+        self.assertEqual((target.host, target.project, target.remote, target.branch, target.username),
+                         ("forge.example.test", "pilot/app", legacy.remote, legacy.branch, "publisher"))
+
+        for inventory in ([], [replace(canonical, base=self.root / "other")],
+                          [replace(canonical, name="other")], [replace(canonical, branch="other")]):
+            with self.subTest(inventory=inventory):
+                self.cfg.host_repositories = inventory
+                self.assertIsNone(acp_gitlab_target(runner, attempt))
+        self.cfg.host_repositories = [canonical]
+        git(legacy.base, "remote", "set-url", legacy.remote, remote.replace("pilot/app", "pilot/other"))
+        self.assertIsNone(acp_gitlab_target(runner, attempt))
+        git(legacy.base, "remote", "set-url", legacy.remote, remote)
+        self.assertEqual(acp_gitlab_target(runner, attempt), target)
+
+        denied = {**mesh.me(), repo_access.FIELD: {"revision": 1, "repositories": []}}
+        with patch.object(mesh, "me", return_value=denied):
+            self.assertIsNone(acp_gitlab_target(runner, attempt))
+        self.assertIsNone(acp_gitlab_target(runner, attempt))
+
     def test_boundary_refuses_container_before_native_readiness_or_spawn(self):
         sources = [task(1), task(2)]
         runner = self.runner(FakeMesh(sources))

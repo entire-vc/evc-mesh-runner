@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS marks (
 CREATE TABLE IF NOT EXISTS events (
     at TEXT NOT NULL, attempt TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS events_attempt_kind_at ON events(attempt, kind, at);
+CREATE INDEX IF NOT EXISTS events_kind_at ON events(kind, at);
 """
 
 
@@ -294,13 +296,25 @@ class Store:
             expect = (expect,) if isinstance(expect, str) else expect
             q += f" AND state IN ({','.join('?' * len(expect))})"
             args += list(expect)
-        if self.db.execute(q, args).rowcount != 1:
-            return False
+        owned = not getattr(self.db, "in_transaction", False) and "state" in changes
+        if owned:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            if self.db.execute(q, args).rowcount != 1:
+                if owned and getattr(self.db, "in_transaction", False):
+                    self.db.execute("ROLLBACK")
+                return False
+            if "state" in changes:
+                self.event(a.id, "state", changes["state"])
+        except BaseException:
+            if owned and getattr(self.db, "in_transaction", False):
+                self.db.execute("ROLLBACK")
+            raise
+        if owned and getattr(self.db, "in_transaction", False):
+            self.db.execute("COMMIT")
         for k, v in changes.items():
             setattr(a, k, v)
         a.updated_at = stamp
-        if "state" in changes:
-            self.event(a.id, "state", changes["state"])
         return True
 
     def update_with_marks(self, a: Attempt, marks: dict[str, str], expect=None, expect_wait=None, validate=None, **changes) -> bool:
@@ -445,6 +459,9 @@ class Store:
         its history across attempts and days: replay/flapping cannot reset again.
         Both events commit together, including when recording the receipt fails.
         """
+        owned = not getattr(self.db, "in_transaction", False)
+        if owned:
+            self.db.execute("BEGIN IMMEDIATE")
         self.db.execute("SAVEPOINT task_outcome")
         try:
             self.event(a.id, "outcome", kind)
@@ -458,7 +475,11 @@ class Store:
         except Exception:
             self.db.execute("ROLLBACK TO task_outcome")
             self.db.execute("RELEASE task_outcome")
+            if owned and getattr(self.db, "in_transaction", False):
+                self.db.execute("ROLLBACK")
             raise
+        if owned and getattr(self.db, "in_transaction", False):
+            self.db.execute("COMMIT")
 
     def idle_waits_today(self, agent: str, task_id: str) -> int:
         """Today's idle waits after the last verified CI step, over all attempts."""

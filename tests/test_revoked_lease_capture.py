@@ -1,6 +1,7 @@
 """A stopped writer may preserve a clean withdrawn lease without regaining its grant."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -17,7 +18,6 @@ from mesh_runner.workspace import WorkspaceError, RepoSpec, git
 import test_ownership_legacy_revocation as legacy
 import test_ownership_workspace_return as ownership
 from test_runner import Bench
-from test_source_git import pinned_git
 from test_workspace import make_repo
 
 
@@ -84,8 +84,10 @@ class LiveRevocation(Bench):
             'exec "$FIXTURE_GIT" "$@"\n'
         )
         fixture_git.chmod(0o755)
+        real_git = (subprocess.check_output(["xcrun", "--find", "git"], text=True).strip()
+                    if sys.platform == "darwin" else (shutil.which("git") or "git"))
         env = dict(os.environ, PATH=f"{fixture_bin}:{os.defpath}", FIXTURE_PRIVATE=str(witness),
-                   FIXTURE_LOG=str(log), FIXTURE_GIT=str(pinned_git().executable))
+                   FIXTURE_LOG=str(log), FIXTURE_GIT=real_git)
         subprocess.run(["git", "-C", str(side), "rev-parse", "HEAD"], env=env, check=True,
                        stdout=subprocess.DEVNULL)
         self.assertIn("rev-parse allowed", log.read_text())

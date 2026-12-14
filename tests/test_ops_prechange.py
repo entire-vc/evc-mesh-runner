@@ -1,5 +1,6 @@
 """Real Git and SQLite tests for the owner-preserving request boundary."""
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -371,6 +372,50 @@ class LedgerTests(Repository):
         with other.worker_lock(rid):
             self.assertEqual(other.get(rid)["state"], "assigned")
 
+    def complete(self, ledger, row, verdict):
+        rid = row["id"]
+        ledger.claim(rid)
+        self.native_receipt(ledger, rid)
+        row = ledger.save_result(rid, REVIEWER, SESSION, verdict)
+        return ledger.delivered(rid, dict(id=COMMENT, body=review.result_body(row), author_id=REVIEWER))
+
+    def test_one_new_evidence_request_after_delivered_blocked_even_in_parallel(self):
+        ledger, unit = self.ledger(), self.unit()
+        first = self.complete(ledger, ledger.assign(unit, assignment()), "BLOCKED")
+        self.assertEqual(self.ledger().assign(unit, assignment()), first)
+        with self.assertRaisesRegex(review.Refused, "already-reviewed"):
+            ledger.assign(dict(unit, criteria="Different criteria."), assignment())
+
+        barrier = threading.Barrier(3)
+        def submit(value):
+            item = dict(kind="comment", id=str(uuid4()), author_id=REVIEWER, author_name="reviewer",
+                        created_at="2026-01-01T00:00:00Z", sha256=hashlib.sha256(value.encode()).hexdigest())
+            candidate = dict(unit, evidence=[dict(item, content=value)],
+                             evidence_sha256=review.digest([item]))
+            other = review.Ledger(ledger.path)
+            try:
+                barrier.wait(timeout=10)
+                row = other.assign(candidate, assignment())
+                self.assertEqual(other.assign(candidate, assignment()), row)
+                return row
+            except review.Refused as exc:
+                return str(exc)
+            finally:
+                other.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(submit, value) for value in ("one", "two")]
+            barrier.wait(timeout=10)
+            results = [attempt.result(timeout=10) for attempt in attempts]
+        winner, = [result for result in results if isinstance(result, dict)]
+        self.assertTrue(any("already" in result for result in results if isinstance(result, str)))
+        completed = self.complete(ledger, winner, "BLOCKED")
+        self.assertEqual(ledger.assign(winner["unit"], assignment()), completed)
+        changed = dict(winner["unit"], criteria="Different again.",
+                       subject=dict(unit["subject"], repository="/another/checkout"))
+        with self.assertRaisesRegex(review.Refused, "already-reviewed"):
+            ledger.assign(changed, assignment())
+
     def test_completed_subject_cannot_get_second_verdict_by_changing_criteria(self):
         ledger, unit = self.ledger(), self.unit()
         rid = ledger.assign(unit, assignment())["id"]
@@ -386,8 +431,14 @@ class GateProtocolTests(unittest.TestCase):
     def test_gate_output_never_exports_arbitrary_values(self):
         self.assertEqual(admission.outputs("private log\nUNRELATED=value\nRES_ID=1\nRES_ID=1\n"),
                          {"RES_ID": "1"})
+        self.assertEqual(admission.outputs('{"RES_ID": "2", "UNRELATED": "ignored"}'),
+                         {"RES_ID": "2"})
+        self.assertEqual(admission.outputs('{"values": {"RES_ID": "3"}}'),
+                         {"RES_ID": "3"})
         with self.assertRaisesRegex(review.Refused, "invalid-native-gate-output"):
             admission.outputs("RES_PROFILE=one\nRES_PROFILE=two\n")
+        with self.assertRaisesRegex(review.Refused, "invalid-native-gate-output"):
+            admission.outputs('{"RES_ID": 123}')
 
     def test_only_configured_regular_python_gate_pair_is_supported(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -419,6 +470,8 @@ class HTTPRepository(Repository):
         self.reviewer_id = REVIEWER
         self.comments = []
         self.comment_keys = set()
+        self.artifact = None
+        self.artifact_bytes = b""
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -440,6 +493,20 @@ class HTTPRepository(Repository):
                     data = dict(items=statuses())
                 elif path == f"/api/v1/tasks/{TASK}/comments":
                     data = dict(items=fixture.comments, total_pages=1)
+                elif fixture.artifact and path == f"/api/v1/artifacts/{fixture.artifact['id']}":
+                    data = dict(artifact=fixture.artifact)
+                elif fixture.artifact and path == f"/api/v1/artifacts/{fixture.artifact['id']}/download":
+                    data = dict(url=f"{fixture.cfg.mesh_url}/storage")
+                elif path == f"/api/v1/workspaces/{WORKSPACE}/team":
+                    data = dict(agents=[dict(id=REVIEWER, name="reviewer")], humans=[])
+                elif path == "/storage":
+                    if self.headers.get("X-Agent-Key") or self.headers.get("Authorization"):
+                        self.send_error(400)
+                        return
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(fixture.artifact_bytes)
+                    return
                 else:
                     self.send_error(404)
                     return
@@ -459,7 +526,7 @@ class HTTPRepository(Repository):
                 key = self.headers.get("Idempotency-Key")
                 if key not in fixture.comment_keys:
                     fixture.comment_keys.add(key)
-                    fixture.comments.append(dict(id=COMMENT, body=data["body"],
+                    fixture.comments.append(dict(id=str(uuid4()), body=data["body"],
                         author_id=OWNER if self.headers.get("X-Agent-Key") == "fixture-owner-key" else fixture.reviewer_id))
                 payload = json.dumps(fixture.comments[-1] if fixture.comments else {"idempotent_reused": True}).encode()
                 self.send_response(200)
@@ -491,9 +558,19 @@ class HTTPRepository(Repository):
         self.ledger = review.Ledger(self.root / "requests.sqlite3")
         self.addCleanup(self.ledger.close)
 
-    def dispatch(self):
+    def set_evidence(self):
+        stamp = "2026-01-01T00:00:00.123Z"
+        self.comments.append(dict(id=COMMENT, task_id=TASK, author_id=REVIEWER,
+                                  author_name="original reviewer", created_at=stamp, body="Протокол"))
+        self.artifact_bytes = "Фикстура\n".encode()
+        checksum = hashlib.sha256(self.artifact_bytes).hexdigest()
+        self.artifact = dict(id=SESSION, task_id=TASK, uploaded_by=REVIEWER, uploaded_by_type="agent",
+                             created_at=stamp, size_bytes=len(self.artifact_bytes), checksum_sha256=checksum)
+        return ["comment:" + COMMENT, "artifact:" + SESSION]
+
+    def dispatch(self, **kwargs):
         return review.dispatch(self.cfg, self.owner, self.mesh, self.ledger, TASK,
-                               self.repo, self.commit, self.files, "Check disabled behavior.")
+                               self.repo, self.commit, self.files, "Check disabled behavior.", **kwargs)
 
 
 class ConfigRefusalRecoveryTests(HTTPRepository):
@@ -771,6 +848,33 @@ class ReserveRefusalRecoveryTests(HTTPRepository):
         self.assertRegex(settled["gate"]["RESERVE_REFUSAL_PROOF"], r"^[0-9a-f]{64}$")
         self.assertEqual(self.retry()["unit"], dict(row["unit"], retry_of=rid))
 
+    def test_release_recovers_paired_primary_without_sole_quota_trigger(self):
+        rid = self.first["id"]
+        row = self.ledger.get(rid)
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(row["created"]))
+        prefix = f"{stamp} [reviewer] #{TASK[:8]} reserve: runtime.route_execution: #{TASK[:8]}"
+        reason = "no_selection:primary_has_no_sole_quota_trigger"
+        selected = f"{prefix} passthrough {reason} trace=codex/primary/subscription:pool_evidence_unavailable\n"
+        held = f"{prefix} hold fresh_capacity_required:{reason}\n"
+        before = self.ledger.native(rid)
+        for content in (
+            selected,
+            held + selected,
+            selected + held.replace(reason, "no_selection:no_available_route"),
+            (selected + held).replace(reason, "no_selection:unknown_reason"),
+        ):
+            self.log.write_text(content)
+            with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+                self.release()
+            self.assertEqual(self.ledger.native(rid), before)
+        self.log.write_text(selected + held)
+        self.assertEqual(self.release(), row)
+        settled = self.ledger.native(rid)
+        self.assertEqual(settled["phase"], "reserve-refused")
+        self.assertFalse(settled["released"])
+        self.assertRegex(settled["gate"]["RESERVE_REFUSAL_PROOF"], r"^[0-9a-f]{64}$")
+        self.assertEqual(self.retry()["unit"], dict(row["unit"], retry_of=rid))
+
     def test_release_uses_only_historical_gate_bytes_pinned_in_the_request(self):
         self.no_route()
         configured = Path(self.reviewer.start_gate_command[1])
@@ -873,6 +977,42 @@ class ReserveRefusalRecoveryTests(HTTPRepository):
                              [("consumed",)])
         self.assertEqual(self.ledger.native(rid)["phase"], "reserve-refused")
 
+    def test_release_distinguishes_a_later_consumed_checkout_in_another_binding(self):
+        self.no_route()
+        rid = self.first["id"]
+        before = self.ledger.native(rid)
+        refused_second = int(self.first["created"]) + 10
+        initial_stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.first["created"]))
+        refusal_stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(refused_second))
+        self.log.write_text(self.log.read_text().replace(initial_stamp, refusal_stamp))
+        checkout = str(uuid4())
+        worker_ref = f"Owner/{checkout}"
+        profile_id = "codex/owner/subscription"
+        acquire = review.canonical({"task_id": TASK, "checkout_generation": 42, "checkout_request_id": checkout,
+                                    "worker_ref": worker_ref, "profile_id": profile_id})
+        with sqlite3.connect(self.journals[1]) as db:
+            db.execute("INSERT INTO reservations VALUES "
+                       "(?, 'consumed', ?, ?, '42', 'owner', 'owner', 42, ?, ?, 1, ?, ?, ?)",
+                       (TASK, refused_second + 0.9, refused_second + 2, checkout, str(uuid4()),
+                        worker_ref, profile_id, acquire))
+            db.commit()
+            with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+                self.release()
+            self.assertEqual(self.ledger.native(rid), before)
+            db.execute("UPDATE reservations SET created=? WHERE state='consumed'", (refused_second + 1,))
+            db.execute("UPDATE reservations SET worker_ref=? WHERE state='consumed'", (f"Owner/{uuid4()}",))
+            db.commit()
+            with self.assertRaisesRegex(review.Refused, "native-reservation-pointer-unknown"):
+                self.release()
+            self.assertEqual(self.ledger.native(rid), before)
+            db.execute("UPDATE reservations SET worker_ref=? WHERE state='consumed'", (worker_ref,))
+            db.commit()
+            self.release()
+            self.assertEqual(db.execute("SELECT state FROM reservations WHERE state='consumed'").fetchall(),
+                             [("consumed",)])
+        self.assertEqual(self.ledger.native(rid)["phase"], "reserve-refused")
+        self.assertEqual(self.retry()["unit"]["retry_of"], rid)
+
     def test_release_refuses_mismatched_or_duplicate_gate_history(self):
         self.no_route()
         original = self.log.read_text()
@@ -884,6 +1024,59 @@ class ReserveRefusalRecoveryTests(HTTPRepository):
 
 
 class DispatchTests(HTTPRepository):
+    def test_evidence_from_mesh_is_separate_and_canonical(self):
+        references = self.set_evidence()
+        row = self.dispatch(evidence=references)
+        unit = row["unit"]
+        self.assertEqual(row, self.dispatch(evidence=list(reversed(references))))
+        artifact, comment = unit["evidence"]
+        self.assertEqual(artifact["content"].encode(), self.artifact_bytes)
+        self.assertEqual(artifact["author_id"], REVIEWER)
+        self.assertEqual(artifact["author_name"], "reviewer")
+        self.assertEqual(comment["author_name"], "original reviewer")
+        self.assertEqual(comment["created_at"], self.comments[0]["created_at"])
+        self.assertEqual(comment["sha256"], hashlib.sha256("Протокол".encode()).hexdigest())
+        self.assertEqual(unit["criteria_sha256"], review.digest(unit["criteria"]))
+        self.assertEqual(unit["evidence_sha256"],
+                         review.digest([{k: v for k, v in obj.items() if k != "content"}
+                                        for obj in unit["evidence"]]))
+        self.assertEqual(row["id"], review.digest(unit))
+
+    def test_refuses_untrusted_missing_corrupt_or_unbounded_evidence_before_assigning(self):
+        references = self.set_evidence()
+        original_artifact, original_bytes = self.artifact.copy(), self.artifact_bytes
+        cases = [
+            (["Some caller text"], {}, None, "invalid-evidence-reference"),
+            (["comment:" + str(uuid4())], {}, None, "evidence-unavailable"),
+            (["artifact:" + str(uuid4())], {}, None, "evidence-unavailable"),
+            (references, {"task_id": PROJECT}, None, "evidence-task-mismatch"),
+            (references, {"checksum_sha256": "0" * 64}, None, "evidence-integrity"),
+            (references, {"checksum_sha256": "", "size_bytes": 1}, b"\xff", "evidence-checksum-required"),
+            (references, {"checksum_sha256": hashlib.sha256(b"\xff").hexdigest(),
+                          "size_bytes": 1}, b"\xff", "evidence-invalid-utf8"),
+            (references, {"size_bytes": 1024 * 1024}, None, "evidence-too-large"),
+            (references, {}, b"", "evidence-integrity"),
+        ]
+        for refs, change, content, reason in cases:
+            with self.subTest(reason=reason):
+                self.artifact = dict(original_artifact, **change)
+                self.artifact_bytes = original_bytes if content is None else content
+                with self.assertRaisesRegex(review.Refused, reason):
+                    self.dispatch(evidence=refs)
+        self.assertEqual(self.ledger.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+        self.comments[0]["task_id"] = PROJECT
+        with self.assertRaisesRegex(review.Refused, "evidence-task-mismatch"):
+            self.dispatch(evidence=references[:1])
+        self.comments[0]["task_id"] = TASK
+        self.comments[0]["body"] = "界" * 23000
+        with self.assertRaisesRegex(review.Refused, "evidence-too-large"):
+            self.dispatch(evidence=references[:1])
+        self.comments[0]["body"] = "Протокол"
+        self.artifact = dict(original_artifact, checksum_sha256="")
+        self.artifact_bytes = original_bytes
+        refs = [references[0], references[1] + "=" + original_artifact["checksum_sha256"]]
+        self.assertEqual(self.dispatch(evidence=refs)["state"], "assigned")
+
     def test_explicit_retry_preserves_refusal_and_reselects_once_without_changing_review_unit(self):
         first = self.dispatch()
         self.ledger.claim(first["id"])
@@ -987,6 +1180,63 @@ class DispatchTests(HTTPRepository):
             self.dispatch()
         self.assertEqual(self.ledger.db.execute("SELECT count(*) FROM requests").fetchone()[0], 0)
         self.assertTrue(all(method == "GET" for method, _ in self.calls))
+
+
+class NativeGateSubprocessTests(HTTPRepository):
+    def test_execute_runs_gate_subprocess_with_session_env_and_json_or_kv(self):
+        gate_script = self.root / "native_gate.py"
+        gate_script.write_text(
+            "import json, os, sys\n"
+            "phase = os.environ['MESH_RUNNER_PHASE']\n"
+            "lease = os.environ['MESH_RUNNER_ATTEMPT']\n"
+            "assert os.environ['MESH_RUNNER_CHECKOUT_SESSION'] == lease\n"
+            "assert 'MESH_RUNNER_CHECKOUT_GENERATION' not in os.environ\n"
+            f"assert os.environ['MESH_RUNNER_EXPECTED_API'] == {self.cfg.mesh_url!r}\n"
+            f"assert os.environ['MESH_RUNNER_EXPECTED_KEY_SHA256'] == "
+            f"{hashlib.sha256(self.reviewer.key.encode('utf-8')).hexdigest()!r}\n"
+            "if os.environ.get('FORCE_FAIL_GATE') == '1':\n"
+            "    print('RES_ID=partial-1')\n"
+            "    sys.exit(1)\n"
+            "if phase == 'reserve':\n"
+            "    print('RES_ID=res-1')\n"
+            "    print('RES_PROFILE=claude/subscription')\n"
+            "    print('RES_BACKEND=local')\n"
+            "    print('ACCOUNT_CAPACITY_READY=1')\n"
+            "elif phase == 'admit':\n"
+            "    print(json.dumps({'RES_CONSUMED': '1', 'RES_GENERATION': lease}))\n"
+            "elif phase == 'renew':\n"
+            "    print(json.dumps({'values': {'RES_RENEW_FAILS': '0'}}))\n"
+            "elif phase == 'end':\n"
+            "    print(json.dumps({'RELEASE_CONFIRMED': '1'}))\n"
+        )
+        gate_script.chmod(0o700)
+        cmd = [sys.executable, str(gate_script)]
+        self.reviewer.start_gate_command = cmd
+        self.reviewer.turn_end_command = cmd
+        row = self.dispatch()
+        self.ledger.claim(row["id"])
+        for phase in ("reserve", "admit", "renew", "end"):
+            admission.execute(self.cfg, self.ledger, row["id"], phase)
+        native = self.ledger.native(row["id"])
+        self.assertEqual(native["phase"], "end-done")
+        self.assertEqual(native["gate"]["RES_ID"], "res-1")
+        self.assertEqual(native["gate"]["RES_CONSUMED"], "1")
+        self.assertTrue(native["released"])
+
+    def test_execute_records_partial_output_when_subprocess_fails(self):
+        gate_script = self.root / "native_gate_fail.py"
+        gate_script.write_text("import sys\nprint('RES_ID=partial-1')\nsys.exit(1)\n")
+        gate_script.chmod(0o700)
+        cmd = [sys.executable, str(gate_script)]
+        self.reviewer.start_gate_command = cmd
+        self.reviewer.turn_end_command = cmd
+        row = self.dispatch()
+        self.ledger.claim(row["id"])
+        with self.assertRaisesRegex(review.Refused, "native-account-gate-refused"):
+            admission.execute(self.cfg, self.ledger, row["id"], "reserve")
+        failed_native = self.ledger.native(row["id"])
+        self.assertEqual(failed_native["phase"], "reserve-uncertain")
+        self.assertEqual(failed_native["gate"]["RES_ID"], "partial-1")
 
 
 if __name__ == "__main__":

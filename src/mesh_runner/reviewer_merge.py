@@ -24,6 +24,7 @@ import subprocess
 import urllib.request
 from dataclasses import dataclass, field
 
+from . import coalesced_http
 from .mesh import MeshError
 
 LABEL = "merge-only"
@@ -320,6 +321,15 @@ def check_identity(env: dict, req: dict, base_url: str, *, opener=None) -> str:
     return check_gitlab_identity(env, str(req["reviewer_username"]), base_url, opener=opener)
 
 
+_STOCK_URLOPEN = urllib.request.urlopen
+
+
+def _safe_identity_open(req: urllib.request.Request, timeout: float = 20):
+    if urllib.request.urlopen is not _STOCK_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return coalesced_http.safe_urlopen(req, timeout=timeout)
+
+
 def check_gitlab_identity(env: dict, expected: str, base_url: str, *, opener=None) -> str:
     """Raise ``Refused`` unless the GitLab user behind ``env``'s token is the expected user.
 
@@ -330,7 +340,7 @@ def check_gitlab_identity(env: dict, expected: str, base_url: str, *, opener=Non
         raise Refused("identity-missing")
     r = urllib.request.Request(f"{base_url.rstrip('/')}/api/v4/user", headers={"PRIVATE-TOKEN": token})
     try:
-        with (opener or urllib.request.urlopen)(r, timeout=20) as resp:
+        with (opener or _safe_identity_open)(r, timeout=20) as resp:
             who = str(json.loads(resp.read()).get("username") or "")
     except Exception:                                    # noqa: BLE001 - any failure refuses
         raise Refused("identity-unreadable") from None

@@ -167,6 +167,57 @@ class ShipBench(MergeBench):
         self.assertIn("review verdict SHIP by", review[0])
 
 
+class TerminalRouteVerdicts(MergeBench):
+    def assert_merge_admission(self, *, timed_route=False, timed_mr=True, rejected=False, prep_at=None):
+        primary, related = task(1), task(2)
+        mesh = FakeMesh([primary, related])
+        tid, related_id = primary["id"], related["id"]
+        mesh.links = {tid: [pr()], related_id: [pr()]}
+        r = self.runner(mesh, FakeGitLab())
+        r.refresh_me()
+        subject = SimpleNamespace(task_id=tid, task8=tid[:8])
+        at = dt.datetime(2026, 12, 13, 9, tzinfo=dt.timezone.utc)
+        boundary = at - dt.timedelta(hours=1)
+        row = mr_row(title=f"Change #{related_id[:8]}")
+        if timed_mr:
+            row["created_at"] = iso(boundary)
+
+        # The SHIP remains readable in the two-card case even if a bug drops
+        # the related verdict. Use FakeMesh for unrelated API requests.
+        route_task = related_id if rejected else tid
+        request = mesh.request
+
+        def mesh_request(method, path, body=None, query=None):
+            if method == "GET" and path == f"/tasks/{route_task}/prechange-route":
+                route = {"task_id": route_task, "version": 2, "state": "signed"}
+                if timed_route:
+                    route["closed_at"] = iso(boundary)
+                return route
+            return request(method, path, body=body, query=query)
+
+        if prep_at is not None:
+            mesh.add_comment(tid, 'Prechange-ops-review: {"version":2}', author="author", at=prep_at)
+        mesh.add_comment(tid, f"Verify: SHIP @{SHA}", author="reviewer", at=at)
+        if rejected:
+            mesh.add_comment(related_id, f"Verify: DO-NOT-SHIP @{SHA}",
+                             author="other-reviewer", at=at + dt.timedelta(seconds=1))
+        with patch.object(mesh, "request", side_effect=mesh_request):
+            self.assertEqual(r._ship_on_head(subject, row, TARGET), not rejected)
+
+    def test_undated_terminal_route_preserves_current_ship(self):
+        for timed_mr in (False, True):
+            with self.subTest(timed_mr=timed_mr):
+                self.assert_merge_admission(timed_mr=timed_mr)
+
+    def test_terminal_route_preserves_newer_rejection_on_other_card(self):
+        for timed_route, timed_mr in ((False, False), (False, True), (True, False)):
+            with self.subTest(timed_route=timed_route, timed_mr=timed_mr):
+                self.assert_merge_admission(timed_route=timed_route, timed_mr=timed_mr, rejected=True)
+
+    def test_mr_opening_separates_historical_prechange_from_current_review(self):
+        self.assert_merge_admission(prep_at=dt.datetime(2026, 12, 13, 7, tzinfo=dt.timezone.utc))
+
+
 class ShipMergeWait(ShipBench):
     def test_ship_on_the_head_declares_the_merge_wait_without_a_session(self):
         r, t, mesh, gl = self.flow()
@@ -478,7 +529,7 @@ class ExternalHandBack(ShipBench):
                 r.pool.lease(f"unrelated-task-{index}", full)
             self.assertTrue(r.pool.full(full))
         # mock: external boundary — GitLab /user for the token passed to the merge command.
-        identity = patch("mesh_runner.reviewer_merge.urllib.request.urlopen",
+        identity = patch("mesh_runner.reviewer_merge.urllib.request.OpenerDirector.open",
                          side_effect=lambda *a, **kw: io.BytesIO(b'{"username":"builder"}'))
         self.identity = identity.start()
         self.addCleanup(identity.stop)

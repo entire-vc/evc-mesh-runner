@@ -216,6 +216,52 @@ class IndependentReviewTests(unittest.TestCase):
 
 
 class IndependentReviewFinalizationTests(Bench):
+    def test_api_route_verifies_signed_stage_and_releases_later_review(self):
+        contract, route = policy_route()
+        verdict = policy_bind(contract, route)
+        tid = contract["source_task_id"]
+        task = {"id": tid, "project_id": contract["project_id"], "labels": ["kind:ops"],
+                "workspace_id": contract["workspace_id"], "pre_review_assignee_id": route["author_id"]}
+        result = {"id": "author-result", "task_id": tid, "author_id": route["author_id"],
+                  "author_type": "agent", "created_at": "2026-12-01T11:00:00Z",
+                  "metadata": {"command": "finish_task", "result_kind": "ops", "to": "review"},
+                  "body": "**Result: review**\n\nUnreviewed-delivery: exact package\n"
+                          "Prechange-ops-review: " + json.dumps(contract, sort_keys=True)}
+        api_route = dict(route, state="active", version=2, reviewer_id=route["agent_id"], reviewer_lane="builder")
+        api_route["metadata"] = {key: api_route.pop(key) for key in pv.ROUTE_METADATA_FIELDS if key in api_route}
+        mesh = FakeMesh([task])
+        runner = self.runner(mesh)
+        runner.refresh_me()
+        heads = lambda: [contract["head_sha"]]
+        original_stage = dt.datetime.fromisoformat("2026-12-01T11:30:00+00:00")
+        later_stage = dt.datetime.fromisoformat("2026-12-02T00:00:00+00:00")
+        later_verdict = dict(verdict, body=f"Verify: SHIP @{contract['head_sha']}",
+                             created_at="2026-12-02T01:00:00Z")
+
+        # mock: external boundary — Mesh returns the canonical route from its REST endpoint.
+        with mock.patch.object(mesh, "request", return_value={"route": api_route}):
+            self.assertTrue(runner._is_prechange_task(tid, "review", task=task, comments=[result, verdict]))
+            self.assertTrue(runner._verdict_event([result, verdict], original_stage, heads, task=task))
+            api_route.update(state="signed", closed_at="2026-12-01T23:00:00Z")
+            self.assertTrue(runner._verdict_event([result, verdict], original_stage, heads, task=task))
+            for state in ("signed", "superseded", "closed"):
+                with self.subTest(state=state):
+                    api_route["state"] = state
+                    self.assertFalse(runner._is_prechange_task(tid, "review", task=task, comments=[result, verdict]))
+                    self.assertTrue(runner._verdict_event([result, verdict, later_verdict], later_stage, heads, task=task))
+                    new_result = dict(result, created_at="2026-12-02T00:30:00Z")
+                    self.assertTrue(runner._is_prechange_task(tid, "review", task=task, comments=[result, new_result]))
+                    self.assertFalse(runner._verdict_event([result, verdict, new_result, later_verdict],
+                                                           later_stage, heads, task=task))
+            api_route.pop("closed_at")
+            api_route.pop("updated_at", None)
+            hit = []
+            event = runner._verdict_event([result, verdict, later_verdict], later_stage, heads, hit, task=task)
+            self.assertTrue(event.startswith("review verdict SHIP"))
+            self.assertEqual(hit, [later_verdict])
+            self.assertFalse(runner._verdict_event([result, verdict, new_result, later_verdict],
+                                                   later_stage, heads, task=task))
+
     def test_persisted_policy_controls_verdict_event_and_author_gate(self):
         contract, route = policy_route()
         route.update(kind="prechange_task_profile", lane="independent-reviewer", version=1)

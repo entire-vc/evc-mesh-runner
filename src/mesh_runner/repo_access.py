@@ -213,7 +213,7 @@ def sync_pool_inventory(pool, inventory: list, allowed: list) -> None:
     for spec in inventory:
         if spec not in allowed and spec.name not in with_rows:
             continue
-        registered = pool.repos.get(spec.name)
+        registered = pool.registered_repo(spec.name)
         # A slot pins its clone, while a capacity change only limits further allocation.
         if (registered is None or spec.name not in with_rows
                 or replace(registered, max_slots=spec.max_slots) == spec):

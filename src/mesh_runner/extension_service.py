@@ -18,6 +18,7 @@ Events only wake the poll loop of the agent they are about; they carry no work o
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import hmac
 import json
@@ -35,6 +36,9 @@ SECRET_FILE = "extension-signing-secret.json"
 WAKE_EVENTS = frozenset({"task.assigned", "task.updated", "comment.created", "access.restored", "auth.recheck"})
 MAX_BODY = 1 << 20
 TOLERANCE_SECONDS = 300
+REQUEST_TIMEOUT_SECONDS = 15.0
+MAX_WORKERS = 64
+NONCE_CACHE_MAX = 4096
 
 
 def sign(secret: str, timestamp: str, body: bytes) -> str:
@@ -138,7 +142,9 @@ class ExtensionService:
     def __init__(self, state_dir: Path, wake: Callable[[str, dict], object], workspace_id: str,
                  expected_secret: str = "", trust_first_install: bool = False,
                  extension_id: str = "agent-runner", allow_rekey: bool = False, tolerance: float = TOLERANCE_SECONDS,
-                 clock: Callable[[], float] = time.time, mesh_routes: bool = True):
+                 clock: Callable[[], float] = time.time, mesh_routes: bool = True,
+                 max_workers: int = MAX_WORKERS, request_timeout: float = REQUEST_TIMEOUT_SECONDS,
+                 max_nonces: int = NONCE_CACHE_MAX):
         self.store = SecretStore(state_dir)
         # False on the editor process's own listener: /mesh/install and /mesh/events belong to the runner's
         # listener (an install there would rewrite the signing secret the runner verifies events with)
@@ -146,10 +152,31 @@ class ExtensionService:
         self.wake, self.extension_id, self.workspace_id = wake, extension_id, workspace_id
         self.allow_rekey, self.tolerance, self.clock = allow_rekey, tolerance, clock
         self.expected_secret, self.trust_first_install = expected_secret, trust_first_install
+        self.max_workers = max(1, int(max_workers))
+        self.request_timeout = float(request_timeout)
+        self.max_nonces = max(1, int(max_nonces))
+        self._nonces: OrderedDict[tuple[str, str, str, str], float] = OrderedDict()
+        self._nonce_lock = threading.Lock()
         self.server: ThreadingHTTPServer | None = None
         self.editor = None          # EditorBridge when [tgpeek_editor] is enabled; its routes are 404 otherwise
         self.native_config = None   # separate native operator authority; default off
         self.controller = None      # EditorController when [tgpeek_editor_control] is configured: the only owner of ``editor``
+
+    def _accept_nonce(self, key: tuple[str, str, str, str], now: float) -> bool:
+        cutoff = now - self.tolerance
+        with self._nonce_lock:
+            while self._nonces:
+                oldest_key, seen_at = next(iter(self._nonces.items()))
+                if seen_at < cutoff:
+                    self._nonces.pop(oldest_key)
+                else:
+                    break
+            if key in self._nonces:
+                return False
+            while len(self._nonces) >= self.max_nonces:
+                self._nonces.popitem(last=False)
+            self._nonces[key] = now
+            return True
 
     # ------------------------------------------------------------------ handlers; each returns (status, json)
     def healthz(self) -> tuple[int, dict]:
@@ -176,16 +203,22 @@ class ExtensionService:
                 return 403, {"error": "install not authorised"}
         elif not self.trust_first_install:
             return 403, {"error": "install not authorised"}
+        nonce = headers.get("X-Mesh-Nonce") or headers.get("X-Mesh-Delivery") or headers.get("X-Mesh-Event-Id") or ""
+        sig_norm = (sig or "").strip().lower()
         with self.store.lock:
             have = self.store.load()
             if have and hmac.compare_digest(have["signing_secret"], secret):
                 # a repeated handshake: same secret, so the stored one verifies it
                 if not signature_ok(secret, ts, sig, body, self.clock(), self.tolerance):
                     return 401, {"error": "bad signature"}
+                if nonce and not self._accept_nonce(("install", "", str(nonce), sig_norm), self.clock()):
+                    return 401, {"error": "replayed request"}
                 return 200, {"status": "installed", "idempotent": True}
             # first install, or a new secret: the signature can only be checked with the secret in the body
             if not signature_ok(secret, ts, sig, body, self.clock(), self.tolerance):
                 return 401, {"error": "bad signature"}
+            if nonce and not self._accept_nonce(("install", "", str(nonce), sig_norm), self.clock()):
+                return 401, {"error": "replayed request"}
             if have and not self.allow_rekey:
                 return 409, {"error": "already installed with another secret"}
             self.store.save({"signing_secret": secret, "workspace_id": str(req.get("workspace_id") or ""),
@@ -197,8 +230,10 @@ class ExtensionService:
         have = self.store.load()
         if not have:
             return 403, {"error": "not installed"}
-        if not signature_ok(have["signing_secret"], headers.get("X-Mesh-Timestamp", ""),
-                            headers.get("X-Mesh-Signature", ""), body, self.clock(), self.tolerance):
+        ts = headers.get("X-Mesh-Timestamp", "")
+        sig = headers.get("X-Mesh-Signature", "")
+        now = self.clock()
+        if not signature_ok(have["signing_secret"], ts, sig, body, now, self.tolerance):
             return 401, {"error": "bad signature"}
         try:
             event = json.loads(body)
@@ -206,6 +241,10 @@ class ExtensionService:
             return 400, {"error": "invalid json"}
         # Mesh sends the event type in the X-Mesh-Event header; a type in the body is only a fallback
         kind = headers.get("X-Mesh-Event") or (event.get("event") or event.get("type") if isinstance(event, dict) else None)
+        nonce = headers.get("X-Mesh-Nonce") or headers.get("X-Mesh-Delivery") or headers.get("X-Mesh-Event-Id") or ""
+        replay_key = ("events", str(kind or ""), str(nonce or ts).strip(), (sig or "").strip().lower())
+        if not self._accept_nonce(replay_key, now):
+            return 401, {"error": "replayed request"}
         if kind in WAKE_EVENTS:
             payload = event if isinstance(event, dict) else {}
             for key in ("payload", "data"):               # the fields may sit one level down
@@ -218,10 +257,51 @@ class ExtensionService:
         return 202, {"status": "ignored"}
 
     # ------------------------------------------------------------------ server
-    def serve(self, host: str, port: int) -> ThreadingHTTPServer:
+    def serve(self, host: str, port: int, *, max_workers: int | None = None) -> ThreadingHTTPServer:
         svc = self
+        workers = self.max_workers if max_workers is None else max(1, int(max_workers))
+
+        class _BoundedHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def __init__(self, server_address, RequestHandlerClass):
+                self._sema = threading.Semaphore(workers)
+                super().__init__(server_address, RequestHandlerClass)
+
+            def process_request(self, request, client_address):
+                if not self._sema.acquire(blocking=False):
+                    try:
+                        request.settimeout(0.2)
+                        payload = b'{"error": "overloaded"}'
+                        request.sendall(
+                            b"HTTP/1.1 503 Service Unavailable\r\n"
+                            b"Content-Type: application/json\r\n"
+                            + f"Content-Length: {len(payload)}\r\n".encode()
+                            + b"Connection: close\r\n\r\n"
+                            + payload
+                        )
+                    except OSError:
+                        pass
+                    finally:
+                        self.shutdown_request(request)
+                    return
+                try:
+                    super().process_request(request, client_address)
+                except BaseException:
+                    self._sema.release()
+                    raise
+
+            def process_request_thread(self, request, client_address):
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    self._sema.release()
 
         class Handler(BaseHTTPRequestHandler):
+            def setup(self) -> None:
+                self.request.settimeout(svc.request_timeout)
+                super().setup()
+
             def log_message(self, *args):          # never the request line: no headers, no bodies
                 pass
 
@@ -316,8 +396,7 @@ class ExtensionService:
                     log.warning("extension endpoint failed: %s", type(e).__name__)
                     self._send(500, {"error": "internal"})
 
-        self.server = ThreadingHTTPServer((host, port), Handler)
-        self.server.daemon_threads = True
+        self.server = _BoundedHTTPServer((host, port), Handler)
         threading.Thread(target=self.server.serve_forever, name="extension-service", daemon=True).start()
         return self.server
 

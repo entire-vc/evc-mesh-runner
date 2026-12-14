@@ -1273,6 +1273,7 @@ class Operations(Bench):
         mesh = FakeMesh([t1], max_concurrent=1)
         env_file = self.root / "agent.env"
         env_file.write_text("export PROBE='first'\n")
+        env_file.chmod(0o600)
         self.agent.env_file = env_file
         write_replies(self.replies, {t1["id"][:8]: wait_time(why="soak window"), t2["id"][:8]: wait_time(why="soak window")})
         r = self.runner(mesh)
@@ -1828,13 +1829,14 @@ class MeshEffects(Bench):
         self.assertEqual(asked.read_text(), "xx")
 
     def test_a_review_feed_the_gate_keeps_refusing_leaves_a_notice_and_stops_retrying(self):
-        t = task(1)
+        t = task(1, cat="review")
         mesh = FakeMesh([t], max_concurrent=1)
         asked = self.root / "asked"
         gate = (f"import sys,pathlib\np=pathlib.Path({str(asked)!r}); p.write_text(p.read_text()+'x' if p.exists() else 'x')\n"
                 "print('qa_refused:reviewer_is_author_or_identity_unknown'); sys.exit(76)\n")
         self.agent.start_gate_command = [sys.executable, "-c", gate]
         r = self.runner(mesh)
+        r.refresh_me()
         review = dict(mesh.tasks[t["id"]], _mode="review")
         runner_notes = lambda: [c for c in mesh.comment_log.get(t["id"], []) if c["body"].startswith("[runner]")]  # noqa: E731
         r._start_one(review)
@@ -1867,7 +1869,7 @@ class MeshEffects(Bench):
 
     def _refused_review_with_notice(self, retry_minutes=60.0):
         """A review the gate refuses until it holds with its notice: (runner, mesh, task, asked-file, notes)."""
-        t = task(1)
+        t = task(1, cat="review")
         mesh = FakeMesh([t], max_concurrent=1)
         asked = self.root / "asked"
         gate = (f"import sys,pathlib\np=pathlib.Path({str(asked)!r}); p.write_text(p.read_text()+'x' if p.exists() else 'x')\n"
@@ -1875,6 +1877,7 @@ class MeshEffects(Bench):
         self.agent.start_gate_command = [sys.executable, "-c", gate]
         self.cfg.review_unstartable_retry_minutes = retry_minutes
         r = self.runner(mesh)
+        r.refresh_me()
         r.store.mark("builder", t["id"], "review_gate_hold",
                      (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=31)).isoformat())
         r._start_one(dict(mesh.tasks[t["id"]], _mode="review"))
@@ -4750,6 +4753,30 @@ class RetiredOpsReviewWait(Bench):
         saved = runner.store.get(attempt.id)
         self.assertEqual(saved.state, "waiting")
         self.assertEqual(saved.wait, wait)
+
+
+class RetiredReceiptWait(Bench):
+    def test_addressed_wake_explains_that_the_saved_wait_is_retired(self):
+        source = task(1)
+        mesh = FakeMesh([source])
+        runner = self.runner(mesh)
+        runner.refresh_me()
+        attempt = runner.store.create(self.agent.name, source["id"], "claude")
+        runner.store.update(attempt, state="waiting", wait={
+            "kind": "receipt", "target": attempt.task8, "since": "2020-01-01T00:00:00Z",
+        })
+
+        mesh.add_comment(source["id"], "Any news for @builder?", author="lead")
+        runner._wake_one(attempt)
+        self.assertEqual(attempt.state, "waiting")
+
+        mesh.add_comment(source["id"], "@builder Please update this card.", author="lead")
+        runner._wake_one(attempt)
+        saved = runner.store.get(attempt.id)
+        self.assertEqual(saved.state, "ready")
+        self.assertIn("Please update this card.", saved.wake_text)
+        self.assertIn("no longer supported", saved.wake_text)
+        self.assertNotIn("registration=receipt", saved.wake_text)
 
 
 class WaitWorkspaceCheckpoint(Bench):

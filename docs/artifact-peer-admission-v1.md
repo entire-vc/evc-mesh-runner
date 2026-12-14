@@ -76,11 +76,25 @@ Codex and Zcode are supported by this format. Task route labels can select only
 configured and pinned alternatives. A selector admission for the GLM family still
 requires the final launch to use Zcode.
 
+With `lane_write_boundary` enabled, add `"confinement": "supervisor"` to each
+headless route pin. Review the wrapper as a dispatcher inside the supervisor's
+Seatbelt profile. It must exec the approved native entrypoint directly because
+Darwin refuses a second Seatbelt application inside that profile. Keep the
+wrapper, entrypoint, and pin file under the reviewed host protection. Grant each
+enrolled lane its exact broker socket through `lane_unix_sockets` and place the
+Runner query socket in private state. Include the inspected route pins and policy
+digests in the reviewed dispatch binding. The broker proof for a guarded
+headless process also requires kernel confirmation of the lane write boundary.
+
 Keep the signed release's usual `ProgramArguments`. With peer admission enabled,
 the release preflight (`launch_guard.py --check`) and ordinary launch verify the
-route and wrapper under the Runner singleton. The guard hands off the SHA-256 of
-the verified TOML snapshot. Before creating Runner, the CLI checks that this SHA,
-the guard's config SHA, and the SHA of the bytes parsed by `config.load` agree.
+route and wrapper under the Runner singleton. The guard hands off the signed
+binding and the SHA-256 of the admitted TOML snapshot. Before creating Runner,
+the CLI checks that the snapshot SHA agrees with the bytes parsed by `config.load`.
+After an admitted guarded reload, the activation marker pairs the original
+dispatch anchor with the loaded TOML SHA-256 and the same verified route pins.
+Runner publishes that marker before its matching status receipt, including
+after a guard-verified restart with the admitted config.
 Runner keeps those verified pins for its lifetime and checks the wrapper argument
 when preparing the turn. After registration, the spawn gate checks the wrapper
 bytes against the pin and executes a private copy of that same buffer from the

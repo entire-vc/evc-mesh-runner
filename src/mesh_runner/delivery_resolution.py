@@ -34,10 +34,6 @@ def pending_reason(store: Store, task_id: str, *, own_launch: str = "", preserve
         if attempt.id == own_launch and attempt.state in ("starting", "running"):
             continue
         if attempt.state == lifecycle.ARCHIVED_UNKNOWN:
-            if lane:
-                from .neurohub_recovery import armed_previous
-
-                preserved = armed_previous(store, task_id, lane)
             if attempt.id == preserved:
                 continue
             return "Codex delivery pending" if attempt.harness == "codex" else "Prompt delivery pending"

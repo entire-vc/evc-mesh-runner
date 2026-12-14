@@ -60,7 +60,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .base import Adapter, Launch, LaunchProbeDenied, TurnResult, read_events
+from .base import Adapter, Launch, LaunchProbeDenied, TurnResult, classify_quota, read_events
 
 _SHELL = 'prompt=$(cat); exec "$0" "$@" "--print=$prompt"'
 _CONVERSATION_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -91,13 +91,6 @@ _USAGE_KEYS = (("input_tokens", "input_tokens"), ("output_tokens", "output_token
 
 def _settings(permissions: dict) -> str:
     return json.dumps({"permissions": permissions}, separators=(",", ":"))
-
-
-def _typed(detail: str) -> str:
-    """A failure in the runner's words: a provider limit says ``quota``."""
-    if _LIMIT_RE.search(detail) and not re.search(r"quota|rate.?limit", detail, re.I):
-        return "quota: " + detail
-    return detail
 
 
 def gemini_dir(env: dict) -> Path:
@@ -412,9 +405,10 @@ class AgyAdapter(Adapter):
             r.error_details = f"session not found: conversation {requested} not found by agy"
             r.session_id = ""
         if r.is_error:
-            detail = _typed(r.error_details or "turn failed")
+            detail = r.error_details or "turn failed"
             r.error_details = detail
             r.error = detail[:300]
-            r.auth_failed = bool(_AUTH_RE.search(detail)) and not _LIMIT_RE.search(detail)
+            r.quota_limited, r.quota_reason = classify_quota(detail, pattern=_LIMIT_RE)
+            r.auth_failed = bool(_AUTH_RE.search(detail)) and not r.quota_limited
             r.auth_only = r.auth_failed and not worked
         return r

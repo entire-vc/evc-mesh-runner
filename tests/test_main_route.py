@@ -195,7 +195,7 @@ class MainRoute(unittest.TestCase):
 
     def env(self, **extra):
         base = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
-        base.update({"HOME": self.home.name, "SSL_CERT_FILE": self.crt})
+        base.update({"HOME": self.home.name, "SSL_CERT_FILE": self.crt, "MESH_RUNNER_MAIN_HOST": "mesh.entire.host"})
         base.update(extra)
         p = mock.patch.dict(os.environ, base, clear=True)
         p.start()
@@ -352,6 +352,8 @@ class MainRoute(unittest.TestCase):
             self.assertFalse(main_route.is_main(url), url)
         for url in ("https://mesh.entire.host/api/v1", "https://MESH.entire.host:443/x"):
             self.assertTrue(main_route.is_main(url), url)
+        with mock.patch.dict(os.environ, {"MESH_RUNNER_MAIN_HOST": ""}):
+            self.assertFalse(main_route.is_main(MAIN + "/api/v1"))
 
     def test_with_route_keeps_a_caller_proxy_subclass(self):
         class Own(urllib.request.ProxyHandler):

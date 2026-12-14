@@ -29,13 +29,13 @@ LOCAL_PEERTOKEN = 6
 MAX_REPLY = 4096
 MAX_PROCESS_DEPTH = 64
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-PINNED_WRAPPER_UNSUPPORTED = "lane-write-boundary-pinned-wrapper-unsupported"
 
 
 @dataclass(frozen=True)
 class Settings:
     socket: Path
     broker_sockets: dict[str, Path]
+    headless_lanes: frozenset[str] = frozenset()
 
 
 def parse_settings(raw, modes: dict[str, str], *, boundary: BoundarySettings | None = None,
@@ -56,14 +56,13 @@ def parse_settings(raw, modes: dict[str, str], *, boundary: BoundarySettings | N
         raise ValueError("artifact_peer_admission requires named broker sockets")
     if boundary is None and any(modes.get(name) != "headless" for name in brokers):
         raise ValueError("artifact_peer_admission broker_sockets must name explicitly headless lanes")
-    settings = Settings(path(raw["socket"]), {name: path(value) for name, value in brokers.items()})
+    settings = Settings(path(raw["socket"]), {name: path(value) for name, value in brokers.items()},
+                        frozenset(name for name in brokers if modes.get(name) == "headless"))
     if len({settings.socket, *settings.broker_sockets.values()}) != len(brokers) + 1:
         raise ValueError("artifact_peer_admission socket paths must be distinct")
     if boundary is not None:
-        if any(modes.get(name) == "headless" for name in brokers):
-            raise ValueError(PINNED_WRAPPER_UNSUPPORTED)
-        if any(modes.get(name) not in ("", "interactive") for name in brokers):
-            raise ValueError("artifact_peer_admission guarded broker_sockets must name interactive lanes")
+        if any(modes.get(name) not in ("", "interactive", "headless") for name in brokers):
+            raise ValueError("artifact_peer_admission guarded broker_sockets must name configured lanes")
         if (state is None or settings.socket == state or not settings.socket.is_relative_to(state)
                 or settings.socket in (boundary.tmux_socket, boundary.provenance_socket)):
             raise ValueError("artifact_peer_admission requires a separate socket in private state")
@@ -152,6 +151,7 @@ class Launch:
     process: Process
     roots: tuple[Root, ...]
     pane: PaneDelivery | None
+    policy: LaneWritePolicy | None
 
 
 def identity(stat) -> tuple[int, int]:
@@ -197,7 +197,8 @@ class Producer:
         return db.execute("SELECT attempt, pool, updated_at FROM slots WHERE path=? AND state='leased'",
                           (path,)).fetchone()
 
-    def register(self, attempt, issued: list[str], pane: PaneDelivery | None = None) -> None:
+    def register(self, attempt, issued: list[str], pane: PaneDelivery | None = None, *,
+                 policy: LaneWritePolicy | None = None) -> None:
         """Bind the supervisor child after the registry commits running.
 
         For tmux, the child is the driver that attests the new pane in the delivery journal.
@@ -228,7 +229,7 @@ class Producer:
             return
         if roots:
             launch = Launch(attempt.agent, attempt.id, attempt.mode, attempt.turns,
-                            generation, lease, process, tuple(roots), pane)
+                            generation, lease, process, tuple(roots), pane, policy)
             with self._lock:
                 self._launches[attempt.id] = launch
 
@@ -351,6 +352,8 @@ class Producer:
             current = self._process_root(launch)
             if current is None or current.launch_identity != process.launch_identity or not launch.pane.policy.confirms(pid):
                 raise Denied("binding_inactive")
+        if launch.policy is not None and not launch.policy.confirms(pid):
+            raise Denied("binding_inactive")
         if self._ancestry(pid, uid, version, panes) != chain or self.darwin.cwd(pid) != (path, vnode):
             raise Denied("peer_changed")
         expires = self._active(launch, root)

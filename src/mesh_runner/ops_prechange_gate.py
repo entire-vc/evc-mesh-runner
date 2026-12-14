@@ -8,18 +8,18 @@ and paid reservations require a different authority and are not admitted here.
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, redirect_stdout
+from contextlib import closing
+from datetime import datetime
 import hashlib
-import io
 import json
 import os
 import sqlite3
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import time
-import types
 
 from .ops_prechange import Ledger, MODE, Refused, actor, available, check, client, digest, uuid
 
@@ -33,6 +33,26 @@ OUTPUT_KEYS = frozenset({
 
 def outputs(text):
     result = {}
+    stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            source = (
+                payload["values"]
+                if isinstance(payload.get("values"), dict) and not (OUTPUT_KEYS & payload.keys())
+                else payload
+            )
+            for key in OUTPUT_KEYS:
+                if key not in source:
+                    continue
+                value = source[key]
+                if not isinstance(value, str) or len(value) > 512 or any(ord(c) < 32 for c in value):
+                    raise Refused("invalid-native-gate-output")
+                result[key] = value
+            return result
     for line in text.splitlines():
         key, sep, value = line.partition("=")
         if sep and key in OUTPUT_KEYS:
@@ -78,14 +98,18 @@ def logged_pre_reserve_refusal(messages, prefix):
     if len(messages) != 2 or not all(message.startswith(prefix) for message in messages):
         return False
     selected, held = (message[len(prefix):] for message in messages)
-    if selected == b"passthrough no_selection:no_available_route":
-        return held == b"hold fresh_capacity_required:no_selection:no_available_route"
+    passthrough = b"passthrough "
+    if selected in (
+        passthrough + b"no_selection:no_available_route",
+        passthrough + b"no_selection:primary_has_no_sole_quota_trigger",
+    ):
+        return held == b"hold fresh_capacity_required:" + selected[len(passthrough):]
     return (held == b"hold fresh_capacity_required:account_switch_not_wired"
             and re.fullmatch(rb"passthrough account_switch_not_wired profile="
                              rb"(?:[a-zA-Z0-9_.-]+/)+[a-zA-Z0-9_.-]+", selected) is not None)
 
 
-def separate_consumed_checkout(row, lease_id, cutoff, other_lanes):
+def separate_consumed_checkout(row, lease_id, cutoff, refusal_end, other_lanes):
     """Corroborate the checkout identity against the stored acquire request."""
     try:
         binding = row["lane"].casefold()
@@ -97,7 +121,8 @@ def separate_consumed_checkout(row, lease_id, cutoff, other_lanes):
         acquire = json.loads(row["acquire"])
         return (
             row["state"] == "consumed" and binding in other_lanes and row["binding_id"] == binding
-            and row["created"] < cutoff and row["updated"] >= row["created"]
+            and (row["created"] < cutoff or row["created"] >= refusal_end)
+            and row["updated"] >= row["created"]
             and request != lease_id and row["writer_generation"] != lease_id
             and type(generation) is int and generation > 0 and row["writer_generation"] == str(generation)
             and type(fence) is int and fence > 0
@@ -111,7 +136,7 @@ def separate_consumed_checkout(row, lease_id, cutoff, other_lanes):
         return False
 
 
-def journal_has_ambiguous_reservation(db, task_id, lease_id, cutoff, *, lane, other_lanes, server):
+def journal_has_ambiguous_reservation(db, task_id, lease_id, cutoff, refusal_end, *, lane, other_lanes, server):
     recent = "(created>=? OR updated>=?)"
     params = []
     if server:
@@ -122,7 +147,8 @@ def journal_has_ambiguous_reservation(db, task_id, lease_id, cutoff, *, lane, ot
         f"(state IS NOT 'released' OR created IS NULL OR updated IS NULL OR ({recent})))",
         (lease_id, task_id, *params, cutoff, cutoff),
     )
-    return any(not server or not separate_consumed_checkout(row, lease_id, cutoff, other_lanes) for row in rows)
+    return any(not server or not separate_consumed_checkout(row, lease_id, cutoff, refusal_end, other_lanes)
+               for row in rows)
 
 
 def pre_reserve_refusal_proof(cfg, row, native, *, historical_gate=None):
@@ -168,6 +194,10 @@ def pre_reserve_refusal_proof(cfg, row, native, *, historical_gate=None):
                         raise Refused(unknown)
         if not logged_pre_reserve_refusal(messages, prefix) or stamps[0] != stamps[1]:
             raise Refused(unknown)
+        refused_at = stamps[0].decode("ascii")
+        refused_wall_time = datetime.strptime(refused_at, "%Y-%m-%dT%H:%M:%S")
+        # If this wall-clock second occurs twice, protect the later occurrence too.
+        refusal_end = max(refused_wall_time.replace(fold=fold).timestamp() for fold in (0, 1)) + 1
         # Reserve writes either a local reservation or a server intent. A server
         # acquire requires admit, which this lease never reached. Keep released
         # records in the search as evidence a reservation may have been attempted.
@@ -179,50 +209,17 @@ def pre_reserve_refusal_proof(cfg, row, native, *, historical_gate=None):
                 db.execute("BEGIN")
                 history = db.execute("SELECT 1 FROM reservations WHERE created < ? LIMIT 1", (cutoff,)).fetchone()
                 ambiguous = journal_has_ambiguous_reservation(
-                    db, task_id, native["lease_id"], cutoff, lane=lane, other_lanes=other_lanes,
+                    db, task_id, native["lease_id"], cutoff, refusal_end, lane=lane, other_lanes=other_lanes,
                     server=name == "server-reservations.sqlite",
                 )
                 if not history or ambiguous or not os.path.samestat(info, historical_file(journal, row["created"])):
                     raise Refused(unknown)
         if not os.path.samestat(log_info, historical_file(log, row["created"])):
             raise Refused(unknown)
-        refused_at = stamps[0].decode("ascii")
-        time.strptime(refused_at, "%Y-%m-%dT%H:%M:%S")
-    except (OSError, sqlite3.Error, ValueError, Refused):
+    except (OSError, OverflowError, sqlite3.Error, ValueError, Refused):
         raise Refused(unknown) from None
     return digest({"request": row["id"], "lease": native["lease_id"], "gate_sha256": gate_sha,
                    "refused_at": refused_at})
-
-
-def bind_writer(gate_class, lease_id, expected_key, expected_api):
-    """Use the gate's bounded-review holds and a native capacity CAS identity.
-
-    The bridge has just authenticated the pinned, active source and reviewer.
-    Delivery-owner human/completion gates are neither lifted nor executed by a
-    source-only assessment. Reuse the configured gate's bounded-review holds for
-    disk/fixture limits; keep every other phase in the distinct native mode.
-    No source-review queue unit, MR state or checkout is manufactured.
-    """
-    class NativeLeaseGate(gate_class):
-        def __init__(self):
-            super().__init__()
-            if self.key != expected_key or self.api.rstrip("/") != expected_api.rstrip("/"):
-                raise Refused("native-gate-identity-changed")
-
-        def writer(self):
-            return {"session_id": lease_id, "task_id": self.tid, "api_url": self.api,
-                    "lane_id": getattr(self, "capacity_lane", self.name)}
-
-        def holds(self, task=None):
-            mode = self.mode
-            ready = getattr(self, "source_review_ready", False)
-            try:
-                self.mode, self.source_review_ready = "source-review", True
-                return super().holds(task)
-            finally:
-                self.mode, self.source_review_ready = mode, ready
-
-    return NativeLeaseGate
 
 
 def execute(cfg, ledger, request_id, phase):
@@ -231,7 +228,7 @@ def execute(cfg, ledger, request_id, phase):
     if len(matches) != 1:
         raise Refused("selected-reviewer-not-configured")
     reviewer = matches[0]
-    path, code, code_sha = configured_gate(reviewer)
+    path, _, code_sha = configured_gate(reviewer)
     # Release is still available after source changes, pauses or a worker crash.
     if phase != "end":
         available(cfg, reviewer)
@@ -243,29 +240,40 @@ def execute(cfg, ledger, request_id, phase):
         check(cfg, mesh, row)
     native = ledger.gate_intent(request_id, phase, code_sha)
     # Inherited card identity and prior admission pointers cannot cross this boundary.
-    for key in list(os.environ):
-        if key.startswith("MESH_RUNNER_"):
-            os.environ.pop(key)
-    os.environ.update(MESH_RUNNER_AGENT=reviewer.name, MESH_RUNNER_LANE=reviewer.name,
-                      MESH_RUNNER_AGENT_ID=row["assignment"]["agent_id"],
-                      MESH_RUNNER_TASK=row["source"]["id"], MESH_RUNNER_MODE=MODE,
-                      MESH_RUNNER_HARNESS=row["assignment"]["family"],
-                      MESH_RUNNER_PHASE=phase, MESH_RUNNER_REQUIRE_ACCOUNT_CAPACITY="1",
-                      MESH_RUNNER_ATTEMPT=native["lease_id"], MESH_RUNNER_OUTCOME="ops-prechange")
-    os.environ.update({"MESH_RUNNER_GATE_" + k: v for k, v in native["gate"].items()})
-    module = types.ModuleType("_configured_ops_prechange_gate")
-    module.__file__ = str(path)
-    sys.path.insert(0, str(path.parent))
-    capture = io.StringIO()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MESH_RUNNER_")}
+    env.update(
+        MESH_RUNNER_AGENT=reviewer.name,
+        MESH_RUNNER_LANE=reviewer.name,
+        MESH_RUNNER_AGENT_ID=row["assignment"]["agent_id"],
+        MESH_RUNNER_TASK=row["source"]["id"],
+        MESH_RUNNER_MODE=MODE,
+        MESH_RUNNER_HARNESS=row["assignment"]["family"],
+        MESH_RUNNER_PHASE=phase,
+        MESH_RUNNER_REQUIRE_ACCOUNT_CAPACITY="1",
+        MESH_RUNNER_ATTEMPT=native["lease_id"],
+        MESH_RUNNER_OUTCOME="ops-prechange",
+        MESH_RUNNER_CHECKOUT_SESSION=native["lease_id"],
+        MESH_RUNNER_EXPECTED_API=cfg.mesh_url,
+        MESH_RUNNER_EXPECTED_KEY_SHA256=hashlib.sha256(reviewer.key.encode("utf-8")).hexdigest(),
+    )
+    env.update({"MESH_RUNNER_GATE_" + k: v for k, v in native["gate"].items()})
+    stdout_text = ""
     values, ok = {}, False
     try:
-        # Compile the exact bytes that were pinned, rather than reopening the file.
-        with redirect_stdout(capture):
-            exec(compile(code, str(path), "exec"), module.__dict__)
-            module.Gate = bind_writer(module.Gate, native["lease_id"], reviewer.key, cfg.mesh_url)
-            rc = module.main()
-        values = outputs(capture.getvalue())
-        ok = rc == 0
+        verified_path, _, current_sha = configured_gate(reviewer)
+        if verified_path != path or current_sha != code_sha:
+            raise Refused("native-gate-changed")
+        proc = subprocess.run(
+            [reviewer.start_gate_command[0], str(path)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        stdout_text = proc.stdout or ""
+        values = outputs(stdout_text)
+        ok = proc.returncode == 0
         if phase in {"reserve", "admit"}:
             merged = dict(native["gate"], **values)
             ok = (ok and merged.get("ACCOUNT_CAPACITY_READY") == "1"
@@ -279,13 +287,21 @@ def execute(cfg, ledger, request_id, phase):
             ok = ok and values.get("RES_RENEW_FAILS", "0") == "0"
         if phase == "end":
             ok = ok and values.get("RELEASE_CONFIRMED") == "1"
+    except subprocess.TimeoutExpired as exc:
+        if isinstance(exc.stdout, bytes):
+            stdout_text = exc.stdout.decode("utf-8", "replace")
+        elif isinstance(exc.stdout, str):
+            stdout_text = exc.stdout
+        ok = False
+    except OSError:
+        ok = False
     finally:
         # An interrupted external side effect remains uncertain, never reusable.
         # A gate may print its reservation before raising. Preserve that pointer
         # so the worker can release it, without publishing any native diagnostics.
-        if not values:
+        if not values and stdout_text:
             try:
-                values = outputs(capture.getvalue())
+                values = outputs(stdout_text)
             except Refused:
                 pass
         ledger.gate_receipt(request_id, phase, values, ok)

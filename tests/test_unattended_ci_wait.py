@@ -315,7 +315,7 @@ class UnattendedWait(Bench):
 
 
 class ReviewLabelConfig(unittest.TestCase):
-    def test_review_label_prefix_is_fixed(self):
+    def test_review_label_prefix_is_configurable(self):
         import tempfile
         from pathlib import Path
         from mesh_runner import config
@@ -323,11 +323,13 @@ class ReviewLabelConfig(unittest.TestCase):
             path = Path(d) / 'runner.toml'
             path.write_text('[runner]\nmesh_url = "http://mesh"\n')
             self.assertEqual(config.load(path).review_label_prefix, 'verified-by:')
-            # no longer a [runner] option: a file that sets it keeps the fixed prefix
             path.write_text('[runner]\nmesh_url = "http://mesh"\nreview_label_prefix = ""\n')
-            with self.assertLogs('mesh_runner', 'WARNING') as logs:
-                self.assertEqual(config.load(path).review_label_prefix, 'verified-by:')
-            self.assertIn('review_label_prefix is no longer an option', '\n'.join(logs.output))
+            self.assertEqual(config.load(path).review_label_prefix, '')
+            path.write_text('[runner]\nmesh_url = "http://mesh"\nreview_label_prefix = "reviewed-by:"\n')
+            self.assertEqual(config.load(path).review_label_prefix, 'reviewed-by:')
+            path.write_text('[runner]\nmesh_url = "http://mesh"\nreview_label_prefix = 123\n')
+            with self.assertRaises(config.ConfigError):
+                config.load(path)
 
 
 def _raise(*_a, **_k):

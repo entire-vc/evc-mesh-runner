@@ -23,9 +23,8 @@ import time
 
 from . import __version__
 
-MODULES = ("source_requests", "source_git", "source_checkout", "source_inventory",
-           "source_operation", "source_transform", "workspace", "workspace_requests",
-           "store", "runner", "config", "source_authority", "adapters/base")
+MODULES = ("workspace", "workspace_requests",
+           "store", "runner", "config", "adapters/base")
 PLAN = "supervisor-provenance-plan.json"
 RECEIPT = "supervisor-startup-provenance.json"
 OPERATION = "supervisor-startup-provenance-v1"
@@ -314,24 +313,23 @@ def _observe(recorder, runner, receipt, observer_uid) -> dict:
         _recheck(runner.cfg.source_preparation_enabled is receipt["source_preparation_enabled"] is False,
                  "startup_flag_mismatch")
 
+    cfg = runner.cfg
+
     def check_activation(binding):
-        _recheck(_plan(state, source, binding) == plan, "activation_mismatch")
-        if runner.cfg.lane_write_boundary is not None:
-            try:
-                config = Path(runner.cfg.config_path).resolve(strict=True)
-                current = launch_guard.configured_state(config)
-                launch_guard.verify_dispatch_admission(source.parents[1], binding)
-            except (OSError, ValueError, KeyError, launch_guard.GuardRefused) as exc:
-                raise ObservationRefused("activation_mismatch") from exc
-            _recheck(lane_write_policy.VERIFIED_PROFILE in binding
-                     and binding.get("config") == str(config)
-                     and binding.get("config_sha256") == runner.cfg.native_config_preimage
-                     and current == (state, runner.cfg.native_config_preimage), "activation_mismatch")
+        _recheck(runner.cfg is cfg and _plan(state, source, binding) == plan, "activation_mismatch")
+        if cfg.lane_write_boundary is None:
+            return None
+        try:
+            _recheck(cfg.guarded_reload is not None and lane_write_policy.VERIFIED_PROFILE in binding,
+                     "activation_mismatch")
+            return cfg.guarded_reload.readback(cfg, binding)
+        except (OSError, ValueError, KeyError, launch_guard.GuardRefused) as exc:
+            raise ObservationRefused("activation_mismatch") from exc
 
     check_runtime()
     _check_state(state)
     binding = _json(state / launch_guard.MARKER)
-    check_activation(binding)
+    loaded = check_activation(binding)
     _recheck(encode(_json(state / RECEIPT)) == encode(receipt), "receipt_mismatch")
     _recheck(launch_guard.target_identity(source.parents[1]) == plan["tree"], "release_mismatch")
     _recheck(str(Path(sys.executable).resolve()) == plan["interpreter"]["path"], "interpreter_mismatch")
@@ -339,12 +337,15 @@ def _observe(recorder, runner, receipt, observer_uid) -> dict:
     _artifact(plan["git"], executable=True)
     _recheck(recorder.artifacts() == receipt["modules"], "modules_mismatch")
     _recheck(_json(state / launch_guard.MARKER) == binding, "activation_mismatch")
-    check_activation(binding)
+    _recheck(check_activation(binding) == loaded, "activation_mismatch")
     _recheck(encode(_json(state / RECEIPT)) == encode(receipt), "receipt_mismatch")
     check_runtime()
+    observation = {"host": socket.gethostname(), "observer_uid": observer_uid,
+                   "observed_unix": time.time(), "service_uid": expected["service_uid"]}
+    if loaded is not None:
+        observation["loaded_config_sha256"] = loaded
     return {"version": 1, "ok": True, "operation": OPERATION, "startup": receipt,
-            "observation": {"host": socket.gethostname(), "observer_uid": observer_uid,
-                            "observed_unix": time.time(), "service_uid": expected["service_uid"]}}
+            "observation": observation}
 
 
 def operator_reply(conn, operator_uid, observe, *, identify_peer) -> dict:
@@ -357,6 +358,25 @@ def operator_reply(conn, operator_uid, observe, *, identify_peer) -> dict:
         return {"version": 1, "ok": False, "error": str(exc)}
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return {"version": 1, "ok": False, "error": "unavailable"}
+
+
+def _remove_stale_operator_socket(endpoint: Path, group: int) -> None:
+    try:
+        info = endpoint.lstat()
+    except FileNotFoundError:
+        return
+    _require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
+             and info.st_gid == group and stat.S_IMODE(info.st_mode) == 0o660)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(.2)
+        try:
+            probe.connect(str(endpoint))
+        except ConnectionRefusedError:
+            current = endpoint.lstat()
+            _require((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino))
+            endpoint.unlink()
+        else:
+            raise Refused()
 
 
 def start_operator(recorder, runner, stop: threading.Event) -> threading.Thread:
@@ -373,6 +393,9 @@ def start_operator(recorder, runner, stop: threading.Event) -> threading.Thread:
     _require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_gid == operator["gid"]
              and stat.S_IMODE(info.st_mode) == 0o710)
     _require(len(os.fsencode(endpoint)) <= 103)
+    if boundary is not None:
+        # publish() verified that this process holds the supervisor singleton.
+        _remove_stale_operator_socket(endpoint, operator["gid"])
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     bound = None
 

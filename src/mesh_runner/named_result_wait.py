@@ -106,14 +106,14 @@ def wake_text(delivery: dict) -> str:
 CHECKOUT_INCARNATION = "checkout_incarnation"
 
 
-def lease(r, a) -> str:
-    mark = r.store.mark(r.agent.name, a.task_id, CHECKOUT_INCARNATION)
+def lease(store, a) -> str:
+    mark = store.mark(a.agent, a.task_id, CHECKOUT_INCARNATION)
     return mark[0] if mark else ""
 
 
 def fence(r, a) -> dict:
     return {"attempt": a.id, "session": a.session_id, "turn": a.turns,
-            "lease": lease(r, a)}
+            "lease": lease(r.store, a)}
 
 
 def receiver_matches(task, own) -> bool:
@@ -125,17 +125,17 @@ def receiver_matches(task, own) -> bool:
                      or task["checkout_session_id"] == incarnation.get("session_id")))
 
 
-def owns_fence(r, a, expected) -> bool:
-    saved = r.store.get(a.id)
+def owns_fence(store, a, expected) -> bool:
+    saved = store.get(a.id)
     own = expected.get("result_fence") or {}
     return bool(saved and not saved.checkout and saved.id == own.get("attempt")
                 and saved.session_id == own.get("session") and saved.turns == own.get("turn")
-                and "lease" in own and lease(r, saved) == own["lease"])
+                and "lease" in own and lease(store, saved) == own["lease"])
 
 
 def current(r, a, expected) -> bool:
     saved = r.store.get(a.id)
-    return bool(saved and saved.state == "waiting" and saved.wait == expected and owns_fence(r, saved, expected))
+    return bool(saved and saved.state == "waiting" and saved.wait == expected and owns_fence(r.store, saved, expected))
 
 
 def claim(wait: dict, candidate: dict) -> dict:
@@ -182,6 +182,23 @@ def sealed(receipt: dict, wait: dict, receiver_task_id: str) -> dict:
     return proof
 
 
+def read_receipt(mesh, agent_id: str, a, wait: dict) -> dict:
+    wid = wait_id(wait.get("mesh_wait_id"))
+    bound = binding(wait.get("result_binding") or {}, a.task8)
+    receipt = mesh.wait_receipt(a.task_id, wid)
+    if (not isinstance(receipt, dict) or receipt.get("id") != wid
+            or receipt.get("task_id") != a.task_id or receipt.get("agent_id") != agent_id
+            or receipt.get("kind") != "result" or binding(receipt, a.task8) != bound
+            or not exact(receipt.get("session_id"), wait["result_receiver_session_id"])):
+        raise ValueError("named result receipt identity mismatch")
+    return receipt
+
+
+def cancellation_confirmed(receipt: dict, reason: str) -> bool:
+    return bool(reason and receipt.get("resolution") == "cancelled" and receipt.get("resolved_at")
+                and receipt.get("resolve_cause") == reason and not receipt.get("result_manifest"))
+
+
 def observe(r, a, task: dict) -> None:
     expected = copy.deepcopy(a.wait)
     if expected.get("result_blocked") or not current(r, a, expected):
@@ -206,13 +223,20 @@ def observe(r, a, task: dict) -> None:
         if r.store.mark(r.agent.name, a.task_id, "named_result_delivery:" + wait["mesh_wait_id"]):
             blocked("named result wait already delivered")
             return
-        bound = binding(wait.get("result_binding") or {}, a.task8)
-        receipt = r.mesh.wait_receipt(a.task_id, wait["mesh_wait_id"])
-        if (not isinstance(receipt, dict) or receipt.get("id") != wait["mesh_wait_id"]
-                or receipt.get("task_id") != a.task_id or receipt.get("agent_id") != r.agent_id
-                or receipt.get("kind") != "result" or binding(receipt, a.task8) != bound
-                or not exact(receipt.get("session_id"), wait["result_receiver_session_id"])):
-            raise ValueError("named result receipt identity mismatch")
+        receipt = read_receipt(r.mesh, r.agent_id, a, wait)
+        cancel_reason = wait.get("result_cancel_request", "")
+        if cancel_reason and not receipt.get("resolved_at"):
+            if not current(r, a, expected):
+                return
+            try:
+                r.mesh.resolve_wait(a.task_id, wait["mesh_wait_id"], "cancelled", cancel_reason)
+            except MeshError as exc:
+                if exc.status != 409:
+                    raise
+            # A competing seal or a previous committed cancellation is authoritative.
+            receipt = read_receipt(r.mesh, r.agent_id, a, wait)
+            if not receipt.get("resolved_at"):
+                return
         intent = wait.get("result_intent")
         if not receipt.get("resolved_at") and intent is None:
             candidate = snapshot(receipt.get("result_snapshot"))
@@ -237,30 +261,34 @@ def observe(r, a, task: dict) -> None:
                     raise
             # An unresolved 409 is a rejected revision, never a successful seal.
             # Inspect also recovers a committed seal whose response was lost.
-            receipt = r.mesh.wait_receipt(a.task_id, wait["mesh_wait_id"])
-            if (not isinstance(receipt, dict) or receipt.get("id") != wait["mesh_wait_id"]
-                    or receipt.get("task_id") != a.task_id or receipt.get("agent_id") != r.agent_id
-                    or receipt.get("kind") != "result" or binding(receipt, a.task8) != bound
-                    or not exact(receipt.get("session_id"), wait["result_receiver_session_id"])):
-                raise ValueError("named result claim receipt identity mismatch")
+            receipt = read_receipt(r.mesh, r.agent_id, a, wait)
             if not receipt.get("resolved_at"):
                 wait.pop("result_intent", None)
                 wait.pop("result_snapshot", None)
                 save()
                 return
-        # Seal commit is the delivery boundary. Later artifacts cannot revise it.
-        delivery = sealed(receipt, wait, a.task_id)
-        wait["result_delivery"] = delivery
+        marks = {r.WAIT_RESOLVED: wait["mesh_wait_id"]}
+        if cancellation_confirmed(receipt, cancel_reason):
+            wait["result_cancelled"] = True
+            wait.pop("result_intent", None)
+            wait.pop("result_snapshot", None)
+            event = "named_result:cancelled"
+            wake = f"Operator cancelled the named-result wait. {cancel_reason}"
+        else:
+            # Seal commit is the delivery boundary. Later artifacts cannot revise it.
+            delivery = sealed(receipt, wait, a.task_id)
+            wait["result_delivery"] = delivery
+            wait.pop("result_cancel_request", None)
+            marks["named_result_delivery:" + wait["mesh_wait_id"]] = json.dumps(delivery, sort_keys=True)
+            event = f"named_result:{delivery['outcome']}:{delivery['artifacts'][0]['artifact_id']}"
+            wake = wake_text(delivery)
         receiver = r._task(a.task_id)
         if not r._still_ours(receiver, a.mode) or not receiver_matches(receiver, wait["result_fence"]):
             blocked("named result receiver changed before delivery")
             return
-        key = "named_result_delivery:" + wait["mesh_wait_id"]
-        if r.life.to_ready(a, marks={key: json.dumps(delivery, sort_keys=True)}, expect="waiting",
-                expect_wait=expected, wait=wait, wake_text=prompt.wake_prompt(task, wake_text(delivery)),
-                validate=lambda: owns_fence(r, a, wait)):
-            r.store.mark(r.agent.name, a.task_id, r.WAIT_RESOLVED, wait["mesh_wait_id"])
-            r.emit("wake", a, event=f"named_result:{delivery['outcome']}:{delivery['artifacts'][0]['artifact_id']}")
+        if r.life.to_ready(a, marks=marks, expect="waiting", expect_wait=expected, wait=wait,
+                wake_text=prompt.wake_prompt(task, wake), validate=lambda: owns_fence(r.store, a, wait)):
+            r.emit("wake", a, event=event)
     except ValueError as exc:
         blocked(str(exc))
     except MeshError as exc:

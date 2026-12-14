@@ -1,8 +1,18 @@
 import datetime as dt
+import http.client
+import http.server
+import io
 import json
+import os
+import threading
 import unittest
+import unittest.mock
+import urllib.error
+import urllib.request
+import urllib.response
 
 from mesh_runner import selection
+from mesh_runner import wake
 from mesh_runner.mesh import MeshError
 from mesh_runner.selection import StatusCategories
 from mesh_runner.wake import SYSTEM_AUTHOR, GitLab, changed_since, check, foreign_comment, gitlab_mr_targets, vcs_event
@@ -593,6 +603,90 @@ class CrossWorkspaceCardWait(unittest.TestCase):
         self.assertIn("observer unavailable", wait["integration_blocked"])
         self.assertFalse(wait.get("recheck_due"))
         self.assertFalse(wait.get("met"))
+
+
+class WakeRedirectTests(unittest.TestCase):
+    def setUp(self):
+        wake._vcs_opener = None
+        self.env_patch = unittest.mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1,localhost"})
+        self.env_patch.start()
+
+    def tearDown(self):
+        self.env_patch.stop()
+        wake._vcs_opener = None
+
+    def test_vcs_open_strips_private_token_on_cross_origin_redirect(self):
+        target_hits = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                target_hits.append({k.lower(): v for k, v in self.headers.items()})
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        t_thread = threading.Thread(target=target.serve_forever, daemon=True)
+        t_thread.start()
+        try:
+            class RedirectHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{target.server_port}/api/v4/user")
+                    self.end_headers()
+
+                def log_message(self, *args):
+                    pass
+
+            source = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+            s_thread = threading.Thread(target=source.serve_forever, daemon=True)
+            s_thread.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{source.server_port}/api/v4/user",
+                    headers={"PRIVATE-TOKEN": "glpat-secret", "Authorization": "Bearer secret"},
+                )
+                with wake._vcs_open(req, timeout=5) as resp:
+                    self.assertEqual(resp.read(), b'{"ok": true}')
+            finally:
+                source.shutdown()
+                source.server_close()
+                s_thread.join(timeout=2)
+        finally:
+            target.shutdown()
+            target.server_close()
+            t_thread.join(timeout=2)
+
+        self.assertEqual(len(target_hits), 1)
+        self.assertNotIn("private-token", target_hits[0])
+        self.assertNotIn("authorization", target_hits[0])
+
+    def test_vcs_open_installs_safe_redirect_handler_blocking_https_downgrade(self):
+        req = urllib.request.Request("https://git.example/api", headers={"PRIVATE-TOKEN": "glpat-secret"})
+        hdrs = http.client.HTTPMessage()
+        hdrs["Location"] = "http://127.0.0.1:9/downgrade"
+        real_build_opener = urllib.request.build_opener
+
+        class StubHTTPS(urllib.request.HTTPSHandler):
+            def https_open(self, r):
+                resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, r.full_url, code=302)
+                resp.msg = "Found"
+                return resp
+
+        def _with_stub(*handlers):
+            replaced = tuple(StubHTTPS() if isinstance(h, wake.budget.GuardedHTTPSHandler) else h for h in handlers)
+            return real_build_opener(urllib.request.ProxyHandler({}), *replaced)
+
+        with unittest.mock.patch.object(wake.urllib.request, "build_opener", side_effect=_with_stub):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                wake._vcs_open(req, timeout=5)
+            ctx.exception.close()
+            self.assertEqual(ctx.exception.code, 302)
 
 
 if __name__ == "__main__":
