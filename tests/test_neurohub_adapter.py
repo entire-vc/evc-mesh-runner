@@ -5,8 +5,10 @@ import json
 import sqlite3
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 import fakes
 
@@ -526,6 +528,49 @@ class NeuroHubDelivery(Bench):
         self.r.tick()
         self.assertEqual(len((self.root / 'sessions.jsonl').read_text().splitlines()), 1)
         self.assertEqual(len(self.mesh.reports), 1)
+
+    def start_working_bridge(self):
+        agent_id = str(uuid4())
+        self.enterContext(patch.object(fakes, "AGENT_ID", agent_id))
+        card = self.mesh.tasks[self.a.task_id]
+        card["assignee_id"] = agent_id
+        self.agent.harness = "pi"
+        self.agent.inline_env[neurohub.ACCOUNT_VAR] = "neurohub/gemini"
+        self.agent.inline_env[neurohub.ROUTE_GENERATION_VAR] = "1234.6"
+        self.agent.inline_env["FIXTURE_MODEL"] = "gemini-4-neon"
+        self.agent.args = ["--model", "gemini-4-neon"]
+        self.route.write_text("pi")
+        self.gate_variant.write_text("pi:neurohub/gemini")
+        self.adapter = make_adapter(self.agent)
+        self.working_repo_lane()
+        self.assertTrue(self.r._start_one(card), self.r.store.on_task(card["id"]))
+        running, = self.r.store.by_state(self.agent.name, ("running",))
+        self.assertEqual(self.r.procs[running.id].wait(timeout=10), 0)
+        return card, running
+
+    def test_external_bridge_settles_finish_task(self):
+        card, running = self.start_working_bridge()
+        row, wait = fakes.turn_rows(fakes.finish(to="review"))
+        fakes.OUTCOME_SINK.write_text(json.dumps({"task8": card["id"][:8], "row": row, "wait": wait}) + "\n")
+        self.r.settle_finished()
+        settled = self.r.store.get(running.id)
+        self.assertEqual((settled.state, settled.no_outcome, settled.turns), ("completed", 0, 1))
+        self.assertEqual(len(self.mesh.reports), 1)
+
+    def test_external_bridge_settles_wait_for(self):
+        card, running = self.start_working_bridge()
+        target = task(996)
+        self.mesh.tasks[target["id"]] = target
+        row, wait = fakes.turn_rows(fakes.wait_card(target["id"]))
+        fakes.OUTCOME_SINK.write_text(json.dumps({"task8": card["id"][:8], "row": row, "wait": wait}) + "\n")
+
+        self.r.settle_finished()
+        settled = self.r.store.get(running.id)
+        self.assertEqual((settled.state, settled.no_outcome, settled.turns), ("waiting", 0, 1))
+        detail, = [json.loads(detail) for _, event, detail in self.r.store.events(running.id)
+                   if event == "outcome_source"]
+        self.assertEqual(detail, {"source": "typed", "kind": "card", "harness": self.agent.harness})
+        self.assertEqual(settled.wait["kind"], "card")
 
     def test_standing_env_drops_parent_only_working_context(self):
         incoming = {"MESH_RUNNER_NEUROHUB_WORK": "1",

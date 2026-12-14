@@ -25,7 +25,7 @@ from unittest.mock import patch
 
 from mesh_runner import config_receipt, headless_enrollment, launch_guard as guard
 from mesh_runner import supervisor_provenance as provenance
-from mesh_runner.config import load
+from mesh_runner.config import ConfigError, load
 from mesh_runner.store import Store
 
 SOURCE = Path(guard.__file__).resolve().parents[2]
@@ -221,6 +221,77 @@ class LaunchGuard(unittest.TestCase):
                     self.assertEqual(inspected.returncode, 2, inspected.stderr)
                     self.assertIn(reason, inspected.stderr)
                     self.assertEqual(inspected.stdout, '')
+
+    def test_isolated_operation_config_and_guard_pin_the_managed_ingress(self):
+        from mesh_runner import config_reload, lane_write_policy
+
+        root = self.root.resolve()
+        state, pool, ipc, profile = (root / name for name in ("state", "pool", "ipc", "profile"))
+        for path in (state, pool, ipc, profile):
+            path.mkdir(mode=0o700)
+        directory = ipc / "in"
+        directory.mkdir(mode=0o700)
+        ingress, executor = directory / "runner", ipc / "executor"
+        readback = ipc / "rb" / "lock"
+        readback.parent.mkdir(mode=0o710)
+        agent_id = str(uuid.uuid4())
+        key_file = root / "fixture.key"
+        key_file.write_text("test")
+        key_file.chmod(0o600)
+        source = self.config.resolve()
+        text = (
+            '[runner]\nmesh_url="http://invalid.local"\n'
+            f'state_dir={json.dumps(str(state))}\nworkspace_pool_root={json.dumps(str(pool))}\n'
+            '[runner.lane_write_boundary]\n'
+            f'protected_paths={json.dumps([str(ipc)])}\n'
+            f'tmux_socket={json.dumps(str(state / "tmux"))}\n'
+            f'provenance_socket={json.dumps(str(state / "provenance"))}\n'
+            '[runner.lane_write_boundary.lane_unix_sockets]\n'
+            f'fixture={json.dumps([str(ingress)])}\n'
+            '[runner.isolated_operation]\nlane="fixture"\noperation="keep-list"\ngrant_id="test-grant"\n'
+            f'agent_id="{agent_id}"\ningress_socket={json.dumps(str(ingress))}\n'
+            f'executor_socket={json.dumps(str(executor))}\n'
+            f'readback_socket={json.dumps(str(readback))}\n'
+            f'expected_executor_uid={os.geteuid()}\nexpected_executor_gid={os.getegid()}\n'
+            f'[[agents]]\nname="fixture"\nagent_id="{agent_id}"\nharness="claude"\n'
+            f'key_file={json.dumps(str(key_file))}\nprofile_dir={json.dumps(str(profile))}\n'
+        )
+        source.write_text(text)
+        admitted = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(admitted.returncode, 0, admitted.stderr)
+        self.assertIn("fixture", json.loads(admitted.stdout)[lane_write_policy.VERIFIED_ROUTED_PROFILES])
+        self.assertFalse(ingress.exists())
+        self.assertFalse(executor.exists())
+        self.assertFalse(readback.exists())
+        cfg = load(source)
+
+        source.write_text(text.replace('grant_id="test-grant"', 'grant_id="next-grant"'))
+        self.assertIn("isolated_operation", config_reload.restart_fields(cfg, load(source)))
+        source.write_text(text.replace(str(readback), str(readback.with_name("other"))))
+        self.assertIn("isolated_operation", config_reload.restart_fields(cfg, load(source)))
+        changed = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        self.assertNotEqual(json.loads(admitted.stdout)[lane_write_policy.VERIFIED_ROUTED_PROFILES],
+                            json.loads(changed.stdout)[lane_write_policy.VERIFIED_ROUTED_PROFILES])
+        for invalid, reason in (
+            (text.replace('agent_id="' + agent_id + '"', 'agent_id="' + str(uuid.uuid4()) + '"', 1),
+             "configured interactive lane"),
+            (text.replace(f'fixture={json.dumps([str(ingress)])}',
+                          f'fixture={json.dumps([str(ingress), str(executor)])}'), "separate endpoints"),
+            (text.replace(f'fixture={json.dumps([str(ingress)])}',
+                          f'fixture={json.dumps([str(ingress), str(readback)])}'), "separate endpoints"),
+            (text.replace(f'readback_socket={json.dumps(str(readback))}\n', ''), "exactly the v1 settings"),
+            (text.replace('lane="fixture"', 'lane="unconfigured"'), "configured interactive lane"),
+            (text.replace(f'expected_executor_gid={os.getegid()}', 'expected_executor_gid=false'),
+             "explicit expected_executor_gid"),
+        ):
+            with self.subTest(reason=reason):
+                source.write_text(invalid)
+                inspected = self.invoke(None, '--inspect-lane-boundary')
+                self.assertEqual(inspected.returncode, 2, inspected.stderr)
+                self.assertIn(reason, inspected.stderr)
+                with self.assertRaisesRegex(ConfigError, reason):
+                    load(source)
 
     def test_lane_boundary_admission_binds_guard_and_cli_to_the_same_plan(self):
         from mesh_runner import config, limit_router_activation
@@ -1505,7 +1576,7 @@ if "FIXTURE_DISPATCH" in os.environ:
     def rejected_handoff(self, value, fd, config=None):
         env = dict(os.environ, PYTHONPATH=str(self.release / 'src'))
         env[guard.HANDOFF] = json.dumps(value)
-        code = 'from mesh_runner.config import load; from mesh_runner.runner import Runner; Runner(load(__import__("sys").argv[1]))'
+        code = 'from mesh_runner.config import ConfigError, load; from mesh_runner.runner import Runner; Runner(load(__import__("sys").argv[1]))'
         result = subprocess.run([sys.executable, '-c', code, str(config or self.config)], env=env,
                                 pass_fds=(fd,), capture_output=True, text=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)

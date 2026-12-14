@@ -91,7 +91,11 @@ def same_agent_config(active: config.AgentConfig, candidate: config.AgentConfig)
 
 def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig, *,
                    rollback: bool = False) -> list[str]:
-    """Fail closed for new options until the owner of their runtime state supports reload."""
+    """Fail closed for new options until the owner of their runtime state supports reload.
+
+    The isolated-operation listener and its one-time grant belong to the
+    admitted startup snapshot. Any change to that field requires a restart.
+    """
     pending = []
     for field in fields(active):
         name = field.name

@@ -243,7 +243,7 @@ def read_merge(runner, attempt, commit: str) -> Scope:
         except (MeshError, OSError, ValueError) as exc:
             raise MergeScopeRefused("post-merge checkout: Mesh merge metadata could not be synchronized") from exc
     # Treat the verified completed MR as the requirement for this wake.
-    return Scope([{**link, "status": "open"}])
+    return Scope([{**link, "status": "open"}], canonical_aliases=True)
 
 
 def validate_merge_inventory(runner, attempt, repos, journal, rows) -> None:
@@ -277,6 +277,7 @@ class Scope:
     links: list[dict]
     pin: str | None = None
     complete: bool = True
+    canonical_aliases: bool = False
 
     def targets(self, runner, repos: list[RepoSpec]) -> set[str] | None:
         """Resolve the whole scope to admitted pools, or keep the lane inventory."""
@@ -292,13 +293,21 @@ class Scope:
         if not required:
             return None
         resolved: dict = {}
+        aliases = []
         for repo in repos:
             ident = repo.project if runner.access.mesh else checkpoint_admission.clone_identity(repo, runner.pool.env)
             if ident not in required:
                 continue
-            if ident in resolved or runner.pool.repos.get(repo.name) != repo:
+            if runner.pool.repos.get(repo.name) != repo:
+                return None
+            if self.canonical_aliases and repo.pool_alias_of:
+                aliases.append((ident, repo.pool_alias_of))
+                continue
+            if ident in resolved:
                 return None
             resolved[ident] = repo.name
+        if any(resolved.get(ident) != primary for ident, primary in aliases):
+            return None
         return set(resolved.values()) if resolved.keys() == required else None
 
 

@@ -2134,6 +2134,79 @@ if phase == 'admit':
         self.assertEqual(r.pool.leased_to(other), [str(app_path)])
         self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
 
+    def add_extra_alias(self):
+        alias = replace(self.extra, name="extra-alias", base=make_repo(self.root / "alias-src"),
+                        pool_alias_of=self.extra.name)
+        self.cfg.host_repositories.insert(0, alias)
+        return alias
+
+    def test_native_merge_leases_primary_when_alias_is_occupied(self):
+        alias = self.add_extra_alias()
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        attempt = self.merge_ready(r, mesh, card)
+        other = r.store.create(r.agent.name, task(90)["id"], r.agent.harness)
+        alias_path = r.pool.lease(other.id, alias.name)
+        (alias_path / "README").write_text("another task's alias edit\n")
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(attempt.id))
+        self.assertEqual([Path(path).parent.name for path in resumed.workspaces], [self.extra.name])
+        self.assertEqual(r.pool.leased_to(attempt.id), resumed.workspaces)
+        self.assertEqual(r.pool.leased_to(other.id), [str(alias_path)])
+        self.assertEqual((alias_path / "README").read_text(), "another task's alias edit\n")
+
+    def test_native_merge_restores_primary_and_alias_as_separate_checkpoints(self):
+        alias = self.add_extra_alias()
+        self.grants = [self.extra]
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        mesh.links[card["id"]] = [self.link("extra")]
+        write_replies(self.replies, {card["id"][:8]: wait_time(why="external work")})
+        r.start_new(1)
+        running, = r.store.on_task(card["id"])
+        expected = {self.extra.name, alias.name}
+        self.assertEqual({Path(path).parent.name for path in running.workspaces}, expected)
+        for path in map(Path, running.workspaces):
+            (path / "README").write_text(f"{path.parent.name} edit before wait\n")
+        self.settle_all(r)
+        waiting = r.store.get(running.id)
+        r._suspend_waiting(waiting, requested=True)
+        self.assertEqual({row["repo"]: row["phase"] for row in r.pool._checkpoint_rows(waiting.id)},
+                         {name: "released" for name in expected})
+        attempt = self.merge_ready(r, mesh, card, r.store.get(waiting.id))
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+
+        r.resume_ready(1)
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(attempt.id))
+        self.assertEqual({Path(path).parent.name for path in resumed.workspaces}, expected)
+        self.assertEqual({row["repo"]: row["phase"] for row in r.pool._checkpoint_rows(attempt.id)},
+                         {name: "active" for name in expected})
+        for path in map(Path, resumed.workspaces):
+            self.assertEqual((path / "README").read_text(), f"{path.parent.name} edit before wait\n")
+
+    def test_native_merge_scope_rejects_ambiguous_or_mismatched_pool_bindings(self):
+        alias = self.add_extra_alias()
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        attempt = self.merge_ready(r, mesh, card)
+        scope = checkout_scope.read_merge(r, attempt, "b" * 40)
+        self.assertEqual(scope.targets(r, [alias, self.extra]), {self.extra.name})
+        self.assertIsNone(scope.targets(r, [alias]))
+
+        for invalid_alias in (replace(alias, pool_alias_of=""), replace(alias, pool_alias_of=self.app.name)):
+            with self.subTest(pool_alias_of=invalid_alias.pool_alias_of):
+                r.pool.repos[alias.name] = invalid_alias
+                self.assertIsNone(scope.targets(r, [invalid_alias, self.extra]))
+        r.pool.repos[alias.name] = alias
+        r.pool.repos[self.extra.name] = replace(self.extra, project=())
+        self.assertIsNone(scope.targets(r, [alias, self.extra]))
+
     def assert_native_merge_repairs_delivery(self, *, missing_merge_sha=False, stale_implementation_sha=False):
         card = task(1)
         r, mesh = self.setup_runner(card)

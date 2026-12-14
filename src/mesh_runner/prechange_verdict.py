@@ -296,7 +296,8 @@ def _unreviewed_delivery(body: str) -> str | None:
     return None
 
 
-def _validate_contract_obj(contract: dict, task: dict | None = None) -> tuple[bool, str]:
+def _validate_contract_obj(contract: dict, task: dict | None = None, *,
+                           historical: bool = False) -> tuple[bool, str]:
     if not isinstance(contract, dict) or type(contract.get("version")) is not int:
         return False, "invalid prechange contract"
     ver = contract["version"]
@@ -315,7 +316,7 @@ def _validate_contract_obj(contract: dict, task: dict | None = None) -> tuple[bo
         if task.get("project_id") and contract.get("project_id") != task.get("project_id"):
             return False, "prechange contract project mismatch"
         labels = [str(lb.get("name") if isinstance(lb, dict) else lb) for lb in (task.get("labels") or ())]
-        if "kind:ops" not in labels:
+        if not historical and "kind:ops" not in labels:
             return False, "prechange contract missing kind:ops label"
     if ver == 1:
         fields = {"version", "scope", "own_mr", "source_task_id", "project_id",
@@ -362,8 +363,69 @@ def _validate_contract_obj(contract: dict, task: dict | None = None) -> tuple[bo
     return True, "v1" if ver == 1 else "ok"
 
 
+def _latest_review_result(comments, expected_author: str) -> tuple[dict | None, str]:
+    all_results = []
+    for c in comments or ():
+        if not isinstance(c, dict):
+            continue
+        body = str(c.get("body") or "")
+        if body.lstrip().startswith(_router_own_prefixes()):
+            continue
+        if c.get("author_id") != expected_author:
+            continue
+        if FINISH_REVIEW_RE.match(body):
+            all_results.append(c)
+    if not all_results or any(_iso_epoch(c.get("created_at")) is None for c in all_results):
+        return None, "missing or untimestamped prechange Result"
+    latest = max(all_results, key=lambda c: _iso_epoch(c["created_at"]))
+    if sum(_iso_epoch(c["created_at"]) == _iso_epoch(latest["created_at"]) for c in all_results) != 1:
+        return None, "ambiguous prechange Result timestamp"
+    return latest, ""
+
+
+def has_mr_review_result(task: dict, comments: list[dict], route: RouteLookup) -> bool:
+    """Identify a later typed change submission without displacing an active PRE-CHANGE route."""
+    labels = {str(lb.get("name") if isinstance(lb, dict) else lb) for lb in (task.get("labels") or ())}
+    author = task.get("pre_review_assignee_id")
+    if not author or "kind:change" not in labels or (route.record or {}).get("state"):
+        return False
+    latest, _ = _latest_review_result(comments, author)
+    if latest is None or latest.get("task_id") != task.get("id") or _author_type(latest) != "agent":
+        return False
+    meta = latest.get("metadata")
+    if not isinstance(meta, dict) or any(meta.get(k) != v for k, v in
+                                         {"command": "finish_task", "result_kind": "change", "to": "review"}.items()):
+        return False
+
+    submitted_at = _iso_epoch(latest["created_at"])
+    earlier = []
+    for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        at = _iso_epoch(comment.get("created_at"))
+        if at is not None and at < submitted_at:
+            earlier.append(comment)
+        elif (not str(comment.get("body") or "").lstrip().startswith(_router_own_prefixes())
+              and re.search(r"^Prechange-ops-review:", str(comment.get("body") or ""), re.MULTILINE)):
+            return False
+
+    if not has_prechange_marker(earlier):
+        return False
+    if route.record is not None:
+        # Legacy file records have no state. Prove that the exact bound review
+        # was signed before the new submission, even if its route survived.
+        contract, result, error = extract_contract_with_comment(
+            earlier, task=task, route_record=route.record, historical=True,
+        )
+        if error or not any(validate_verdict(contract, route.record, c, task=task, result_comment=result)[0]
+                            for c in earlier):
+            return False
+    return True
+
+
 def extract_contract_with_comment(comments, *, task: dict | None = None,
-                                 route_record: dict | None = None) -> tuple[dict | None, dict | None, str]:
+                                 route_record: dict | None = None,
+                                 historical: bool = False) -> tuple[dict | None, dict | None, str]:
     """Extract and validate the latest authenticated PRE-CHANGE Result contract and comment."""
     if isinstance(route_record, dict):
         expected_author = str(route_record.get("author_id") or "").strip()
@@ -382,22 +444,9 @@ def extract_contract_with_comment(comments, *, task: dict | None = None,
         if not expected_author:
             return None, None, "missing prechange author identity"
 
-    all_results = []
-    for c in comments or ():
-        if not isinstance(c, dict):
-            continue
-        body = str(c.get("body") or "")
-        if body.lstrip().startswith(_router_own_prefixes()):
-            continue
-        if c.get("author_id") != expected_author:
-            continue
-        if FINISH_REVIEW_RE.match(body):
-            all_results.append(c)
-    if not all_results or any(_iso_epoch(c.get("created_at")) is None for c in all_results):
-        return None, None, "missing or untimestamped prechange Result"
-    latest = max(all_results, key=lambda c: _iso_epoch(c["created_at"]))
-    if sum(c.get("created_at") == latest.get("created_at") for c in all_results) != 1:
-        return None, None, "ambiguous prechange Result timestamp"
+    latest, error = _latest_review_result(comments, expected_author)
+    if error:
+        return None, None, error
     meta = latest.get("metadata")
     if (not isinstance(meta, dict)
             or _author_type(latest) != "agent"
@@ -412,7 +461,7 @@ def extract_contract_with_comment(comments, *, task: dict | None = None,
         contract = json.loads(matches[0], object_pairs_hook=_unique_pairs)
     except (ValueError, TypeError, RecursionError):
         return None, latest, "malformed Prechange-ops-review JSON"
-    ok, kind = _validate_contract_obj(contract, task=task)
+    ok, kind = _validate_contract_obj(contract, task=task, historical=historical)
     if not ok:
         return None, latest, kind
     if latest.get("task_id") not in (None, contract.get("source_task_id")):

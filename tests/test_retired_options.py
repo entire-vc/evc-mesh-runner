@@ -63,6 +63,7 @@ PROTOCOL_KEYS = frozenset(native_result_config.FIELDS)
 # Structured installation tables have their own validation and do not enter the scalar budget.
 INSTALLATION_TABLES = frozenset({
     "runtime_identity", "artifact_peer_admission", "bob_checkout_scope", "lane_write_boundary",
+    "isolated_operation",
 })
 
 RECIPIENT = "66666666-7777-8888-9999-000000000000"

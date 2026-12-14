@@ -152,6 +152,22 @@ class Launch:
     roots: tuple[Root, ...]
     pane: PaneDelivery | None
     policy: LaneWritePolicy | None
+    agent_id: str = ""
+
+
+@dataclass(frozen=True)
+class Binding:
+    launch: Launch
+    root: Root
+    chain: tuple[Process, ...]
+    cwd: Path
+    vnode: tuple[int, int]
+    expires: float
+
+
+def peer_token(peer: socket.socket) -> tuple[int, int, int]:
+    audit = struct.unpack("=8I", peer.getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN, 32))
+    return audit[1], audit[5], audit[7]  # effective UID, PID, PID version
 
 
 def identity(stat) -> tuple[int, int]:
@@ -181,14 +197,13 @@ def physical_ancestors(path: Path, expected: tuple[int, int]) -> set[tuple[int, 
         os.close(fd)
 
 
-class Producer:
-    def __init__(self, settings: Settings, registry: Path, stop: threading.Event):
-        self.settings = settings
+class Bindings:
+    def __init__(self, lanes, registry: Path, stop: threading.Event):
+        self.lanes = frozenset(lanes)
         self.stop = stop
         self.registry = registry.absolute().as_uri() + "?mode=ro"
         self.darwin = Darwin()
         self.supervisor = self.darwin.process(os.getpid())
-        self.routes = {str(path): lane for lane, path in settings.broker_sockets.items()}
         self._lock = threading.Lock()
         self._launches: dict[str, Launch] = {}
 
@@ -198,12 +213,12 @@ class Producer:
                           (path,)).fetchone()
 
     def register(self, attempt, issued: list[str], pane: PaneDelivery | None = None, *,
-                 policy: LaneWritePolicy | None = None) -> None:
+                 policy: LaneWritePolicy | None = None, agent_id: str = "") -> None:
         """Bind the supervisor child after the registry commits running.
 
         For tmux, the child is the driver that attests the new pane in the delivery journal.
         """
-        if attempt.agent not in self.settings.broker_sockets or attempt.mode not in ("work", "review"):
+        if attempt.agent not in self.lanes or attempt.mode not in ("work", "review"):
             return
         self.revoke(attempt.id)
         generation = attempt.checkout.get("generation")
@@ -229,7 +244,7 @@ class Producer:
             return
         if roots:
             launch = Launch(attempt.agent, attempt.id, attempt.mode, attempt.turns,
-                            generation, lease, process, tuple(roots), pane, policy)
+                            generation, lease, process, tuple(roots), pane, policy, agent_id)
             with self._lock:
                 self._launches[attempt.id] = launch
 
@@ -288,14 +303,16 @@ class Producer:
             chain.append(parent)
         raise Denied("binding_missing")
 
-    def _active(self, launch: Launch, root: Root) -> float:
-        with closing(sqlite3.connect(self.registry, uri=True, timeout=.1)) as db:
-            db.execute("BEGIN")
-            row = db.execute(
-                "SELECT agent, state, mode, pid, turns, checkout, workspaces FROM attempts WHERE id=?",
-                (launch.attempt,),
-            ).fetchone()
-            slot = self._slot(db, root.recorded)
+    def active(self, launch: Launch, root: Root, *, db=None) -> float:
+        if db is None:
+            with closing(sqlite3.connect(self.registry, uri=True, timeout=.1)) as readable:
+                readable.execute("BEGIN")
+                return self.active(launch, root, db=readable)
+        row = db.execute(
+            "SELECT agent, state, mode, pid, turns, checkout, workspaces FROM attempts WHERE id=?",
+            (launch.attempt,),
+        ).fetchone()
+        slot = self._slot(db, root.recorded)
         if not row or row[:5] != (launch.lane, "running", launch.mode, launch.process.pid, launch.turn):
             raise Denied("binding_inactive")
         checkout = json.loads(row[5])
@@ -314,19 +331,8 @@ class Producer:
             raise Denied("binding_inactive")
         return expires
 
-    def admit(self, fd: int) -> dict:
-        peer = socket.socket(fileno=fd)
-        try:
-            if peer.family != socket.AF_UNIX or peer.type != socket.SOCK_STREAM:
-                raise Denied("broker_mismatch")
-            lane = self.routes.get(peer.getsockname())
-            if lane is None:
-                raise Denied("broker_mismatch")
-            peer.getpeername()  # Must be an established connection.
-            audit = struct.unpack("=8I", peer.getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN, 32))
-        finally:
-            peer.detach()  # The receive loop owns the descriptor.
-        uid, pid, version = audit[1], audit[5], audit[7]
+    def bind_peer(self, peer: socket.socket, lane: str, *, agent_id: str | None = None) -> Binding:
+        uid, pid, version = peer_token(peer)
         roots_by_launch = [(launch, self._process_root(launch)) for launch in self._snapshot()]
         panes = {process.launch_identity for launch, process in roots_by_launch if launch.pane and process}
         chain = self._ancestry(pid, uid, version, panes)
@@ -337,8 +343,10 @@ class Producer:
         if len(matches) != 1:
             raise Denied("binding_ambiguous")
         launch, process = matches[0]
-        if launch.lane != lane:
+        if launch.lane != lane or (agent_id is not None and launch.agent_id != agent_id):
             raise Denied("lane_mismatch")
+        if agent_id is not None and launch.pane is None:
+            raise Denied("binding_missing")
         path, vnode = self.darwin.cwd(pid)
         ancestors = physical_ancestors(path, vnode)
         roots = [root for root in launch.roots if root.identity in ancestors]
@@ -347,7 +355,7 @@ class Producer:
         if len(roots) != 1:
             raise Denied("binding_ambiguous")
         root = roots[0]
-        self._active(launch, root)
+        self.active(launch, root)
         if launch.pane is not None:
             current = self._process_root(launch)
             if current is None or current.launch_identity != process.launch_identity or not launch.pane.policy.confirms(pid):
@@ -356,14 +364,36 @@ class Producer:
             raise Denied("binding_inactive")
         if self._ancestry(pid, uid, version, panes) != chain or self.darwin.cwd(pid) != (path, vnode):
             raise Denied("peer_changed")
-        expires = self._active(launch, root)
+        expires = self.active(launch, root)
         with self._lock:
             if self.stop.is_set() or self._launches.get(launch.attempt) is not launch:
                 raise Denied("binding_inactive")
+        return Binding(launch, root, chain, path, vnode, expires)
+
+
+class Producer(Bindings):
+    def __init__(self, settings: Settings, registry: Path, stop: threading.Event):
+        super().__init__(settings.broker_sockets, registry, stop)
+        self.settings = settings
+        self.routes = {str(path): lane for lane, path in settings.broker_sockets.items()}
+
+    def admit(self, fd: int) -> dict:
+        peer = socket.socket(fileno=fd)
+        try:
+            if peer.family != socket.AF_UNIX or peer.type != socket.SOCK_STREAM:
+                raise Denied("broker_mismatch")
+            lane = self.routes.get(peer.getsockname())
+            if lane is None:
+                raise Denied("broker_mismatch")
+            peer.getpeername()  # Must be an established connection.
+            binding = self.bind_peer(peer, lane)
+        finally:
+            peer.detach()  # The receive loop owns the descriptor.
+        launch, root = binding.launch, binding.root
         return {"version": VERSION, "ok": True, "lane": lane, "attempt": launch.attempt,
-                "turn": launch.turn, "checkout_generation": launch.generation, "expires_at_unix": expires,
-                "cwd": str(path), "worktree": {"path": str(root.path), "dev": str(root.identity[0]),
-                                               "ino": str(root.identity[1])}}
+                "turn": launch.turn, "checkout_generation": launch.generation, "expires_at_unix": binding.expires,
+                "cwd": str(binding.cwd), "worktree": {"path": str(root.path), "dev": str(root.identity[0]),
+                                                     "ino": str(root.identity[1])}}
 
     def _serve(self, conn: socket.socket) -> None:
         conn.settimeout(.2)
