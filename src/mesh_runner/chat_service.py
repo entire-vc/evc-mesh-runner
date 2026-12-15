@@ -16,7 +16,7 @@ from typing import Callable
 from .chat_delivery import HOST_WAIT
 from .chat_pool import ChatPool
 from .chat_protocol import ChatClient, ChatError
-from .chat_token import TokenKeeper
+from .chat_token import CHAT_TOKEN_READY, TokenKeeper
 from .chat_turn import ChatTurnRunner, Delivery
 
 log = logging.getLogger("mesh_runner")
@@ -207,12 +207,13 @@ class ChatService:
         keeper: list[TokenKeeper] = []
 
         def on_started(started: dict) -> None:
+            turn[CHAT_TOKEN_READY] = False
             path = self.token_path(turn)
             if path is not None:
                 k = TokenKeeper(self.client, turn, path, int(started.get("execution_epoch") or
                                                             turn.get("execution_epoch") or 0))
-                k.start(first_wait=TOKEN_FIRST_WAIT)
                 keeper.append(k)
+                turn[CHAT_TOKEN_READY] = k.start(first_wait=TOKEN_FIRST_WAIT)
         t0 = time.monotonic()
         try:
             out = ChatTurnRunner(self.client, self.delivery_for(agent)).run(

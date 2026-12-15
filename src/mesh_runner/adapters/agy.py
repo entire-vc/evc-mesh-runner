@@ -123,6 +123,12 @@ def gemini_dir(env: dict) -> Path:
     return Path(env.get("HOME") or Path.home()) / ".gemini"
 
 
+def transcript_path(session_id: str, env: dict) -> Path | None:
+    if _CONVERSATION_RE.fullmatch(session_id):
+        return gemini_dir(env) / "antigravity-cli" / "conversations" / f"{session_id}.db"
+    return None
+
+
 def _is_mesh(spec: dict) -> bool:
     """A server whose executable is Mesh's MCP binary: the command itself, or the first argument of a
     known exec wrapper (``mcp-wrap <binary> <args>``). Any other argument naming it proves nothing:
@@ -270,9 +276,8 @@ class AgyAdapter(Adapter):
         store = gemini_dir(env) / "antigravity-cli" / "conversations"
         if not session_id or not store.is_dir():
             return True
-        if not _CONVERSATION_RE.fullmatch(session_id):
-            return False
-        return (store / f"{session_id}.db").is_file()
+        transcript = transcript_path(session_id, env)
+        return transcript is not None and transcript.is_file()
 
     def with_model(self, argv: list[str], model: str) -> list[str]:
         return _drop(argv, ("--model",)) + ["--model", model]
@@ -293,6 +298,71 @@ class AgyAdapter(Adapter):
 
     def with_slot_confined(self, argv: list[str]) -> list[str]:
         raise NotImplementedError("writes are not confined to the slot by this adapter")
+
+    def without_local_memory(self, env: dict) -> dict:
+        """Agy loads persistent rules on startup and has no per-launch switch to skip them."""
+        home = gemini_dir(env)
+        config = home / "config"
+        for path in (home / "AGENTS.md", home / "GEMINI.md", config / "AGENTS.md", config / "GEMINI.md",
+                     config / "rules.json"):
+            try:
+                path.stat()
+            except FileNotFoundError:
+                continue
+            raise NotImplementedError("agy profile has persistent local rules")
+        try:
+            if any(path.suffix == ".md" for path in (config / "rules").iterdir()):
+                raise NotImplementedError("agy profile has persistent local rules")
+        except FileNotFoundError:
+            pass
+        # The scoped launch also disables slash expansion (/learn) and denies file writes.
+        return env
+
+    def chat_profile(self, env: dict) -> None:
+        """Check customizations that agy loads from outside the chat workspace."""
+        args = iter(_drop(self.extra_args, ("--settings",)))
+        for arg in args:
+            flag, equal, value = arg.partition("=")
+            if flag not in ("--model", "--effort", "--print-timeout"):
+                raise NotImplementedError("agy flag is not supported in isolated chats")
+            value = value if equal else next(args, "")
+            if not value or value.startswith("-"):
+                raise NotImplementedError("agy flag has no value")
+        global_cfg = gemini_dir(env) / "config"
+        try:
+            raw = (global_cfg / "mcp_config.json").read_text()
+        except FileNotFoundError:
+            raw = ""
+        config = json.loads(raw) if raw.strip() else {}
+        if not isinstance(config, dict):
+            raise NotImplementedError("agy profile has invalid MCP configuration")
+        servers = config.get("mcpServers", {})
+        if (not isinstance(servers, dict) or
+                any(not isinstance(server, dict) or server.get("disabled") is not True for server in servers.values()) or
+                (global_cfg / "hooks.json").exists() or (global_cfg / "plugins.json").exists() or
+                any((global_cfg / "plugins").glob("*/plugin.json"))):
+            raise NotImplementedError("agy profile has shared tool customizations")
+
+    def with_workspace_chat_mcp(self, argv: list[str], cwd: Path, name: str,
+                                command: list[str], env: dict) -> list[str]:
+        """Put the scoped server in agy's chat-only workspace and narrow the read-only rules."""
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        permissions = settings["permissions"]
+        permissions["allow"] = [f"mcp({name}/*)"]
+        permissions["deny"] = [rule for rule in permissions["deny"] if rule != f"mcp({name}/*)"]
+        permissions["deny"] += ["read_file(*)", "read_url(*)", "execute_url(*)"]
+        settings.update(agentMode="", toolPermission="request-review", allowNonWorkspaceAccess=False)
+        config = cwd / ".agents" / "mcp_config.json"
+        config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(dir=config.parent)
+        try:
+            with os.fdopen(fd, "w") as out:
+                json.dump({"mcpServers": {name: {"command": command[0], "args": command[1:], "env": env}}}, out)
+            os.replace(tmp, config)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        return _drop(argv, ("--settings",)) + ["--settings", json.dumps(settings),
+                                              "--disable-slash-commands", "--log-file", os.devnull]
 
     # -- launch -----------------------------------------------------------------------
     def admit(self, env: dict) -> str:

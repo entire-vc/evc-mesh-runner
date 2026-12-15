@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from test_agy_adapter import CID, FRESH
 from mesh_runner import config
 from mesh_runner.chat_delivery import DriverDelivery, window_key
 from mesh_runner.chat_host import ChatHost, ChatRefused, make_plan, session_id_for
+from mesh_runner.chat_machine import chat_dir
 from mesh_runner.chat_protocol import ChatClient
 from mesh_runner.chat_turn import ChatTurnRunner
 from mesh_runner.interactive import write_meta
@@ -179,7 +181,7 @@ else:
             plan(self.turn)
         self.assertEqual(cm.exception.code, "headless_forbidden")
 
-    def test_api_chat_refuses_when_the_lane_has_no_interactive_adapter(self):
+    def test_api_chat_plans_native_agy_when_the_lane_has_no_interactive_adapter(self):
         plan, _ = self.api_host("agy", {"codex": {}}, """
 import os
 assert "MESH_RUNNER_STANDING_CHAT_HARNESSES" not in os.environ
@@ -187,7 +189,7 @@ print("MESH_RUNNER_HARNESS=agy")
 """, launch_mode="headless")
         with self.assertRaises(ChatRefused) as cm:
             plan(self.turn)
-        self.assertEqual(cm.exception.code, "headless_forbidden")
+        self.assertEqual(cm.exception.code, "chat_mcp_unconfigured")
 
     def test_none_and_read_workspace_deny_write_tools_on_start_and_resume(self):
         from mesh_runner.interactive import InteractiveAdapter
@@ -381,6 +383,279 @@ class AgyDelivery(unittest.TestCase):
         self.assertTrue(desk._get("lead", "request-id")["first_turn"])
         meta = read_meta(_native_dir(self.state, "lead"), window_key(thread_of("task-id")))
         self.assertEqual((meta["session_id"], meta["harness"]), (CID, "agy"))
+
+
+class NativeAgentChat(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.state = Path(root.name)
+        self.home = self.state / "home"
+        self.home.mkdir()
+        self.probe = self.state / "launch.json"
+        self.cli = self.state / "agy"
+        self.mesh = FakeChatMesh()
+        self.client = ChatClient("https://mesh.test", "secret", opener=self.mesh)
+
+    def host(self, workspace="read", args=(), status="SUCCESS", conversation=CID, after_result=""):
+        from mesh_runner.runner import chat_lanes
+
+        stream = [*FRESH[:-1], {**FRESH[-1], "result": {**FRESH[-1]["result"], "status": status,
+                                                        "error": "fixture secret" if status != "SUCCESS" else ""}}]
+        stream = json.loads(json.dumps(stream).replace(CID, conversation))
+        self.cli.write_text(f"""#!{sys.executable}
+import hashlib, json, os, sys
+from pathlib import Path
+config = json.loads(Path(".agents/mcp_config.json").read_text())
+server = config["mcpServers"]["evc-mesh"]
+token = Path(server["env"]["MESH_CHAT_TOKEN_FILE"])
+Path({str(self.probe)!r}).write_text(json.dumps({{
+    "argv": sys.argv[1:], "cwd": str(Path.cwd()), "server": server, "names": list(config["mcpServers"]),
+    "agent_key_present": "MESH_AGENT_KEY" in os.environ,
+    "token_in_launcher_env": "MESH_CHAT_TOKEN_FILE" in os.environ,
+    "token_digest": hashlib.sha256(token.read_bytes()).hexdigest(),
+    "token_mode": token.stat().st_mode & 0o777,
+}}))
+print("timing: fixture secret", file=sys.stderr)
+for event in {stream!r}:
+    print(json.dumps(event), flush=True)
+{after_result}
+""")
+        self.cli.chmod(0o700)
+        profile = self.state / "profile"
+        profile.mkdir(exist_ok=True)
+        agent = config.AgentConfig(
+            name="chat-agent", key="fake-agent-key", harness="agy", profile_dir=profile,
+            repos=[], args=list(args), binary=str(self.cli), launch_mode="headless",
+            inline_env={"HOME": str(self.home), "MESH_AGENT_KEY": "fixture secret"},
+            admission_commands=[[sys.executable, "-c", "pass"]],
+        )
+        cfg = config.RunnerConfig(mesh_url="https://mesh.test", state_dir=self.state, agents=[agent],
+                                  chat_agents=(agent.name,), chat_mcp_command=("/mcp", "--transport", "stdio"))
+        lanes = chat_lanes(cfg)
+        self.addCleanup(lanes[0].store.db.close)
+        host = ChatHost(SimpleNamespace(cfg=cfg, agents=lanes), self.client, {"agent-1": agent.name},
+                        max_per_agent=2, host_cap=4, idle_minutes=10, chat_workspace=workspace)
+        host.tmux = SimpleNamespace(all_windows=lambda: [], windows_strict=lambda: [], windows=lambda _: [])
+        host.service.spawn = lambda work: work()
+        return host, lanes[0]
+
+    def test_scoped_agy_turn_launches_and_delivers_via_the_chat_service(self):
+        host, _ = self.host(args=("--model", "test-model", "--settings", '{"permissions":{"allow":["command(*)"]}}'))
+        queued = self.mesh.queue_turn(text="the question")
+        with self.assertLogs("mesh_runner", level="INFO") as logs:
+            self.assertEqual(host.service.step(), 1)
+
+        self.assertEqual((queued["state"], queued["text"]), ("done", "OK\n"))
+        events = queued["events"]
+        self.assertEqual([e["type"] for e in events], ["session", "text_delta", "text_delta", "usage", "final"])
+        self.assertEqual((events[0]["harness"], events[0]["session_id"]), ("agy", CID))
+        self.assertEqual((events[-2]["tokens_in"], events[-1]["stop_reason"]), (9500, "end_turn"))
+        probe = json.loads(self.probe.read_text())
+        argv = probe["argv"]
+        self.assertEqual(argv[:2], ["--output-format", "stream-json"])
+        self.assertEqual(argv[argv.index("--model") + 1], "test-model")
+        self.assertIn("--disable-slash-commands", argv)
+        self.assertIn("remember", argv[-1])
+        self.assertTrue(argv[-1].endswith("the question"))
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(settings["permissions"]["allow"], ["mcp(evc-mesh/*)"])
+        self.assertIn("write_file(*)", settings["permissions"]["deny"])
+        self.assertIn("read_file(*)", settings["permissions"]["deny"])
+        self.assertIn("command(*)", settings["permissions"]["deny"])
+        directory = chat_dir(self.state, queued["thread_id"])
+        self.assertEqual(probe["cwd"], str(directory / "native"))
+        self.assertEqual(probe["names"], ["evc-mesh"])
+        self.assertEqual(probe["server"], {"command": "/mcp", "args": ["--transport", "stdio"],
+                         "env": {"MESH_API_URL": "https://mesh.test",
+                                 "MESH_CHAT_TOKEN_FILE": str(directory / "session-token")}})
+        self.assertFalse(probe["agent_key_present"])
+        self.assertFalse(probe["token_in_launcher_env"])
+        self.assertEqual(probe["token_digest"], hashlib.sha256(b"tkn-1").hexdigest())
+        self.assertEqual(probe["token_mode"], 0o600)
+        self.assertFalse((directory / "session-token").exists())
+        self.assertNotIn("fixture secret", str(logs.output) + str(events))
+        self.assertNotIn("tkn-1", str(logs.output) + str(events) + self.probe.read_text())
+        self.assertEqual(list((directory / "native").glob("stream-*")), [])
+
+        other = self.mesh.queue_turn(text="another chat", thread="thread-2")
+        self.assertEqual(host.service.step(), 1)
+        self.assertEqual(other["state"], "done")
+        other_probe = json.loads(self.probe.read_text())
+        self.assertNotEqual(probe["server"]["env"], other_probe["server"]["env"])
+        self.assertEqual(other_probe["token_digest"], hashlib.sha256(b"tkn-2").hexdigest())
+        self.assertFalse(Path(other_probe["server"]["env"]["MESH_CHAT_TOKEN_FILE"]).exists())
+
+    def test_non_success_result_status_is_a_harness_error_even_with_exit_zero(self):
+        host, _ = self.host(status="ERROR")
+        queued = self.mesh.queue_turn()
+        with self.assertLogs("mesh_runner", level="INFO") as logs:
+            self.assertEqual(host.service.step(), 1)
+        self.assertTrue(self.probe.exists())
+        self.assertEqual((queued["state"], queued["events"][-1]["code"]), ("failed", "harness_error"))
+        self.assertNotIn("fixture secret", str(queued["events"]) + str(logs.output))
+
+    def test_native_terminal_events_survive_a_cli_stuck_on_exit(self):
+        from mesh_runner.host_admission import HostAdmission
+
+        marker = self.state / "natural-exit"
+        for status, close_stdout, state, terminal in [
+            ("SUCCESS", False, "done", {"type": "final", "stop_reason": "end_turn"}),
+            ("ERROR", True, "failed", {"type": "error", "code": "harness_error"}),
+        ]:
+            with self.subTest(status=status, close_stdout=close_stdout):
+                tail = ("os.close(1)\n" if close_stdout else "")
+                tail += f"import time\ntime.sleep(3)\nPath({str(marker)!r}).touch()"
+                host, _ = self.host(status=status, after_result=tail)
+                queued = self.mesh.queue_turn(thread=status)
+                self.assertEqual(host.service.step(), 1)
+                reached_exit = marker.exists()
+                marker.unlink(missing_ok=True)
+                self.assertEqual(queued["state"], state)
+                self.assertEqual(terminal, {key: queued["events"][-1][key] for key in terminal})
+                self.assertEqual(HostAdmission(self.state / "interactive", 1, host.tmux).held(), 0)
+                self.assertFalse(reached_exit, "the native turn waited for the CLI's natural exit")
+
+    def test_native_cli_exit_retires_its_child_without_the_stream_pipe(self):
+        import os
+        import signal
+
+        from mesh_runner.host_admission import HostAdmission, Lease
+        from mesh_runner.platform_boundary import SZOMB, darwin_proc_group_states, linux_proc_state
+
+        pid_file = self.state / "native-child-pid"
+        host, _ = self.host(after_result=f"""
+import subprocess
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+Path({str(pid_file)!r}).write_text(str(child.pid))
+""")
+
+        def child_alive(pid):
+            if sys.platform == "darwin":
+                return any(state != SZOMB for _, state in darwin_proc_group_states(1, pid) or [])
+            state = linux_proc_state(str(pid))
+            return state is not None and state[0] != "Z"
+
+        def kill_child():
+            if pid_file.exists():
+                pid = int(pid_file.read_text())
+                if child_alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+
+        released_with_live_child = []
+        release = Lease.release
+
+        def observe_release(lease):
+            if pid_file.exists():
+                released_with_live_child.append(child_alive(int(pid_file.read_text())))
+            release(lease)
+
+        self.addCleanup(kill_child)
+        queued = self.mesh.queue_turn()
+        with patch.object(Lease, "release", observe_release):
+            self.assertEqual(host.service.step(), 1)
+        self.assertEqual(queued["state"], "done")
+        self.assertEqual(queued["events"][-1]["stop_reason"], "end_turn")
+        self.assertEqual(HostAdmission(self.state / "interactive", 1, host.tmux).held(), 0)
+        self.assertEqual(released_with_live_child, [False])
+
+    def test_delete_removes_every_native_transcript_across_routed_homes(self):
+        conversations = (CID, "9832de60-e50d-4589-b2be-71c0654337d2", "6a369ee1-e6cc-41df-a0fb-38c534441602")
+        thread = "thread-1"
+        transcripts = []
+        for index, conversation in enumerate(conversations):
+            self.home = self.state / f"home-{index}"
+            host, _ = self.host(conversation=conversation)
+            transcript = self.home / ".gemini" / "antigravity-cli" / "conversations" / f"{conversation}.db"
+            transcript.parent.mkdir(parents=True)
+            for suffix in ("", "-shm", "-wal"):
+                artifact = transcript.with_name(transcript.name + suffix)
+                artifact.touch()
+                transcripts.append(artifact)
+            queued = self.mesh.queue_turn(thread=thread)
+            self.assertEqual(host.service.step(), 1)
+            self.assertEqual(queued["events"][0]["session_id"], conversation)
+            self.assertNotIn("--conversation", json.loads(self.probe.read_text())["argv"])
+            if index == 0:
+                # Exercise the on-disk format left by the previously installed Runner.
+                directory = chat_dir(self.state, thread) / "native"
+                write_meta(directory, window_key(thread), {"harness": "agy", "session_id": CID,
+                                                          "transcript": str(transcript)})
+        self.mesh.commands["delete"] = {"command_id": "delete", "kind": "delete_transcript",
+                                        "agent_id": "agent-1", "thread_id": thread}
+        host.service.step()
+        self.assertEqual(self.mesh.acks["delete"]["result"], "done")
+        self.assertEqual([path.name for path in transcripts if path.exists()], [])
+
+    def test_native_chat_refuses_global_local_memory_before_launch(self):
+        host, _ = self.host()
+        for path in ("GEMINI.md", "config/AGENTS.md", "config/rules/learned.md", "config/rules.json",
+                     "config/plugins.json", "config/plugins/ruleset/plugin.json"):
+            with self.subTest(path=path):
+                rule = self.home / ".gemini" / path
+                rule.parent.mkdir(parents=True, exist_ok=True)
+                rule.write_text("shared local memory")
+                queued = self.mesh.queue_turn()
+                try:
+                    self.assertEqual(host.service.step(), 1)
+                    self.assertEqual(queued["events"][-1].get("code"), "chat_isolation_unsupported")
+                    self.assertFalse(self.probe.exists())
+                finally:
+                    rule.unlink()
+
+    def test_native_lane_chat_keeps_read_only_rules_and_resumes_its_session(self):
+        host, _ = self.host(workspace="lane")
+        queued = self.mesh.queue_turn()
+        self.assertEqual(host.service.step(), 1)
+        first = json.loads(self.probe.read_text())
+        self.assertNotIn("--conversation", first["argv"])
+        transcript = self.home / ".gemini" / "antigravity-cli" / "conversations" / f"{CID}.db"
+        transcript.parent.mkdir(parents=True)
+        transcript.touch()
+        settings = json.loads(first["argv"][first["argv"].index("--settings") + 1])
+        for rule in ("write_file(*)", "command(*)"):
+            self.assertIn(rule, settings["permissions"]["deny"])
+
+        follow_up = self.mesh.queue_turn(thread=queued["thread_id"])
+        self.assertEqual(host.service.step(), 1)
+        self.assertEqual(follow_up["state"], "done")
+        argv = json.loads(self.probe.read_text())["argv"]
+        self.assertEqual(argv[argv.index("--conversation") + 1], CID)
+
+    def test_write_profile_refuses_without_start_and_returns_the_slot(self):
+        host, lane = self.host(workspace="write")
+        lane.agent.repos = [SimpleNamespace(name="r")]
+        lane.pool = FakePool(self.state)
+        queued = self.mesh.queue_turn()
+        self.assertEqual(host.service.step(), 1)
+        self.assertEqual(queued["events"][-1]["code"], "chat_workspace_unconfinable")
+        self.assertEqual(lane.pool.held, {})
+        self.assertFalse(self.probe.exists())
+
+    def test_unsafe_lane_args_refuse_before_native_launch(self):
+        host, _ = self.host(args=("--dangerously-skip-permissions",))
+        queued = self.mesh.queue_turn()
+        self.assertEqual(host.service.step(), 1)
+        self.assertEqual(queued["events"][-1]["code"], "chat_isolation_unsupported")
+        self.assertFalse(self.probe.exists())
+
+    def test_refused_token_issue_prevents_launch_even_with_a_stale_file(self):
+        class NoToken(FakeChatMesh):
+            def _session_token(self, req, turn, body):
+                return self._err(req, 403, "chat_token_denied")
+
+        self.mesh = NoToken()
+        self.client = ChatClient("https://mesh.test", "secret", opener=self.mesh)
+        host, _ = self.host()
+        queued = self.mesh.queue_turn()
+        token = chat_dir(self.state, queued["thread_id"]) / "session-token"
+        token.parent.mkdir(parents=True)
+        token.write_text("stale-token")
+        self.assertEqual(host.service.step(), 1)
+        self.assertEqual(queued["events"][-1]["code"], "chat_token_unavailable")
+        self.assertFalse(token.exists())
+        self.assertFalse(self.probe.exists())
 
 
 class Confinement(unittest.TestCase):
