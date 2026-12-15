@@ -120,7 +120,7 @@ def _settings(permissions: dict) -> str:
 
 
 def gemini_dir(env: dict) -> Path:
-    return Path(env.get("HOME") or Path.home()) / ".gemini"
+    return Path(env.get("AGY_HOME") or env.get("HOME") or Path.home()) / ".gemini"
 
 
 def transcript_path(session_id: str, env: dict) -> Path | None:

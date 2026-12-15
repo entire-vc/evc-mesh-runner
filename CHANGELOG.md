@@ -1,3 +1,7 @@
+## 0.2.240 — 2026-12-15
+
+- **Antigravity account homes.** When `AGY_HOME` is set, conversation lookup, admission checks, and authentication holds use that account's `.gemini` directory. When it is unset, the runner uses the default home.
+
 ## 0.2.239 — 2026-12-15
 
 - **Agent Chat can route to native `agy` when scoped Mesh MCP is configured.** Set `[chat].mcp_command` to make `agy` eligible alongside configured interactive harnesses.
