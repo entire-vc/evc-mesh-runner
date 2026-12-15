@@ -1,7 +1,7 @@
 """Wires the chat service into a runner: the per-agent launch plan and the loop thread.
 
 The plan asks the agent's env command for routing (account, profile, identity) to one of the
-lane's interactive adapters. Without an interactive route, the turn fails with a stable error.
+lane's interactive adapters or to native agy with its scoped chat MCP.
 
 chat_workspace: ``none`` and ``read`` run in the agent's profile directory with no repository
 checkout. ``write`` leases a slot of the agent's card worktree pool (its first configured repo)
@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 
 from . import interactive
+from .adapters.agy import AgyAdapter
 from .chat_announce import build_snapshot
 from .chat_delivery import DriverDelivery, session_id_for as session_id_for, window_key
 from .chat_lane import lane_of
@@ -28,6 +29,8 @@ from .chat_machine import build_prompt, chat_dir, delete_chat, fetch_attachments
 from .chat_pool import ChatPool
 from .chat_protocol import ChatClient, ChatError
 from .chat_service import ChatService
+from .chat_token import CHAT_TOKEN_READY
+from .host_admission import HostAdmission
 from .interactive import CHAT_PREFIX, InteractiveAdapter, read_meta
 from .workspace import WorkspaceError
 
@@ -168,15 +171,19 @@ MEMORY_NOTE = (f"Shared memory in this chat is the `remember` tool of the `{MCP_
                f"When the person asks you to remember something (\"remember this\"), call that tool.")
 
 
-def with_chat_mcp(adapter, argv: list[str], cfg, token_file: str) -> list[str]:
-    """The session's Mesh MCP in chat-token mode, injected on the command line (the agent's profile is
-    not touched): ``evc-mesh`` is ``[chat] mcp_command`` with the thread's token file and no agent key,
-    so a ``remember`` lands in the chat's audit window. Unconfigured: argv unchanged."""
+def with_chat_mcp(adapter, argv: list[str], cfg, token_file: str, *, cwd: Path | None = None) -> list[str]:
+    """Configure the chat MCP command with the thread's token file in its child environment.
+    Interactive harnesses receive argv overrides. Agy reads a config from its chat workspace."""
     command = list(getattr(cfg, "chat_mcp_command", ()) or ())
     if not command:
         return argv
     url = getattr(cfg, "chat_mcp_url", "") or getattr(cfg, "mesh_url", "")
     env = {"MESH_API_URL": url, "MESH_CHAT_TOKEN_FILE": token_file}
+    if cwd is not None:
+        try:
+            return adapter.with_workspace_chat_mcp(argv, cwd, MCP_NAME, command, env)
+        except OSError:
+            raise ChatRefused("chat_mcp_unavailable", "could not configure the scoped chat MCP server") from None
     return adapter.with_instructions(adapter.with_mcp(argv, MCP_NAME, command, env), MEMORY_NOTE)
 
 
@@ -255,28 +262,33 @@ def make_plan(ar, client: ChatClient, chat_workspace: str = "none"):
         env, harness, profile = routed(ar, for_chat=True)  # account/profile routing, may raise
         adapter = ar.adapter_for(harness) if harness else None
         require_lane_driver(ar, adapter)
-        if not isinstance(adapter, InteractiveAdapter):
-            raise ChatRefused("headless_forbidden", "chats run in interactive sessions only")
+        native = isinstance(adapter, AgyAdapter)
+        if not native and not isinstance(adapter, InteractiveAdapter):
+            raise ChatRefused("headless_forbidden", "this harness has no supported chat launch")
         adapter = pinned(adapter, profile)
         acp_read_only = turn.get("acp_read_only") is True
         workspace = "read" if acp_read_only else chat_workspace
         thread = turn["thread_id"]
         key = window_key(thread)
+        directory = chat_dir(ar.cfg.state_dir, thread)
+        if native:
+            adapter.dir = directory / "native"
         sid, resume = session_for(adapter, ar, thread, env)
         had_slot = workspace == "write" and ar.pool.leased_path(key) is not None
         slot = lease_slot(ar, thread) if workspace == "write" else None
         # a write chat runs IN its slot, so its write tools reach the slot and nothing else of the agent's
         # (the profile directory stays out of reach; the card sessions' profile-cwd + add-dir model is not used)
-        cwd = slot or ar.agent.profile_dir
+        cwd = slot or (adapter.dir if native else ar.agent.profile_dir)
         argv = (adapter.resume_argv if resume else adapter.start_argv)(sid, cwd, attachment_dirs(ar, thread, harness, slot))
-        i = argv.index("--")
-        # a chat answers a person: short polling and settle (the card defaults are 1 s / 1.5 s)
-        argv = argv[:i] + ["--key", key, "--poll", CHAT_POLL, "--settle", CHAT_SETTLE] + argv[i:]
+        if not native:
+            i = argv.index("--")
+            # a chat answers a person: short polling and settle (the card defaults are 1 s / 1.5 s)
+            argv = argv[:i] + ["--key", key, "--poll", CHAT_POLL, "--settle", CHAT_SETTLE] + argv[i:]
         # none/read: no repository, no writes; write: writes only in the slot. Both enforced by the harness.
         # lane: no repository and nothing denied here: the chat runs with the tools the lane's own arguments
         # allow, as its card turns do (the operator's choice: who may chat with the agent may use its tools)
         try:
-            if workspace != "lane":
+            if native or workspace != "lane":
                 argv = adapter.with_read_only(argv) if slot is None else adapter.with_slot_confined(argv)
         except NotImplementedError as e:
             if acp_read_only:
@@ -285,12 +297,29 @@ def make_plan(ar, client: ChatClient, chat_workspace: str = "none"):
                 if not had_slot:                            # leased just now; a held one may have a live window
                     return_slot(ar, thread)
                 raise ChatRefused("chat_workspace_unconfinable", f"chat_workspace=write: {harness} {e}") from e
+            if native:
+                raise ChatRefused("chat_isolation_unsupported", "native agy cannot apply its chat profile") from None
             raise
-        env = adapter.without_local_memory(dict(env))      # a chat's memory is Mesh, not the harness's files
-        env.pop("MESH_AGENT_KEY", None)                     # a chat writes as the person's chat, never as the agent
-        token_file = str(chat_dir(ar.cfg.state_dir, thread) / "session-token")
-        env["MESH_CHAT_TOKEN_FILE"] = token_file
-        argv = with_chat_mcp(adapter, argv, ar.cfg, token_file)
+        token = directory / "session-token"
+        if native:
+            if not getattr(ar.cfg, "chat_mcp_command", ()):
+                raise ChatRefused("chat_mcp_unconfigured", "native agy requires a scoped chat MCP server")
+            if turn.get(CHAT_TOKEN_READY) is not True or not token.is_file():
+                raise ChatRefused("chat_token_unavailable", "could not issue a token for this chat")
+            try:
+                env = adapter.without_local_memory(dict(env))
+                adapter.chat_profile(env)
+            except (OSError, ValueError, NotImplementedError):
+                raise ChatRefused("chat_isolation_unsupported", "native agy cannot apply its chat profile") from None
+            env.pop("MESH_AGENT_KEY", None)
+            env.pop("MESH_CHAT_TOKEN_FILE", None)           # scoped MCP child only
+            if adapter.admit(env):
+                raise ChatRefused("agy_admission_refused", "native agy launch did not pass admission")
+        else:
+            env = adapter.without_local_memory(dict(env))
+            env.pop("MESH_AGENT_KEY", None)                 # a chat writes with the scoped token
+            env["MESH_CHAT_TOKEN_FILE"] = str(token)
+        argv = with_chat_mcp(adapter, argv, ar.cfg, str(token), cwd=cwd if native else None)
         history = None
         if not resume:                                      # a new session for an old chat: feed it the past
             try:
@@ -304,7 +333,8 @@ def make_plan(ar, client: ChatClient, chat_workspace: str = "none"):
                 log.info("chat %s: history (limit=%d, before=-) gave %d messages", key, HISTORY_LIMIT,
                          len(history or ()))
         files = fetch_attachments(client, turn, ar.cfg.state_dir)
-        return argv, cwd, env, build_prompt(turn, files, history), harness
+        prompt = build_prompt(turn, files, history)
+        return argv, cwd, env, f"{MEMORY_NOTE}\n\n{prompt}" if native else prompt, harness
     return plan
 
 
@@ -344,9 +374,12 @@ class ChatHost:
 
     def _delivery(self, agent_id: str):
         ar = lane_of(self.runners[self._name(agent_id)])
-        # the harness here is only a fallback: the plan returns the one its environment was routed with
+        state = self.runner.cfg.state_dir
+        admission = HostAdmission(interactive.state_root(state),
+                                  getattr(self.runner.cfg, "interactive_max_sessions", 20), self.tmux)
         return DriverDelivery(ar.routed_harness, make_plan(ar, self.client, self.workspace),
-                              self.runner.cfg.state_dir / "chat" / "logs", isolate_driver=self.boundary is not None)
+                              state / "chat" / "logs", isolate_driver=self.boundary is not None,
+                              native_admission=admission)
 
     def _return_if_gone(self, name: str, thread: str) -> None:
         """Give the chat's slot back once its window is confirmed gone by a listing that tmux answered;

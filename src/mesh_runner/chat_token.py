@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -15,15 +16,18 @@ log = logging.getLogger(__name__)
 
 RENEW_MARGIN = 60.0
 STOP_JOIN = 0.25
+CHAT_TOKEN_READY = "_mesh_chat_token_ready"
 
 
 def write_token(path: Path, token: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(token)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=".session-token-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(token)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 class TokenKeeper:
@@ -38,28 +42,34 @@ class TokenKeeper:
 
     def issue(self) -> float:
         res = self.client.session_token(self.turn["turn_id"], self.turn["claim_token"], self.epoch)
+        token = res["token"]
+        if not isinstance(token, str) or not token.strip():
+            raise ValueError("empty chat session token")
         with self._lock:
             if self.stop_event.is_set():             # stop() returned while this response was in flight
                 return RENEW_MARGIN
-            write_token(self.path, res["token"])
+            write_token(self.path, token)
         self.epoch = int(res.get("execution_epoch") or self.epoch)
         return max(5.0, self.ttl_of(res) - RENEW_MARGIN)
 
     def ttl_of(self, res: dict) -> float:
         return float(res.get("ttl_seconds") or self.ttl)
 
-    def start(self, first_wait: float | None = None) -> None:
-        """Issue the first token and keep it renewed. ``first_wait``: how long the caller waits for
-        the first issue (None = until it ends). A slow Mesh answer must not hold the turn: the file
-        lands when the call returns, and the model reads it at its first tool call, seconds later."""
+    def start(self, first_wait: float | None = None) -> bool:
+        """Start issuance and renewal. Return whether the first token was written within the wait.
+        A caller that allows late issuance can proceed while the first request is still in flight."""
         first = threading.Event()
+        issued = False
 
         def run() -> None:
+            nonlocal issued
             t0 = time.monotonic()
             try:
                 delay = self.issue()
+                issued = True
             except ChatError as e:
-                self.error = e.error_code            # the turn runs without MCP rights; Mesh refused a token
+                self.error = e.error_code
+                self.remove()
                 return
             except (KeyError, OSError, ValueError) as e:
                 self.error = type(e).__name__
@@ -84,7 +94,7 @@ class TokenKeeper:
                     return
         self.thread = threading.Thread(target=run, daemon=True, name="chat-token")
         self.thread.start()
-        first.wait(first_wait)
+        return first.wait(first_wait) and issued
 
     def remove(self) -> None:
         with self._lock:

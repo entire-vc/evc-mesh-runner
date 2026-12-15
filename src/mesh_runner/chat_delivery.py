@@ -13,22 +13,43 @@ import json
 import logging
 import os
 import re
+import select
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 from . import chat_diag, lane_write_policy
-from .interactive import CHAT_PREFIX, HOST_WAIT_EVENT
+from .adapters.base import group_alive, interrupt_group
+from .host_admission import AdmissionError, HostAdmission
+from .interactive import CHAT_PREFIX, HOST_WAIT_EVENT, read_meta, write_meta
+from .platform_boundary import SZOMB, darwin_proc_group_states
 
 log = logging.getLogger(__name__)
 LABEL_MAX = 120
 # turn[HOST_WAIT]: where the turn's window start stands when the host had no room for it (see DriverDelivery)
 HOST_WAIT = "_host_wait"
 HOST_BUSY = "host_busy"          # the error code of a turn handed back unstarted (wait_for_room=False)
+NATIVE_EXIT_GRACE = 1.0          # let agy close its database after reporting the result
+
+
+def _native_child_exited(pid: int) -> bool:
+    """Observe exit without reaping the child that owns the group id."""
+    if sys.platform == "darwin":
+        return darwin_proc_group_states(1, pid) == [(pid, SZOMB)]  # KERN_PROC_PID
+    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def native_transcripts(meta: dict) -> list[str]:
+    # Older metadata carries only the latest transcript. Keep it when appending a new one.
+    history = meta.get("transcripts")
+    history = history if isinstance(history, list) else []
+    return list(dict.fromkeys(path for path in [*history, meta.get("transcript")] if isinstance(path, str) and path))
 
 
 def window_key(thread_id: str) -> str:
@@ -213,11 +234,12 @@ class DriverDelivery:
 
     def __init__(self, harness: str, plan: Callable[[dict], tuple[list[str], Path, dict, str]],
                  log_dir: Path, poll: float = 0.2, term_wait: float = 20.0, wait_for_room: bool = True,
-                 *, isolate_driver: bool = False):
+                 *, isolate_driver: bool = False, native_admission: HostAdmission | None = None):
         self.harness, self.plan, self.log_dir = harness, plan, Path(log_dir)
         self.poll, self.term_wait = poll, term_wait
         self.wait_for_room = wait_for_room
         self.isolate_driver = isolate_driver
+        self.native_admission = native_admission
         self.diag_dir = self.log_dir.parent
 
     def run(self, turn: dict, cancelled: Callable[[], bool]) -> Iterator[dict]:
@@ -231,6 +253,9 @@ class DriverDelivery:
         finally:                                          # a slow or failing plan is the one worth seeing
             logging.getLogger(__name__).info("chat turn %s plan=%.1f", tid[:8], time.monotonic() - t_plan)
         harness = rest[0] if rest else self.harness       # a plan may name the harness it routed to
+        if harness == "agy" and self.native_admission is not None:
+            yield from self._run_native_chat(turn, cancelled, argv, cwd, env, prompt)
+            return
         # one directory per chat: deleting the chat removes whatever a crash left in it
         logs = self.log_dir / window_key(str(turn.get("thread_id") or "none"))
         waits = 0
@@ -277,6 +302,40 @@ class DriverDelivery:
             except OSError:
                 pass
 
+    def _run_native_chat(self, turn, cancelled, argv, cwd, env, prompt):
+        from .adapters.agy import transcript_path
+
+        while not cancelled():
+            try:
+                lease = self.native_admission.acquire(time.monotonic() + self.poll)
+            except AdmissionError:
+                turn[HOST_WAIT] = "waiting"
+                continue
+            with lease:
+                if cancelled():
+                    break
+                if not (cwd.parent / "session-token").is_file():
+                    yield {"type": "error", "code": "chat_token_unavailable", "retryable": False,
+                           "message": "the token for this chat is no longer available"}
+                    return
+                turn[HOST_WAIT] = "room"
+                key = window_key(turn["thread_id"])
+                with closing(self._drive(argv, cwd, env, prompt, cancelled, None, None, None, turn, "agy")) as events:
+                    for ev in events:
+                        if ev["type"] == "session":
+                            sid = ev["session_id"]
+                            transcript = transcript_path(sid, env)
+                            if transcript is not None:
+                                paths = native_transcripts(read_meta(cwd, key))
+                                if str(transcript) not in paths:
+                                    paths.append(str(transcript))
+                                # Keep ownership even when the CLI never returns a result.
+                                write_meta(cwd, key, {"harness": "agy", "session_id": sid, "transcripts": paths})
+                        yield ev
+                return
+        turn[HOST_WAIT] = "cancelled"
+        yield {"type": "final", "stop_reason": "cancelled"}
+
     # the driver's report lines that carry no session text: per-phase seconds, how the session was
     # started, why a turn ended without a reply. Other ``interactive:`` lines can quote the pane.
     _DRIVER_REPORT = re.compile(r"timing: |interactive: (reuse$|start$|restart: |codex ended the turn with no "
@@ -298,8 +357,12 @@ class DriverDelivery:
         when the driver gave up its wait for a window (nothing was started or pasted; that run's own
         error events are not yielded)."""
         turn = {} if turn is None else turn
-        with os.fdopen(fd, "ab") as out:
-            if self.isolate_driver:
+        scoped_agy = harness == "agy" and self.native_admission is not None
+        with (nullcontext(subprocess.PIPE) if scoped_agy else os.fdopen(fd, "ab")) as out:
+            if scoped_agy:
+                proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=out,
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
+            elif self.isolate_driver:
                 with lane_write_policy.open_lane_output(errlog) as err:
                     proc = lane_write_policy.spawn_driver(argv, cwd, env, stdout=out, stderr=err)
             else:
@@ -314,25 +377,42 @@ class DriverDelivery:
             pass
         state = {"interrupted": False}
 
+        def running() -> bool:
+            return not _native_child_exited(proc.pid) if scoped_agy else proc.poll() is None
+
+        def signal_group(sig: int) -> None:
+            try:
+                interrupt_group(proc.pid, sig)
+            except PermissionError:
+                if not scoped_agy or group_alive(proc.pid):  # Darwin reports EPERM for zombies
+                    raise
+
         def interrupt() -> None:
             state["interrupted"] = True
-            os.killpg(proc.pid, signal.SIGTERM)           # the driver presses Escape; the window stays
+            signal_group(signal.SIGTERM)                  # the interactive driver presses Escape
             deadline = time.monotonic() + self.term_wait
-            while proc.poll() is None and time.monotonic() < deadline:
+            while running() and time.monotonic() < deadline:
                 time.sleep(self.poll)
-            if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
+            if running():
+                signal_group(signal.SIGKILL)
 
         def follow() -> Iterator[dict]:
             """The driver's events as it writes them (it streams reply blocks during the turn)."""
             rest = b""
-            with open(log, "rb") as fh:
+            with (nullcontext(proc.stdout) if scoped_agy else open(log, "rb")) as fh:
                 while True:
-                    running = proc.poll() is None
-                    if running and not state["interrupted"] and cancelled():
+                    active = running()
+                    if active and not state["interrupted"] and cancelled():
                         interrupt()
-                        running = False
-                    chunk = fh.read()
+                        active = False
+                    if scoped_agy:
+                        if not select.select([fh], [], [], self.poll)[0]:
+                            if active:
+                                continue
+                            break
+                        chunk = os.read(fh.fileno(), 65536)
+                    else:
+                        chunk = fh.read()
                     if chunk:
                         *lines, rest = (rest + chunk).split(b"\n")
                         for raw in lines:
@@ -340,7 +420,7 @@ class DriverDelivery:
                                 yield json.loads(raw)
                             except ValueError:
                                 continue
-                    elif not running:
+                    elif scoped_agy or not active:
                         break
                     else:
                         time.sleep(self.poll)
@@ -350,6 +430,29 @@ class DriverDelivery:
                 except ValueError:
                     pass
 
+        def kill_native() -> None:
+            if proc.returncode is not None:
+                return
+            # Keep the leader unreaped so the group id cannot be reused and the
+            # group check can recognise an exited leader and zombie descendants.
+            signal_group(signal.SIGKILL)
+            while group_alive(proc.pid):
+                time.sleep(self.poll)
+            proc.wait()
+
+        def finish_native() -> None:
+            # The result is authoritative. Drain trailing stdout during a bounded grace period, then
+            # retire the whole process group before returning the chat's host lease.
+            deadline = time.monotonic() + NATIVE_EXIT_GRACE
+            while (remaining := deadline - time.monotonic()) > 0:
+                if not select.select([proc.stdout], [], [], remaining)[0]:
+                    break
+                if not os.read(proc.stdout.fileno(), 65536):
+                    while running() and (remaining := deadline - time.monotonic()) > 0:
+                        time.sleep(min(self.poll, remaining))
+                    break
+            kill_native()
+
         def finish() -> None:
             # the turn is reported over only once the driver has exited: until then it still owns
             # the window (its meta, busy marker), and the next turn of the chat must not take it
@@ -358,7 +461,8 @@ class DriverDelivery:
                     interrupt()
                 time.sleep(self.poll)
             proc.wait()
-            self._log_driver(errlog)
+            if not scoped_agy:
+                self._log_driver(errlog)
 
         def watch(lines: Iterable[dict]) -> Iterator[dict]:
             """The driver's own record of a window start without room on the host, kept on the turn."""
@@ -384,18 +488,28 @@ class DriverDelivery:
                 if ev["type"] in ("final", "error"):
                     if state["interrupted"]:
                         break
-                    finish()
-                    if ev["type"] == "error":        # Mesh keeps only the code: the reason stays in this log
+                    if scoped_agy:
+                        finish_native()
+                    else:
+                        finish()
+                    if ev["type"] == "error" and scoped_agy:
+                        ev = {**ev, "message": "native agy did not complete the turn"}
+                    elif ev["type"] == "error":      # Mesh keeps only the code: the reason stays in this log
                         # only the start-up line is quoted: other driver errors can carry the screen
                         msg = str(ev.get("message") or "")
                         logging.getLogger(__name__).warning(
                             "chat turn failed: %s: %s", ev.get("code"),
                             msg[:300] if re.match(r"\w+ exited during start-up \d+ times: ", msg) else _withheld(msg))
+                    if state["interrupted"]:
+                        break
                     yield ev
                     return ""
                 yield ev
         finally:
             events.close()
+            if scoped_agy:
+                proc.stdout.close()
+                kill_native()
         finish()
         if state.get("busy") and not state["interrupted"]:
             return state["busy"]                         # gave up waiting and wrote no result after the marker

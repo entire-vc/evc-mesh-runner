@@ -9,11 +9,14 @@ import argparse
 import fcntl
 from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import selectors
 import sqlite3
 import stat
 import subprocess
@@ -25,8 +28,10 @@ from . import coalesced_http, op_pause, reviewer_merge
 from .mesh import MeshClient, MeshError
 
 MODE = "ops-prechange"
-MAX_BYTES = 512 * 1024
-MAX_EVIDENCE_BYTES = 64 * 1024
+MAX_FILE_BYTES = 512 * 1024
+MAX_SUBJECT_BYTES = 576 * 1024
+MAX_EVIDENCE_BYTES = 256 * 1024
+MAX_DIGEST_BYTES = 16 * 1024 * 1024
 MAX_EVIDENCE_REFS = 16
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -116,29 +121,63 @@ def same_source(expected, task, statuses):
         raise Refused("source-changed")
 
 
-def _git(repo, *args, limit=MAX_BYTES):
-    result = subprocess.run(["git", "--literal-pathspecs", "-C", str(repo), *args], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, timeout=30, stdin=subprocess.DEVNULL)
-    if result.returncode or len(result.stdout) > limit:
-        raise Refused("git-input-unavailable")
-    return result.stdout
+def _git(repo, *args, limit=MAX_FILE_BYTES, immutable=False, overflow="git-input-unavailable"):
+    command = ["git", "--literal-pathspecs", "-C", str(repo)]
+    env = None
+    if immutable:
+        command.extend(("--no-replace-objects", "-c", "core.quotePath=true", "-c", "diff.suppressBlankEmpty=false"))
+        env = dict(os.environ, LC_ALL="C")
+    deadline = time.monotonic() + 30
+    with subprocess.Popen([*command, *args], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=env) as proc:
+        try:
+            data = bytearray()
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise subprocess.TimeoutExpired("git", 30)
+                    chunk = os.read(proc.stdout.fileno(), min(65536, limit + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > limit:
+                        raise Refused(overflow)
+            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                raise Refused("git-input-unavailable")
+            return bytes(data)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
-def subject(repo, commit, files):
+def subject(repo, commit, files, *, base_commit=None):
     """Pin immutable objects AND the relevant current bytes; unrelated commits are allowed."""
     if not isinstance(repo, (str, Path)) or not isinstance(commit, str):
         raise Refused("invalid-repository-or-commit")
     repo = Path(repo)
     if not repo.is_absolute() or str(repo.resolve(strict=True)) != str(repo) or not HEX40.fullmatch(commit):
         raise Refused("invalid-repository-or-commit")
-    if _git(repo, "rev-parse", "--show-toplevel").decode().strip() != str(repo):
+    git = partial(_git, repo, immutable=base_commit is not None)
+    if git("rev-parse", "--show-toplevel").decode().strip() != str(repo):
         raise Refused("repository-root-required")
-    if _git(repo, "cat-file", "-t", commit).strip() != b"commit":
+    if git("cat-file", "-t", commit).strip() != b"commit":
         raise Refused("commit-required")
-    _git(repo, "merge-base", "--is-ancestor", commit, "HEAD")
+    git("merge-base", "--is-ancestor", commit, "HEAD")
+    if base_commit is not None:
+        if not isinstance(base_commit, str) or not HEX40.fullmatch(base_commit) or base_commit == commit:
+            raise Refused("invalid-base-commit")
+        try:
+            if git("cat-file", "-t", base_commit).strip() != b"commit":
+                raise Refused("invalid-base-commit")
+            git("merge-base", "--is-ancestor", base_commit, commit)
+        except Refused:
+            raise Refused("base-ancestor-commit-required") from None
     if not isinstance(files, dict) or not 1 <= len(files) <= 16:
         raise Refused("invalid-file-pins")
     contents, pins = {}, {}
+    source_bytes = 0
     for name, sha in sorted(files.items()):
         if not isinstance(name, str):
             raise Refused("invalid-file-pin")
@@ -151,13 +190,16 @@ def subject(repo, commit, files):
         current = repo / name
         if current.resolve(strict=True) != current or not current.is_file():
             raise Refused("unsafe-subject-file")
-        tree = _git(repo, "ls-tree", commit, "--", name).split(b" ", 1)[0]
+        tree = git("ls-tree", commit, "--", name).split(b" ", 1)[0]
         if tree not in (b"100644", b"100755"):
             raise Refused("regular-git-file-required")
-        blob = _git(repo, "show", f"{commit}:{name}")
-        head = _git(repo, "show", f"HEAD:{name}")
-        indexed = _git(repo, "show", f":{name}")
-        if (current.stat().st_size > MAX_BYTES or hashlib.sha256(blob).hexdigest() != sha
+        blob = git("show", f"{commit}:{name}")
+        source_bytes += len(blob)
+        if source_bytes > MAX_SUBJECT_BYTES:
+            raise Refused("subject-too-large")
+        head = git("show", f"HEAD:{name}")
+        indexed = git("show", f":{name}")
+        if (current.stat().st_size > MAX_FILE_BYTES or hashlib.sha256(blob).hexdigest() != sha
                 or head != blob or indexed != blob or current.read_bytes() != blob):
             raise Refused("subject-stale-or-pin-mismatch")
         try:
@@ -165,36 +207,54 @@ def subject(repo, commit, files):
         except UnicodeDecodeError:
             raise Refused("text-subject-required") from None
         pins[name] = sha
-    diff = _git(repo, "show", "--format=fuller", "--no-ext-diff", "--no-textconv", commit, "--", *pins)
-    if sum(len(x.encode()) for x in contents.values()) + len(diff) > MAX_BYTES:
-        raise Refused("subject-too-large")
-    return {"repository": str(repo), "commit": commit, "files": pins,
-            "diff_sha256": hashlib.sha256(diff).hexdigest()}, contents, diff.decode("utf-8")
+    subject_pins = {"repository": str(repo), "commit": commit, "files": pins}
+    diff_limit = MAX_SUBJECT_BYTES - source_bytes
+    if base_commit is None:
+        diff = git("show", "--format=fuller", "--no-ext-diff", "--no-textconv", commit, "--", *pins,
+                   limit=diff_limit, overflow="subject-too-large")
+    else:
+        diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--no-relative",
+                   "--full-index", "--binary", "--diff-algorithm=myers", "--indent-heuristic", "--unified=3",
+                   "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short",
+                   "--ignore-submodules=none", "-O/dev/null", base_commit, commit, "--", *pins,
+                   limit=diff_limit, overflow="subject-too-large")
+        subject_pins["base_commit"] = base_commit
+    subject_pins["diff_sha256"] = hashlib.sha256(diff).hexdigest()
+    return subject_pins, contents, diff.decode("utf-8")
 
 
-def evidence_refs(values):
-    if not isinstance(values, (list, tuple)) or len(values) > MAX_EVIDENCE_REFS:
+def evidence_refs(values, digests=()):
+    if (not isinstance(values, (list, tuple)) or not isinstance(digests, (list, tuple))
+            or len(values) + len(digests) > MAX_EVIDENCE_REFS):
         raise Refused("invalid-evidence-reference")
     refs = {}
-    for value in values:
+    for value, digest_only in [(v, False) for v in values] + [(v, True) for v in digests]:
         if not isinstance(value, str) or len(value) > 110:
             raise Refused("invalid-evidence-reference")
-        kind, _, reference = value.partition(":")
-        object_id, separator, checksum = reference.partition("=")
-        if (kind not in {"comment", "artifact"} or len(object_id) != 36
-                or (separator and (kind != "artifact" or not HEX64.fullmatch(checksum)))):
-            raise Refused("invalid-evidence-reference")
+        kind, _, value = value.partition(":")
+        task_id = None
         try:
+            if kind == "comment" and not digest_only:
+                task, sep, object_id = value.partition(":")
+                task_id = uuid(task) if sep else None
+                object_id = object_id if sep else task
+                checksum = ""
+            elif kind == "artifact":
+                object_id, sep, checksum = value.partition("=")
+                if (sep or digest_only) and not HEX64.fullmatch(checksum):
+                    raise Refused("invalid-evidence-reference")
+            else:
+                raise Refused("invalid-evidence-reference")
             key = (kind, uuid(object_id))
         except Refused:
             raise Refused("invalid-evidence-reference") from None
         if key in refs:
             raise Refused("duplicate-evidence-reference")
-        refs[key] = checksum
+        refs[key] = task_id, checksum, digest_only
     return refs
 
 
-def artifact_evidence(mesh, path, row, expected, remaining):
+def artifact_evidence(mesh, path, row, expected, remaining, digest_only):
     size = row.get("size_bytes")
     if type(size) is not int or size < 1:
         raise Refused("evidence-integrity")
@@ -213,63 +273,105 @@ def artifact_evidence(mesh, path, row, expected, remaining):
     parsed = urlsplit(url)
     if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username is not None:
         raise Refused("evidence-unavailable")
-    # The presigned URL authenticates the storage read on its own.
+    # Keep the Mesh authorization on the metadata and URL requests only.
+    verified = hashlib.sha256()
+    content = None if digest_only else bytearray()
+    count = 0
+    deadline = time.monotonic() + mesh.timeout
     with coalesced_http.safe_urlopen(url, timeout=mesh.timeout) as response:
-        data = response.read(size + 1)
-    if len(data) != size or hashlib.sha256(data).hexdigest() != (stored or expected):
+        while chunk := response.read1(min(64 * 1024, size + 1 - count)):
+            count += len(chunk)
+            if count > size:
+                raise Refused("evidence-integrity")
+            if time.monotonic() > deadline:
+                raise Refused("evidence-unavailable")
+            verified.update(chunk)
+            if content is not None:
+                content.extend(chunk)
+    if count != size or verified.hexdigest() != (stored or expected):
         raise Refused("evidence-integrity")
-    return data
+    return content, verified.hexdigest()
+
+
+def provenance(row, author_id, author_name):
+    created_at = row.get("created_at")
+    if (not isinstance(author_name, str) or not author_name.strip() or len(author_name) > 512
+            or not isinstance(created_at, str) or len(created_at) > 64
+            or not datetime.fromisoformat(created_at).tzinfo):
+        raise Refused("evidence-provenance-unavailable")
+    return {"task_id": uuid(row.get("task_id")), "author_id": uuid(author_id),
+            "author_name": author_name, "created_at": created_at}
 
 
 def mesh_evidence(mesh, baseline, refs):
-    task_id = baseline["id"]
+    workspace_id = baseline["workspace_id"]
+    checked_tasks = {baseline["id"]}
     comments = {}
     team = None
     items = []
     remaining = MAX_EVIDENCE_BYTES
+
+    def check_workspace(task_id):
+        if task_id in checked_tasks:
+            return
+        task = unwrap(mesh.task(task_id), "task")
+        project_id = uuid(task.get("project_id"))
+        project = unwrap(mesh.request("GET", f"/projects/{project_id}"), "project")
+        if task.get("id") != task_id or project.get("id") != project_id:
+            raise Refused("evidence-integrity")
+        if (project.get("workspace_id") != workspace_id
+                or task.get("workspace_id", workspace_id) != workspace_id):
+            raise Refused("evidence-workspace-mismatch")
+        checked_tasks.add(task_id)
+
     try:
-        if any(kind == "comment" for kind, _ in refs):
-            comments = {row["id"]: row for row in mesh.comments_all(task_id, page_size=20,
-                                                                    max_bytes=4 * MAX_EVIDENCE_BYTES)
-                        if (isinstance(row, dict) and ("comment", row.get("id")) in refs)}
-        for (kind, object_id), expected in sorted(refs.items()):
-            path = f"/artifacts/{object_id}"
-            row = (comments.get(object_id) if kind == "comment"
-                   else unwrap(mesh.request("GET", path, max_bytes=MAX_EVIDENCE_BYTES), "artifact"))
-            if not isinstance(row, dict) or row.get("id") != object_id:
-                raise Refused("evidence-unavailable")
-            if row.get("task_id") != task_id:
-                raise Refused("evidence-task-mismatch")
+        for (kind, object_id), (task_id, expected, digest_only) in sorted(refs.items()):
+            item = {"kind": kind, "id": object_id}
             if kind == "comment":
-                author_id, author_name = row.get("author_id"), row.get("author_name")
+                task_id = task_id or baseline["id"]
+                check_workspace(task_id)
+                if task_id not in comments:
+                    comments[task_id] = {row["id"]: row for row in mesh.comments_all(
+                        task_id, page_size=20, max_bytes=4 * MAX_EVIDENCE_BYTES)
+                        if isinstance(row, dict) and ("comment", row.get("id")) in refs}
+                row = comments[task_id].get(object_id)
+                if row is None:
+                    raise Refused("evidence-unavailable")
+                if row.get("task_id") != task_id:
+                    raise Refused("evidence-task-mismatch")
+                item.update(provenance(row, row.get("author_id"), row.get("author_name")))
                 if not isinstance(row.get("body"), str):
                     raise Refused("evidence-integrity")
                 data = row["body"].encode("utf-8")
+                item["sha256"] = hashlib.sha256(data).hexdigest()
             else:
-                author_id = row.get("uploaded_by")
+                path = f"/artifacts/{object_id}"
+                row = unwrap(mesh.request("GET", path, max_bytes=MAX_EVIDENCE_BYTES), "artifact")
+                if not isinstance(row, dict) or row.get("id") != object_id:
+                    raise Refused("evidence-unavailable")
+                check_workspace(uuid(row.get("task_id")))
+                author_id = uuid(row.get("uploaded_by"))
                 author_name = row.get("uploaded_by_name")
                 if not author_name:
                     if team is None:
-                        directory = mesh.request("GET", f"/workspaces/{baseline['workspace_id']}/team",
-                                                 max_bytes=16 * MAX_EVIDENCE_BYTES)
+                        directory = mesh.request("GET", f"/workspaces/{workspace_id}/team",
+                                                 max_bytes=1024 * 1024)
                         team = {member["id"]: member["name"] for key in ("agents", "humans")
                                 for member in directory[key]}
                     author_name = team.get(author_id)
-                data = artifact_evidence(mesh, path, row, expected, remaining)
-            created_at = row.get("created_at")
-            if (not isinstance(author_name, str) or not author_name.strip()
-                    or not isinstance(created_at, str) or not datetime.fromisoformat(created_at).tzinfo):
-                raise Refused("evidence-provenance-unavailable")
-            remaining -= len(data)
-            if remaining < 0:
-                raise Refused("evidence-too-large")
-            if not data:
-                raise Refused("evidence-integrity")
-            items.append({"kind": kind, "id": object_id, "author_id": uuid(author_id),
-                          "author_name": author_name, "created_at": created_at,
-                          "sha256": hashlib.sha256(data).hexdigest(), "content": data.decode("utf-8")})
-        if len(canonical(items).encode("utf-8")) > MAX_EVIDENCE_BYTES:
-            raise Refused("evidence-too-large")
+                item.update(provenance(row, author_id, author_name))
+                data, item["sha256"] = artifact_evidence(
+                    mesh, path, row, expected, MAX_DIGEST_BYTES if digest_only else remaining, digest_only)
+            if digest_only:
+                item.update(content_mode="digest-only", size_bytes=row["size_bytes"])
+            else:
+                remaining -= len(data)
+                if remaining < 0:
+                    raise Refused("evidence-too-large")
+                if not data:
+                    raise Refused("evidence-integrity")
+                item["content"] = data.decode("utf-8")
+            items.append(item)
     except Refused:
         raise
     except UnicodeError:
@@ -277,14 +379,100 @@ def mesh_evidence(mesh, baseline, refs):
     except MeshError as exc:
         reason = "evidence-too-large" if exc.kind == "response_bound" else "evidence-unavailable"
         raise Refused(reason) from None
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError):
         raise Refused("evidence-unavailable") from None
     return items
 
 
 def review_subject(unit):
     pins = unit["subject"]
-    return pins["commit"], pins["diff_sha256"], pins["files"]
+    return pins["commit"], pins.get("base_commit"), pins["diff_sha256"], pins["files"]
+
+
+def changed_evidence(unit, previous):
+    # Older receipts predate task provenance; infer it from their original scope.
+    old = [dict({"task_id": previous["source"]["id"]}, **item) for item in previous["unit"].get("evidence", [])]
+    return (unit.get("evidence_sha256") and unit["evidence_sha256"] != previous["unit"].get("evidence_sha256")
+            and old != unit.get("evidence"))
+
+
+def decision_ref(value):
+    if not isinstance(value, str) or not value.startswith("comment:"):
+        raise Refused("invalid-blocked-retry-decision")
+    try:
+        return uuid(value.removeprefix("comment:"))
+    except Refused:
+        raise Refused("invalid-blocked-retry-decision") from None
+
+
+def approved_retry(body, request_id, subject):
+    header, _, text = body.partition("\n\n")
+    if header != f"💬 **Answer to question** `{request_id}`":
+        return False
+    answer = "\n".join(line for line in text.splitlines() if not line.startswith(">")).strip()
+    first = answer.split("\n", 1)[0]
+    commit, base, diff_sha, _ = subject
+    if not all(re.search(rf"(?<![0-9a-f]){pin}(?![0-9a-f])", answer)
+               for pin in (commit, base, diff_sha) if pin is not None):
+        return False
+    if first == f"Approve ops-prechange BLOCKED retry @{commit}":
+        return True
+    # Accept a native decision issued before the CLI flag existed when its
+    # author explicitly designates the answer for this exact retry.
+    return (first.startswith("Утверждаю следующий штатный порядок для нативного PRE-CHANGE ")
+            and commit in first
+            and re.search(r"`--retry-blocked-decision(?: comment:COMMENT_UUID)?`", answer)
+            and "Этот ответ служит `COMMENT_UUID`" in answer)
+
+
+def mesh_blocked_decision(cfg, mesh, baseline, comment_id, previous):
+    """Resolve the typed answer and the source lead's corresponding question."""
+    try:
+        task_id = baseline["id"]
+        rows = [c for c in mesh.comments_all(task_id, page_size=20, max_bytes=4 * MAX_EVIDENCE_BYTES)
+                if isinstance(c, dict) and c.get("task_id") == task_id]
+        decision, = [c for c in rows if c.get("id") == comment_id]
+        verdict, = [c for c in rows if c.get("id") == previous["comment_id"]]
+        meta = decision.get("metadata") or {}
+        request_id = uuid(meta.get("answers"))
+        question, = [c for c in rows if (c.get("metadata") or {}).get("command") == "ask_agent"
+                     and c["metadata"].get("decision_request_id") == request_id]
+        body = decision["body"]
+        author_id = uuid(decision.get("author_id"))
+        observed = provenance(decision, author_id, decision.get("author_name"))
+        verdict_at, asked_at, answered_at = (datetime.fromisoformat(c["created_at"])
+                                             for c in (verdict, question, decision))
+        if (meta.get("command") != "answer_decision" or decision.get("author_type") != "agent"
+                or author_id == baseline["assignee_id"] or question.get("author_type") != "agent"
+                or not isinstance(body, str) or not isinstance(question.get("body"), str)
+                or not verdict_at < asked_at < answered_at
+                or verdict.get("author_id") != previous["assignment"]["agent_id"]
+                or verdict.get("body") != result_body(previous)
+                or any(c.get("updated_at", c["created_at"]) != c["created_at"] for c in (decision, question))
+                or previous["id"] not in question["body"]
+                or not approved_retry(body, request_id, review_subject(previous["unit"]))):
+            raise Refused("blocked-retry-decision-unverified")
+        agents = mesh.workspace_agents(baseline["workspace_id"])
+        roster = {a["id"]: a["name"] for a in agents}
+        leads = {}
+        for project, lead in cfg.project_leads.items():
+            matches = [lead] if lead in roster else [key for key, name in roster.items()
+                                                     if name.casefold() == lead.casefold()]
+            if len(matches) == 1:
+                leads[project] = matches[0]
+        source_lead = leads.get(baseline["project_id"])
+        expected_question = f"❔ **Question to {roster[author_id]}** · request `{request_id}`"
+        # A lead can approve directly. For a cross-project decision the
+        # authenticated source lead must have asked the other configured lead.
+        if (not source_lead or decision["author_name"] != roster[author_id]
+                or question["body"].split("\n", 1)[0] != expected_question
+                or (author_id != source_lead and
+                    (question.get("author_id") != source_lead or author_id not in leads.values()))):
+            raise Refused("blocked-retry-decision-unverified")
+    except (MeshError, KeyError, TypeError, ValueError, AttributeError):
+        raise Refused("blocked-retry-decision-unverified") from None
+    return dict(observed, id=comment_id, decision_request_id=request_id, question_id=uuid(question["id"]),
+                previous_request_id=previous["id"], sha256=hashlib.sha256(body.encode("utf-8")).hexdigest())
 
 
 def selection(plan, author_id, reviewer, lane):
@@ -481,13 +669,16 @@ class Ledger:
         with self.transaction():
             self.validate_retry(unit)
             prior = self.existing(unit)
-            if prior:
+            if prior and "blocked_retry" not in unit:
                 return prior
             # Check history and insert under the same writer lock. Repository path is not a subject pin.
-            history = [self.get(row["id"]) for row in self.db.execute(
-                "SELECT id FROM requests WHERE json_extract(source,'$.id')=? ORDER BY rowid",
-                (unit["source"]["id"],))]
-            self.validate_blocked_retry(unit, history)
+            history = self.history(unit["source"]["id"])
+            if decision := unit.get("blocked_retry"):
+                previous = self.blocked_retry_previous(unit, decision["id"], history)
+                if decision["previous_request_id"] != previous["id"]:
+                    raise Refused("blocked-retry-previous-changed")
+            else:
+                self.validate_blocked_retry(unit, history)
             # One active request per source. A changed subject never overwrites a launch.
             for previous in history:
                 lease = self.db.execute("SELECT 1 FROM native_leases WHERE request_id=?",
@@ -502,15 +693,34 @@ class Ledger:
                             canonical(unit), canonical(assignment), time.time()))
         return self.get(digest(unit))
 
+    def history(self, task_id):
+        return [self.get(row["id"]) for row in self.db.execute(
+            "SELECT id FROM requests WHERE json_extract(source,'$.id')=? ORDER BY rowid", (task_id,))]
+
+    def blocked_retry_previous(self, unit, comment_id, history):
+        if self.db.execute("SELECT 1 FROM requests WHERE json_extract(unit,'$.blocked_retry.id')=?",
+                           (comment_id,)).fetchone():
+            raise Refused("blocked-retry-decision-used")
+        same_subject = [row for row in history if review_subject(row["unit"]) == review_subject(unit)]
+        previous = next((row for row in reversed(same_subject) if row["state"] == "completed"), None)
+        if previous is None or previous["verdict"].splitlines()[0] != "BLOCKED":
+            raise Refused("subject-already-reviewed")
+        if any("blocked_retry" in row["unit"] for row in same_subject):
+            raise Refused("blocked-retry-already-used")
+        if not changed_evidence(unit, previous):
+            raise Refused("blocked-retry-evidence-unchanged")
+        return previous
+
     def validate_blocked_retry(self, unit, history):
         same_subject = [row for row in history if review_subject(row["unit"]) == review_subject(unit)]
+        if any("blocked_retry" in row["unit"] for row in same_subject):
+            raise Refused("blocked-retry-already-used")
         completed = [(i, row) for i, row in enumerate(same_subject) if row["state"] == "completed"]
         if not completed:
             return
-        evidence = unit.get("evidence_sha256")
         index, previous = completed[0]
         if (len(completed) != 1 or previous["verdict"].splitlines()[0] != "BLOCKED"
-                or not evidence or evidence == previous["unit"].get("evidence_sha256")):
+                or not changed_evidence(unit, previous)):
             raise Refused("subject-already-reviewed")
         subsequent = same_subject[index + 1:]
         if subsequent:
@@ -661,9 +871,13 @@ class Ledger:
 
 def result_body(row):
     unit, assignment = row["unit"], row["assignment"]
-    return (f"Verify: {row['verdict'].splitlines()[0]} @{unit['subject']['commit']}\n"
+    pins = unit["subject"]
+    base_binding = ""
+    if "base_commit" in pins:
+        base_binding = f"Base: {pins['base_commit']}; Diff SHA256: {pins['diff_sha256']}\n"
+    return (f"Verify: {row['verdict'].splitlines()[0]} @{pins['commit']}\n"
             f"PRE-CHANGE active ops; request {row['id']}; native session {row['session_id']}\n"
-            f"Files: {canonical(unit['subject']['files'])}\n"
+            f"{base_binding}Files: {canonical(pins['files'])}\n"
             f"Criteria SHA256: {digest(unit['criteria'])}; reviewer: {assignment['lane']}\n"
             + "\n".join(row["verdict"].splitlines()[1:]))
 
@@ -684,14 +898,17 @@ def check(cfg, mesh, row):
     unit = row["unit"]
     if observe(mesh, mesh.task(row["source"]["id"]), row["source"]["workspace_id"]) != row["source"]:
         raise Refused("source-changed")
-    pins, contents, diff = subject(unit["subject"]["repository"], unit["subject"]["commit"], unit["subject"]["files"])
-    if pins != unit["subject"]:
+    expected = unit["subject"]
+    pins, contents, diff = subject(expected["repository"], expected["commit"], expected["files"],
+                                   base_commit=expected.get("base_commit"))
+    if pins != expected:
         raise Refused("subject-changed")
     return contents, diff
 
 
 def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, retry_request=None,
-             retry_config_refusal=False, retry_interrupted_native=False, evidence=None):
+             retry_config_refusal=False, retry_interrupted_native=False, evidence=None, *,
+             base_commit=None, evidence_digest=(), retry_blocked_decision=None):
     available(cfg, caller)
     me = actor(mesh)
     task = unwrap(mesh.task(uuid(task_id)), "task")
@@ -700,13 +917,19 @@ def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, 
         raise Refused("source-owner-required")
     if not isinstance(criteria, str) or not 1 <= len(criteria.strip()) <= 16000:
         raise Refused("criteria-required")
-    pins, _, _ = subject(repo, commit, files)
+    pins, _, _ = subject(repo, commit, files, base_commit=base_commit)
     unit = {"version": 1, "type": MODE, "source": baseline, "subject": pins, "criteria": criteria}
-    refs = evidence_refs([] if evidence is None else evidence)
+    refs = evidence_refs([] if evidence is None else evidence, evidence_digest)
     if refs:
         items = mesh_evidence(mesh, baseline, refs)
         unit.update(evidence=items, criteria_sha256=digest(criteria),
                     evidence_sha256=digest([{k: v for k, v in item.items() if k != "content"} for item in items]))
+    if retry_blocked_decision is not None:
+        if retry_request is not None or retry_config_refusal or retry_interrupted_native:
+            raise Refused("retry-only-one-recovery-kind")
+        comment_id = decision_ref(retry_blocked_decision)
+        previous = ledger.blocked_retry_previous(unit, comment_id, ledger.history(baseline["id"]))
+        unit["blocked_retry"] = mesh_blocked_decision(cfg, mesh, baseline, comment_id, previous)
     if retry_request is not None:
         unit["retry_of"] = retry_request
         if retry_config_refusal and retry_interrupted_native:
@@ -717,8 +940,9 @@ def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, 
             unit["interrupted_native"] = ledger.launched_refusal_evidence(
                 ledger.get(retry_request), "interrupted_native")
         ledger.validate_retry(unit)
-    if prior := ledger.existing(unit):
-        return prior
+    if retry_blocked_decision is None:
+        if prior := ledger.existing(unit):
+            return prior
     # The supported selector can inspect actual author-attempt family for this card.
     command = [*cfg.reviewer_select_command, "--task-id", task_id]
     picked = reviewer_merge.run_selector(command, project_id=baseline["project_id"], author=caller.name)
@@ -745,10 +969,13 @@ def command(argv=None):
     p.add_argument("--task")
     p.add_argument("--repository", type=Path)
     p.add_argument("--commit")
+    p.add_argument("--base-commit", metavar="FULL_SHA", help="dispatch only: diff from this strict ancestor")
     p.add_argument("--file", action="append", default=[], metavar="PATH=SHA256")
     p.add_argument("--criteria")
-    p.add_argument("--evidence", action="append", default=[], metavar="comment:UUID|artifact:UUID[=SHA256]",
-                   help="dispatch only: reference evidence on the source card; repeat for each object")
+    p.add_argument("--evidence", action="append", default=[], metavar="comment:[TASK_UUID:]UUID|artifact:UUID[=SHA256]",
+                   help="dispatch only: embed original UTF-8 evidence from the same workspace")
+    p.add_argument("--evidence-digest", action="append", default=[], metavar="artifact:UUID=SHA256",
+                   help="dispatch only: verify up to 16 MiB and include artifact metadata and digest")
     p.add_argument("--request")
     p.add_argument("--historical-gate", type=Path,
                    help="release only: absolute path to the exact original mesh-runner-gate.py")
@@ -756,11 +983,17 @@ def command(argv=None):
     retry.add_argument("--retry-request", help="explicit new request after a settled refusal before native launch")
     retry.add_argument("--retry-config-refusal", help="explicit new request after a proven, released Codex transport config refusal")
     retry.add_argument("--retry-interrupted-native", help="explicit new request after a released Codex turn with only startup events")
+    retry.add_argument("--retry-blocked-decision", metavar="comment:UUID",
+                       help="explicit one-time retry after a confirmed lead approval and new evidence")
     args = p.parse_args(argv)
     retry_request = args.retry_request or args.retry_config_refusal or args.retry_interrupted_native
     if args.evidence and args.action != "dispatch":
         p.error("--evidence requires dispatch")
-    if retry_request and args.action != "dispatch":
+    if args.evidence_digest and args.action != "dispatch":
+        p.error("--evidence-digest requires dispatch")
+    if args.base_commit is not None and args.action != "dispatch":
+        p.error("--base-commit requires dispatch")
+    if (retry_request or args.retry_blocked_decision is not None) and args.action != "dispatch":
         p.error("retry flags require dispatch")
     if args.historical_gate is not None and args.action != "release":
         p.error("--historical-gate requires release")
@@ -795,7 +1028,9 @@ def command(argv=None):
             row = dispatch(cfg, caller, mesh, ledger, args.task, args.repository,
                            args.commit, files, args.criteria,
                            retry_request=retry_request, retry_config_refusal=bool(args.retry_config_refusal),
-                           retry_interrupted_native=bool(args.retry_interrupted_native), evidence=args.evidence)
+                           retry_interrupted_native=bool(args.retry_interrupted_native), evidence=args.evidence,
+                           base_commit=args.base_commit, evidence_digest=args.evidence_digest,
+                           retry_blocked_decision=args.retry_blocked_decision)
             from .ops_prechange_worker import run
             row = run(cfg, Path(args.config).expanduser().resolve(), ledger, row)
         receipt = dict(row)

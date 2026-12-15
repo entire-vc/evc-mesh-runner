@@ -1,5 +1,6 @@
 """Native CLI and HTTP boundary tests, using real adapters, Git and SQLite."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -186,31 +187,51 @@ if __name__=='__main__':
         self.addCleanup(store.close)
         return cfg, config, row
 
-    def test_cli_blocked_retry_receipt_and_readback(self, cli=None, read_only=None):
+    def test_cli_explicit_base_diff_and_readback(self):
+        base = self.merge_candidate()
+        self.test_cli_blocked_retry_receipt_and_readback(base_commit=base)
+
+    def test_cli_lead_retry_with_cross_task_digest(self):
+        self.test_cli_blocked_retry_receipt_and_readback(base_commit=self.merge_candidate(), lead_retry=True)
+
+    def test_cli_blocked_retry_receipt_and_readback(self, cli=None, read_only=None, *,
+                                                    base_commit=None, lead_retry=False):
         _, config, _ = self.interrupted_native(assign=False)
         references = self.set_evidence()
         owner_key = self.root / "owner.key"
         owner_key.write_text("fixture-owner-key")
         owner_key.chmod(0o600)
-        config.write_text(config.read_text().replace("[[agents]]", "reviewer_select_command="
+        config.write_text(f'project_leads = {{ "{fixtures.PROJECT}" = "{fixtures.LEAD}" }}\n'
+            + config.read_text().replace("[[agents]]", "reviewer_select_command="
             + json.dumps(self.cfg.reviewer_select_command) + "\n[[agents]]", 1)
             + '\n[[agents]]\nname="owner"\nharness="codex"\nkey_file=' + json.dumps(str(owner_key))
             + "\nprofile_dir=" + json.dumps(str(self.root)))
         (self.root / "account-gate.ends").write_text("1")
         binary = self.root / "provider"
-        binary.write_text(f"#!{sys.executable}\n" + """
-import json, sys
+        binary.write_text(f"#!{sys.executable}\nlead_retry = {lead_retry!r}\n" + """
+import hashlib, json, sys
 from pathlib import Path
 count = Path(__file__).with_suffix('.calls')
 count.write_text(str(int(count.read_text()) + 1 if count.exists() else 1))
 payload = json.loads(sys.stdin.read().split('\\n', 1)[1])
 assert payload['criteria'] == 'Check disabled behavior.'
+assert payload['subject']['files'] == {
+    name: hashlib.sha256(source.encode()).hexdigest() for name, source in payload['files'].items()
+}
+assert payload['subject']['diff_sha256'] == hashlib.sha256(payload['diff'].encode()).hexdigest()
 if 'evidence' in payload:
     artifact, comment = payload['evidence']
-    assert artifact['content'] == 'Фикстура\\n'
     assert comment['author_name'] == 'original reviewer' and comment['content'] == 'Протокол'
     assert len(payload['evidence_sha256']) == 64
-    verdict = 'SHIP'
+    if artifact.get('content_mode') == 'digest-only':
+        assert 'content' not in artifact
+        assert artifact['sha256'] == hashlib.sha256(b'\\xffarchive' * 400000).hexdigest()
+        assert artifact['size_bytes'] == 3200000
+        assert artifact['task_id'] == comment['task_id']
+        verdict = 'SHIP'
+    else:
+        assert artifact['content'] == 'Фикстура\\n'
+        verdict = 'BLOCKED' if lead_retry else 'SHIP'
 else:
     verdict = 'BLOCKED'
 sid = sys.argv[sys.argv.index('--session-id') + 1]
@@ -220,12 +241,20 @@ print(json.dumps(dict(type='result', subtype='success', is_error=False,
         cli = cli or [sys.executable, "-m", "mesh_runner.cli", "ops-prechange"]
         auth = ["--config", str(config), "--agent", "owner"]
         pins = ["--task", fixtures.TASK, "--repository", str(self.repo), "--commit", self.commit,
-                "--file", "install.py=" + self.files["install.py"], "--criteria", "Check disabled behavior."]
+                "--criteria", "Check disabled behavior."]
+        for path, digest in self.files.items():
+            pins.extend(("--file", f"{path}={digest}"))
 
         def call(command, expected=0):
             proc = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
             return json.loads(proc.stdout)
+
+        if base_commit is not None:
+            wrong_base = call([*cli, "dispatch", *auth, *pins, "--base-commit", "0" * 40], 3)
+            self.assertEqual(wrong_base["reason"], "base-ancestor-commit-required")
+            self.assertFalse((self.root / "provider.calls").exists())
+            pins.extend(("--base-commit", base_commit))
 
         first = call([*cli, "dispatch", *auth, *pins])
         self.assertEqual(first["verdict"], "BLOCKED")
@@ -233,19 +262,43 @@ print(json.dumps(dict(type='result', subtype='success', is_error=False,
         second = call([*cli, "dispatch", *auth, *pins,
                        "--evidence", references[0], "--evidence", references[1]])
         self.assertNotEqual(first["id"], second["id"])
-        self.assertEqual(second["verdict"], "SHIP")
+        self.assertEqual(second["verdict"], "BLOCKED" if lead_retry else "SHIP")
         self.assertEqual(second["native"]["released"], 1)
         self.assertEqual(second["native"]["phase"], "end-done")
         self.assertEqual(call([*cli, "dispatch", *auth, *pins,
                                "--evidence", references[1], "--evidence", references[0]]), second)
         self.assertEqual(call([*cli, "dispatch", *auth, *pins, "--evidence", references[0]], 3)["reason"],
                          "subject-already-reviewed")
+        if lead_retry:
+            previous = second
+            decision = self.approve_retry(previous)
+            self.other_comments.append(dict(self.comments[0], task_id=fixtures.EVIDENCE_TASK))
+            self.artifact_bytes = b"\xffarchive" * 400000
+            checksum = hashlib.sha256(self.artifact_bytes).hexdigest()
+            self.artifact.update(task_id=fixtures.EVIDENCE_TASK,
+                                 size_bytes=len(self.artifact_bytes), checksum_sha256=checksum)
+            dispatch = [*cli, "dispatch", *auth, *pins,
+                        "--evidence", f"comment:{fixtures.EVIDENCE_TASK}:{fixtures.COMMENT}",
+                        "--evidence-digest", f"{references[1]}={checksum}",
+                        "--retry-blocked-decision", f"comment:{decision['id']}"]
+            second = call(dispatch)
+            self.assertEqual(second["verdict"], "SHIP")
+            self.assertEqual(second["unit"]["blocked_retry"]["previous_request_id"], previous["id"])
+            self.assertEqual(second["unit"]["subject"], previous["unit"]["subject"])
+            self.assertEqual(call(dispatch, 3)["reason"], "blocked-retry-decision-used")
         self.assertEqual(call([*cli, "receipt", *auth, "--request", second["id"]]), second)
+        if base_commit is not None:
+            diff = self.git("diff", "--full-index", base_commit, self.commit, "--", *self.files)
+            diff_sha = hashlib.sha256(diff.encode()).hexdigest()
+            self.assertEqual(second["unit"]["subject"]["base_commit"], base_commit)
+            self.assertEqual(second["unit"]["subject"]["diff_sha256"], diff_sha)
+            self.assertIn(f"\nBase: {base_commit}; Diff SHA256: {diff_sha}\n", self.comments[-1]["body"])
         if read_only:
             legacy = read_only(config, second["id"], self.comments[-1]["body"])
             self.assertEqual(legacy, second)
-        self.assertEqual((self.root / "provider.calls").read_text(), "2")
-        self.assertEqual(sum(c["body"].startswith("Verify:") for c in self.comments), 2)
+        expected_reviews = 3 if lead_retry else 2
+        self.assertEqual((self.root / "provider.calls").read_text(), str(expected_reviews))
+        self.assertEqual(sum(c["body"].startswith("Verify:") for c in self.comments), expected_reviews)
         self.assertTrue(self.comments[-1]["body"].startswith(f"Verify: SHIP @{self.commit}\n"))
         self.assertFalse(any(method != "GET" and not path.endswith("/comments") for method, path in self.calls))
 

@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from .chat_delivery import window_key
+from .chat_delivery import native_transcripts, window_key
 from .chat_protocol import ChatClient, ChatError
 from .interactive import Tmux, agent_dir, forget, read_meta, session_name
 
@@ -57,6 +57,9 @@ def delete_chat(tmux: Tmux, state_dir: Path, agent: str, thread_id: str, env: di
     found = stop_window(tmux, state_dir, agent, thread_id)
     meta = read_meta(directory, key)
     victims: list[str] = []
+    native = read_meta(chat_dir(state_dir, thread_id) / "native", key)
+    for transcript in native_transcripts(native):
+        victims.extend((transcript, transcript + "-shm", transcript + "-wal"))
     side_dirs: list[str] = []
     sid = str(meta.get("session_id") or "")
     if meta.get("transcript"):

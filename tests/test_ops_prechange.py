@@ -31,6 +31,9 @@ TASK = "00000001-1111-4111-8111-111111111111"
 STATUS = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 SESSION = "00000002-1111-4111-8111-111111111111"
 COMMENT = "00000003-1111-4111-8111-111111111111"
+EVIDENCE_TASK = "00000004-1111-4111-8111-111111111111"
+EVIDENCE_PROJECT = "00000005-1111-4111-8111-111111111111"
+LEAD = "00000006-1111-4111-8111-111111111111"
 
 
 def card():
@@ -73,6 +76,19 @@ class Repository(unittest.TestCase):
         pins, _, _ = review.subject(self.repo, self.commit, self.files)
         return dict(version=1, type=review.MODE, source=review.source(card(), statuses()),
                     subject=pins, criteria="Disabled by default; no execution during review.")
+
+    def merge_candidate(self, content="raise SystemExit('still disabled')\n"):
+        base = self.commit
+        self.git("switch", "-c", "candidate")
+        (self.repo / "install.py").write_text(content)
+        (self.repo / "side.txt").write_text("outside the review scope\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "test: candidate changes")
+        self.git("switch", "main")
+        self.git("merge", "--no-ff", "candidate", "-m", "test: merge candidate")
+        self.commit = self.git("rev-parse", "HEAD").strip()
+        self.files["install.py"] = hashlib.sha256((self.repo / "install.py").read_bytes()).hexdigest()
+        return base
 
 
 class SourceTests(unittest.TestCase):
@@ -125,6 +141,59 @@ class SourceTests(unittest.TestCase):
 
 
 class SubjectTests(Repository):
+    def test_explicit_base_reads_complete_merge_diff_for_literal_files(self):
+        base = self.merge_candidate()
+        legacy, _, legacy_diff = review.subject(self.repo, self.commit, self.files)
+        self.assertNotIn("base_commit", legacy)
+        self.assertNotIn("still disabled", legacy_diff)
+        expected = self.git("diff", "--full-index", base, self.commit, "--", "install.py")
+        pins, contents, diff = review.subject(self.repo, self.commit, self.files, base_commit=base)
+        self.assertEqual(diff, expected)
+        self.assertIn("+raise SystemExit('still disabled')", diff)
+        self.assertNotIn("side.txt", diff)
+        self.assertEqual(contents, {"install.py": "raise SystemExit('still disabled')\n"})
+        self.assertEqual(pins, dict(legacy, base_commit=base,
+                                    diff_sha256=hashlib.sha256(expected.encode()).hexdigest()))
+
+    def test_explicit_base_must_be_a_full_strict_ancestor_commit(self):
+        self.merge_candidate()
+        tree = self.git("rev-parse", "HEAD^{tree}").strip()
+        unrelated = self.git("commit-tree", tree, "-m", "test: disconnected commit").strip()
+        for base in ("HEAD", self.commit[:12], self.commit, tree, unrelated, "0" * 40):
+            with self.subTest(base=base), self.assertRaisesRegex(review.Refused, "base"):
+                review.subject(self.repo, self.commit, self.files, base_commit=base)
+
+    def test_legacy_allows_larger_subject_with_the_original_commit_show(self):
+        self.merge_candidate("#" * (272 * 1024) + "\n")
+        side_commit = self.git("rev-parse", "candidate").strip()
+        expected = self.git("show", "--format=fuller", "--no-ext-diff", "--no-textconv",
+                            side_commit, "--", "install.py")
+        pins, files, diff = review.subject(self.repo, side_commit, self.files)
+        total = len(files["install.py"].encode()) + len(diff.encode())
+        self.assertGreater(total, 512 * 1024)
+        self.assertLessEqual(total, 576 * 1024)
+        self.assertEqual(diff, expected)
+        self.assertEqual(pins, dict(repository=str(self.repo), commit=side_commit, files=self.files,
+                                    diff_sha256=hashlib.sha256(expected.encode()).hexdigest()))
+
+    def test_both_diff_modes_refuse_subjects_above_the_combined_limit(self):
+        base = self.merge_candidate("#" * (272 * 1024) + "\n")
+        _, files, diff = review.subject(self.repo, self.commit, self.files, base_commit=base)
+        self.assertGreater(len(files["install.py"].encode()) + len(diff.encode()), 512 * 1024)
+        (self.repo / "install.py").write_text("#" * (320 * 1024) + "\n")
+        self.git("commit", "-am", "test: exceeds explicit subject budget")
+        self.commit = self.git("rev-parse", "HEAD").strip()
+        self.files["install.py"] = hashlib.sha256((self.repo / "install.py").read_bytes()).hexdigest()
+        for diff_base in (None, base):
+            with self.subTest(base=diff_base), self.assertRaisesRegex(review.Refused, "subject-too-large"):
+                review.subject(self.repo, self.commit, self.files, base_commit=diff_base)
+
+    def test_larger_subject_budget_does_not_raise_per_file_limit(self):
+        base = self.merge_candidate("#" * (512 * 1024) + "\n")
+        for diff_base in (None, base):
+            with self.subTest(base=diff_base), self.assertRaisesRegex(review.Refused, "git-input-unavailable"):
+                review.subject(self.repo, self.commit, self.files, base_commit=diff_base)
+
     def test_unrelated_commits_can_advance_but_all_relevant_bytes_must_match(self):
         before = self.unit()["subject"]
         (self.repo / "other.txt").write_text("unrelated\n")
@@ -469,6 +538,8 @@ class HTTPRepository(Repository):
         self.workspace = WORKSPACE
         self.reviewer_id = REVIEWER
         self.comments = []
+        self.other_comments = []
+        self.other_workspace = WORKSPACE
         self.comment_keys = set()
         self.artifact = None
         self.artifact_bytes = b""
@@ -481,24 +552,37 @@ class HTTPRepository(Repository):
             def do_GET(self):
                 fixture.calls.append(("GET", self.path))
                 path = urlsplit(self.path).path
+                if path != "/storage" and self.headers.get("X-Agent-Key") not in {
+                    "fixture-owner-key", "fixture-reviewer-key",
+                }:
+                    self.send_error(401)
+                    return
                 if self.path == "/api/v1/agents/me":
                     owner = self.headers.get("X-Agent-Key") == "fixture-owner-key"
                     data = dict(id=OWNER if owner else fixture.reviewer_id,
                                 name="owner" if owner else "reviewer", workspace_id=WORKSPACE)
                 elif self.path == f"/api/v1/tasks/{TASK}":
                     data = fixture.source
+                elif path == f"/api/v1/tasks/{EVIDENCE_TASK}":
+                    data = dict(id=EVIDENCE_TASK, project_id=EVIDENCE_PROJECT)
                 elif self.path == f"/api/v1/projects/{PROJECT}":
                     data = dict(id=PROJECT, workspace_id=fixture.workspace)
+                elif path == f"/api/v1/projects/{EVIDENCE_PROJECT}":
+                    data = dict(id=EVIDENCE_PROJECT, workspace_id=fixture.other_workspace)
                 elif self.path == f"/api/v1/projects/{PROJECT}/statuses":
                     data = dict(items=statuses())
                 elif path == f"/api/v1/tasks/{TASK}/comments":
                     data = dict(items=fixture.comments, total_pages=1)
+                elif path == f"/api/v1/tasks/{EVIDENCE_TASK}/comments":
+                    data = dict(items=fixture.other_comments, total_pages=1)
                 elif fixture.artifact and path == f"/api/v1/artifacts/{fixture.artifact['id']}":
                     data = dict(artifact=fixture.artifact)
                 elif fixture.artifact and path == f"/api/v1/artifacts/{fixture.artifact['id']}/download":
                     data = dict(url=f"{fixture.cfg.mesh_url}/storage")
                 elif path == f"/api/v1/workspaces/{WORKSPACE}/team":
                     data = dict(agents=[dict(id=REVIEWER, name="reviewer")], humans=[])
+                elif path == f"/api/v1/workspaces/{WORKSPACE}/agents":
+                    data = dict(items=[dict(id=LEAD, name="lead"), dict(id=OWNER, name="owner")])
                 elif path == "/storage":
                     if self.headers.get("X-Agent-Key") or self.headers.get("Authorization"):
                         self.send_error(400)
@@ -526,7 +610,8 @@ class HTTPRepository(Repository):
                 key = self.headers.get("Idempotency-Key")
                 if key not in fixture.comment_keys:
                     fixture.comment_keys.add(key)
-                    fixture.comments.append(dict(id=str(uuid4()), body=data["body"],
+                    fixture.comments.append(dict(id=str(uuid4()), task_id=TASK, body=data["body"],
+                        created_at="2026-01-01T00:01:00Z",
                         author_id=OWNER if self.headers.get("X-Agent-Key") == "fixture-owner-key" else fixture.reviewer_id))
                 payload = json.dumps(fixture.comments[-1] if fixture.comments else {"idempotent_reused": True}).encode()
                 self.send_response(200)
@@ -553,6 +638,7 @@ class HTTPRepository(Repository):
         self.cfg = SimpleNamespace(mesh_url=f"http://127.0.0.1:{server.server_port}",
                                    mesh_basic_auth="", extension_token="", state_dir=self.root,
                                    agents=[self.owner, self.reviewer],
+                                   project_leads={PROJECT: LEAD},
                                    reviewer_select_command=[sys.executable, str(selector), "{project_id}", "{author}"])
         self.mesh = review.client(self.cfg, self.owner)
         self.ledger = review.Ledger(self.root / "requests.sqlite3")
@@ -568,9 +654,194 @@ class HTTPRepository(Repository):
                              created_at=stamp, size_bytes=len(self.artifact_bytes), checksum_sha256=checksum)
         return ["comment:" + COMMENT, "artifact:" + SESSION]
 
+    def approve_retry(self, row):
+        decision_request = str(uuid4())
+        stamp = "2026-01-01T00:03:00Z"
+        pins = row["unit"]["subject"]
+        self.comments.append(dict(id=str(uuid4()), task_id=TASK, author_id=OWNER, author_type="agent",
+                                  body=f"❔ **Question to lead** · request `{decision_request}`\n\n"
+                                       f"Approve the retry of request {row['id']}?",
+                                  metadata=dict(command="ask_agent", decision_request_id=decision_request),
+                                  created_at="2026-01-01T00:02:00Z"))
+        base = f"\nBase: {pins['base_commit']}" if "base_commit" in pins else ""
+        decision = dict(id=str(uuid4()), task_id=TASK, author_id=LEAD, author_name="lead",
+                        author_type="agent", created_at=stamp, updated_at=stamp,
+                        metadata=dict(command="answer_decision", answers=decision_request),
+                        body=f"💬 **Answer to question** `{decision_request}`\n\n> Retry?\n\n"
+                             f"Approve ops-prechange BLOCKED retry @{pins['commit']}{base}\n"
+                             f"Diff SHA256: {pins['diff_sha256']}")
+        self.comments.append(decision)
+        return decision
+
     def dispatch(self, **kwargs):
         return review.dispatch(self.cfg, self.owner, self.mesh, self.ledger, TASK,
                                self.repo, self.commit, self.files, "Check disabled behavior.", **kwargs)
+
+
+class PrimaryEvidenceTests(HTTPRepository):
+    def test_reads_cross_task_originals_and_streams_binary_digest(self):
+        comment, artifact = self.set_evidence()
+        self.other_comments.append(dict(self.comments.pop(), task_id=EVIDENCE_TASK, body="界" * 23000))
+        comment = f"comment:{EVIDENCE_TASK}:{COMMENT}"
+        self.artifact_bytes = b"\xff\x00archive" * 330000
+        sha = hashlib.sha256(self.artifact_bytes).hexdigest()
+        self.artifact.update(task_id=EVIDENCE_TASK, size_bytes=len(self.artifact_bytes), checksum_sha256="")
+        row = self.dispatch(evidence=[comment], evidence_digest=[f"{artifact}={sha}"])
+        archive, text = row["unit"]["evidence"]
+        self.assertEqual((archive["task_id"], text["task_id"]), (EVIDENCE_TASK, EVIDENCE_TASK))
+        self.assertEqual((archive["sha256"], archive["size_bytes"]), (sha, len(self.artifact_bytes)))
+        self.assertEqual(archive["content_mode"], "digest-only")
+        self.assertNotIn("content", archive)
+        self.assertEqual(text["content"], "界" * 23000)
+        prompt = json.loads(worker.prompt(row, {}, "").split("\n", 1)[1])
+        self.assertEqual(prompt["evidence"], [archive, text])
+        self.other_workspace = STATUS
+        for kwargs in ({"evidence": [comment]}, {"evidence_digest": [f"{artifact}={sha}"]}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(review.Refused, "workspace-mismatch"):
+                self.dispatch(**kwargs)
+
+    def test_digest_integrity_and_bound_before_assignment(self):
+        _, artifact = self.set_evidence()
+        expected = hashlib.sha256(self.artifact_bytes).hexdigest()
+        size = len(self.artifact_bytes)
+        self.artifact["checksum_sha256"] = ""
+        for observed_size, checksum, reason in (
+            (size, "0" * 64, "evidence-integrity"),
+            (size - 1, expected, "evidence-integrity"),
+            (size + 1, expected, "evidence-integrity"),
+            (16 * 1024 * 1024 + 1, expected, "evidence-too-large"),
+        ):
+            with self.subTest(size=observed_size, checksum=checksum):
+                self.artifact["size_bytes"] = observed_size
+                with self.assertRaisesRegex(review.Refused, reason):
+                    self.dispatch(evidence_digest=[f"{artifact}={checksum}"])
+        self.assertEqual(self.ledger.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+
+    def test_inline_budget_counts_the_combined_utf8_bytes(self):
+        comment, artifact = self.set_evidence()
+        self.comments[0]["body"] = "界" * 43000
+        self.artifact_bytes = b"a" * (256 * 1024 - len(self.comments[0]["body"].encode()))
+        self.artifact.update(size_bytes=len(self.artifact_bytes),
+                             checksum_sha256=hashlib.sha256(self.artifact_bytes).hexdigest())
+        self.assertEqual(self.dispatch(evidence=[comment, artifact])["state"], "assigned")
+        self.artifact_bytes += b"x"
+        self.artifact.update(size_bytes=len(self.artifact_bytes),
+                             checksum_sha256=hashlib.sha256(self.artifact_bytes).hexdigest())
+        with self.assertRaisesRegex(review.Refused, "evidence-too-large"):
+            self.dispatch(evidence=[comment, artifact])
+
+
+class BlockedDecisionTests(HTTPRepository):
+    def complete(self, row, verdict):
+        rid = row["id"]
+        self.ledger.claim(rid)
+        LedgerTests.native_receipt(self, self.ledger, rid)
+        row = self.ledger.save_result(rid, REVIEWER, SESSION, verdict)
+        comment = dict(id=str(uuid4()), task_id=TASK, author_id=REVIEWER, body=review.result_body(row),
+                       created_at="2026-01-01T00:01:00Z")
+        self.comments.append(comment)
+        return self.ledger.delivered(rid, comment)
+
+    def test_explicit_decision_admits_one_retry_after_the_legacy_retry(self):
+        self.complete(self.dispatch(), "BLOCKED")
+        references = self.set_evidence()
+        previous = self.complete(self.dispatch(evidence=references), "BLOCKED")
+        decision = self.approve_retry(previous)
+        kwargs = dict(evidence=references, retry_blocked_decision=f"comment:{decision['id']}")
+        with self.assertRaisesRegex(review.Refused, "blocked-retry-evidence-unchanged"):
+            self.dispatch(**kwargs)
+        self.comments[1]["body"] += "\n"  # Changed original evidence, same subject pins.
+        retry = self.dispatch(**kwargs)
+        self.assertEqual(retry["unit"]["subject"], previous["unit"]["subject"])
+        self.assertEqual(retry["unit"]["blocked_retry"]["id"], decision["id"])
+        self.assertEqual(retry["unit"]["blocked_retry"]["previous_request_id"], previous["id"])
+        self.assertEqual(retry["id"], review.digest(retry["unit"]))
+        with self.assertRaisesRegex(review.Refused, "blocked-retry-decision-used"):
+            self.dispatch(**kwargs)
+
+    def test_foreign_unconfirmed_and_negative_decisions_are_refused(self):
+        previous = self.complete(self.dispatch(), "BLOCKED")
+        refs = self.set_evidence()
+        decision = self.approve_retry(previous)
+        for changed in (dict(author_id=REVIEWER), dict(metadata={}),
+                        dict(body=decision["body"].replace("Approve", "Reject")),
+                        dict(task_id=EVIDENCE_TASK), dict(updated_at="2026-01-01T00:04:00Z")):
+            with self.subTest(changed=changed):
+                original = decision.copy()
+                decision.update(changed)
+                with self.assertRaisesRegex(review.Refused, "blocked-retry-decision-unverified"):
+                    self.dispatch(evidence=refs, retry_blocked_decision=f"comment:{decision['id']}")
+                decision.update(original)
+
+    def test_delegated_lead_requires_the_source_leads_authenticated_question(self):
+        self.cfg.project_leads = {PROJECT: OWNER, EVIDENCE_PROJECT: "lead"}
+        previous = self.complete(self.dispatch(), "BLOCKED")
+        refs = self.set_evidence()
+        decision = self.approve_retry(previous)
+        question = self.comments[-2]
+        decision["body"] = decision["body"].replace(
+            "Approve ops-prechange BLOCKED retry @",
+            "Утверждаю следующий штатный порядок для нативного PRE-CHANGE по ")
+        decision["body"] += "\nПрименить `--retry-blocked-decision`. Этот ответ служит `COMMENT_UUID`."
+        question["author_id"] = REVIEWER
+        kwargs = dict(evidence=refs, retry_blocked_decision=f"comment:{decision['id']}")
+        with self.assertRaisesRegex(review.Refused, "blocked-retry-decision-unverified"):
+            self.dispatch(**kwargs)
+        question["author_id"] = OWNER
+        self.assertEqual(self.dispatch(**kwargs)["state"], "assigned")
+
+    def test_decision_accepts_flag_and_comment_argument_in_one_code_span(self):
+        self.cfg.project_leads = {PROJECT: OWNER, EVIDENCE_PROJECT: "lead"}
+        base = self.merge_candidate()
+        previous = self.complete(self.dispatch(base_commit=base), "BLOCKED")
+        refs = self.set_evidence()
+        decision = self.approve_retry(previous)
+        request = decision["metadata"]["answers"]
+        pins = previous["unit"]["subject"]
+        decision["body"] = (
+            f"💬 **Answer to question** `{request}`\n\n"
+            "> Какой штатный порядок нативного PRE-CHANGE утверждаешь?\n\n"
+            f"Утверждаю следующий штатный порядок для нативного PRE-CHANGE Stage 1 по `{self.commit}`.\n\n"
+            f"Предмет: HEAD `{self.commit}`, база `{base}`, SHA-256 diff `{pins['diff_sha256']}`.\n"
+            "Флаг `--retry-blocked-decision comment:COMMENT_UUID` разрешает один повтор после BLOCKED. "
+            "Этот ответ служит `COMMENT_UUID` после реализации флага."
+        )
+        retry = self.dispatch(base_commit=base, evidence=refs, retry_blocked_decision=f"comment:{decision['id']}")
+        self.assertEqual(retry["unit"]["subject"], pins)
+        self.assertEqual(retry["unit"]["blocked_retry"]["id"], decision["id"])
+
+    def test_two_distinct_decisions_cannot_admit_concurrent_retries(self):
+        previous = self.complete(self.dispatch(), "BLOCKED")
+        refs = self.set_evidence()
+        decisions = [self.approve_retry(previous) for _ in range(2)]
+        barrier = threading.Barrier(2)
+
+        def submit(decision):
+            ledger = review.Ledger(self.ledger.path)
+            try:
+                barrier.wait(timeout=10)
+                return review.dispatch(self.cfg, self.owner, self.mesh, ledger, TASK, self.repo,
+                                       self.commit, self.files, "Check disabled behavior.", evidence=refs,
+                                       retry_blocked_decision=f"comment:{decision['id']}")["state"]
+            except review.Refused as exc:
+                return str(exc)
+            finally:
+                ledger.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, decisions))
+        self.assertCountEqual(results, ["assigned", "blocked-retry-already-used"])
+
+    def test_ship_and_do_not_ship_cannot_be_retried(self):
+        for verdict in ("SHIP", "DO-NOT-SHIP"):
+            with self.subTest(verdict=verdict):
+                self.ledger = review.Ledger(self.root / f"{verdict}.sqlite3")
+                self.addCleanup(self.ledger.close)
+                self.comments.clear()
+                self.complete(self.dispatch(), verdict)
+                refs = self.set_evidence()
+                with self.assertRaisesRegex(review.Refused, "subject-already-reviewed"):
+                    self.dispatch(evidence=refs, retry_blocked_decision=f"comment:{COMMENT}")
 
 
 class ConfigRefusalRecoveryTests(HTTPRepository):
@@ -1024,6 +1295,26 @@ class ReserveRefusalRecoveryTests(HTTPRepository):
 
 
 class DispatchTests(HTTPRepository):
+    def test_explicit_base_and_diff_are_rechecked_and_bound_to_request(self):
+        base = self.merge_candidate()
+        row = self.dispatch(base_commit=base)
+        pins = row["unit"]["subject"]
+        _, diff = review.check(self.cfg, self.mesh, row)
+        self.assertEqual(pins["base_commit"], base)
+        self.assertEqual(pins["diff_sha256"], hashlib.sha256(diff.encode()).hexdigest())
+        self.assertEqual(review.digest(row["unit"]), row["id"])
+        self.assertEqual(self.dispatch(base_commit=base), row)
+        for field in ("base_commit", "diff_sha256"):
+            with self.subTest(field=field):
+                tampered = dict(row["unit"], subject={**pins, field: "0" * len(pins[field])})
+                self.ledger.db.execute("UPDATE requests SET unit=? WHERE id=?",
+                                       (review.canonical(tampered), row["id"]))
+                with self.assertRaisesRegex(review.Refused, "request-corrupt"):
+                    self.ledger.get(row["id"])
+        wrong_diff = dict(row["unit"], subject=dict(pins, diff_sha256="0" * 64))
+        with self.assertRaisesRegex(review.Refused, "subject-changed"):
+            review.check(self.cfg, self.mesh, dict(row, unit=wrong_diff))
+
     def test_evidence_from_mesh_is_separate_and_canonical(self):
         references = self.set_evidence()
         row = self.dispatch(evidence=references)
@@ -1049,7 +1340,7 @@ class DispatchTests(HTTPRepository):
             (["Some caller text"], {}, None, "invalid-evidence-reference"),
             (["comment:" + str(uuid4())], {}, None, "evidence-unavailable"),
             (["artifact:" + str(uuid4())], {}, None, "evidence-unavailable"),
-            (references, {"task_id": PROJECT}, None, "evidence-task-mismatch"),
+            (references, {"task_id": PROJECT}, None, "evidence-unavailable"),
             (references, {"checksum_sha256": "0" * 64}, None, "evidence-integrity"),
             (references, {"checksum_sha256": "", "size_bytes": 1}, b"\xff", "evidence-checksum-required"),
             (references, {"checksum_sha256": hashlib.sha256(b"\xff").hexdigest(),
@@ -1068,7 +1359,7 @@ class DispatchTests(HTTPRepository):
         with self.assertRaisesRegex(review.Refused, "evidence-task-mismatch"):
             self.dispatch(evidence=references[:1])
         self.comments[0]["task_id"] = TASK
-        self.comments[0]["body"] = "界" * 23000
+        self.comments[0]["body"] = "界" * 88000
         with self.assertRaisesRegex(review.Refused, "evidence-too-large"):
             self.dispatch(evidence=references[:1])
         self.comments[0]["body"] = "Протокол"

@@ -1,3 +1,13 @@
+## 0.2.238 — 2026-12-15
+
+- Allow native PRE-CHANGE subjects up to 576 KiB in commit-show mode. Keep the 512 KiB per-file limit and the existing subject digests.
+- Verify primary Mesh evidence across cards and support digest-only artifacts and a lead-approved native pre-change retry after BLOCKED.
+- Agent Chat can run Antigravity CLI natively with streamed replies, an isolated read-only workspace, and Mesh MCP access scoped to the current chat.
+
+## 0.2.237 — 2026-12-15
+
+- Fix native pre-change review for merge candidates by pinning an explicit ancestor and the complete scoped Git diff.
+
 ## 0.2.236 — 2026-12-15
 
 - Chat delivery recognizes Antigravity's streaming replies, tool status, usage and turn results. Successful Answer Desk turns can finish after a tool call without reporting a missing result.

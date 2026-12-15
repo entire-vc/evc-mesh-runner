@@ -29,8 +29,43 @@ Supply one to sixteen `--file PATH=SHA256` arguments. Files must be regular UTF-
 files, normalized relative paths without symlinks. The commit must be a full Git
 commit reachable from HEAD. Each supplied file must match its SHA256 at that
 commit, HEAD, the index and the working tree. Unrelated commits may advance HEAD.
-The combined complete source and scoped commit diff must fit within 512 KiB.
+Each file must fit within 512 KiB. The combined complete source and diff output
+must fit within 576 KiB. Without an explicit base, the diff is the original
+commit-show output.
 Criteria are immutable and limited to 16,000 characters.
+
+### Explicit base for merge candidates
+
+Pass `--base-commit FULL_SHA` to dispatch a two-tree diff for the pinned paths.
+The base must be an existing 40-character lowercase commit SHA and a strict
+ancestor of `--commit`. The diff includes the resulting tree changes of merge
+commits. The same byte limits and commit, HEAD, index and working-tree checks
+apply.
+
+The root launcher can reproduce the diff with the command below. Set `repo`,
+`base` and `candidate` to the canonical repository and full commit SHAs and
+pass the same pinned paths as positional arguments. Use the raw stdout bytes,
+including the final newline, and check Git's exit status before hashing.
+
+```sh
+LC_ALL=C git --literal-pathspecs -C "$repo" --no-replace-objects \
+  -c core.quotePath=true -c diff.suppressBlankEmpty=false diff \
+  --no-ext-diff --no-textconv --no-color --no-renames --no-relative \
+  --full-index --binary --diff-algorithm=myers --indent-heuristic --unified=3 \
+  --inter-hunk-context=0 --src-prefix=a/ --dst-prefix=b/ --submodule=short \
+  --ignore-submodules=none -O/dev/null "$base" "$candidate" -- "$@"
+```
+
+The launcher should independently confirm that the base is the expected strict
+ancestor, then compute the expected `unit.subject` from the repository, candidate
+SHA, base SHA, reviewed file pins and SHA-256 of those diff bytes. Compare the
+entire object with the native receipt, including `base_commit` and `diff_sha256`.
+Verify that `id` is the SHA-256 of the canonical `unit` and that the authenticated
+reviewer's comment matches the expected verdict body for that receipt. The
+explicit-base verdict carries both pins in its `Base:` line. The launcher's
+separate authorization checks still apply.
+
+### Native receipt
 
 The command synchronously assigns, reserves native account capacity, launches the
 configured reviewer and reads back its comment on the original card. Its JSON
@@ -54,36 +89,55 @@ Changing criteria alone cannot obtain a second verdict for an already reviewed s
 
 ### Mesh evidence and a retry after BLOCKED
 
-Add one or more references to objects on the source card to the same dispatch:
+Add references to the original Mesh objects on cards in the same workspace:
 
 ```sh
   --evidence comment:COMMENT_UUID \
-  --evidence artifact:ARTIFACT_UUID=ARTIFACT_SHA256
+  --evidence comment:TASK_UUID:COMMENT_UUID \
+  --evidence artifact:ARTIFACT_UUID=ARTIFACT_SHA256 \
+  --evidence-digest artifact:ARCHIVE_UUID=ARCHIVE_SHA256
 ```
 
-The runner reads the comment and artifact from Mesh with the owner's identity.
-Supply the artifact SHA-256 if Mesh has no stored checksum. When both checksums
-are present they must agree. Artifacts must have UTF-8 bytes and must match
-Mesh's recorded byte length. Authorship is taken from the comment or artifact
-record. If an artifact record supplies only the uploader ID, the runner looks up
-the name in the Mesh workspace directory. Each dispatch accepts at most sixteen
-references, with a combined evidence limit of 64 KiB including JSON encoding and
-provenance. The reviewer receives the evidence in a separate field.
+The host reads Mesh with the source owner's identity and verifies the workspace
+of each referenced card. The short comment form refers to the source card.
+Supply the artifact SHA-256 when Mesh has no stored checksum. When both
+checksums are present they must agree. The host checks both the downloaded byte
+count and SHA-256. It reads authorship from the original record and resolves
+missing uploader names through the workspace directory.
 
-The receipt records the evidence in `unit.evidence` with its object IDs, author
-IDs and names, creation timestamps and content SHA-256 values.
+Each dispatch accepts up to sixteen references. Embedded UTF-8 contents have
+a combined 256 KiB limit. Excess content returns `evidence-too-large`. Each
+`--evidence-digest` reference requires an explicit SHA-256 and permits up to
+16 MiB. The host hashes the stream and passes only the verified provenance,
+size and digest in the `content_mode: "digest-only"` record. The reviewer
+receives the records on stdin with the existing read-only tool restrictions.
+
+The receipt records the evidence in `unit.evidence` with its object and source
+task IDs, author IDs and names, creation timestamps and content SHA-256 values.
 `unit.evidence_sha256` hashes the compact canonical JSON array of those metadata
 records, sorted by kind and ID, with each record's keys sorted. The request ID
 includes that digest. The receipt also carries `unit.criteria_sha256` and the
 commit, diff digest and file pins under `unit.subject`. The verdict comment
 retains its format and binds the evidence through its request ID.
 
-After a completed `BLOCKED`, submit the same commit, file pins and criteria with
+After a completed `BLOCKED`, submit the same commit, base (if supplied), file pins and criteria with
 new evidence to request one new native launch. An exact replay returns the
 existing request. Once the second native launch is attempted, additional
-evidence and the launched-refusal recovery flags cannot authorize another
-attempt on that card for those commit, diff and file pins. A proven refusal
-before a native launch can use the existing `--retry-request` recovery below.
+evidence alone cannot authorize another attempt for those pins. A proven refusal
+before the legacy retry launches can use the `--retry-request` recovery below.
+
+For one additional review, supply `--retry-blocked-decision comment:COMMENT_UUID`
+with changed evidence. The latest completed review for the same commit, base,
+diff and file pins must be `BLOCKED`. Use a Mesh decision question on the
+source card that names the prior request ID, followed by its confirmed answer
+from the configured project lead. The source project lead can also ask another
+configured project lead to decide. The question and answer must follow the
+published verdict. Begin the answer with
+`Approve ops-prechange BLOCKED retry @COMMIT` and include the full base
+commit, when applicable, and diff SHA-256. The receipt pins the decision's
+original metadata and SHA-256 to the prior request ID in `unit.blocked_retry`.
+The assignment transaction consumes the decision UUID and the additional
+review slot together. Read an existing receipt with `receipt --request`.
 
 ### Recovery from an environment failure
 

@@ -150,7 +150,8 @@ class FakeChatMesh:
         if t["cancel_requested"]:
             return self._err(req, 409, "chat_cancel_requested")
         self.tokens_issued += 1
-        return self._ok({"token": f"tkn-{self.tokens_issued}", "execution_epoch": t["execution_epoch"],
+        token = f"tkn-{self.tokens_issued}"
+        return self._ok({"token": token, "execution_epoch": t["execution_epoch"],
                          "generation": self.tokens_issued, "kind": "chat_session", "ttl_seconds": 300})
 
     def _release(self, req, t, body):
