@@ -17,6 +17,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
@@ -33,6 +34,14 @@ HOST_BUSY = "host_busy"          # the error code of a turn handed back unstarte
 def window_key(thread_id: str) -> str:
     """tmux window / state key of a chat; the ``chat-`` prefix keeps it apart from attempt ids."""
     return CHAT_PREFIX + "".join(c for c in thread_id if c.isalnum())[:12]
+
+
+NS = uuid.UUID("5d8e1d6e-7c1a-4c53-9a0e-6b1d2a1f0c11")
+
+
+def session_id_for(thread_id: str) -> str:
+    """Stable per chat, so a Claude session resumes after a restart without any stored state."""
+    return str(uuid.uuid5(NS, "mesh-chat:" + thread_id))
 
 
 def _no_reply(why: str) -> dict:

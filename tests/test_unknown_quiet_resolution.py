@@ -21,7 +21,7 @@ from unittest import mock
 from pathlib import Path
 
 from fakes import FakeMesh, ask_agent, calls, task, wait_time, write_replies
-from mesh_runner import delivery_requests, host_admission, hostmem, interactive, op_resolve, runner as runner_mod, tui_driver
+from mesh_runner import delivery_requests, host_admission, hostmem, interactive, op_resolve, runner_messages, tui_driver
 from mesh_runner.adapters.base import interrupt_group, proc_stamp
 from test_runner import Bench
 
@@ -88,14 +88,14 @@ class UnknownAfterPaste(Bench):
     def age_quiet_clock(self, minutes):
         key = "unknown_quiet:" + self.a.id
         mark = {"evidence": delivery_requests.evidence(self.cfg.state_dir, self.r.store.get(self.a.id)),
-                "since": runner_mod.time.time() - minutes * 60}
+                "since": time.time() - minutes * 60}
         self.r.store.mark(self.agent.name, self.t["id"], key, json.dumps(mark))
 
     def test_expired_quiet_clocks_never_readmit_the_same_input(self):
         self.r.settle_finished()
         restarted = self.runner(self.mesh)
         a = self.r.store.get(self.a.id)
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 1)
+        self.age_quiet_clock(runner_messages.UNKNOWN_QUIET_MINUTES + 1)
         for _ in range(3):
             restarted.tick()
         self.assertEqual(len(restarted.store.on_task(self.t["id"])), 1)
@@ -164,7 +164,7 @@ class UnknownAfterPaste(Bench):
     def test_a_live_process_keeps_the_attempt(self):
         self.r.settle_finished()
         self.r.settle_finished()
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 5)
+        self.age_quiet_clock(runner_messages.UNKNOWN_QUIET_MINUTES + 5)
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
         self.children.append(p)
         a = self.r.store.get(self.a.id)
@@ -449,13 +449,13 @@ class MissingDeliveryJournal(UnknownAfterPaste):
         a = self.r.store.get(self.a.id)
         self.assertEqual(a.state, "unknown")
         self.assertEqual(a.wait["interactive_prompt_intent"]["resolution"], "native-evidence-unreadable")
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 1)
+        self.age_quiet_clock(runner_messages.UNKNOWN_QUIET_MINUTES + 1)
         self.r.settle_finished()
         self.assertEqual(self.r.store.get(a.id).state, "unknown")
 
     def test_corrupt_journal_keeps_the_hold(self):
         self.r.settle_finished()
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 5)
+        self.age_quiet_clock(runner_messages.UNKNOWN_QUIET_MINUTES + 5)
         interactive.delivery_path(self.directory, self.a.id).write_text("{corrupt")
         with self.assertRaises(ValueError):
             delivery_requests.evidence(self.cfg.state_dir, self.a)
@@ -464,7 +464,7 @@ class MissingDeliveryJournal(UnknownAfterPaste):
 
     def test_io_error_reading_journal_keeps_the_hold(self):
         self.r.settle_finished()
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES + 5)
+        self.age_quiet_clock(runner_messages.UNKNOWN_QUIET_MINUTES + 5)
         with mock.patch.object(interactive, "read_delivery", side_effect=PermissionError("denied")):
             with self.assertRaises(PermissionError):
                 delivery_requests.evidence(self.cfg.state_dir, self.a)

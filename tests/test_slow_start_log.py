@@ -5,13 +5,13 @@ from unittest import mock
 
 from fakes import FakeMesh, task
 from test_runner import Bench
-from mesh_runner import runner as runner_mod
+from mesh_runner import runner_env
 
 
 class SlowStartLog(Bench):
     def test_a_slow_start_is_logged_with_each_of_its_steps(self):
         r = self.runner(FakeMesh([task(1)], max_concurrent=1))
-        with mock.patch.object(runner_mod, "SLOW_START_SECONDS", 0.0), \
+        with mock.patch.object(runner_env, "SLOW_START_SECONDS", 0.0), \
                 self.assertLogs("mesh_runner", "WARNING") as logs:
             r.tick()
         line = next(m for m in logs.output if "start took" in m)

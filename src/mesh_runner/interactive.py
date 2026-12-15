@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .adapters.base import Adapter, Launch, LaunchProbeDenied, TurnResult
+from .platform_boundary import PlatformBoundary, default_platform
 
 if TYPE_CHECKING:
     from .lane_write_policy import LaneWritePolicy
@@ -103,15 +104,9 @@ def read_delivery(directory: Path, key: str) -> dict:
     return data
 
 
-def _full_fsync(fd: int) -> None:
+def _full_fsync(fd: int, *, platform: PlatformBoundary | None = None) -> None:
     """Flush file or directory data and metadata to stable storage; use F_FULLFSYNC on macOS when supported."""
-    if sys.platform == "darwin" and hasattr(fcntl, "F_FULLFSYNC"):
-        try:
-            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-            return
-        except OSError:
-            pass
-    os.fsync(fd)
+    (platform or default_platform(sys.platform)).full_fsync(fd, fcntl_mod=fcntl, os_mod=os)
 
 
 def write_delivery(directory: Path, key: str, data: dict) -> None:

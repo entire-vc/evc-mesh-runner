@@ -4,7 +4,7 @@ import sys
 from unittest import mock
 
 from test_runner import Bench
-from fakes import FakeMesh, task, write_replies, calls, FUTURE_AT, wait_time
+from fakes import FakeMesh, task, write_replies, calls, wait_time
 import mesh_runner.runner as mod
 import mesh_runner.store as clock
 
@@ -39,9 +39,9 @@ class QAInfraHold(Bench):
         with mock.patch.object(clock, 'now', return_value=first):
             r.store.mark(self.agent.name, t['id'], 'review_unstartable', reason)
             r.store.mark(self.agent.name, t['id'], 'review_unstartable_sig', r._review_state_sig(t))
-        with mock.patch.object(mod, 'now', return_value=first + dt.timedelta(minutes=59)):
+        with mock.patch.object(clock, 'now', return_value=first + dt.timedelta(minutes=59)):
             self.assertIn('QA infrastructure unavailable', r._unstartable_hold(t, []))
-        with mock.patch.object(mod, 'now', return_value=first + dt.timedelta(minutes=60)):
+        with mock.patch.object(clock, 'now', return_value=first + dt.timedelta(minutes=60)):
             self.assertEqual(r._unstartable_hold(t, []), '')
         self.assertFalse(r.store.mark(self.agent.name, t['id'], 'review_unstartable')[0])
         r.store.db.close()
@@ -67,14 +67,14 @@ class QAInfraHold(Bench):
                 r.refresh_me()
                 self.agent.start_gate_command = [sys.executable, '-c', 'import sys; print(' + repr(reason) + '); sys.exit(76)']
                 review = lambda: dict(mesh.tasks[t['id']], _mode='review')
-                with mock.patch.object(mod, 'now', return_value=first), mock.patch.object(clock, 'now', return_value=first):
+                with mock.patch.object(clock, 'now', return_value=first):
                     r._start_one(review())
                 self.assertEqual(mesh.comment_log.get(t['id'], []), [])
                 r._gate_hold.clear(); r._hold_cache.clear()
                 later = first + dt.timedelta(minutes=31)
                 # Keep the refusals one continuous streak, rather than a stale outage.
                 r.store.db.execute("UPDATE marks SET at=? WHERE task_id=? AND key='review_gate_hold'", (later.isoformat(), t['id']))
-                with mock.patch.object(mod, 'now', return_value=later), mock.patch.object(clock, 'now', return_value=later):
+                with mock.patch.object(clock, 'now', return_value=later):
                     r._start_one(review())
                     notes = mesh.comment_log.get(t['id'], [])
                     self.assertEqual(len(notes), 1)
@@ -87,7 +87,7 @@ class QAInfraHold(Bench):
                         r._start_one(review())
                     self.assertEqual(len(mesh.comment_log[t['id']]), 1)
                 retry_at = later + dt.timedelta(minutes=61)
-                with mock.patch.object(mod, 'now', return_value=retry_at), mock.patch.object(clock, 'now', return_value=retry_at):
+                with mock.patch.object(clock, 'now', return_value=retry_at):
                     self.assertEqual(r._unstartable_hold(review(), []), '')
                     # Recovery never bypasses the start gate: an unavailable API still refuses.
                     r._gate_hold.clear(); r._hold_cache.clear()
@@ -105,7 +105,7 @@ class QAInfraHold(Bench):
                     self.assertEqual(len(calls(self.calls)), prior_calls)
                 # Another scheduled refusal on the same UTC day remains quiet.
                 same_day_retry = retry_at + dt.timedelta(minutes=61)
-                with mock.patch.object(mod, 'now', return_value=same_day_retry), mock.patch.object(clock, 'now', return_value=same_day_retry):
+                with mock.patch.object(clock, 'now', return_value=same_day_retry):
                     self.assertEqual(r._unstartable_hold(review(), []), '')
                     r._gate_hold.clear(); r._hold_cache.clear()
                     r._start_one(review())
@@ -118,7 +118,7 @@ class QAInfraHold(Bench):
                 # The next scheduled probe discovers recovery without requiring a card edit.
                 self.agent.start_gate_command = [sys.executable, '-c', 'raise SystemExit(0)']
                 write_replies(self.replies, {t['id'][:8]: wait_time(why="review follow-up")})
-                with mock.patch.object(mod, 'now', return_value=same_day_retry + dt.timedelta(minutes=61)), mock.patch.object(clock, 'now', return_value=same_day_retry + dt.timedelta(minutes=61)):
+                with mock.patch.object(clock, 'now', return_value=same_day_retry + dt.timedelta(minutes=61)):
                     r._gate_hold.clear(); r._hold_cache.clear()
                     r._start_one(review())
                     self.settle_all(r)
@@ -139,18 +139,18 @@ class QAInfraHold(Bench):
         review = lambda: dict(mesh.tasks[t['id']], _mode='review')
         first = dt.datetime(2026, 10, 20, 12, tzinfo=dt.timezone.utc)
         # mock: external boundary — the clock advances without a card change.
-        with mock.patch.object(mod, 'now', return_value=first), mock.patch.object(clock, 'now', return_value=first):
+        with mock.patch.object(clock, 'now', return_value=first):
             r._start_one(review())
         later = first + dt.timedelta(minutes=31)
         r.store.db.execute("UPDATE marks SET at=? WHERE task_id=? AND key='review_gate_hold'", (later.isoformat(), t['id']))
-        with mock.patch.object(mod, 'now', return_value=later), mock.patch.object(clock, 'now', return_value=later):
+        with mock.patch.object(clock, 'now', return_value=later):
             r._gate_hold.clear(); r._hold_cache.clear()
             r._start_one(review())
         notes = mesh.comment_log.get(t['id'], [])
         self.assertEqual(len(notes), 1)
         self.assertIn('It needs a reviewer other than', notes[0]['body'])
         retry_at = later + dt.timedelta(minutes=61)
-        with mock.patch.object(mod, 'now', return_value=retry_at), mock.patch.object(clock, 'now', return_value=retry_at):
+        with mock.patch.object(clock, 'now', return_value=retry_at):
             self.assertIn('waits for a new comment or a change on the card', r._unstartable_hold(review(), []))
         self.assertIsNotNone(r.store.mark(self.agent.name, t['id'], 'review_unstartable'))
         r.store.db.close()

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from fakes import FakeMesh, task, wait_time, write_replies
 from test_runner import Bench
 
-from mesh_runner import runner as R
+from mesh_runner import runner_messages
 
 
 class ResumeHumanHold(Bench):
@@ -63,7 +63,7 @@ class ResumeHumanHold(Bench):
         self.assertEqual(self.retry(r, a, 5), [])               # held: no env build ...
         self.assertEqual(log_file.read_text().count("reserve"), reserves)   # ... and no gate run
         self.assertEqual(r.store.get(a.id).state, "ready")
-        self.assertEqual(r._resume_hold_reason[a.id], R.GATE_PUBLIC_REASONS["human"])
+        self.assertEqual(r._resume_hold_reason[a.id], runner_messages.GATE_PUBLIC_REASONS["human"])
         mesh.tasks[t["id"]]["updated_at"] = "2026-11-27T11:00:00Z"   # the card moved, no decision yet
         self.assertEqual(self.retry(r, a, 1), [])               # asked again at once, still no build
         self.assertEqual(log_file.read_text().count("reserve"), reserves + 1)

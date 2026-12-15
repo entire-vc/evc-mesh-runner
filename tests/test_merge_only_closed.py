@@ -9,11 +9,11 @@ vanished merge request.
 """
 import datetime as dt
 
-from mesh_runner import reviewer_merge
+from mesh_runner import merge_command
 from mesh_runner import runner as runner_mod
 from mesh_runner.store import iso
-from test_merge_rights_lead import MergeRightsToLead, RIGHTS
-from test_merge_wait import MergeBench, PROJECT, SHA, TARGET
+from test_merge_rights_lead import MergeRightsToLead
+from test_merge_wait import MergeBench, SHA, TARGET
 
 NOISE = "Python(99217) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.\n"
 # glab's own stderr for an MR it cannot see (read 20.11.2026: `glab mr view 99999999 --repo ...`), cut and
@@ -158,7 +158,7 @@ class NoAccess(MergeBench):
                 self.assertNotIn(MERGER_NO_ACCESS, text)
 
     def test_matcher_shapes(self):
-        merge_404 = runner_mod.merge_404
+        merge_404 = merge_command.merge_404
         self.assertEqual(runner_mod.MERGER_NO_ACCESS, MERGER_NO_ACCESS)
         self.assertTrue(merge_404("failed to get merge request 56: 404 Not Found", "56"))
         self.assertTrue(merge_404('{"error":{"message":"failed to get merge request 56: 404 Not Found"}}', "56"))

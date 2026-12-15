@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import interactive
 from .chat_announce import build_snapshot
-from .chat_delivery import DriverDelivery, window_key
+from .chat_delivery import DriverDelivery, session_id_for as session_id_for, window_key
 from .chat_lane import lane_of
 from .chat_machine import build_prompt, chat_dir, delete_chat, fetch_attachments, stop_window
 from .chat_pool import ChatPool
@@ -32,7 +32,6 @@ from .interactive import CHAT_PREFIX, InteractiveAdapter, read_meta
 from .workspace import WorkspaceError
 
 log = logging.getLogger("mesh_runner")
-NS = uuid.UUID("5d8e1d6e-7c1a-4c53-9a0e-6b1d2a1f0c11")
 # A claim that gets no answer is a lost connection (nothing at Mesh sees it, the runner waits for its own
 # read timeout), so the poll is short and the read timeout tight: a turn queued meanwhile waits for one
 # poll plus the slack, not for the 45 s the old 30 s poll + 15 s slack took to give up.
@@ -64,11 +63,6 @@ class ChatRefused(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
-
-
-def session_id_for(thread_id: str) -> str:
-    """Stable per chat, so a Claude session resumes after a restart without any stored state."""
-    return str(uuid.uuid5(NS, "mesh-chat:" + thread_id))
 
 
 CHAT_POLL, CHAT_SETTLE = "0.2", "0.3"
@@ -141,7 +135,7 @@ _agent_locks: dict[int, threading.RLock] = {}
 
 
 def _store(lane, clock, raw: dict, *, for_chat: bool) -> tuple[dict, str, object]:
-    from .runner import session_env
+    from .runner_env import session_env
     env, harness, profile = lane.route_env(raw, for_chat=for_chat)          # pure: derived from the read env alone
     env = session_env(env)                                # what a session gets: the allowlisted runner env + the lane's
     with _env_lock:

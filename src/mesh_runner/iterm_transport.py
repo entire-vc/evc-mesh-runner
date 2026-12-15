@@ -33,7 +33,14 @@ import logging
 import re
 import socket
 import subprocess
+import sys
 from dataclasses import dataclass
+
+from .platform_boundary import (
+    KERN_PROCARGS2 as KERN_PROCARGS2,
+    darwin_process_argv,
+    parse_procargs2 as parse_procargs2,
+)
 
 log = logging.getLogger("mesh_runner.iterm_transport")
 
@@ -255,54 +262,14 @@ def process_info(pid: int) -> tuple[str, str, str, str]:
     return parts[0], parts[1], parts[2], " ".join(parts[3].split())
 
 
-KERN_PROCARGS2 = (1, 49)                                 # CTL_KERN, KERN_PROCARGS2 (macOS)
-
-
-def parse_procargs2(buf: bytes) -> list[str]:
-    """The structured argv out of a ``KERN_PROCARGS2`` buffer: ``int argc``, the exec path, NUL padding, then exactly ``argc``
-    NUL-terminated arguments (the environment that follows is never read). ``[]`` for anything malformed."""
-    if len(buf) < 8:
-        return []
-    argc = int.from_bytes(buf[:4], "little", signed=True)
-    if not 0 < argc <= 4096:
-        return []
-    end = buf.find(b"\0", 4)
-    if end < 0:
-        return []
-    pos = end
-    while pos < len(buf) and buf[pos] == 0:                  # padding after the exec path
-        pos += 1
-    out = []
-    for _ in range(argc):
-        stop = buf.find(b"\0", pos)
-        if stop < 0:
-            return []                                        # truncated: never a partial proof
-        out.append(buf[pos:stop].decode("utf-8", "replace"))
-        pos = stop + 1
-    return out
-
-
 def process_argv(pid: int) -> list[str]:
     """Structured argv of a pid, read only and never its environment: the kernel's ``KERN_PROCARGS2`` keeps the argument
     boundaries, which a rendered process-listing command line does not (a prompt argument containing ``--resume <id>`` would
     look like the flag). ``[]`` when the process is gone, not ours, malformed, or the platform has no such source:
     unproven, fail closed."""
-    import ctypes
-    import sys
-    if sys.platform != "darwin" or not isinstance(pid, int) or pid <= 0:
+    if sys.platform != "darwin":
         return []
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        mib = (ctypes.c_int * 3)(KERN_PROCARGS2[0], KERN_PROCARGS2[1], pid)
-        size = ctypes.c_size_t(0)
-        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or not 0 < size.value <= 1 << 22:
-            return []
-        buf = ctypes.create_string_buffer(size.value)
-        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
-            return []
-        return parse_procargs2(buf.raw[:size.value])
-    except (OSError, ValueError, AttributeError):
-        return []
+    return darwin_process_argv(pid)
 
 
 def host_matches(hostname: str, local: str | None = None) -> bool:

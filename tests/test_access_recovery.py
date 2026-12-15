@@ -102,9 +102,9 @@ class OwnedRecovery(unittest.TestCase):
             allowed.unlink()
             args = ['--config',str(config),'--agent','reviewer','--task','task']
             with contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(access.command(args), 1)  # Own denied probe retains epoch.
+                self.assertEqual(access.command(args, runner_cls=Runner), 1)  # Own denied probe retains epoch.
                 allowed.touch()
-                self.assertEqual(access.command(args), 0)  # Fresh producer identity + signed consumer.
+                self.assertEqual(access.command(args, runner_cls=Runner), 0)  # Fresh producer identity + signed consumer.
             self.assertEqual(runner._wake_gen, {'reviewer':1})
             self.assertFalse(access.held(runner.store,'reviewer','task'))
             self.assertGreaterEqual(requests.count('/api/v1/agents/me'), 3)
@@ -118,14 +118,14 @@ class OwnedRecovery(unittest.TestCase):
                 actor[0] = identity
                 before = calls.read_text()
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(access.command(args), 1)
+                    self.assertEqual(access.command(args, runner_cls=Runner), 1)
                 self.assertEqual(access.held(runner.store,'reviewer','task'), raw)
                 self.assertEqual(calls.read_text(), before)
             actor[0] = 'own-mesh'
             with contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(access.notify_command(['--config',str(config),'--gitlab-actor','3','--project','g/p']), 0)
+                self.assertEqual(access.notify_command(['--config',str(config),'--gitlab-actor','3','--project','g/p'], runner_cls=Runner), 0)
                 self.assertTrue(access.held(runner.store,'reviewer','task'))
-                self.assertEqual(access.notify_command(['--config',str(config),'--gitlab-actor','70','--project','g/p']), 0)
+                self.assertEqual(access.notify_command(['--config',str(config),'--gitlab-actor','70','--project','g/p'], runner_cls=Runner), 0)
             self.assertFalse(access.held(runner.store,'reviewer','task'))
             self.assertEqual(runner._wake_gen, {'reviewer':2})
             self.assertFalse(runner.store.by_state('reviewer', ('ready','starting','running')))

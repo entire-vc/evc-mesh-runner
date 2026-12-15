@@ -331,7 +331,7 @@ class StandingWaitOnRedMR(MergeWaitOnBlockedMR):
         real = gl.get_mr
         gl.get_mr = mock.Mock(side_effect=socket.timeout('The read operation timed out'))
         clock = {'t': dt.datetime(2026, 11, 7, tzinfo=dt.timezone.utc)}
-        with mock.patch('mesh_runner.runner.now', lambda: clock['t']):
+        with mock.patch('mesh_runner.store.now', lambda: clock['t']):
             for _ in range(2):
                 r._wake_budgeted(r.store.get(a.id))
                 clock['t'] += dt.timedelta(hours=3)

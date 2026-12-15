@@ -5,7 +5,6 @@ import json
 import sqlite3
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -16,7 +15,8 @@ from fakes import FakeMesh, task
 from mesh_runner import auth, delivery_requests, interactive, neurohub_work, spend_attribution
 from mesh_runner.adapters import neurohub
 from mesh_runner.execution_observations import launch_route
-from mesh_runner.runner import UNKNOWN_QUIET_MINUTES, make_adapter, make_alt_adapter
+from mesh_runner.runner import make_adapter, make_alt_adapter
+from mesh_runner.runner_messages import UNKNOWN_QUIET_MINUTES
 from mesh_runner.turn_usage import launch_facts
 from test_runner import Bench
 
@@ -1048,7 +1048,7 @@ class NeuroHubDelivery(Bench):
         return a, scope, gate, env
 
     def test_native_qa_scope_is_separate_from_work_and_rejects_legacy(self):
-        from mesh_runner.runner import TaskEnvHeld
+        from mesh_runner.neurohub_work import TaskEnvHeld
 
         a, scope, gate, env = self._native_qa_fixture()
         tid = a.task_id
@@ -1072,7 +1072,7 @@ class NeuroHubDelivery(Bench):
             self.r._neurohub_work_scope(self.current(), env)
 
     def test_native_qa_new_revision_requires_a_fresh_attempt(self):
-        from mesh_runner.runner import TaskEnvHeld
+        from mesh_runner.neurohub_work import TaskEnvHeld
 
         original, scope, gate, env = self._native_qa_fixture()
         tid = original.task_id

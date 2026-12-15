@@ -230,6 +230,24 @@ class StartupWait(unittest.TestCase):
         self.assertGreaterEqual(self.clock.now - start, 70)
         self.assertLess(self.clock.now - start, 75)
 
+    def test_first_prompt_waits_for_a_trust_menu_drawn_after_ready(self):
+        d = tmux = None
+        start = self.clock.now
+
+        def screen(elapsed):
+            if elapsed is not None:
+                return WORKING
+            if self.clock.now - start >= 0.4 and not tmux.keys("Enter"):
+                return "Trust this folder?\n› 1. Trust and continue\n  2. Quit\n"
+            return IDLE
+
+        d, tmux, _ = self.driver(screen, poll=0.1, settle=0.5)
+        d.mode = "start"
+        d.wait_ready()
+        self.assertTrue(d.wait_idle(20))
+        self.assertEqual(len(tmux.keys("Enter")), 1)
+        self.assertIsNone(tmux.pasted_at)
+
     def test_markers_count_in_the_last_lines_only(self):
         d, _, _ = self.driver(lambda e: IDLE)
         old = "Resuming session…\nWaiting for startup\n" + "history line\n" * 12 + IDLE

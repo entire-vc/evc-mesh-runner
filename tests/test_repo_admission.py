@@ -42,7 +42,7 @@ class AdmissionFixture(Bench):
                       repo=spec or self.extra, ttl=300)
         values.update(changes)
         sub = admission.submit(**values)
-        with patch('mesh_runner.runner.config_mod.load', return_value=fresh or self.fresh()):
+        with patch('mesh_runner.config.load', return_value=fresh or self.fresh()):
             r.tick()
         path = requests.directory(self.cfg.state_dir, a.agent, admission.SPOOL) / (
             sub['request']['request_id'] + '.receipt.json')
@@ -200,7 +200,6 @@ class RepoAdmission(AdmissionFixture):
 
     def test_crash_between_lease_and_commit_is_adopted_on_retry(self):
         r, (a,) = self.parked()
-        real = r.store.update_with_marks
         with patch.object(r.store, 'update_with_marks', side_effect=RuntimeError('crash')):
             _, status = self.ask(r, a)
         self.assertEqual(status, 'failed_preserved')
@@ -292,7 +291,7 @@ class RepoAdmission(AdmissionFixture):
         _, status = self.ask(r, a)
         self.assertEqual(status, 'rejected_identity_or_state')
         r.store.update(r.store.get(a.id), state='waiting', pid=1)
-        with patch('mesh_runner.runner.group_alive', return_value=True):
+        with patch('mesh_runner.adapters.base.group_alive', return_value=True):
             _, status = self.ask(r, a)
         self.assertEqual(status, 'rejected_active_writer')
         r.store.update(r.store.get(a.id), pid=0)
@@ -985,7 +984,6 @@ class LocalCanonAdmission(RealConfigFixture):
         self.assertEqual(requests._read(path)['status'], 'already_admitted')
 
     def test_released_wait_admits_and_revokes_without_losing_wip_or_foreign_lease(self):
-        from mesh_runner import local_canon
         from mesh_runner.workspace import git
         r, (a, foreign) = self.local_parked(2)
         original = Path(a.workspaces[0])
@@ -1612,7 +1610,7 @@ class ActiveJournalAdmission(RealConfigFixture):
         r, a, _ = self.restored()
         r.store.update(r.store.get(a.id), pid=1)
         try:
-            with patch('mesh_runner.runner.group_alive', return_value=True):
+            with patch('mesh_runner.adapters.base.group_alive', return_value=True):
                 self.assertEqual(self.ask(r, a)[1], 'rejected_active_writer')
         finally:
             # The planted pid is fictitious: teardown's _kill would killpg(1) in CI.

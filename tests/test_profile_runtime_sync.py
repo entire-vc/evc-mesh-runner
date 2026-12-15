@@ -147,7 +147,8 @@ class AgentSyncTest(unittest.TestCase):
         ar.alt_adapters = {"codex": alt}
         ar.adapter_for = lambda h: alt if h == "codex" else lane
         ar.pool = SimpleNamespace(env={})
-        with unittest.mock.patch.object(runner_mod, "agent_env", lambda agent: {}):
+        from mesh_runner import runner_env
+        with unittest.mock.patch.object(runner_env, "agent_env", lambda agent: {}):
             ar._apply_env({}, task_route="codex")
             self.assertTrue(ar._card_routed)
             ar._apply_env({})

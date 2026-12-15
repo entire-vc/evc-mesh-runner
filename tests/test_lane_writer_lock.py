@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from mesh_runner import config, lane_writer_lock
+from mesh_runner import config, lane_writer_lock, platform_boundary
 from mesh_runner.lane_writer_lock import Refused
 from fakes import FakeMesh
 from test_runner import Bench
@@ -172,9 +172,11 @@ class ProtectedAnchor(unittest.TestCase):
         package.chmod(0o755)
         (package / '__init__.py').touch(mode=0o444)
         (package / '__init__.py').chmod(0o444)
-        module = package / 'lane_writer_lock.py'
-        module.write_bytes(Path(lane_writer_lock.__file__).read_bytes())
-        module.chmod(0o444)
+        for name, mod in (('lane_writer_lock.py', lane_writer_lock),
+                          ('platform_boundary.py', platform_boundary)):
+            module = package / name
+            module.write_bytes(Path(mod.__file__).read_bytes())
+            module.chmod(0o444)
 
     def child(self, uid, hold=False):
         code = ('from mesh_runner.lane_writer_lock import WriterLock\n'

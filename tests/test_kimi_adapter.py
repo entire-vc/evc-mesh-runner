@@ -162,7 +162,7 @@ class KimiParse(unittest.TestCase):
         self.assertFalse(r.auth_failed)
 
     def test_provider_limit_is_named_in_the_runners_words(self):
-        from mesh_runner.runner import QUOTA_HINT
+        from mesh_runner.runner_messages import QUOTA_HINT
         for line in ("provider.api_error: Your membership allowance for this month is used up",
                      "provider.rate_limit: slow down", "provider.api_error: HTTP 429"):
             r = KimiAdapter().parse(write([], f"error: failed to run prompt: {line}\n"))
@@ -175,7 +175,7 @@ class KimiParse(unittest.TestCase):
         self.assertTrue(r.auth_failed and r.auth_only)
 
     def test_unknown_session_reads_as_a_missing_session(self):
-        from mesh_runner.runner import NO_SESSION_HINT
+        from mesh_runner.runner_messages import NO_SESSION_HINT
         r = KimiAdapter().parse(write([], 'error: failed to run prompt: Session "ses_x" not found.\n'))
         self.assertRegex(r.error, NO_SESSION_HINT)
 

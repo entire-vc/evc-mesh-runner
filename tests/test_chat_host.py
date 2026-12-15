@@ -118,7 +118,7 @@ class Plan(unittest.TestCase):
         self.assertEqual(cm.exception.code, "headless_forbidden")
 
     def api_host(self, harness, alt, route, launch_mode="interactive"):
-        from mesh_runner.chat_lane import chat_lanes
+        from mesh_runner.runner import chat_lanes
 
         agent = config.AgentConfig(
             name="chat-agent", key="fake-agent-key", harness=harness, profile_dir=self.state,

@@ -17,562 +17,214 @@ state it was decided from.
 from __future__ import annotations
 
 import collections
-import copy
-import dataclasses
 import datetime as dt
 import fcntl
-import hashlib
 import json
 import logging
 import math
 import os
-import re
-import shlex
-import signal
-import socket
 import sqlite3
 import subprocess
-import sys
-import tempfile
 import threading
 import time
-import urllib.error
-import uuid
+import types
 from collections.abc import Mapping
-from contextlib import nullcontext
-from types import SimpleNamespace
 from pathlib import Path
 
-from . import acp_lifecycle
-from . import answer_desk
-from . import bob_checkout_scope
-from . import checkout_scope
-from . import config_ops_start
-from . import artifact_peer
-from .runner_messages import (
-    verdict_line,
-    QUOTA_HINT,
-    NEUROHUB_DELIVERY_UNKNOWN,
-    POLICY_REFUSAL_HINT,
-    NO_SESSION_HINT,
-    unknown_comment,
-    unsent_scope_comment,
-    own_cut_comment,
-    public_harness_error,
-    SECRET_SHAPES,
-    startup_error_excerpt,
-    UNKNOWN_QUIET_MINUTES,
-    ADDRESS,
-    HANDLE,
-    addressed,
-    mention_request,
-    GATE_PUBLIC_REASONS,
-    TASK_WRITER_REFUSAL,
-    _writer_reason,
-    CAPACITY_CLASS_REASONS,
-    POOL_HOLD_REF,
-    pool_hold_ref,
-    _is_capacity_hold_reason,
-    gate_hold_reason,
+from . import (
+    answer_desk,
+    auth,
+    checkout_fence,
+    config_reload,
+    delivery_recovery,
+    delivery_requests,
+    effort_policy,
+    first_start,
+    harness_hold,
+    interactive,
+    lane_admission,
+    lane_transfer,
+    lane_writer_lock,
+    launch_guard,
+    launch_probe,
+    lifecycle,
+    local_canon,
+    maintenance,
+    mention_replay,
+    merge_job,
+    native_result_config,
+    native_result_rebind,
+    op_pause,
+    operator_alert,
+    prestart_hold,
+    progress,
+    queue_order,
+    queue_wait,
+    rendezvous_requests,
+    repo_access,
+    repo_admission,
+    repo_requirements,
+    runner_env,
+    runner_status,
+    runtime_identity,
+    services,
+    source_review,
+    start_hold,
+    start_queue,
+    unsent_owner_pause,
+    wait_roots,
+    workspace_readiness,
+    workspace_requests,
 )
-from . import runtime_identity
-from . import lane_transfer
-from . import lane_admission
-from . import lane_writer_lock
-from .lane_write_policy import LaneWritePolicy
-from .merge_command import MERGE_QUEUED, MERGE_RIGHTS, merge_404, render_argv, run as run_merge_command
-from . import merge_job
-from . import __version__
-from . import effort_policy
-from . import profile_runtime
-from . import api_mode
-from . import pricing
-from . import prechange_verdict
-from . import turn_usage
-from . import checkout_fence
-from . import chat_diag
-from . import op_pause
-from . import progress
-from . import spend
-from . import receipt_spend
-from . import operator_alert
-from . import harness_hold
-from . import first_start, start_hold
-from .first_start import GAVE_UP_REFED_NOTE, LEFT_WHILE_IDLE
-from . import prestart_hold
-from . import op_resolve
-from . import delivery_resolution
-from . import asks
-from . import card_wait_reconcile
-from . import limit_hold
-from .limit_routing import LimitRequest, LimitRouter, ReleasedAdmission
-from . import deploy_inventory
-from . import next_action
-from . import merge_order, ship_handoff
-from . import reviewer_merge
-from . import source_review
-from . import review_cap
-from . import inputs
 from . import prompt as prompts
-from . import repo_admission
-from . import waiting_worktrees
-from . import local_canon
-from . import repo_requirements
-from . import repo_access
-from . import checkpoint_admission
-from . import maintenance
-from . import delivery_requests, mention_replay
-from . import task_env_hold, unsent_owner_pause
-from . import neurohub_work, single_start, start_gate, start_queue
-from .neurohub_work import NEUROHUB_ENV_HOLD, TaskEnvHeld
-from .start_gate import GATE_HOLD, GATE_HOLD_TASK, GATE_HOLD_SECONDS, TASK_HOLD_SECONDS, OVERFLOW_KEY
-from . import headless_acceptance
-from . import workspace_requests
-from . import rendezvous, rendezvous_requests
-from . import workspace_readiness
-from . import auth
-from . import launch_readiness
-from . import launch_probe
-from . import interactive
-from . import path_guard
-from . import delivery_recovery
-from . import launch_guard
-from . import watchdog
-from . import spend_attribution
-from .adapters.base import Adapter, Launch, LaunchExecError, LaunchProbeDenied, TurnResult, group_alive, interrupt_group, pid_reused, proc_stamp, read_events
-from .adapters.acp import ACPAdapter
-from .acp_bridge import MESH_KEY_ENV as ACP_MESH_KEY_ENV
-from .adapters.claude import ClaudeAdapter
-from .adapters.codex import CodexAdapter
-from .adapters.agy import AgyAdapter
-from .adapters.kimi import KimiAdapter
-from .adapters import neurohub
-from .adapters.zcode import ZCodeAdapter
-from . import queue_wait
-from . import queue_order
-from . import wait_roots
-from . import native_result_wait, native_result_resume, native_result_rebind, native_result_config
-from . import named_result_wait
-from . import shared_result_wait
-from . import shared_result_resume
-from . import gmail_watch
-from . import lifecycle
-from . import lifecycle_wait
-from . import services
-from . import recovery_wait
-from . import stall_wait
-from . import config_reload, runner_status
-from . import config as config_mod
-from .config import AgentConfig, ConfigError, RunnerConfig, bind_lane_write_policy, read_env_file
-from .effects import (ACCESS_LABELS, BACKLOG_BLOCKER, EDGE_REMOVED_MARK, DECISION_REQUEST_LABEL, SKIP_EVALUATE, SKIP_EVERY, Effects, own_schedule,
-                      own_schedule_of, skip_state, is_ops_request, REVIEW_ASSIGNMENT_REASON, SKIP_REVISION)
-from .chat import ChatConfigError, ChatKeeper, ChatSpec, env_digest
-from .hostmem import LoadGate, LoadThresholds, MemoryGate, StartRamp, Thresholds
-from .gitlab_reads import GitLabDown, GitLabReads, TargetUnreadable
-from .mesh import Checkout, MeshClient, MeshError, automation_comment
-from .outcome import QUOTA_TIME_WAIT_GUIDANCE, quota_time_wait, open_mr_time_wait_guidance, QUEUE_WAIT_GUIDANCE, MANUAL_WAIT_GUIDANCE, DECISION_WAIT_GUIDANCE, Outcome, from_typed, typed_unparsed, foreign_code_wait, mr_merged_wait
-
-_RECEIPT_WAIT_RETIRED_GUIDANCE = (
-    "invalid receipt wait: `WAIT receipt` is no longer supported; use another declared wait."
-)
-from . import gate_owner
-from . import card_wait
-from .selection import (AMBIGUOUS, CLOSED, StatusCategories, _read_unique_elsewhere, blocking_edges, blocking_tasks,
-                        known_category, order, parse_time, start_after_hold, static_skip_reason)
-from .store import ACTIVE, OPEN, Attempt, Store, iso, now
-from . import observation_budget
-from .wake import (_read_pinned, ci_result_detail, GitHub, GitLab, red_merge_statuses, wait_generation, changed_since, check as wake_check, foreign_comment, foreign_comments, is_human_comment, wakes_on_comment,
-                   own_card_comment_event,
-                   GITLAB_MR_URL, gitlab_mr_targets, vcs_event, typed_event, typed_wait, ci_delivery_key, ci_observation,
-                   ci_observation_gen, ci_attempt_baseline, manual_pipeline_text, pipeline_host, owner_action_delivered, Delivered, PIPELINE_DONE,
-                   blocked_mr_next_step, foreign_mr_next_step, mr_merge_blocker, is_foreign, split_provider, target_jobs_state, UnknownJobs)
-from .workspace import (
-    DIRTY_HOLD_NOTE, BranchInUse, CheckpointSuspendError, InventoryError, MaintenanceHeld,
-    OwnershipAdmissionRefused, RepoSpec, RestoreRefused, WorkspaceError, WorkspacePool,
-    _run_git as run_workspace_git, base_lock as maintenance_lock, workspace_execution_policy,
-)
-from .workspace_scope import (RECEIPT_KEY, assignment_problem, metadata_instructions, metadata_only, metadata_receipt,
-                              read_only, recorded_scope)
+from . import store as store_mod
+from .adapters import base as adapters_base
+from .adapters.base import Adapter, TurnResult
 from .attempt_lifecycle import AttemptLifecycle
+from .chat import ChatConfigError, ChatKeeper, ChatSpec, env_digest
+from .config import AgentConfig, RunnerConfig, bind_lane_write_policy
+from .effects import (
+    ACCESS_LABELS,
+    DECISION_REQUEST_LABEL,
+    REVIEW_ASSIGNMENT_REASON,
+    SKIP_EVALUATE,
+    SKIP_EVERY,
+    SKIP_REVISION,
+    Effects,
+    is_ops_request,
+    skip_state,
+)
 from .gate_coordinator import GateCoordinator
+from .hostmem import LoadGate, LoadThresholds, MemoryGate, StartRamp, Thresholds
+from .lane_write_policy import LaneWritePolicy
+from .limit_routing import LimitRouter, ReleasedAdmission
 from .merge_coordinator import MergeCoordinator
+from .mesh import MeshClient, MeshError, automation_comment
+from .outcome import Outcome
 from .review_coordinator import ReviewCoordinator
+from .runner_env import (
+    CAP_REASSIGNED as CAP_REASSIGNED,
+    CAP_WAIT as CAP_WAIT,
+    CHAT_CHECK_SECONDS,
+    CHECKOUT_PENDING as CHECKOUT_PENDING,
+    DEAD_SLOT_PER_TICK as DEAD_SLOT_PER_TICK,
+    EGRESS_HINT as EGRESS_HINT,
+    ENV_REASON_VAR as ENV_REASON_VAR,
+    FIRST_STATUS_SECONDS,
+    GATE_RELEASE_MAX_RETRIES as GATE_RELEASE_MAX_RETRIES,
+    GATE_RELEASE_PENDING as GATE_RELEASE_PENDING,
+    GAVE_UP_REFED as GAVE_UP_REFED,
+    HANDBACK_WAIT as HANDBACK_WAIT,
+    HARNESS_VAR as HARNESS_VAR,
+    HEADLESS_START_UNSENT as HEADLESS_START_UNSENT,
+    HOLD_WAKE_GUARD_SECONDS as HOLD_WAKE_GUARD_SECONDS,
+    LOOP_STREAK as LOOP_STREAK,
+    MENTION_CARDS_PER_POLL,
+    MENTION_LABELS,
+    MENTION_LOOKBACK,
+    MENTION_MAX_FAILS,
+    MENTION_POLL_SECONDS,
+    MERGER_NO_ACCESS as MERGER_NO_ACCESS,
+    MIN_SLEEP_SECONDS as MIN_SLEEP_SECONDS,
+    OPEN_CHILD,
+    OVERFLOW_KEY as OVERFLOW_KEY,
+    OWN_PROFILE_DAYS,
+    PRECHANGE_DIGEST_VAR as PRECHANGE_DIGEST_VAR,
+    PRECHANGE_TASK_MARK as PRECHANGE_TASK_MARK,
+    PROFILE_VAR as PROFILE_VAR,
+    PROVIDER_OUTAGE_HINT as PROVIDER_OUTAGE_HINT,
+    PROVIDER_REFUSAL_ROUTE as PROVIDER_REFUSAL_ROUTE,
+    PULSE_SECONDS,
+    RELEASE_PENDING as RELEASE_PENDING,
+    RELEASE_RETRY_SECONDS as RELEASE_RETRY_SECONDS,
+    REVIEWING,
+    SHIP_DUE_EVENTS,
+    SHIP_DUE_RECHECK_SECONDS as SHIP_DUE_RECHECK_SECONDS,
+    SHIP_DUE_TTL_SECONDS as SHIP_DUE_TTL_SECONDS,
+    SLOW_TICK_SECONDS,
+    STALL_MIN_SECONDS,
+    STALL_TICKS,
+    START_REFUSED as START_REFUSED,
+    STOP_GRACE_SECONDS,
+    TASK_HARNESS_VAR as TASK_HARNESS_VAR,
+    TASK_PROFILE_VAR as TASK_PROFILE_VAR,
+    TASK_WIDE as TASK_WIDE,
+    WAKE_DEBOUNCE_SECONDS as WAKE_DEBOUNCE_SECONDS,
+    WORKING,
+    AlreadyRunning as AlreadyRunning,
+    LockLost as LockLost,
+    OutcomeRead as OutcomeRead,
+    _LimitRelease,
+    _turn_number as _turn_number,
+    make_adapter as make_adapter,
+    make_alt_adapter as make_alt_adapter,
+    overflow_requested as overflow_requested,
+    same_workspaces as same_workspaces,
+)
+from .runner_messages import addressed, mention_request
+from .selection import StatusCategories, order, parse_time
+from .service_supervisor import Supervisor
+from .start_gate import GATE_HOLD_SECONDS, TASK_HOLD_SECONDS
+from .store import ACTIVE, OPEN, Attempt, Store
+from .wake import GitHub, GitLab, typed_wait
 from .wake_dispatcher import WakeDispatcher
+from .workspace import WorkspaceError, WorkspacePool, base_lock as maintenance_lock, workspace_execution_policy
 from .workspace_coordinator import WorkspaceCoordinator
 
 log = logging.getLogger("mesh_runner")
-
-WORKING = {"todo", "in_progress"}
-REVIEWING = {"review"}
-REVIEW_REFEED_MAX = dt.timedelta(days=1)   # default; RunnerConfig.review_refeed_hours sets it
-REVIEW_MIN_AGE = dt.timedelta(minutes=10)
-DAILY_CAP_NOTES = ("turn budget",)   # failed by the per-day turn budget with no lead to take it
-CHECKOUT_PENDING = "checkout_pending"   # store mark: {session_id, request_id} of an acquire whose answer was lost
-RELEASE_PENDING = "release_pending"     # store mark: the lease of a release whose answer never came (token kept)
-# store mark: the turn the runner settled as "no outcome" and corrects. {"attempt", "turn", "since"}: a turn command
-# Mesh recorded after that settle (an interactive session that went on by itself) belongs to that turn.
-NO_OUTCOME_WINDOW = "no_outcome_window"
-RELEASE_RETRY_SECONDS = (30, 120, 300)  # backoff between retries of a pending release; the last step repeats
-# turn ends whose writer gave its capacity back: the lane-wide capacity hold is lifted at once, so
-# the next card of the same identity asks the gate again instead of waiting out the hold's backoff.
-# An unsent end (the prompt never pasted, the writer gone) frees its slot like an ordinary turn end.
-CAPACITY_RELEASING_OUTCOMES = ("turn-end", "pre-send-unsent")
-GATE_RELEASE_PENDING = "gate_release_pending"   # store mark: a gate reservation whose release was not confirmed
-GATE_RELEASE_WARN = 24 * 3600           # legacy constant kept for compatibility
-GATE_RELEASE_MAX_RETRIES = 10           # bounded retries before escalating and stopping the retry loop
-TURN_CAP_WINDOW = 10                # turn cap: how many recent outcomes are looked at for progress
-CAP_WAIT = "cap_wait"                # store mark: a capped task waiting for new input
-# store mark: the UTC day a RUNNER GAVE UP with nobody above this agent started the card again in a fresh session
-GAVE_UP_REFED = "gave_up_refed"
-HANDBACK_WAIT = "handback_wait"      # store mark: the WAIT a review session handed the task back with
-VCS_CAP_WAITS = ("pipeline", "mr", "merge")   # declared waits a cap evaluates instead of "any link change"
-LOOP_COMMENT_MIN = 40               # loop guard: shortest gist (characters) of a comment that counts as news
-LOOP_WINDOW = 50                    # loop guard: signatures / comment gists remembered within one window
-LOOP_COMMENT_NOISE = (              # loop guard: what _comment_gist removes, in this order
-    (re.compile(r"(https?://[^\s?#]+)\?[^\s#]*"), r"\1"),
-    (re.compile(r"\b\d{4}-\d\d-\d\d(?:[t ]\d{1,2}:\d\d(?::\d\d(?:\.\d+)?)?(?:z|[+-]\d\d:?\d\d)?)?"), " "),
-    (re.compile(r"\b\d{1,2}:\d\d(?::\d\d)?(?:\s?[ap]m)?\b"), " "),
-    (re.compile(r"\b[0-9a-f]{7,64}\b"), " "),
-    (re.compile(r"\d+"), " "),
-)
-LOOP_STREAK = "loop_streak"          # store mark: the task's run of turns without progress (loop_streak_limit)
-RESTORE_REFUSALS = "restore_refusals"  # store mark: {count, first, last, target, error}: the card's refused restores in a row
-RESTORE_REFUSALS_REPORT_SECONDS = 6 * 3600   # status.json keeps a streak this long after its last refusal (> 4 h resume quarantine)
-SUSPEND_REFUSALS = "suspend_refusals"  # store mark: {count, first, last, attempt, site, error}: the card's refused snapshots in a row
-# Steps whose PermissionError on a named path is held until that exact path's owner, mode or ACL changes
-# (store mark ``permission_hold:<step>``, event ``workspace_permission_hold``) instead of the blind
-# 15m..4h quarantine: the error never clears by itself, and a repaired path retries on the next tick.
-# settle and prompt-delivery clear a released lease (``_clear_tree``) after its checkpoint.
-PERMISSION_HOLD_STEPS = ("resume", "ready-workspace-suspend", "settle", "prompt-delivery")
-CYCLE_TOLD = "cycle_told"            # store mark: JSON list of the wait-cycle signatures this card was told
-CYCLE_TOLD_KEEP = 64                 # told signatures kept per card (oldest dropped first)
-CAP_REASSIGNED = "cap_reassigned"    # store mark: the UTC day a cap moved this task to this agent
-# why a question cannot reach its addressee: the agent is run here, but no lane of it serves this workspace
-NO_LANE_HERE = "it has no lane of this runner in this workspace"
-WAITING_FOR_INPUT = "waiting for new input after "      # hold reason of a capped task
-DEAD_SLOT_RECHECK = 3600            # seconds between looks at the same held slot
-DEAD_SLOT_PER_TICK = 3              # held slots examined per maintenance pass
-OWNERSHIP_RETIRE_RECHECK = 3600     # seconds between looks at the same ownership-loss note
-OWNERSHIP_RETIRE_PER_PASS = 25      # ownership-loss notes examined per maintenance pass
-FINISHED_ATTEMPT = ("completed", "failed", "aborted")
-# events of a review attempt that ended without deciding anything: it is not a review
-REVIEW_NO_VERDICT_EVENTS = frozenset({"quiet_resolution", "operator_resolution", "no_outcome"})
-TASK_WIDE = "*"     # marks agent for once-per-task limits that must hold across a reassignment
-REVIEW_REFUSAL_GAP = dt.timedelta(hours=1)
-REVIEW_REFUSALS_AFTER_NOTICE = 2      # refusals a card gets after a comment once its notice was given today    # refusals further apart than this are not one streak
-OWN_REVIEW_RESENT = "sent to review again: the card stays in review, the review router assigns the reviewer"
-CLOCK_SLACK = dt.timedelta(minutes=2)     # runner clock vs Mesh clock when matching comments to an attempt
-SELF_ECHO = dt.timedelta(minutes=2)       # webhooks of the agent's own last push/merge land this late
-# A persisted time WAIT is checked for an open merge request of its card at most this often (a Mesh
-# links read and a forge read per check); a new time WAIT is checked once, when it is settled.
-OPEN_MR_RECHECK_SECONDS = 600
-GITHUB_PR_URL = re.compile(r"^https?://github\.com/([^/]+/[^/]+?)/pull/(\d+)")
-ENUMERATED_VERDICTS = re.compile(r"\b(?:SHIP|DO-NOT-SHIP)\b\s*(?:/|\||,|\bor\b)\s*\b(?:SHIP|DO-NOT-SHIP)\b")
-
-
-CARD_ID8 = re.compile(r"(?<![0-9a-f])[0-9a-f]{8}(?![0-9a-f])", re.I)   # a card short id named in MR text
-MR_CARD_PROBES = 6                        # other cards read to find the one an MR is linked to
-OPEN_CHILD = {"todo", "in_progress", "review", "backlog"}
-ENV_PASSTHROUGH = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "TERM", "TZ", "SSH_AUTH_SOCK")
-ENV_COMMAND_PASSTHROUGH = frozenset({
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "TMPDIR",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TZ",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_STATE_HOME",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "REQUESTS_CA_BUNDLE",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "MESH_RUNNER_AUTH_PROFILE",
-})
-# Recovery of a headless print-mode turn that the provider's account limit ended before a session was bound
-# (``_headless_quota_unbound``): the exact pending prompt is kept for fresh account admission.
-HEADLESS_QUOTA_UNBOUND = "headless-quota-unbound"
-# A headless CLI that exited on its own with an error before its stream opened a conversation (a model
-# the account no longer offers, a bad flag): the prompt reached no model (``_headless_start_refused``).
-# Unsent, never the ``unknown`` hold; the same harness is tried ``max_startup_failures`` times in a row,
-# then the card goes up with the CLI's words. Its run is counted in START_REFUSED.
-HEADLESS_START_UNSENT = "headless-start-unsent"
-START_REFUSED = "headless_start_refused"
-# The pause before a refused start's retry ({"attempt", "until"}): it outlives a runner restart, so the retry
-# cannot come early and hand the card up before another card's refusal shows the cause is the host's.
-START_PAUSE = "headless_start_pause"
-# A provider-side outage, not a fault of the task: the CLI's typed auth failure, a 403 with no tokens,
-# codex failing to reach its account service at TUI bootstrap. It passes without anyone's action.
-PROVIDER_OUTAGE_HINT = re.compile(
-    r"authentication_failed|API Error: 403|Request not allowed|workspace routing discovery failed"
-    r"|account/read failed during TUI bootstrap|\b(?:server_)?overloaded\b", re.I)
-OUTAGE_OWNER, OUTAGE_TASK, OUTAGE_PAUSE_KEY = "_runtime", "_provider_outage", "pause_until"
-# The host's egress to a provider is down (agy: the Google tunnel wrapper refused the launch, exit 69).
-# Retried like a provider outage, but it never pauses other lanes: their harnesses use other routes.
-AUTH_HARNESSES = ("claude", "codex", "agy", *neurohub.HARNESSES)
-AGY_AUTH_UNSENT = "agy-auth-unsent"
-NEUROHUB_AUTH_UNSENT = "neurohub-auth-unsent"
-NEUROHUB_BACKOFF_UNSENT = "neurohub-backoff-unsent"
-NEUROHUB_SESSION_MISSING = "neurohub-session-missing-unsent"
-EGRESS_HINT = re.compile(r"\begress_unavailable\b")
-# Codex refuses to resume a child thread of another session (-32600, unloaded multi-agent v2, parent
-# first): the same resume fails the same way, so it is not retried as an ordinary failed turn
-UNSUPPORTED_RESUME_HINT = re.compile(
-    r"multi-?agent v2|parent (?:thread )?(?:must be|first|not loaded)|resume .*child (?:thread|session)"
-    r"|child (?:thread|session) .*(?:resume|parent)", re.I)
-
-
-def cycle_signature(target8: str, other_task_id: str, other_wait: dict) -> str:
-    """Identity of one wait cycle: the awaited card and what its owner's wait asks. Times,
-    attempt ids and whitespace are left out, so a restart, a replay or the same question
-    declared again is the same cycle; a different question is a new one."""
-    raw = "\x1f".join((target8, other_task_id, str(other_wait.get("kind") or ""),
-                       str(other_wait.get("handle") or "").casefold(), str(other_wait.get("target") or ""),
-                       " ".join(str(other_wait.get("line") or "").split())))
-    return hashlib.sha256(raw.encode()).hexdigest()[:16]
-
-
-def same_workspaces(pinned, current) -> bool:
-    """The workspaces an unsent prompt was written for are the attempt's: the same leased paths in any order.
-    On 2026-11-16/17 a lane's repositories came back in another order under three waiting attempts, and the
-    order alone sent each to ``unknown``."""
-    return isinstance(pinned, list) and sorted(map(str, pinned)) == sorted(map(str, current or []))
-
-
-class LockLost(Exception):
-    """A fenced write of the Runner was refused while it settled the turn: the settlement stops here and
-    nothing more is written under the refused lock. The attempt has ended failed (``checkout lost``), or,
-    when the lock went with the card (review, the turn's own command), it is settled again next tick."""
-
-
-class AlreadyRunning(Exception):
-    pass
-
-
-@dataclasses.dataclass(frozen=True)
-class OutcomeRead:
-    """How a turn ended, as ``_read_outcome`` found it.
-
-    ``source`` is where the outcome came from: ``typed`` (a Mesh turn command) or ``none``; text in a
-    comment or in the final message is never an outcome.
-    ``deferred``: Mesh could not be read, so the turn cannot be settled yet (retried on the next tick)."""
-    outcome: Outcome | None
-    at: str
-    source: str = "none"
-    deferred: bool = False
-
-
-# ``_typed_outcome``: the typed outcome could not be read (Mesh error), as opposed to "there is none".
-TYPED_UNREADABLE = object()
-
-
-PROFILE_VAR = "MESH_RUNNER_PROFILE"
-TASK_ROUTE_PREFIX = "runner-harness:"       # card label selecting a permitted alt harness for that card only
-HARNESS_VAR = "MESH_RUNNER_HARNESS"         # env command: the harness this agent is routed to now
-TASK_HARNESS_VAR = "MESH_RUNNER_TASK_HARNESS"   # to the env command: the harness this one card is routed to
-TASK_PROFILE_VAR = "MESH_RUNNER_TASK_PROFILE"   # from env command: task-scoped profile resolved for this card
-PRECHANGE_DIGEST_VAR = "MESH_RUNNER_PRECHANGE_DIGEST"   # from env command: bound object+profile+policy digest
-PRECHANGE_TASK_MARK = "prechange_task"                  # durable mark: card requires task-scoped PRE-CHANGE gate
-PRECHANGE_KNOWN_MARK = "prechange_v2_known"             # task-wide durable mark: card is typed PRE-CHANGE v2
-# to the env command, on the standing chat's read only: the chat harnesses it can run, home first, so an
-# operator route may answer with one of them instead of a card-only harness (agy, kimi); a request, never env
-STANDING_CHAT_VAR = "MESH_RUNNER_STANDING_CHAT_HARNESSES"
-# to the env command: why this env is built (chat-check / start / resume / probe / merge-gate / lane), so its
-# log tells a routine build from a session (re)launch; a request, never session env
-ENV_REASON_VAR = "MESH_RUNNER_ENV_REASON"
-# A provider refused a card's content on one harness (Claude ``stop_reason: refusal``): the same session there
-# is refused again. The card goes on the lane's other harness of this pair, if the lane has it; the route is
-# a local mark of this agent and card, other cards of the lane keep the lane's route.
-PROVIDER_REFUSAL_ROUTE = "provider_refusal_route"
-REFUSAL_COUNTERPART = {"claude": "codex", "codex": "claude"}
-CHAT_CHECK_SECONDS = 60
-TASK_ENV_HOLD = "TASK_ENV_HOLD=neurohub_pilot_not_admitted"
-NEUROHUB_ROUTE_CHANGED = f"{NEUROHUB_ENV_HOLD}: the admitted route changed"
-OWN_PROFILE_DAYS = 3       # a lane's status lists auth holds of the logins it launched this recently
-PAUSE_DENIAL = ": op_pause"      # note suffix of a launch refused because a pause landed mid-tick
-HOLD_RELOG_SECONDS = 1800
-# a lane the runtime route holds with one unchanged reason this long is an incident nobody sees in
-# the log: one operator alert
-ROUTE_HOLD_ALERT_SECONDS = 1800
 _EVENTS_LOCK = threading.Lock()
-# A review start refused because the card's official route is not verified yet: the router writes that
-# route without touching the card's ``updated_at``, so a task hold would sit its full 10 minutes after the
-# route is ready (2026-11-16: 32 of 116 review handoffs, ~1.9 h in total). Re-asked at the gate cadence.
-ROUTE_PENDING_HOLD = "waits for verified official native route"
-# A task hold the gate ties to a wake file: HOLD_WAKE_FILE=<absolute path> and HOLD_WAKE_SIG=<what the
-# gate read there before it decided>. The hold is a declared wait on that file: it ends when the file
-# reads differently (the router wrote or re-bound the card's route) or the card's ``updated_at`` moves,
-# not on the gate cadence (one review card was re-asked 437 times in a day).
-# HOLD_WAKE_GUARD_SECONDS only bounds a write the file missed. Without the pair a route-pending hold
-# keeps the gate cadence (an older gate).
-HOLD_WAKE_GUARD_SECONDS = 7200        # at most 12 asks a day on a wake that never comes
-HOLD_WAKE_ABSENT = "absent"             # the signature of a wake file that does not exist (or is empty)
-HOLD_WAKE_SIG = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
-# A reviewer's SHIP on the head of the card's one open merge request: the runner declares the author's
-# ``wait_for on=merge`` itself and the merge gate runs without an author session (2026-11-16: 3.5 h on
-# 39 MRs between SHIP and the first gate run, spent starting a session that only declared this wait).
-SHIP_MERGE_DECLARED = "review: SHIP on the head; the runner declared the merge wait"
-SHIP_PREFIX = "review verdict SHIP by "
-SHIP_MERGE_MARK = "ship_merge_wait"     # store mark: the SHIP verdict a runner merge wait was declared (or refused) on
-# A hand-back is rechecked between steps while the review settles. Settlement refreshes an expired hint.
-SHIP_DUE_RECHECK_SECONDS = 5
-SHIP_DUE_TTL_SECONDS = 600
-SHIP_DUE_EVENTS = ("task.assigned", "task.updated")     # Mesh events that can carry a hand-back to a lane
-SHIP_SHA = re.compile(r"(?:@|\bon\s+)\s*([0-9a-f]{7,64})\b")
-MENTION_POLL_SECONDS = 120
-MENTION_LOOKBACK = dt.timedelta(hours=6)   # on a fresh start: older unseen mentions are history
-# `pin-assignee` keeps a request card with its addressee while it is being worked on. It
-# does not exempt the card from review: when the addressee delivers through a merge
-# request, the review step still assigns an independent reviewer to it.
-MENTION_LABELS = ["mention-request", "pin-assignee", "owner-locked"]
-MENTION_CARDS_PER_POLL = 5
-MENTION_MAX_FAILS = 5
+_COORDINATORS = {
+    "life": ("_attempt_lifecycle", AttemptLifecycle),
+    "gate": ("_gate_coordinator", GateCoordinator),
+    "merge": ("_merge_coordinator", MergeCoordinator),
+    "review": ("_review_coordinator", ReviewCoordinator),
+    "wake": ("_wake_dispatcher", WakeDispatcher),
+    "ws": ("_workspace_coordinator", WorkspaceCoordinator),
+}
 
 
-def make_adapter(agent: AgentConfig) -> Adapter:
-    if agent.harness == "acp":
-        return ACPAdapter(agent)
-    if agent.harness == "codex":
-        return CodexAdapter(agent.binary or "codex", agent.args, agent.codex_profile)
-    if agent.harness == "kimi":
-        return KimiAdapter(agent.binary or "kimi", agent.args)
-    if agent.harness == "zcode":
-        return ZCodeAdapter(agent.binary or "zcode", agent.args)
-    if agent.harness == "agy":
-        return AgyAdapter(agent.binary or "agy", agent.args, admission_commands=agent.admission_commands,
-                          mcp_allow=agent.mcp_allow)
-    if agent.harness in neurohub.HARNESSES:
-        return neurohub.NeuroHubAdapter(agent.harness, agent.binary or f"mesh-neurohub-{agent.harness}", agent.args)
-    return ClaudeAdapter(agent.binary or "claude", agent.args)
-
-
-def make_alt_adapter(harness: str, spec: dict) -> Adapter:
-    if harness == "codex":
-        return CodexAdapter(spec.get("binary") or "codex", list(spec.get("args") or []), spec.get("profile", ""))
-    if harness == "claude":
-        return ClaudeAdapter(spec.get("binary") or "claude", list(spec.get("args") or []))
-    if harness == "kimi":
-        return KimiAdapter(spec.get("binary") or "kimi", list(spec.get("args") or []))
-    if harness == "zcode":
-        return ZCodeAdapter(spec.get("binary") or "zcode", list(spec.get("args") or []))
-    if harness == "agy":
-        return AgyAdapter(spec.get("binary") or "agy", list(spec.get("args") or []),
-                          admission_commands=list(spec.get("admission_commands") or []),
-                          mcp_allow=list(spec.get("mcp_allow") or []))
-    if harness in neurohub.HARNESSES:
-        return neurohub.NeuroHubAdapter(harness, spec.get("binary") or f"mesh-neurohub-{harness}",
-                                        list(spec.get("args") or []))
-    raise ValueError(f"unknown harness {harness}")
-
-
-def session_env(extra: dict[str, str]) -> dict[str, str]:
-    """Allowlisted environment: the runner's own secrets never reach a session."""
-    env = {k: v for k, v in os.environ.items() if k in ENV_PASSTHROUGH or k.startswith("LC_")}
-    env.update(extra)
-    return env
-
-
-def agent_env(agent: AgentConfig) -> dict[str, str]:
-    return session_env(agent.env)
-
-
-MERGE_HISTORY = 8
-MERGE_ENV_RETRIES = 3
-MERGE_FOLLOWS = 5                  # head moves followed by the gate per wait
-MERGE_DELEGATE_READS = 5           # unreadable reads of the lead's merge-only card before the author is told
-# the note the lead's runner leaves on its merge-only card when the lead may not merge either; the
-# author's wait reads it there (a runner note wakes nobody by itself)
-LEAD_RIGHTS_NOTE = re.compile(r"^\[runner\] merge gate: ⛔ MERGE RIGHTS (?P<target>[\w.\-/]+![1-9]\d{0,11}) "
-                              r"@(?P<sha>[0-9a-f]{64}|[0-9a-f]{40})(?![0-9a-f])")
-# the gate under this lane's identity got 404 for the merge request the runner itself reads (GitLab
-# answers 404, not 403, for a project the user cannot see): the lane has no access to the project
-MERGER_NO_ACCESS = "merger-no-access"
-NO_ACCESS_NOTE = "merge gate: ⛔ MERGER NO ACCESS"
-MERGE_ONLY_REASON_CHARS = 600      # of the closed merge-only card's last comment quoted to the author
-
-
-def _requires_release_confirmation(gate: dict) -> bool:
-    """Keep pointers to admitted reservations and scoped recovery routes until end confirms them."""
-    return (isinstance(gate, dict) and bool(gate.get("RES_ID"))
-            and (gate.get("RES_ADMITTED") == "1" or bool(gate.get("RECOVERY_BINDING"))))
-
-
-# The start gate's admit says the server's slot table refused this card's profile and that it
-# recorded an overflow: the card's next reserve takes the next profile of its chain. That next
-# reserve is due now, not after the hold and the rest of the tick (a long tick held such a card
-# for over five minutes while the next profile had free slots). One more feed per call, never a loop.
-# The end of a start attempt whose admit hit a full slot table and was fed again at once on an
-# overflow route. Deliberately free of the capacity hold's public wording: a card that starts on
-# its overflow route was never held, and the event log must not count it as held.
-OVERFLOW_SUPERSEDED = "overflow: slot table full on its profile, fed again on an overflow route"
-
-
-def overflow_requested(gate: dict | None) -> bool:
-    return bool(gate) and gate.get(OVERFLOW_KEY) == "requested"
-
-
-def route_pending_hold(reason: str) -> bool:
-    """The hold ends when the router writes the card's route, a write the card's ``updated_at``
-    does not show: such a task hold is re-asked after GATE_HOLD_SECONDS, not TASK_HOLD_SECONDS."""
-    return ROUTE_PENDING_HOLD in reason
-
-
-def hold_wake(gate: dict | None) -> tuple[str, str] | None:
-    """(path, signature) when the gate tied its task hold to a wake file; None otherwise (also for a
-    relative path or a malformed signature: such a hold keeps its ordinary cadence)."""
-    path, sig = (gate or {}).get("HOLD_WAKE_FILE", ""), (gate or {}).get("HOLD_WAKE_SIG", "")
-    if not (path and os.path.isabs(path) and "\x00" not in path and HOLD_WAKE_SIG.fullmatch(sig)):
-        return None
-    return path, sig
-
-
-def read_hold_wake(path: str) -> str | None:
-    """The wake file's signature now: its first line, HOLD_WAKE_ABSENT for a missing or empty file,
-    None when it cannot be read (the hold then stands until its guard: an unreadable file is no event)."""
-    try:
-        with open(path, "rb") as fh:
-            head = fh.read(256)
-    except FileNotFoundError:
-        return HOLD_WAKE_ABSENT
-    except OSError:
-        return None
-    return head.decode("ascii", "replace").strip().split("\n", 1)[0].strip() or HOLD_WAKE_ABSENT
-
-
-def _turn_number(path: Path) -> int:
-    """Turn number of a standard log or a preserved retry log."""
-    m = re.search(r"\.turn(\d+)(?:-retry[0-9a-f]{32})?\.", path.name)
-    return int(m.group(1)) if m else 0
-
-
-@dataclasses.dataclass(frozen=True)
-class _LimitRelease:
-    scope: tuple
-    admission: ReleasedAdmission | None
-    work_intake_key: str | None
-
-
-def _strip_retired_admissions(prompt: str) -> str:
-    """Remove every earlier scoped-admission paragraph (each ends with a newline) from a prompt."""
-    while (i := prompt.find("\n[runner] Scoped admission ")) >= 0:
-        j = prompt.find("\n", i + 1)
-        prompt = prompt[:i] + (prompt[j:] if j >= 0 else "")
-    return prompt
+def _coord_for(runner, kind: str):
+    attr, cls = _COORDINATORS[kind]
+    if runner is None:
+        return cls(None)
+    coord_fn = getattr(runner, "_coord", None)
+    if coord_fn is None or getattr(coord_fn, "__self__", runner) is not runner:
+        runner._coord = types.MethodType(_coord_for, runner)
+    coord = getattr(runner, attr, None)
+    if coord is None or getattr(coord, "runner", runner) is not runner:
+        coord = cls(runner)
+        setattr(runner, attr, coord)
+    return coord
 
 
 class AgentRunner:
+    _is_agent_runner = True
+    _COORDINATORS = _COORDINATORS
+
+    OWNERSHIP_LOSS = runner_env.OWNERSHIP_LOSS
+    TURN_CAP_CARRY = runner_env.TURN_CAP_CARRY
+    PARK_PREFIX = runner_env.PARK_PREFIX
+    MESH_RELEASED_ROWS = runner_env.MESH_RELEASED_ROWS
+    CONTEXT_ROTATE_MARK = runner_env.CONTEXT_ROTATE_MARK
+    OWN_CUTS = runner_env.OWN_CUTS
+    ADMISSION_NOTICE = runner_env.ADMISSION_NOTICE
+    WAKE_READ_FAILURES = runner_env.WAKE_READ_FAILURES
+    WAKE_READ_FAILURE_SPAN = runner_env.WAKE_READ_FAILURE_SPAN
+    READ_FAILURES = runner_env.READ_FAILURES
+    WAIT_RESOLVE = runner_env.WAIT_RESOLVE
+    WAIT_RESOLVED = runner_env.WAIT_RESOLVED
+    WAIT_RESOLVE_TRIES = runner_env.WAIT_RESOLVE_TRIES
+    PARKED_CHECK_TRIES = runner_env.PARKED_CHECK_TRIES
+    WORKSPACE_MOVES = runner_env.WORKSPACE_MOVES
+    MOVED_NOTICE = runner_env.MOVED_NOTICE
+    FRESH_START_REASONS = first_start.FRESH_START_REASONS
+    LAUNCH_OBS_TTL = runner_env.LAUNCH_OBS_TTL
+    REPO_PREFLIGHT = runner_env.REPO_PREFLIGHT
+    REPO_HOLD_RECHECK_SECONDS = runner_env.REPO_HOLD_RECHECK_SECONDS
+
+    def _coord(self, kind: str):
+        return _coord_for(self, kind)
+
     def __init__(self, cfg: RunnerConfig, agent: AgentConfig, store: Store, mesh: MeshClient | None = None,
                  adapter: Adapter | None = None, gitlab: GitLab | None = None,
                  *, limit_router: LimitRouter | None = None):
@@ -599,7 +251,7 @@ class AgentRunner:
         self.mesh.idempotency_keys = cfg.idempotency_keys
         # the Runner's own result writes on a card it holds carry that lock (checkout_fence.py)
         self.mesh.fence_for = self._fence_headers
-        self.mesh.on_fence_refused = self._fence_refused
+        self.mesh.on_fence_refused = self._coord("ws").fence_refused
         self._fence_swept = False
         self._settling: str | None = None       # the attempt settle() is ending now
         # the runner decides how turns run (launch_mode); an agent may override it
@@ -630,7 +282,7 @@ class AgentRunner:
         self._routed_harness = agent.harness
         self._api_routed = ""                    # the API profile the last env read routed to (api_mode)
         self.gitlab = gitlab
-        self.env = agent_env(agent)
+        self.env = runner_env.agent_env(agent)
         lane_admission.check_env(store, agent.name, self.env)
         # one gate per runner process (Runner shares it); a lone AgentRunner builds its own
         self.memgate = MemoryGate(Thresholds(cfg.memory_hold_free_pct, cfg.memory_release_free_pct,
@@ -817,7 +469,7 @@ class AgentRunner:
 
     def emit(self, kind: str, a: Attempt | None = None, **detail) -> None:
         """One JSON line per lifecycle event, for metrics and audits."""
-        row = {"at": iso(), "agent": self.agent.name, "kind": kind}
+        row = {"at": store_mod.iso(), "agent": self.agent.name, "kind": kind}
         if a is not None:
             row.update(task=a.task_id, attempt=a.id, turn=a.turns)
         row.update(detail)
@@ -870,39 +522,29 @@ class AgentRunner:
             return self.adapter
         return got
 
-    def _check_lane_admission(self) -> None:
-        GateCoordinator.for_runner(self).check_lane_admission()
 
     def _check_runtime_identity(self, env) -> None:
-        GateCoordinator.for_runner(self).check_runtime_identity(env)
+        _coord_for(self, "gate").check_runtime_identity(env)
 
     def _fresh_env(self, task_id: str = "", reason: str = "") -> dict[str, str]:
-        return GateCoordinator.for_runner(self).fresh_env(task_id, reason)
+        return _coord_for(self, "gate").fresh_env(task_id, reason)
 
-    def _start_route_back(self, task_id: str) -> None:
-        GateCoordinator.for_runner(self).start_route_back(task_id)
-
-    def _start_route_off(self, a: Attempt, harness: str, held: dict) -> bool:
-        return GateCoordinator.for_runner(self).start_route_off(a, harness, held)
-
-    def _refusal_route(self, task_id: str) -> str:
-        return GateCoordinator.for_runner(self).refusal_route(task_id)
 
     def _task_route(self, task_id: str) -> str:
-        return GateCoordinator.for_runner(self).task_route(task_id)
+        return _coord_for(self, "gate").task_route(task_id)
 
     def _read_chat_env(self) -> dict[str, str]:
-        return GateCoordinator.for_runner(self).read_chat_env()
+        return _coord_for(self, "gate").read_chat_env()
 
     def _read_env(self, task_id: str = "", task_harness: str = "",
                   chat_harnesses: list[str] | None = None, reason: str = "") -> dict[str, str]:
-        return GateCoordinator.for_runner(self).read_env(task_id, task_harness, chat_harnesses, reason)
+        return _coord_for(self, "gate").read_env(task_id, task_harness, chat_harnesses, reason)
 
     def _route_env(self, env: dict[str, str]) -> tuple[dict[str, str], str, object]:
-        return GateCoordinator.for_runner(self).route_env(env)
+        return _coord_for(self, "gate").route_env(env)
 
     def _apply_env(self, env: dict[str, str], task_route: str = "", *, task_id: str = "") -> dict[str, str]:
-        return GateCoordinator.for_runner(self).apply_env(env, task_route, task_id=task_id)
+        return _coord_for(self, "gate").apply_env(env, task_route, task_id=task_id)
 
     @property
     def agent_id(self) -> str:
@@ -931,36 +573,14 @@ class AgentRunner:
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
         return d
 
-    @staticmethod
-    def _permission_signature(path: str) -> list:
-        return GateCoordinator.permission_signature(path)
-
-    def _permission_blocked(self, a: Attempt, what: str) -> bool:
-        return GateCoordinator.for_runner(self).permission_blocked(a, what)
 
     def _guard(self, a: Attempt, what: str, fn) -> None:
-        GateCoordinator.for_runner(self).guard(a, what, fn)
+        _coord_for(self, "gate").guard(a, what, fn)
 
-    def _restore_refused(self, a: Attempt, e: Exception) -> None:
-        WorkspaceCoordinator.for_runner(self).restore_refused(a, e)
-
-    def _restore_succeeded(self, a: Attempt) -> None:
-        WorkspaceCoordinator.for_runner(self).restore_succeeded(a)
-
-    def _restore_refusal_rows(self) -> list[dict]:
-        return WorkspaceCoordinator.for_runner(self).restore_refusal_rows()
 
     def _suspend_workspaces(self, a: Attempt, site: str) -> None:
-        WorkspaceCoordinator.for_runner(self).suspend_workspaces(a, site)
+        _coord_for(self, "ws").suspend_workspaces(a, site)
 
-    def _suspend_refused(self, a: Attempt, site: str, e: Exception) -> None:
-        WorkspaceCoordinator.for_runner(self).suspend_refused(a, site, e)
-
-    def _suspend_succeeded(self, a: Attempt) -> None:
-        WorkspaceCoordinator.for_runner(self).suspend_succeeded(a)
-
-    def _suspend_refusal_rows(self) -> list[dict]:
-        return WorkspaceCoordinator.for_runner(self).suspend_refusal_rows()
 
     def _step_event(self, a: Attempt, kind: str, detail: str) -> None:
         """Journal a step's failure without failing the tick: the store may be what failed (a locked
@@ -971,8 +591,6 @@ class AgentRunner:
         except sqlite3.Error as err:
             log.warning("%s: #%s %s not journaled: %s", self.agent.name, a.task8, kind, err)
 
-    def _notice_retained_lease(self, a: Attempt, what: str, e: Exception) -> None:
-        WorkspaceCoordinator.for_runner(self).notice_retained_lease(a, what, e)
 
     def _comment(self, task_id: str, text: str, *, key: str) -> bool:
         """A runner note on the task. ``key`` names the write (kind and attempt/turn, or day, or the
@@ -1022,59 +640,41 @@ class AgentRunner:
         return assignee == self.agent_id and self.cats.category(task) in (REVIEWING if mode == "review" else WORKING)
 
     def _gate_decision_for(self, task: dict | None, consume: bool = False, attempt_id: str = "") -> str:
-        return GateCoordinator.for_runner(self).gate_decision_for(task, consume, attempt_id)
+        return _coord_for(self, "gate").gate_decision_for(task, consume, attempt_id)
 
     def _turns_of(self, attempt_id: str) -> int:
-        return AttemptLifecycle.for_runner(self).turns_of(attempt_id)
+        return _coord_for(self, "life").turns_of(attempt_id)
 
     def _launched_since(self, attempt_id: str, base: str) -> bool:
-        return AttemptLifecycle.for_runner(self).launched_since(attempt_id, base)
+        return _coord_for(self, "life").launched_since(attempt_id, base)
 
     def _record_launch(self, a: Attempt, resume: bool, delivery: str = "") -> str:
-        return AttemptLifecycle.for_runner(self).record_launch(a, resume, delivery)
+        return _coord_for(self, "life").record_launch(a, resume, delivery)
 
-    OWNERSHIP_LOSS = "ownership_loss"
 
     def _note_ownership_loss(self, a: Attempt, task: dict | None) -> None:
-        WorkspaceCoordinator.for_runner(self).note_ownership_loss(a, task)
+        _coord_for(self, "ws").note_ownership_loss(a, task)
 
-    def _previous_workspaces(self, a: Attempt) -> dict[str, str]:
-        return WorkspaceCoordinator.for_runner(self).previous_workspaces(a)
 
     def _ownership_checkpoint_note(self, task_id: str, task: dict, attempt_id: str = "") -> tuple:
-        return WorkspaceCoordinator.for_runner(self).ownership_checkpoint_note(task_id, task, attempt_id)
+        return _coord_for(self, "ws").ownership_checkpoint_note(task_id, task, attempt_id)
 
     def _ownership_checkpoints(self, a: Attempt, task: dict) -> list[dict]:
-        return WorkspaceCoordinator.for_runner(self).ownership_checkpoints(a, task)
+        return _coord_for(self, "ws").ownership_checkpoints(a, task)
 
-    TURN_CAP_CARRY = "turn_cap_carry"
 
     def _turn_cap_carry(self, task_id: str, attempt_id: str = "") -> tuple[frozenset[str], dict[str, str]]:
-        return WorkspaceCoordinator.for_runner(self).turn_cap_carry(task_id, attempt_id)
+        return _coord_for(self, "ws").turn_cap_carry(task_id, attempt_id)
 
     def _workspace_candidate_fits(self, task: dict, mode: str) -> bool:
-        return WorkspaceCoordinator.for_runner(self).workspace_candidate_fits(task, mode)
+        return _coord_for(self, "ws").workspace_candidate_fits(task, mode)
 
     def _ownership_return_verdict(self, a: Attempt, task: dict) -> tuple[str, str, dict]:
-        return WorkspaceCoordinator.for_runner(self).ownership_return_verdict(a, task)
+        return _coord_for(self, "ws").ownership_return_verdict(a, task)
 
-    PARK_PREFIX = "park:"
-
-    @classmethod
-    def _park_label(cls, task: dict | None) -> str:
-        return GateCoordinator.park_label(task)
-
-    def _park(self, a: Attempt, task: dict, label: str, where: str) -> None:
-        GateCoordinator.for_runner(self).park(a, task, label, where)
-
-    def _schedule_hold_reason(self, a: Attempt, task: dict | None, owner_turn: bool = False) -> str:
-        return GateCoordinator.for_runner(self).schedule_hold_reason(a, task, owner_turn)
-
-    def _schedule_hold(self, a: Attempt, task: dict, reason: str, where: str) -> None:
-        GateCoordinator.for_runner(self).schedule_hold(a, task, reason, where)
 
     def _handed_back(self, task: dict | None) -> bool:
-        return AttemptLifecycle.for_runner(self).handed_back(task)
+        return _coord_for(self, "life").handed_back(task)
 
     def _comments(self, task_id: str) -> list[dict]:
         try:
@@ -1100,32 +700,22 @@ class AgentRunner:
         times = [c.get("created_at") for c in comments if c.get("created_at")]
         if times:
             return max(times)
-        return iso(now() - dt.timedelta(minutes=2))
+        return store_mod.iso(store_mod.now() - dt.timedelta(minutes=2))
 
     def _release_checkout(self, a: Attempt) -> None:
-        WorkspaceCoordinator.for_runner(self).release_checkout(a)
+        _coord_for(self, "ws").release_checkout(a)
 
     # ------------------------------------------------------------------ checkout fence
     def _fence(self) -> checkout_fence.FenceDir:
-        return WorkspaceCoordinator.for_runner(self).fence()
+        return _coord_for(self, "ws").fence()
 
     def _publish_fence(self, a: Attempt, *, require_revision: bool = False) -> bool:
-        return WorkspaceCoordinator.for_runner(self).publish_fence(a, require_revision=require_revision)
+        return _coord_for(self, "ws").publish_fence(a, require_revision=require_revision)
 
-    def _withdraw_fence(self, a: Attempt) -> None:
-        WorkspaceCoordinator.for_runner(self).withdraw_fence(a)
-
-    def _sweep_fences(self) -> None:
-        WorkspaceCoordinator.for_runner(self).sweep_fences()
-
-    def _holding(self, task_id: str) -> Attempt | None:
-        return WorkspaceCoordinator.for_runner(self).holding(task_id)
 
     def _fence_headers(self, task_id: str) -> dict:
-        return WorkspaceCoordinator.for_runner(self).fence_headers(task_id)
+        return _coord_for(self, "ws").fence_headers(task_id)
 
-    def _fence_refused(self, task_id: str, code: str, body) -> None:
-        WorkspaceCoordinator.for_runner(self).fence_refused(task_id, code, body)
 
     def _safe_task(self, task_id: str) -> dict | None:
         try:
@@ -1134,80 +724,62 @@ class AgentRunner:
             return None
 
     def _lock_loss_reason(self, a: Attempt, task: dict | None, body=None) -> str:
-        return WorkspaceCoordinator.for_runner(self).lock_loss_reason(a, task, body)
+        return _coord_for(self, "ws").lock_loss_reason(a, task, body)
 
     def _lock_lost(self, a: Attempt, why: str, task: dict | None = None) -> None:
-        WorkspaceCoordinator.for_runner(self).lock_lost(a, why, task)
+        _coord_for(self, "ws").lock_lost(a, why, task)
 
-    def _left_to_review(self, a: Attempt, task: dict | None) -> bool:
-        return WorkspaceCoordinator.for_runner(self).left_to_review(a, task)
-
-    def _released_by_own_turn(self, a: Attempt) -> str | None:
-        return WorkspaceCoordinator.for_runner(self).released_by_own_turn(a)
 
     def _lock_loss_stop(self, a: Attempt) -> str | None:
-        return WorkspaceCoordinator.for_runner(self).lock_loss_stop(a)
+        return _coord_for(self, "ws").lock_loss_stop(a)
 
-    def _fence_refusals(self, a: Attempt) -> list:
-        return WorkspaceCoordinator.for_runner(self).fence_refusals(a)
-
-    def _watch_fence(self, a: Attempt) -> None:
-        WorkspaceCoordinator.for_runner(self).watch_fence(a)
 
     # Mesh turn-outcome rows whose command released the caller's checkout in the same step: wait_for,
     # ask_agent and ask_human record a "wait" row, finish_task and hand_off a done/review/handoff row.
     # Only continue_next ("next") keeps the lease.
-    MESH_RELEASED_ROWS = frozenset({"wait", "done", "review", "handoff"})
 
     def _forget_lease_mesh_released(self, a: Attempt, outcome: Outcome | None) -> None:
-        WorkspaceCoordinator.for_runner(self).forget_lease_mesh_released(a, outcome)
+        _coord_for(self, "ws").forget_lease_mesh_released(a, outcome)
 
-    @staticmethod
-    def _window_mark(value: str, attempt_id: str) -> dict | None:
-        return AttemptLifecycle.window_mark(value, attempt_id)
 
     def _no_outcome_window(self, a: Attempt) -> dt.datetime | None:
-        return AttemptLifecycle.for_runner(self).no_outcome_window(a)
+        return _coord_for(self, "life").no_outcome_window(a)
 
     def _close_no_outcome_window(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).close_no_outcome_window(a)
+        _coord_for(self, "life").close_no_outcome_window(a)
 
     def _late_outcome(self, a: Attempt, task: dict) -> bool:
-        return AttemptLifecycle.for_runner(self).late_outcome(a, task)
+        return _coord_for(self, "life").late_outcome(a, task)
 
-    def _send_release(self, task_id: str, lease: dict) -> None:
-        WorkspaceCoordinator.for_runner(self).send_release(task_id, lease)
 
     def _read_pending(self, task_id: str) -> dict | None:
-        return WorkspaceCoordinator.for_runner(self).read_pending(task_id)
+        return _coord_for(self, "ws").read_pending(task_id)
 
     def _write_pending(self, task_id: str, data: dict | None) -> None:
-        WorkspaceCoordinator.for_runner(self).write_pending(task_id, data)
+        _coord_for(self, "ws").write_pending(task_id, data)
 
-    def _retry_release(self, task_id: str, pend: dict, forced: bool = False) -> bool:
-        return WorkspaceCoordinator.for_runner(self).retry_release(task_id, pend, forced)
 
     def retry_releases(self) -> None:
-        WorkspaceCoordinator.for_runner(self).retry_releases()
+        _coord_for(self, "ws").retry_releases()
 
     def _pending_checkout(self, a: Attempt) -> tuple[str, str] | None:
-        return WorkspaceCoordinator.for_runner(self).pending_checkout(a)
+        return _coord_for(self, "ws").pending_checkout(a)
 
     def _acquire(self, a: Attempt, *, fresh_once: bool = False) -> bool:
-        return WorkspaceCoordinator.for_runner(self).acquire(a, fresh_once=fresh_once)
+        return _coord_for(self, "ws").acquire(a, fresh_once=fresh_once)
 
     def _finish(self, a: Attempt, state: str, note: str = "", report: bool = False,
                 lock_lost: bool = False, emit: bool = True) -> None:
-        AttemptLifecycle.for_runner(self).finish(a, state, note, report, lock_lost, emit)
+        _coord_for(self, "life").finish(a, state, note, report, lock_lost, emit)
 
     def _observe_start(self, a: Attempt, adapter, native_argv: list[str], env: dict) -> None:
-        AttemptLifecycle.for_runner(self).observe_start(a, adapter, native_argv, env)
+        _coord_for(self, "life").observe_start(a, adapter, native_argv, env)
 
     def _keep_launch_home(self, a: Attempt, env: dict) -> None:
-        AttemptLifecycle.for_runner(self).keep_launch_home(a, env)
+        _coord_for(self, "life").keep_launch_home(a, env)
 
     def _observed_turn(self, a: Attempt, r: TurnResult) -> tuple[dict, str]:
-        return AttemptLifecycle.for_runner(self).observed_turn(a, r)
+        return _coord_for(self, "life").observed_turn(a, r)
 
     @staticmethod
     def _prechange_attestation(a: Attempt, r: TurnResult,
@@ -1215,163 +787,113 @@ class AgentRunner:
         return AttemptLifecycle.prechange_attestation(a, r, observed)
 
     def _sync_profile_runtime(self, a: Attempt, r: TurnResult, observed: tuple[dict, str] | None = None) -> None:
-        AttemptLifecycle.for_runner(self).sync_profile_runtime(a, r, observed)
+        _coord_for(self, "life").sync_profile_runtime(a, r, observed)
 
     def _observe_settle(self, a: Attempt, r: TurnResult, observed: tuple[dict, str] | None = None) -> None:
-        AttemptLifecycle.for_runner(self).observe_settle(a, r, observed)
+        _coord_for(self, "life").observe_settle(a, r, observed)
 
-    def _report_native_spend(self, a: Attempt, r: TurnResult) -> None:
-        AttemptLifecycle.for_runner(self).report_native_spend(a, r)
 
     def _report_spend(self, a: Attempt, r: TurnResult) -> float | None:
-        return AttemptLifecycle.for_runner(self).report_spend(a, r)
+        return _coord_for(self, "life").report_spend(a, r)
 
-    def _turn_fields(self, a: Attempt, r: TurnResult, turn: str, usage: dict) -> dict | None:
-        return AttemptLifecycle.for_runner(self).turn_fields(a, r, turn, usage)
 
     def _completion_line(self, a: Attempt) -> str:
-        return AttemptLifecycle.for_runner(self).completion_line(a)
+        return _coord_for(self, "life").completion_line(a)
 
     # ------------------------------------------------------------------ turns
     def _auth_profile_id(self, harness: str, env: dict[str, str]) -> str:
-        return GateCoordinator.for_runner(self).auth_profile_id(harness, env)
+        return _coord_for(self, "gate").auth_profile_id(harness, env)
 
     def _auth_blocked(self, a: Attempt, env: dict[str, str]) -> str:
-        return GateCoordinator.for_runner(self).auth_blocked(a, env)
+        return _coord_for(self, "gate").auth_blocked(a, env)
 
-    def _writer_launch_env(self, a: Attempt, env: dict[str, str],
-                           expect: tuple[str, ...]) -> dict[str, str]:
-        return AttemptLifecycle.for_runner(self).writer_launch_env(a, env, expect)
 
     def _launch_ready(self, a: Attempt, env: dict[str, str], expect: tuple[str, ...]) -> bool:
-        return GateCoordinator.for_runner(self).launch_ready(a, env, expect)
+        return _coord_for(self, "gate").launch_ready(a, env, expect)
 
-    def _hold_launch_readiness(self, a, observation, expect):
-        return GateCoordinator.for_runner(self).hold_launch_readiness(a, observation, expect)
 
     def _neurohub_rule_eligible(self, task_id: str, mode: str = "work") -> bool:
-        return GateCoordinator.for_runner(self).neurohub_rule_eligible(task_id, mode)
+        return _coord_for(self, "gate").neurohub_rule_eligible(task_id, mode)
 
     def _neurohub_work_rule_eligible(self, task_id: str, mode: str,
                                      attempt: Attempt | None = None) -> bool:
-        return GateCoordinator.for_runner(self).neurohub_work_rule_eligible(task_id, mode, attempt)
+        return _coord_for(self, "gate").neurohub_work_rule_eligible(task_id, mode, attempt)
 
     def _neurohub_work_scope(self, a: Attempt, env: dict) -> bool:
-        return GateCoordinator.for_runner(self).neurohub_work_scope(a, env)
+        return _coord_for(self, "gate").neurohub_work_scope(a, env)
 
-    def _neurohub_text_scope(self, a: Attempt, task: dict, env: dict) -> bool:
-        return GateCoordinator.for_runner(self).neurohub_text_scope(a, task, env)
 
     def _workspace_free_candidate(self, task: dict, mode: str) -> bool:
-        return GateCoordinator.for_runner(self).workspace_free_candidate(task, mode)
+        return _coord_for(self, "gate").workspace_free_candidate(task, mode)
 
-    def _neurohub_route_changed(self, a: Attempt, env: dict) -> bool:
-        return GateCoordinator.for_runner(self).neurohub_route_changed(a, env)
 
     @staticmethod
     def _is_prechange_gate(gate: dict | None) -> bool:
         return GateCoordinator.is_prechange_gate(gate)
 
-    def _remember_prechange_v2_known(self, task_id: str) -> None:
-        GateCoordinator.for_runner(self).remember_prechange_v2_known(task_id)
-
-    def _has_durable_prechange_mark(self, task_id: str) -> bool:
-        return GateCoordinator.for_runner(self).has_durable_prechange_mark(task_id)
 
     def _remember_prechange_task(self, task_id: str, profile: str = "", digest: str = "",
                                  harness: str = "", mode: str = "") -> None:
-        GateCoordinator.for_runner(self).remember_prechange_task(task_id, profile, digest, harness, mode)
+        _coord_for(self, "gate").remember_prechange_task(task_id, profile, digest, harness, mode)
 
     def _prechange_task_status(self, task_id: str, mode: str = "", *,
                                task: dict | None = None,
                                comments: list[dict] | None = None) -> tuple[str, str]:
-        return GateCoordinator.for_runner(self).prechange_task_status(task_id, mode, task=task, comments=comments)
+        return _coord_for(self, "gate").prechange_task_status(task_id, mode, task=task, comments=comments)
 
     def _is_prechange_task(self, task_id: str, mode: str = "", *,
                            task: dict | None = None, comments: list[dict] | None = None) -> bool:
-        return GateCoordinator.for_runner(self).is_prechange_task(task_id, mode, task=task, comments=comments)
+        return _coord_for(self, "gate").is_prechange_task(task_id, mode, task=task, comments=comments)
 
     def _prechange_env_mismatch(self, gate: dict | None, env: dict[str, str] | None, harness: str,
                                 *, task_id: str = "", mode: str = "") -> str:
-        return GateCoordinator.for_runner(self).prechange_env_mismatch(gate, env, harness, task_id=task_id, mode=mode)
+        return _coord_for(self, "gate").prechange_env_mismatch(gate, env, harness, task_id=task_id, mode=mode)
 
     def _hold_task_env(self, a: Attempt, note: str, expect: tuple[str, ...], *, profile: str = "") -> None:
-        GateCoordinator.for_runner(self).hold_task_env(a, note, expect, profile=profile)
+        _coord_for(self, "gate").hold_task_env(a, note, expect, profile=profile)
 
     def _spawn(self, a: Attempt, prompt_text: str, resume: bool, expect: tuple[str, ...],
                first_prompt=None, before_spawn=None, env=None, prompt_is_complete=False,
                handoff_guard=None, shared_permit=None, rendezvous_record=None) -> bool:
-        return AttemptLifecycle.for_runner(self).spawn(a, prompt_text, resume, expect, first_prompt, before_spawn, env, prompt_is_complete, handoff_guard, shared_permit, rendezvous_record)
+        return _coord_for(self, "life").spawn(a, prompt_text, resume, expect, first_prompt, before_spawn, env, prompt_is_complete, handoff_guard, shared_permit, rendezvous_record)
 
     def _spawn_admitted(self, a: Attempt, prompt_text: str, resume: bool, expect: tuple[str, ...],
                first_prompt=None, before_spawn=None, env=None, prompt_is_complete=False,
                handoff_guard=None, shared_permit=None, rendezvous_record=None) -> bool:
-        return AttemptLifecycle.for_runner(self).spawn_admitted(a, prompt_text, resume, expect, first_prompt, before_spawn, env, prompt_is_complete, handoff_guard, shared_permit, rendezvous_record)
+        return _coord_for(self, "life").spawn_admitted(a, prompt_text, resume, expect, first_prompt, before_spawn, env, prompt_is_complete, handoff_guard, shared_permit, rendezvous_record)
 
     # ------------------------------------------------------------------ API mode (api_mode.py)
-    def _api_cfg(self) -> api_mode.ApiConfig:
-        return GateCoordinator.for_runner(self).api_cfg()
 
-    def _api_ledger(self) -> api_mode.Ledger:
-        return GateCoordinator.for_runner(self).api_ledger()
-
-    def _api_route(self, a: Attempt, routed: str):
-        return GateCoordinator.for_runner(self).api_route(a, routed)
-
-    def _api_unspent(self, a: Attempt, key: str) -> None:
-        GateCoordinator.for_runner(self).api_unspent(a, key)
 
     def _settle_api(self, a: Attempt, r: TurnResult, base: float | None = None) -> None:
-        GateCoordinator.for_runner(self).settle_api(a, r, base)
+        _coord_for(self, "gate").settle_api(a, r, base)
 
-    def _deny_launch(self, a: Attempt, intent: dict, pending_wait: dict, reason: str, before_spawn=None,
-                     hold: bool = True) -> bool:
-        return AttemptLifecycle.for_runner(self).deny_launch(a, intent, pending_wait, reason, before_spawn, hold)
-
-    def _auth_hold_attempt(self, a: Attempt, profile: str) -> None:
-        GateCoordinator.for_runner(self).auth_hold_attempt(a, profile)
-
-    def _disk_hold_attempt(self, a: Attempt, seconds: float = GATE_HOLD_SECONDS, reason: str = "") -> None:
-        GateCoordinator.for_runner(self).disk_hold_attempt(a, seconds, reason)
 
     def _record_authentication_failure(self, a: Attempt, auth_only: bool, verification: bool = False) -> str:
-        return GateCoordinator.for_runner(self).record_authentication_failure(a, auth_only, verification)
+        return _coord_for(self, "gate").record_authentication_failure(a, auth_only, verification)
 
     def _outage_paused(self) -> bool:
-        return GateCoordinator.for_runner(self).outage_paused()
+        return _coord_for(self, "gate").outage_paused()
 
     def _provider_outage(self, a: Attempt, task: dict, public_error: str, fleet_pause: bool = True) -> None:
-        GateCoordinator.for_runner(self).provider_outage(a, task, public_error, fleet_pause)
+        _coord_for(self, "gate").provider_outage(a, task, public_error, fleet_pause)
 
     def _authentication_failed(self, a: Attempt, profile: str, current_route: bool = False) -> None:
-        GateCoordinator.for_runner(self).authentication_failed(a, profile, current_route)
+        _coord_for(self, "gate").authentication_failed(a, profile, current_route)
 
-    def _signal_auth_hold(self, a: Attempt, profile: str, routed: bool) -> bool:
-        return GateCoordinator.for_runner(self).signal_auth_hold(a, profile, routed)
-
-    def _harness_binary(self, harness: str) -> str:
-        return GateCoordinator.for_runner(self).harness_binary(harness)
 
     def _harness_held(self, a: Attempt, harness: str) -> bool:
-        return GateCoordinator.for_runner(self).harness_held(a, harness)
+        return _coord_for(self, "gate").harness_held(a, harness)
 
-    def _provider_refused(self, a: Attempt, task: dict, category: str) -> None:
-        GateCoordinator.for_runner(self).provider_refused(a, task, category)
-
-    def _harness_upgrade_required(self, a: Attempt, task: dict, text: str) -> None:
-        GateCoordinator.for_runner(self).harness_upgrade_required(a, task, text)
-
-    def _signal_harness_hold(self, harness: str, held: dict) -> bool:
-        return GateCoordinator.for_runner(self).signal_harness_hold(harness, held)
 
     def _start_fingerprint(self, harness: str, task_id: str) -> str:
-        return GateCoordinator.for_runner(self).start_fingerprint(harness, task_id)
+        return _coord_for(self, "gate").start_fingerprint(harness, task_id)
 
     def _start_refusal_held(self, a: Attempt, harness: str) -> bool:
-        return GateCoordinator.for_runner(self).start_refusal_held(a, harness)
+        return _coord_for(self, "gate").start_refusal_held(a, harness)
 
     def _signal_start_hold(self, harness: str, held: dict, reasons: list[str] | None = None) -> int:
-        return GateCoordinator.for_runner(self).signal_start_hold(harness, held, reasons)
+        return _coord_for(self, "gate").signal_start_hold(harness, held, reasons)
 
     @property
     def merge_enabled(self) -> bool:
@@ -1379,269 +901,149 @@ class AgentRunner:
         return bool(self.cfg.merge_command) and self.gitlab is not None
 
     def _default_baseline(self, out: Outcome) -> Outcome:
-        return AttemptLifecycle.for_runner(self).default_baseline(out)
+        return _coord_for(self, "life").default_baseline(out)
 
-    @staticmethod
-    def _jobs_baseline_refused(out: Outcome, why: str) -> Outcome:
-        return AttemptLifecycle.jobs_baseline_refused(out, why)
 
     def _read_outcome(self, a: Attempt, result: TurnResult, comments: list[dict]) -> OutcomeRead:
-        return AttemptLifecycle.for_runner(self).read_outcome(a, result, comments)
+        return _coord_for(self, "life").read_outcome(a, result, comments)
 
     def _typed_outcome(self, a: Attempt, started: dt.datetime | None, *, prompt_wait: bool = False):
-        return AttemptLifecycle.for_runner(self).typed_outcome(a, started, prompt_wait=prompt_wait)
+        return _coord_for(self, "life").typed_outcome(a, started, prompt_wait=prompt_wait)
 
     def _turn_over(self, a: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).turn_over(a)
+        return _coord_for(self, "life").turn_over(a)
 
-    def _progress_signal(self, a: Attempt, started: float) -> watchdog.Signal | None:
-        return AttemptLifecycle.for_runner(self).progress_signal(a, started)
 
     def _watch_progress(self, a: Attempt, started: float) -> None:
-        AttemptLifecycle.for_runner(self).watch_progress(a, started)
+        _coord_for(self, "life").watch_progress(a, started)
 
-    def _watchdog_recorded(self, a: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).watchdog_recorded(a)
 
     def _close_window(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).close_window(a)
+        _coord_for(self, "life").close_window(a)
 
     def _turn_wall_start(self, a: Attempt) -> str:
-        return AttemptLifecycle.for_runner(self).turn_wall_start(a)
+        return _coord_for(self, "life").turn_wall_start(a)
 
-    def _artifact_peer_producer(self) -> artifact_peer.Producer | None:
-        return AttemptLifecycle.for_runner(self).artifact_peer_producer()
-
-    def _needs_peer_lease_expiry(self) -> bool:
-        return AttemptLifecycle.for_runner(self).needs_peer_lease_expiry()
-
-    def _revoke_artifact_peer(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).revoke_artifact_peer(a)
 
     def _kill(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).kill(a)
+        _coord_for(self, "life").kill(a)
 
     def settle(self, a: Attempt, mesh_wait: OutcomeRead | None = None) -> None:
-        AttemptLifecycle.for_runner(self).settle(a, mesh_wait)
+        _coord_for(self, "life").settle(a, mesh_wait)
 
     def _settle(self, a: Attempt, mesh_wait: OutcomeRead | None = None) -> None:
-        AttemptLifecycle.for_runner(self)._settle(a, mesh_wait)
+        _coord_for(self, "life")._settle(a, mesh_wait)
 
     def _settle_outcome(self, a: Attempt, task: dict, result: TurnResult, comments: list[dict],
                         read: OutcomeRead, late: bool = False) -> None:
-        AttemptLifecycle.for_runner(self).settle_outcome(a, task, result, comments, read, late)
+        _coord_for(self, "life").settle_outcome(a, task, result, comments, read, late)
 
     def _defer_outcome_read(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).defer_outcome_read(a)
+        _coord_for(self, "life").defer_outcome_read(a)
 
     def _count_outcome(self, a: Attempt, read: OutcomeRead, outcome: Outcome | None) -> None:
-        AttemptLifecycle.for_runner(self).count_outcome(a, read, outcome)
+        _coord_for(self, "life").count_outcome(a, read, outcome)
 
     def outcome_sources(self) -> dict[str, dict[str, int]]:
-        return AttemptLifecycle.for_runner(self).outcome_sources()
+        return _coord_for(self, "life").outcome_sources()
 
-    @staticmethod
-    def _manual_wait_allowed(a: Attempt, task: dict | None, outcome: Outcome) -> bool:
-        return AttemptLifecycle.manual_wait_allowed(a, task, outcome)
-
-    def _own_review_resent(self, a: Attempt, outcome: Outcome | None, comments: list[dict]) -> bool:
-        return AttemptLifecycle.for_runner(self).own_review_resent(a, outcome, comments)
 
     def _no_outcome(self, a: Attempt, task: dict, outcome: Outcome | None, late: str = "",
                     seen: str = "") -> None:
-        AttemptLifecycle.for_runner(self).no_outcome(a, task, outcome, late, seen)
+        _coord_for(self, "life").no_outcome(a, task, outcome, late, seen)
 
-    def _give_up_no_outcome(self, a: Attempt, task: dict, why: str) -> None:
-        # the only give-up whose hold waits for a comment (no cooldown): with nobody above, it starts again
-        AttemptLifecycle.for_runner(self).give_up_no_outcome(a, task, why)
-
-    def _already_posted(self, a, body: str) -> bool:
-        return AttemptLifecycle.for_runner(self).already_posted(a, body)
-
-    def _recipient_matches(self, handle: str) -> dict:
-        return AttemptLifecycle.for_runner(self).recipient_matches(handle)
 
     def _route_ask(self, a: Attempt, task: dict, outcome: Outcome, wait: dict, at: str) -> str:
-        return AttemptLifecycle.for_runner(self).route_ask(a, task, outcome, wait, at)
+        return _coord_for(self, "life").route_ask(a, task, outcome, wait, at)
 
-    def _login_ask_refusal(self, a: Attempt, task: dict, outcome: Outcome) -> str:
-        return AttemptLifecycle.for_runner(self).login_ask_refusal(a, task, outcome)
-
-    def _person_ask_redirect(self, task: dict, outcome: Outcome, recipient: dict) -> tuple[str, bool] | None:
-        return AttemptLifecycle.for_runner(self).person_ask_redirect(task, outcome, recipient)
-
-    def _ask_to_lead(self, a: Attempt, task: dict, outcome: Outcome, wait: dict, asked_id: str | None,
-                     why: str, soft: bool = False) -> bool:
-        return AttemptLifecycle.for_runner(self).ask_to_lead(a, task, outcome, wait, asked_id, why, soft)
-
-    def _unserved_typed_ask(self, a: Attempt, task: dict, outcome: Outcome) -> str:
-        return AttemptLifecycle.for_runner(self).unserved_typed_ask(a, task, outcome)
-
-    def _invalid_ask(self, a: Attempt, task: dict, handle: str, reason: str) -> str:
-        return AttemptLifecycle.for_runner(self).invalid_ask(a, task, handle, reason)
 
     def _switch_on_auth(self, a: Attempt, profile: str, current_route: bool = False) -> bool:
-        return GateCoordinator.for_runner(self).switch_on_auth(a, profile, current_route)
+        return _coord_for(self, "gate").switch_on_auth(a, profile, current_route)
 
-    def _route_limit(self, a: Attempt, limit: dict | None, text) -> bool:
-        return GateCoordinator.for_runner(self).route_limit(a, limit, text)
 
     def _switch_on_limit(self, a: Attempt, limit: dict | None = None) -> bool | None:
-        return GateCoordinator.for_runner(self).switch_on_limit(a, limit)
+        return _coord_for(self, "gate").switch_on_limit(a, limit)
 
-    @staticmethod
-    def _limit_prompt_retry_key(intent: object, launched_turn: int) -> str | None:
-        return GateCoordinator.limit_prompt_retry_key(intent, launched_turn)
-
-    @staticmethod
-    def _limit_scope(a: Attempt) -> tuple:
-        return GateCoordinator.limit_scope(a)
-
-    @staticmethod
-    def _limit_checkout(a: Attempt) -> tuple:
-        return GateCoordinator.limit_checkout(a)
 
     @staticmethod
     def _limit_admission_binding(a: Attempt, gate: dict) -> tuple | None:
         return GateCoordinator.limit_admission_binding(a, gate)
 
-    def _limit_writer_stopped(self, a: Attempt, proof: _LimitRelease | None) -> bool:
-        return GateCoordinator.for_runner(self).limit_writer_stopped(a, proof)
-
-    def _route_limit_in_process(self, a: Attempt, evidence: tuple[tuple[str, str], ...]) -> bool:
-        return GateCoordinator.for_runner(self).route_limit_in_process(a, evidence)
-
-    def _hold_unswitched_limit(self, a: Attempt, limit: dict | None, text: str) -> None:
-        GateCoordinator.for_runner(self).hold_unswitched_limit(a, limit, text)
 
     def _end_limit_streak(self, a: Attempt) -> None:
-        GateCoordinator.for_runner(self).end_limit_streak(a)
+        _coord_for(self, "gate").end_limit_streak(a)
 
     def _resume_hold_until(self, a: Attempt) -> float:
-        return GateCoordinator.for_runner(self).resume_hold_until(a)
+        return _coord_for(self, "gate").resume_hold_until(a)
 
-    def _note_resume_human_hold(self, a: Attempt, task: dict, reason: str, gate: dict) -> None:
-        GateCoordinator.for_runner(self).note_resume_human_hold(a, task, reason, gate)
-
-    @staticmethod
-    def _gate_signature(task: dict | None) -> str:
-        return GateCoordinator.gate_signature(task)
-
-    def _resume_gate_first(self, a: Attempt, task: dict) -> str:
-        return GateCoordinator.for_runner(self).resume_gate_first(a, task)
-
-    def _resume_human_hold(self, a: Attempt, task: dict) -> str:
-        return GateCoordinator.for_runner(self).resume_human_hold(a, task)
 
     def _set_resume_hold(self, a: Attempt, until: float, reason: str = "") -> None:
-        GateCoordinator.for_runner(self).set_resume_hold(a, until, reason)
+        _coord_for(self, "gate").set_resume_hold(a, until, reason)
 
     def _clear_resume_hold(self, attempt_id: str) -> None:
-        GateCoordinator.for_runner(self).clear_resume_hold(attempt_id)
+        _coord_for(self, "gate").clear_resume_hold(attempt_id)
 
     def _resume_holds(self, attempts: list[Attempt]) -> dict[str, str]:
-        return GateCoordinator.for_runner(self).resume_holds(attempts)
+        return _coord_for(self, "gate").resume_holds(attempts)
 
-    @staticmethod
-    def _limit_text(log_path: str | None) -> str:
-        return GateCoordinator.limit_text(log_path)
 
     def _record_rate_limit(self, a: Attempt, result: TurnResult) -> None:
-        GateCoordinator.for_runner(self).record_rate_limit(a, result)
+        _coord_for(self, "gate").record_rate_limit(a, result)
 
     def _lead_chain(self, task: dict) -> tuple[list[dict], list[str]]:
-        return AttemptLifecycle.for_runner(self).lead_chain(task)
+        return _coord_for(self, "life").lead_chain(task)
 
-    def _pick_lead(self, task: dict) -> tuple[dict | None, str]:
-        return AttemptLifecycle.for_runner(self).pick_lead(task)
-
-    def _lead_has_room(self, lead: dict, runner_name: str) -> bool:
-        return AttemptLifecycle.for_runner(self).lead_has_room(lead, runner_name)
-
-    def _handed(self, task_id: str) -> None:
-        AttemptLifecycle.for_runner(self).handed(task_id)
 
     # ---------------------------------------------------- caps: back to the queue, restart on input
     def _cap_wait(self, task_id: str) -> dict | None:
-        return GateCoordinator.for_runner(self).cap_wait(task_id)
+        return _coord_for(self, "gate").cap_wait(task_id)
 
-    def _cap_day_rolled(self, task: dict, rec: dict) -> bool:
-        return GateCoordinator.for_runner(self).cap_day_rolled(task, rec)
 
     def _input_fingerprint(self, task: dict) -> dict:
-        return GateCoordinator.for_runner(self).input_fingerprint(task)
+        return _coord_for(self, "gate").input_fingerprint(task)
 
-    def _keep_handback_wait(self, a: Attempt, result: TurnResult) -> None:
-        AttemptLifecycle.for_runner(self).keep_handback_wait(a, result)
 
     def _handback_wait(self, task_id: str) -> dict | None:
-        return AttemptLifecycle.for_runner(self).handback_wait(task_id)
+        return _coord_for(self, "life").handback_wait(task_id)
 
-    def _declared_vcs_wait(self, a: Attempt | None, task_id: str = "") -> dict | None:
-        return GateCoordinator.for_runner(self).declared_vcs_wait(a, task_id)
 
     def _merge_cap_event(self, wait: dict) -> str:
         """Event text for a declared ``merge`` wait of a capped task."""
-        return MergeCoordinator.for_runner(self).merge_cap_event(wait)
+        return _coord_for(self, "merge").merge_cap_event(wait)
 
     def _declared_wait_event(self, task: dict, wait: dict) -> str:
         """Event text when the declared pipeline / merge request wait is satisfied now, else ''."""
-        return WakeDispatcher.for_runner(self).declared_wait_event(task, wait)
+        return _coord_for(self, "wake").declared_wait_event(task, wait)
 
-    def _cap_wake_reason(self, task: dict, rec: dict, current: dict) -> str:
-        return GateCoordinator.for_runner(self).cap_wake_reason(task, rec, current)
 
     def _inputs_changed(self, task: dict, rec: dict) -> bool:
-        return GateCoordinator.for_runner(self).inputs_changed(task, rec)
+        return _coord_for(self, "gate").inputs_changed(task, rec)
 
     def _backoff_on_input(self, task: dict, until: float) -> None:
-        GateCoordinator.for_runner(self).backoff_on_input(task, until)
+        _coord_for(self, "gate").backoff_on_input(task, until)
 
-    def _backoff_lifted(self, task: dict) -> bool:
-        return GateCoordinator.for_runner(self).backoff_lifted(task)
-
-    def _same_pool(self, other: AgentConfig) -> bool:
-        return AttemptLifecycle.for_runner(self).same_pool(other)
-
-    def _serving_lanes(self, agent_id: str) -> list | None:
-        return AttemptLifecycle.for_runner(self).serving_lanes(agent_id)
-
-    def _lanes_in_workspace(self) -> list[str]:
-        return AttemptLifecycle.for_runner(self).lanes_in_workspace()
-
-    def _no_lane_reason(self) -> str:
-        return AttemptLifecycle.for_runner(self).no_lane_reason()
 
     def _unavailable(self, name: str, agent_id: str = "") -> str:
-        return AttemptLifecycle.for_runner(self).unavailable(name, agent_id)
+        return _coord_for(self, "life").unavailable(name, agent_id)
 
     def _free_peer(self, task: dict) -> tuple[AgentConfig, dict] | None:
-        return AttemptLifecycle.for_runner(self).free_peer(task)
+        return _coord_for(self, "life").free_peer(task)
 
-    def _cap_wait_of(self, agent: str, task_id: str) -> bool:
-        return GateCoordinator.for_runner(self).cap_wait_of(agent, task_id)
 
     def _requeue_on_event(self, task: dict, kind: str, banner: str, why: str, a: Attempt | None = None,
                           fp: dict | None = None, keep_lane: bool = False) -> bool:
-        return GateCoordinator.for_runner(self).requeue_on_event(task, kind, banner, why, a, fp, keep_lane)
+        return _coord_for(self, "gate").requeue_on_event(task, kind, banner, why, a, fp, keep_lane)
 
     def _back_to_todo(self, task: dict) -> bool:
-        return GateCoordinator.for_runner(self).back_to_todo(task)
+        return _coord_for(self, "gate").back_to_todo(task)
 
     def _keep_until_tomorrow(self, task_id: str, text: str, kind: str = "start cap") -> None:
-        GateCoordinator.for_runner(self).keep_until_tomorrow(task_id, text, kind)
+        _coord_for(self, "gate").keep_until_tomorrow(task_id, text, kind)
 
-    def _budget_spent(self, a: Attempt) -> bool:
-        return GateCoordinator.for_runner(self).budget_spent(a)
 
     def _work_digest(self, a: Attempt) -> str:
-        return AttemptLifecycle.for_runner(self).work_digest(a)
+        return _coord_for(self, "life").work_digest(a)
 
-    def _over_budget(self, a: Attempt, task: dict, idle_exempt: bool = False) -> bool:
-        return GateCoordinator.for_runner(self).over_budget(a, task, idle_exempt)
-
-    def _own_turn_comments(self, a: Attempt, comments: list[dict]) -> list[str]:
-        return AttemptLifecycle.for_runner(self).own_turn_comments(a, comments)
 
     @staticmethod
     def _comment_gist(text: str) -> str:
@@ -1653,192 +1055,110 @@ class AgentRunner:
 
     def _loop_guard(self, a: Attempt, task: dict | None, outcome: Outcome, comments: list[dict],
                     end_digest: str, bounced: bool = False) -> bool:
-        return AttemptLifecycle.for_runner(self).loop_guard(a, task, outcome, comments, end_digest, bounced)
+        return _coord_for(self, "life").loop_guard(a, task, outcome, comments, end_digest, bounced)
 
     # The overheated session the next launch must not resume (durable across Runner restarts).
-    CONTEXT_ROTATE_MARK = "context_rotate"
 
-    def _context_rotate_limit(self, harness: str) -> int:
-        return AttemptLifecycle.for_runner(self).context_rotate_limit(harness)
 
     def _note_context_overheat(self, a: Attempt, result: TurnResult) -> None:
-        AttemptLifecycle.for_runner(self).note_context_overheat(a, result)
+        _coord_for(self, "life").note_context_overheat(a, result)
 
     def _context_overheated(self, a: Attempt) -> dict:
-        return AttemptLifecycle.for_runner(self).context_overheated(a)
+        return _coord_for(self, "life").context_overheated(a)
 
-    def _over_compaction_cap(self, a: Attempt, task: dict | None, new: int) -> bool:
-        return AttemptLifecycle.for_runner(self).over_compaction_cap(a, task, new)
-
-    def _start_cap_stale(self, task: dict) -> bool:
-        return GateCoordinator.for_runner(self).start_cap_stale(task)
-
-    def _start_news(self, task: dict) -> str:
-        return GateCoordinator.for_runner(self).start_news(task)
-
-    def _blocker_closed_since(self, tid: str, since: dt.datetime) -> str:
-        return GateCoordinator.for_runner(self).blocker_closed_since(tid, since)
-
-    def _fingerprint_or_none(self, task: dict) -> dict | None:
-        return GateCoordinator.for_runner(self).fingerprint_or_none(task)
 
     def _start_cap(self, task: dict, cap: int, fp: dict | None = None) -> None:
-        GateCoordinator.for_runner(self).start_cap(task, cap, fp)
+        _coord_for(self, "gate").start_cap(task, cap, fp)
 
-    def _cap_at_resume(self, a: Attempt) -> bool:
-        return GateCoordinator.for_runner(self).cap_at_resume(a)
-
-    def _turn_cap(self, a: Attempt, task: dict | None) -> None:
-        GateCoordinator.for_runner(self).turn_cap(a, task)
 
     def _correction_hold(self, a: Attempt, task: dict | None, why: str) -> None:
-        AttemptLifecycle.for_runner(self).correction_hold(a, task, why)
+        _coord_for(self, "life").correction_hold(a, task, why)
 
     def _give_up(self, a: Attempt, task: dict | None, why: str, refeed: bool = False) -> None:
-        AttemptLifecycle.for_runner(self).give_up(a, task, why, refeed)
+        _coord_for(self, "life").give_up(a, task, why, refeed)
 
     def _hand_up(self, a: Attempt, task: dict | None, banner: str, why: str, short: str,
                  refeed: bool = False) -> None:
-        AttemptLifecycle.for_runner(self).hand_up(a, task, banner, why, short, refeed)
+        _coord_for(self, "life").hand_up(a, task, banner, why, short, refeed)
 
     def _refeed_gave_up(self, a: Attempt, task: dict, banner: str, why: str) -> bool:
-        return AttemptLifecycle.for_runner(self).refeed_gave_up(a, task, banner, why)
+        return _coord_for(self, "life").refeed_gave_up(a, task, banner, why)
 
     def _to_todo(self, a: Attempt, task: dict | None, always: bool = False, expect_assignee: str = "") -> None:
-        AttemptLifecycle.for_runner(self).to_todo(a, task, always, expect_assignee)
+        _coord_for(self, "life").to_todo(a, task, always, expect_assignee)
 
-    def _guarded_todo(self, tid: str, snapshot: dict, assignee: str, label: str) -> bool:
-        return AttemptLifecycle.for_runner(self).guarded_todo(tid, snapshot, assignee, label)
 
     # ------------------------------------------------------------------ phases
     def heartbeat(self) -> None:
-        AttemptLifecycle.for_runner(self).heartbeat()
+        _coord_for(self, "life").heartbeat()
 
-    def _beat(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).beat(a)
-
-    def _card_closed(self, a: Attempt) -> bool | None:
-        return AttemptLifecycle.for_runner(self).card_closed(a)
-
-    def _start_refused_unsent(self, a: Attempt, intent: dict) -> bool:
-        return AttemptLifecycle.for_runner(self).start_refused_unsent(a, intent)
-
-    def _headless_quota_unbound(self, a: Attempt, intent: dict, result: TurnResult | None = None) -> bool:
-        return AttemptLifecycle.for_runner(self).headless_quota_unbound(a, intent, result)
-
-    @staticmethod
-    def _start_refusal_text(path: Path, result: TurnResult, typed_first: bool = False) -> str:
-        return AttemptLifecycle.start_refusal_text(path, result, typed_first)
-
-    def _headless_start_refused(self, a: Attempt, journal: dict, path: Path, events: list[dict],
-                                result: TurnResult) -> bool:
-        return AttemptLifecycle.for_runner(self).headless_start_refused(a, journal, path, events, result)
-
-    def _end_after_start_refusals(self, a: Attempt, intent: dict) -> bool:
-        return AttemptLifecycle.for_runner(self).end_after_start_refusals(a, intent)
-
-    def _end_before_paste_busy(self, a: Attempt, intent: dict) -> None:
-        AttemptLifecycle.for_runner(self).end_before_paste_busy(a, intent)
-
-    def _recover_headless_prompt(self, a: Attempt, intent: dict) -> str:
-        return AttemptLifecycle.for_runner(self).recover_headless_prompt(a, intent)
-
-    @staticmethod
-    def _neurohub_unsent(adapter: Adapter, events: list[dict], result: TurnResult, journal: dict,
-                         *, recovery: bool = False) -> str:
-        return AttemptLifecycle.neurohub_unsent(adapter, events, result, journal, recovery=recovery)
 
     def _headless_verdict(self, a: Attempt, intent: dict, *, require_provider_ok=False) -> tuple[str, str]:
-        return AttemptLifecycle.for_runner(self).headless_verdict(a, intent, require_provider_ok=require_provider_ok)
+        return _coord_for(self, "life").headless_verdict(a, intent, require_provider_ok=require_provider_ok)
 
-    def _prompt_wait_outcome(self, a: Attempt) -> OutcomeRead | None:
-        return AttemptLifecycle.for_runner(self).prompt_wait_outcome(a)
-
-    def _consume_prompt_intent(self, a: Attempt, intent: dict, *, native_ack: bool = True) -> bool:
-        return AttemptLifecycle.for_runner(self).consume_prompt_intent(a, intent, native_ack=native_ack)
 
     def _reconcile_interactive_prompt(self, a: Attempt, *, settle_mesh_wait: bool = False) -> bool:
-        return AttemptLifecycle.for_runner(self).reconcile_interactive_prompt(a, settle_mesh_wait=settle_mesh_wait)
+        return _coord_for(self, "life").reconcile_interactive_prompt(a, settle_mesh_wait=settle_mesh_wait)
 
     def _end_after_own_lock_stop(self, a: Attempt, intent: dict, resolution: str) -> bool:
-        return AttemptLifecycle.for_runner(self).end_after_own_lock_stop(a, intent, resolution)
+        return _coord_for(self, "life").end_after_own_lock_stop(a, intent, resolution)
 
-    OWN_CUTS = ("turn exceeded ", "turn watchdog: ")
 
     def _own_cut(self, a: Attempt) -> str | None:
-        return AttemptLifecycle.for_runner(self).own_cut(a)
+        return _coord_for(self, "life").own_cut(a)
 
     def _end_after_own_cut(self, a: Attempt, intent: dict, resolution: str) -> bool:
-        return AttemptLifecycle.for_runner(self).end_after_own_cut(a, intent, resolution)
+        return _coord_for(self, "life").end_after_own_cut(a, intent, resolution)
 
-    def _recover_restored_unsent_scope(self, a: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).recover_restored_unsent_scope(a)
-
-    def _restored_unsent_ready(self, a: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).restored_unsent_ready(a)
 
     def _delivery_recheck_request(self, request: dict) -> str:
-        return AttemptLifecycle.for_runner(self).delivery_recheck_request(request)
+        return _coord_for(self, "life").delivery_recheck_request(request)
 
     def _retire_proven_unsent_intent(self, a: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).retire_proven_unsent_intent(a)
+        return _coord_for(self, "life").retire_proven_unsent_intent(a)
 
     def _retire_proven_delivered_intent(self, a: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).retire_proven_delivered_intent(a)
+        return _coord_for(self, "life").retire_proven_delivered_intent(a)
 
     def _retire_terminal_intent(self, a: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).retire_terminal_intent(a)
+        return _coord_for(self, "life").retire_terminal_intent(a)
 
     def _operator_resolution(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).operator_resolution(a)
+        _coord_for(self, "life").operator_resolution(a)
 
     def _end_unknown(self, a: Attempt, reason: str, event: str, note: str) -> bool:
-        return AttemptLifecycle.for_runner(self).end_unknown(a, reason, event, note)
+        return _coord_for(self, "life").end_unknown(a, reason, event, note)
 
     def _turn_gone(self, a: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).turn_gone(a)
+        return _coord_for(self, "life").turn_gone(a)
 
-    def _unknown_alert(self, a: Attempt, intent: dict, resolution: str, taken: bool = False) -> None:
-        AttemptLifecycle.for_runner(self).unknown_alert(a, intent, resolution, taken)
-
-    def _quiet_resolution(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).quiet_resolution(a)
 
     def settle_terminal_intents(self) -> None:
-        AttemptLifecycle.for_runner(self).settle_terminal_intents()
+        _coord_for(self, "life").settle_terminal_intents()
 
     def settle_finished(self) -> None:
-        AttemptLifecycle.for_runner(self).settle_finished()
+        _coord_for(self, "life").settle_finished()
 
     def _settle_attempt(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).settle_attempt(a)
+        _coord_for(self, "life").settle_attempt(a)
 
     def _turn_ended(self, a: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).turn_ended(a)
+        return _coord_for(self, "life").turn_ended(a)
 
     def _settles_on_its_ack(self, a: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).settles_on_its_ack(a)
+        return _coord_for(self, "life").settles_on_its_ack(a)
 
-    def _prompt_acked(self, intent: dict) -> bool:
-        return AttemptLifecycle.for_runner(self).prompt_acked(intent)
 
     def _release_ended(self, fresh: bool = False) -> list[str]:
-        return AttemptLifecycle.for_runner(self).release_ended(fresh)
+        return _coord_for(self, "life").release_ended(fresh)
 
-    def _return_gate(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).return_gate(a)
-
-    def _release_ended_pass(self, fresh: bool) -> None:
-        AttemptLifecycle.for_runner(self).release_ended_pass(fresh)
 
     def _between_repos(self) -> None:
-        AttemptLifecycle.for_runner(self).between_repos()
+        _coord_for(self, "life").between_repos()
 
     def _between(self, step: bool = False) -> None:
-        AttemptLifecycle.for_runner(self).between(step)
+        _coord_for(self, "life").between(step)
 
-    def _chat_between(self) -> None:
-        AttemptLifecycle.for_runner(self).chat_between()
 
     def deliver_mentions(self) -> None:
         """An @-address to this agent on a task it does not own becomes a request card
@@ -1861,7 +1181,7 @@ class AgentRunner:
             return
         floor = self.store.mark(self.agent.name, "_mentions", "floor")
         if not floor or not floor[0]:
-            self.store.mark(self.agent.name, "_mentions", "floor", iso(now() - MENTION_LOOKBACK))
+            self.store.mark(self.agent.name, "_mentions", "floor", store_mod.iso(store_mod.now() - MENTION_LOOKBACK))
             floor = self.store.mark(self.agent.name, "_mentions", "floor")
         try:
             rows = self.mesh.mentions(ws)
@@ -1931,7 +1251,7 @@ class AgentRunner:
         # rule dropped it (a lead's directive to the author, six seconds after the card went
         # to its reviewer). Ownership is this lane's own work attempt on the card
         # in the runner's store; a past review turn is not ownership, the runner re-assigns reviewers.
-        recent = now() - dt.timedelta(hours=24)
+        recent = store_mod.now() - dt.timedelta(hours=24)
         owner = not refusal and any(a.agent == self.agent.name and a.mode == "work"
                                     for a in self.store.on_task(tid))
         if refusal:
@@ -1982,45 +1302,34 @@ class AgentRunner:
         return True
 
     def _cap_observation(self, task_id: str) -> Attempt | None:
-        return GateCoordinator.for_runner(self).cap_observation(task_id)
+        return _coord_for(self, "gate").cap_observation(task_id)
 
     def _check_cap_event(self, a: Attempt) -> None:
-        GateCoordinator.for_runner(self).check_cap_event(a)
+        _coord_for(self, "gate").check_cap_event(a)
 
-    def _cap_instruction_override(self, task: dict, a: Attempt) -> tuple[str, str, str] | None:
-        return GateCoordinator.for_runner(self).cap_instruction_override(task, a)
 
     def check_wakes(self) -> None:
-        WakeDispatcher.for_runner(self).check_wakes()
+        _coord_for(self, "wake").check_wakes()
 
     def _suspend_waiting(self, a: Attempt, *, requested: bool = False) -> None:
         # This pending delivery is bound to the verified restored paths. A
         # second checkpoint generation before its ACK would erase that binding.
-        WorkspaceCoordinator.for_runner(self).suspend_waiting(a, requested=requested)
+        _coord_for(self, "ws").suspend_waiting(a, requested=requested)
 
     def _suspend_metadata(self, a: Attempt) -> dict:
-        return WorkspaceCoordinator.for_runner(self).suspend_metadata(a)
+        return _coord_for(self, "ws").suspend_metadata(a)
 
-    def _umbrella_waits(self, a: Attempt) -> bool:
-        return WorkspaceCoordinator.for_runner(self).umbrella_waits(a)
-
-    @staticmethod
-    def _wait_frees_workspace(wait: dict, threshold_minutes: float) -> bool:
-        return WorkspaceCoordinator.wait_frees_workspace(wait, threshold_minutes)
 
     def _suspend_held_ready(self, a: Attempt) -> None:
-        WorkspaceCoordinator.for_runner(self).suspend_held_ready(a)
+        _coord_for(self, "ws").suspend_held_ready(a)
 
-    ADMISSION_NOTICE = "repo_admission_notice"
 
     def _admission_drift(self, repo_name: str, *, local=False):
-        return WorkspaceCoordinator.for_runner(self).admission_drift(repo_name, local=local)
+        return _coord_for(self, "ws").admission_drift(repo_name, local=local)
 
-    def _repo_admission_request(self, request: dict) -> str | dict:
-        return WorkspaceCoordinator.for_runner(self).repo_admission_request(request)
 
     def _admission_notice(self, a: Attempt, *, reissued: dict[str, str] | None = None) -> str:
-        return WorkspaceCoordinator.for_runner(self).admission_notice(a, reissued=reissued)
+        return _coord_for(self, "ws").admission_notice(a, reissued=reissued)
 
     def _maintenance_request(self, request: dict) -> dict:
         """Open a waiting lease's window, or close it while waiting or ready. Runs on the owning tick,
@@ -2085,7 +1394,7 @@ class AgentRunner:
             return 'lease_drift'
         if maintenance.lease_token(slot) != request['lease']:
             return 'stale_lease'
-        if a.pid and group_alive(a.pid, a.stamp):
+        if a.pid and adapters_base.group_alive(a.pid, a.stamp):
             return 'active_writer'
         if self.pool._checkpoint_rows(a.id):
             return 'checkpoint_in_flight'      # any journal row: capture, restore or reconcile has begun
@@ -2128,399 +1437,218 @@ class AgentRunner:
         return done('ready', 'held')
 
     def _runtime_rendezvous_request(self, request: dict) -> str:
-        return AttemptLifecycle.for_runner(self).runtime_rendezvous_request(request)
+        return _coord_for(self, "life").runtime_rendezvous_request(request)
 
     def _rendezvous_context(self, a: Attempt) -> str:
         # Correlation only. The independent host observer proves the executable,
         # profile, effective guard and credential scope against its own pins.
-        return AttemptLifecycle.for_runner(self).rendezvous_context(a)
+        return _coord_for(self, "life").rendezvous_context(a)
 
     def _rendezvous_fresh(self, a: Attempt, record: dict) -> bool:
-        return AttemptLifecycle.for_runner(self).rendezvous_fresh(a, record)
+        return _coord_for(self, "life").rendezvous_fresh(a, record)
 
-    def _rendezvous_prompt(self, record: dict) -> tuple[dict, str]:
-        return AttemptLifecycle.for_runner(self).rendezvous_prompt(record)
-
-    def _settle_rendezvous(self, a: Attempt, *, cancelled=False) -> bool:
-        return AttemptLifecycle.for_runner(self).settle_rendezvous(a, cancelled=cancelled)
 
     def _maintain_rendezvous(self) -> None:
-        AttemptLifecycle.for_runner(self).maintain_rendezvous()
+        _coord_for(self, "life").maintain_rendezvous()
 
     def _workspace_request(self, request: dict) -> str:
-        return WorkspaceCoordinator.for_runner(self).workspace_request(request)
+        return _coord_for(self, "ws").workspace_request(request)
 
     def _gmail_reader(self):
-        return WakeDispatcher.for_runner(self).gmail_reader()
+        return _coord_for(self, "wake").gmail_reader()
 
     def _gmail_registration(self, a: Attempt, outcome: Outcome) -> dict | None:
-        return WakeDispatcher.for_runner(self).gmail_registration(a, outcome)
+        return _coord_for(self, "wake").gmail_registration(a, outcome)
 
     def _scan_gmail(self) -> None:
-        WakeDispatcher.for_runner(self).scan_gmail()
+        _coord_for(self, "wake").scan_gmail()
 
     def _wake_gmail(self, a: Attempt, task: dict) -> None:
-        WakeDispatcher.for_runner(self).wake_gmail(a, task)
+        _coord_for(self, "wake").wake_gmail(a, task)
 
-    def _wake_registered_on_address(self, a: Attempt, task: dict) -> None:
-        WakeDispatcher.for_runner(self).wake_registered_on_address(a, task)
-
-    def _recovery_registration(self, a: Attempt, outcome: Outcome) -> dict | None:
-        return WakeDispatcher.for_runner(self).recovery_registration(a, outcome)
 
     def _scan_recovery(self) -> None:
-        WakeDispatcher.for_runner(self).scan_recovery()
+        _coord_for(self, "wake").scan_recovery()
 
-    def _wake_recovery(self, a: Attempt, task: dict) -> None:
-        WakeDispatcher.for_runner(self).wake_recovery(a, task)
-
-    def _wake_superseded(self, a: Attempt, task: dict, reg_id: str, sup: dict) -> None:
-        WakeDispatcher.for_runner(self).wake_superseded(a, task, reg_id, sup)
-
-    def _stall_registration(self, a: Attempt, outcome: Outcome) -> dict | None:
-        return WakeDispatcher.for_runner(self).stall_registration(a, outcome)
-
-    def _stall_consumed_by_next(self, a: Attempt) -> None:
-        WakeDispatcher.for_runner(self).stall_consumed_by_next(a)
 
     def _scan_stall(self) -> None:
-        WakeDispatcher.for_runner(self).scan_stall()
+        _coord_for(self, "wake").scan_stall()
 
-    def _wake_stall(self, a: Attempt, task: dict) -> None:
-        WakeDispatcher.for_runner(self).wake_stall(a, task)
-
-    def _lifecycle_registration(self, a: Attempt, outcome: Outcome) -> dict | None:
-        return WakeDispatcher.for_runner(self).lifecycle_registration(a, outcome)
 
     def _scan_lifecycle(self) -> None:
-        WakeDispatcher.for_runner(self).scan_lifecycle()
+        _coord_for(self, "wake").scan_lifecycle()
 
-    def _wake_lifecycle(self, a: Attempt, task: dict) -> None:
-        WakeDispatcher.for_runner(self).wake_lifecycle(a, task)
 
     def _wake_queue(self, a: Attempt, task: dict) -> None:
-        WakeDispatcher.for_runner(self).wake_queue(a, task)
+        _coord_for(self, "wake").wake_queue(a, task)
 
-    def _first_move(self, a: Attempt, task: dict, req: dict, pending: dict, current_time: float) -> None:
-        WakeDispatcher.for_runner(self).first_move(a, task, req, pending, current_time)
-
-    def _reconcile_card_wait(self, a: Attempt, task: dict, comments: list[dict]) -> bool:
-        return WakeDispatcher.for_runner(self).reconcile_card_wait(a, task, comments)
-
-    def _wake_removed_card_edge(self, a: Attempt, task: dict) -> bool:
-        return WakeDispatcher.for_runner(self).wake_removed_card_edge(a, task)
 
     def _wake_satisfied_card_edge(self, a: Attempt, task: dict) -> bool:
-        return WakeDispatcher.for_runner(self).wake_satisfied_card_edge(a, task)
+        return _coord_for(self, "wake").wake_satisfied_card_edge(a, task)
 
     def _wake_prep_generation(self, a: Attempt, task: dict, comments: list[dict]) -> bool:
-        return WakeDispatcher.for_runner(self).wake_prep_generation(a, task, comments)
+        return _coord_for(self, "wake").wake_prep_generation(a, task, comments)
 
     def _maintenance_held(self, a: Attempt) -> bool:
         """An open maintenance window closes wake, suspend, resume and admission of this attempt."""
         return maintenance.held(self.store, attempt=a.id) is not None
 
     def _wake_budgeted(self, a: Attempt) -> None:
-        WakeDispatcher.for_runner(self).wake_budgeted(a)
+        _coord_for(self, "wake").wake_budgeted(a)
 
     # A wait whose every check fails to read is not observed at all: after this many failures in a row
     # spanning at least this long, its owner is woken with the cause instead of parking for good.
-    WAKE_READ_FAILURES = 3
-    WAKE_READ_FAILURE_SPAN = dt.timedelta(hours=6)
-    READ_FAILURES = "wake_read_failures"
 
-    def _wake_observed(self, a: Attempt) -> None:
-        WakeDispatcher.for_runner(self).wake_observed(a)
-
-    def _read_failure_state(self, a: Attempt) -> dict:
-        return WakeDispatcher.for_runner(self).read_failure_state(a)
-
-    def _clear_read_failures(self, a: Attempt) -> None:
-        WakeDispatcher.for_runner(self).clear_read_failures(a)
-
-    def _count_read_failure(self, a: Attempt, cause: str) -> None:
-        WakeDispatcher.for_runner(self).count_read_failure(a, cause)
 
     # ------------------------------------------------------------ Mesh wait resolution
     # The pending resolve of a Mesh wait (JSON: attempt, wait, resolution, cause, tries), per task; and the
     # id of the last wait resolved (or given up on), so the same wait is never sent twice.
-    WAIT_RESOLVE = "mesh_wait_resolve"
-    WAIT_RESOLVED = "mesh_wait_resolved"
-    WAIT_RESOLVE_TRIES = 3
 
     def _resolve_left_wait(self, attempt_id: str, wait_id: str, met_before: tuple[str, str] | None) -> None:
-        WakeDispatcher.for_runner(self).resolve_left_wait(attempt_id, wait_id, met_before)
+        _coord_for(self, "wake").resolve_left_wait(attempt_id, wait_id, met_before)
 
     def _queue_wait_resolve(self, a: Attempt, wait_id: str, resolution: str, cause: str) -> None:
-        WakeDispatcher.for_runner(self).queue_wait_resolve(a, wait_id, resolution, cause)
+        _coord_for(self, "wake").queue_wait_resolve(a, wait_id, resolution, cause)
 
-    @staticmethod
-    def _wait_resolve_record(raw: str | None) -> dict | None:
-        return WakeDispatcher.wait_resolve_record(raw)
 
     def _retry_wait_resolves(self) -> None:
-        WakeDispatcher.for_runner(self).retry_wait_resolves()
+        _coord_for(self, "wake").retry_wait_resolves()
 
     def _settle_wait_resolve(self, a: Attempt, wait_id: str) -> bool:
-        return WakeDispatcher.for_runner(self).settle_wait_resolve(a, wait_id)
+        return _coord_for(self, "wake").settle_wait_resolve(a, wait_id)
 
-    def _send_wait_resolve(self, task_id: str, pending: dict) -> None:
-        WakeDispatcher.for_runner(self).send_wait_resolve(task_id, pending)
 
     def _wake_native(self, a: Attempt, task: dict) -> None:
-        WakeDispatcher.for_runner(self).wake_native(a, task)
+        _coord_for(self, "wake").wake_native(a, task)
 
-    def _hold_native(self, a: Attempt, reason: str) -> None:
-        WakeDispatcher.for_runner(self).hold_native(a, reason)
 
     def _settle_native(self, a: Attempt, task: dict) -> bool:
-        return WakeDispatcher.for_runner(self).settle_native(a, task)
+        return _coord_for(self, "wake").settle_native(a, task)
 
     def _native_rebind_request(self, request: dict) -> str:
-        return WakeDispatcher.for_runner(self).native_rebind_request(request)
+        return _coord_for(self, "wake").native_rebind_request(request)
 
     def _reject_quota_time_wait(self, a: Attempt, task: dict) -> None:
-        WakeDispatcher.for_runner(self).reject_quota_time_wait(a, task)
+        _coord_for(self, "wake").reject_quota_time_wait(a, task)
 
-    def _end_time_wait(self, a: Attempt, task: dict, guidance: str, *, why: str, flag: str, event: str) -> None:
-        WakeDispatcher.for_runner(self).end_time_wait(a, task, guidance, why=why, flag=flag, event=event)
-
-    def _open_mr_time_wait(self, task: dict, link_count_fresh: bool = False) -> str:
-        return WakeDispatcher.for_runner(self).open_mr_time_wait(task, link_count_fresh=link_count_fresh)
-
-    def _persisted_open_mr_refusal(self, a: Attempt, task: dict) -> str:
-        return WakeDispatcher.for_runner(self).persisted_open_mr_refusal(a, task)
-
-    def _wake_server_card(self, a: Attempt, task: dict) -> None:
-        WakeDispatcher.for_runner(self).wake_server_card(a, task)
 
     def _wake_one(self, a: Attempt) -> None:
-        WakeDispatcher.for_runner(self).wake_one(a)
+        _coord_for(self, "wake").wake_one(a)
 
-    def _wake_held_card(self, a: Attempt, task: dict, expected_wait: dict, wait: dict, event: str,
-                        cycle_sig: str | None) -> None:
-        WakeDispatcher.for_runner(self).wake_held_card(a, task, expected_wait, wait, event, cycle_sig)
-
-    def _end_on_wake(self, a: Attempt, wait: dict, why: str) -> None:
-        WakeDispatcher.for_runner(self).end_on_wake(a, wait, why)
-
-    PARKED_CHECK_TRIES = 3
-
-    def _parked_dead_wait(self, a: Attempt, wait: dict) -> str:
-        return WakeDispatcher.for_runner(self).parked_dead_wait(a, wait)
-
-    def _classify_person_ask(self, wait: dict) -> None:
-        WakeDispatcher.for_runner(self).classify_person_ask(wait)
 
     def _record_suppressed_wake(self, a: Attempt, negative: dict) -> None:
-        WakeDispatcher.for_runner(self).record_suppressed_wake(a, negative)
+        _coord_for(self, "wake").record_suppressed_wake(a, negative)
 
     # ------------------------------------------------------------ merge waits
     def _merge_event(self, a: Attempt, wait: dict) -> str:
-        return MergeCoordinator.for_runner(self).merge_event(a, wait)
+        return _coord_for(self, "merge").merge_event(a, wait)
 
-    @staticmethod
-    def _merge_tail(result: tuple[int, str] | None) -> str:
-        return MergeCoordinator.merge_tail(result)
-
-    def _merge_obs(self, mr: dict, pipeline: str | None, prev: dict | None = None) -> dict:
-        return MergeCoordinator.for_runner(self).merge_obs(mr, pipeline, prev)
 
     def _merge_result(self, a: Attempt, wait: dict, m: dict, mr: dict, result: tuple[int, str]) -> str:
-        return MergeCoordinator.for_runner(self).merge_result(a, wait, m, mr, result)
+        return _coord_for(self, "merge").merge_result(a, wait, m, mr, result)
 
-    def _merge_no_access(self, a: Attempt, wait: dict, m: dict, result: tuple[int, str]) -> str:
-        return MergeCoordinator.for_runner(self).merge_no_access(a, wait, m, result)
-
-    def _merge_only_closed(self, card: str, lane: str, target: str, t: dict | None = None) -> tuple[str, str]:
-        return MergeCoordinator.for_runner(self).merge_only_closed(card, lane, target, t)
 
     def _merge_to_lead(self, a: Attempt, wait: dict, m: dict, result: tuple[int, str]) -> str:
-        return MergeCoordinator.for_runner(self).merge_to_lead(a, wait, m, result)
+        return _coord_for(self, "merge").merge_to_lead(a, wait, m, result)
 
     def _merge_only_card(self, task: dict, req: dict, lead_id: str) -> str:
-        return MergeCoordinator.for_runner(self).merge_only_card(task, req, lead_id)
+        return _coord_for(self, "merge").merge_only_card(task, req, lead_id)
 
-    def _merge_delegated(self, a: Attempt, wait: dict, m: dict) -> str:
-        return MergeCoordinator.for_runner(self).merge_delegated(a, wait, m)
-
-    def _merge_start(self, a: Attempt, wait: dict, m: dict, mr: dict) -> str:
-        return MergeCoordinator.for_runner(self).merge_start(a, wait, m, mr)
-
-    def _merge_job_finished(self, a: Attempt, wait: dict, mr: dict,
-                            result: tuple[int, str] | None) -> str:
-        return MergeCoordinator.for_runner(self).merge_job_finished(a, wait, mr, result)
 
     def _merge_order_hold(self, a: Attempt, m: dict) -> str | None:
-        return MergeCoordinator.for_runner(self).merge_order_hold(a, m)
+        return _coord_for(self, "merge").merge_order_hold(a, m)
 
     def _merge_only_refusal(self, a: Attempt, wait: dict, m: dict, env: dict) -> str | None:
-        return MergeCoordinator.for_runner(self).merge_only_refusal(a, wait, m, env)
+        return _coord_for(self, "merge").merge_only_refusal(a, wait, m, env)
 
     def _run_merge_command(self, argv: list[str], env: dict) -> tuple[int, str]:
-        return MergeCoordinator.for_runner(self).run_merge_command(argv, env)
+        return _coord_for(self, "merge").run_merge_command(argv, env)
 
     def _wait_cycle(self, a: Attempt, wait: dict) -> str:
-        return WakeDispatcher.for_runner(self).wait_cycle(a, wait)
+        return _coord_for(self, "wake").wait_cycle(a, wait)
 
-    def _told_cycles(self, task_id: str) -> tuple[str | None, list]:
-        return WakeDispatcher.for_runner(self).told_cycles(task_id)
 
     def _claim_cycle(self, a: Attempt, sig: str) -> bool | None:
-        return WakeDispatcher.for_runner(self).claim_cycle(a, sig)
+        return _coord_for(self, "wake").claim_cycle(a, sig)
 
-    def _waiting_on_me(self, a: Attempt, target8: str) -> tuple[Attempt, dict] | None:
-        return WakeDispatcher.for_runner(self).waiting_on_me(a, target8)
 
     def resume_ready(self, room: int) -> int:
-        return AttemptLifecycle.for_runner(self).resume_ready(room)
+        return _coord_for(self, "life").resume_ready(room)
 
-    def _recheck_checkpoint_quarantine(self, a: Attempt) -> None:
-        WorkspaceCoordinator.for_runner(self).recheck_checkpoint_quarantine(a)
 
     def _branch_blocked(self, a: Attempt) -> bool:
-        return WorkspaceCoordinator.for_runner(self).branch_blocked(a)
+        return _coord_for(self, "ws").branch_blocked(a)
 
-    def _hold_for_branch(self, a: Attempt, exc: BranchInUse) -> None:
-        WorkspaceCoordinator.for_runner(self).hold_for_branch(a, exc)
-
-    def _legacy_handoff_ready(self, a: Attempt, route: str) -> bool:
-        return AttemptLifecycle.for_runner(self).legacy_handoff_ready(a, route)
-
-    def _release_legacy_gate(self, a: Attempt) -> bool:
-        # The old native writer is proven absent first. Keep an uncertain release
-        # durable: a timeout must not erase the only pointer to its reservation.
-        return AttemptLifecycle.for_runner(self).release_legacy_gate(a)
 
     def _resume_one(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).resume_one(a)
+        _coord_for(self, "life").resume_one(a)
 
     def _resume_one_ordinary(self, a: Attempt, *, metadata=False) -> None:
-        AttemptLifecycle.for_runner(self).resume_one_ordinary(a, metadata=metadata)
+        _coord_for(self, "life").resume_one_ordinary(a, metadata=metadata)
 
     def _restore_session_verdict(self, a: Attempt, paths: list[str], restored: list[dict]) -> tuple[bool, str]:
-        return WorkspaceCoordinator.for_runner(self).restore_session_verdict(a, paths, restored)
+        return _coord_for(self, "ws").restore_session_verdict(a, paths, restored)
 
     # {"session_id", "attempt", "moves": {stale path: current path}}: what the path guard of this native
     # session refuses. Keyed by session, not attempt: an ownership return resumes the same session.
-    WORKSPACE_MOVES = "workspace_moves"
     # the same shape: the moves the next resumed turn of this attempt has not been told about yet
-    MOVED_NOTICE = "workspace_moved_notice"
 
-    def _moved_restore_guarded(self, a: Attempt, paths: list[str], meta: list[dict]) -> bool:
-        return WorkspaceCoordinator.for_runner(self).moved_restore_guarded(a, paths, meta)
 
     def _path_guard_ready(self, a: Attempt) -> bool:
-        return WorkspaceCoordinator.for_runner(self).path_guard_ready(a)
+        return _coord_for(self, "ws").path_guard_ready(a)
 
-    def _restore_moves(self, a: Attempt, paths: list[str]) -> dict[str, str]:
-        return WorkspaceCoordinator.for_runner(self).restore_moves(a, paths)
-
-    def _session_moves(self, a: Attempt, key: str) -> dict[str, str] | None:
-        return WorkspaceCoordinator.for_runner(self).session_moves(a, key)
 
     def _moved_marks(self, a: Attempt, paths: list[str]) -> tuple[dict[str, str], int]:
-        return WorkspaceCoordinator.for_runner(self).moved_marks(a, paths)
+        return _coord_for(self, "ws").moved_marks(a, paths)
 
-    def _moved_notice(self, a: Attempt) -> str:
-        return WorkspaceCoordinator.for_runner(self).moved_notice(a)
-
-    def _path_guard_launch(self, a: Attempt) -> str | None:
-        return WorkspaceCoordinator.for_runner(self).path_guard_launch(a)
-
-    def _news_since_last_turn(self, a: Attempt) -> str:
-        return AttemptLifecycle.for_runner(self).news_since_last_turn(a)
 
     def _evidence_edges(self, task_id: str, task8: str) -> str:
-        return AttemptLifecycle.for_runner(self).evidence_edges(task_id, task8)
+        return _coord_for(self, "life").evidence_edges(task_id, task8)
 
-    def _new_comment_since(self, task_id: str, at: dt.datetime) -> bool:
-        return AttemptLifecycle.for_runner(self).new_comment_since(task_id, at)
 
     def _correction_rearmed(self, task_id: str, failed_at: dt.datetime) -> bool:
-        return AttemptLifecycle.for_runner(self).correction_rearmed(task_id, failed_at)
+        return _coord_for(self, "life").correction_rearmed(task_id, failed_at)
 
     def _failed_recently(self, task_id: str, failed_at: dt.datetime) -> bool:
-        return AttemptLifecycle.for_runner(self).failed_recently(task_id, failed_at)
+        return _coord_for(self, "life").failed_recently(task_id, failed_at)
 
     def _issued_paths(self, attempt_id: str, paths: list[str]) -> list[str]:
-        return WorkspaceCoordinator.for_runner(self).issued_paths(attempt_id, paths)
+        return _coord_for(self, "ws").issued_paths(attempt_id, paths)
 
-    def _pool_alias_notice(self, a: Attempt, issued: list[str], prefix: str) -> str:
-        return WorkspaceCoordinator.for_runner(self).pool_alias_notice(a, issued, prefix)
-
-    FRESH_START_REASONS = first_start.FRESH_START_REASONS
 
     def _first_prompt(self, task: dict, mode: str, paths: list[str], changed: dict | None = None,
                       attempt_id: str = "") -> str:
-        return AttemptLifecycle.for_runner(self).first_prompt(task, mode, paths, changed, attempt_id)
+        return _coord_for(self, "life").first_prompt(task, mode, paths, changed, attempt_id)
 
     @staticmethod
     def _git_status(path: str, *, write_policy: LaneWritePolicy | None = None) -> list[str] | None:
         return WorkspaceCoordinator.git_status(path, write_policy=write_policy)
 
-    def _own_hold_hours(self) -> float:
-        return ReviewCoordinator.for_runner(self).own_hold_hours()
-
-    def _verdict_re(self, own: bool = False) -> re.Pattern | None:
-        return ReviewCoordinator.for_runner(self).verdict_re(own=own)
-
-    def _has_verdict_candidate(self, comments: list[dict], since: dt.datetime, theirs, mine) -> bool:
-        return ReviewCoordinator.for_runner(self).has_verdict_candidate(comments, since, theirs, mine)
 
     def _verdict_event(self, comments: list[dict], since: dt.datetime, heads, hit: list | None = None,
                        task: dict | None = None) -> str:
-        return ReviewCoordinator.for_runner(self).verdict_event(comments, since, heads, hit, task=task)
+        return _coord_for(self, "review").verdict_event(comments, since, heads, hit, task=task)
 
     def _own_work(self, task_id: str, comments: list[dict]) -> tuple[Attempt, dt.datetime, dict | None] | None:
-        return ReviewCoordinator.for_runner(self).own_work(task_id, comments)
+        return _coord_for(self, "review").own_work(task_id, comments)
 
-    @staticmethod
-    def _heads(targets: list[tuple[str, str]], gl: "GitLabReads | None") -> list[str] | None:
-        return ReviewCoordinator.heads(targets, gl)
-
-    def _task_heads(self, task_id: str) -> list[str] | None:
-        return ReviewCoordinator.for_runner(self).task_heads(task_id)
 
     def _ship_since(self, task: dict, comments: list[dict], since: dt.datetime) -> bool:
-        return MergeCoordinator.for_runner(self).ship_since(task, comments, since)
+        return _coord_for(self, "merge").ship_since(task, comments, since)
 
     def _stale_ci_baseline(self, a, wait: dict) -> str:
-        return WakeDispatcher.for_runner(self).stale_ci_baseline(a, wait)
+        return _coord_for(self, "wake").stale_ci_baseline(a, wait)
 
     def _jobs_wait_problem(self, a: Attempt, outcome: Outcome) -> str:
-        return WakeDispatcher.for_runner(self).jobs_wait_problem(a, outcome)
+        return _coord_for(self, "wake").jobs_wait_problem(a, outcome)
 
-    def _missing_pipeline_wait(self, a: Attempt, outcome: Outcome) -> str:
-        return WakeDispatcher.for_runner(self).missing_pipeline_wait(a, outcome)
-
-    def _canceled_pipeline_wait(self, a: Attempt, outcome: Outcome) -> tuple[str, bool]:
-        return WakeDispatcher.for_runner(self).canceled_pipeline_wait(a, outcome)
 
     def _unattended_ci_wait(self, a: Attempt, outcome: Outcome) -> str:
-        return WakeDispatcher.for_runner(self).unattended_ci_wait(a, outcome)
+        return _coord_for(self, "wake").unattended_ci_wait(a, outcome)
 
     def _dead_wait_text(self, a: Attempt, kind: str, target: str, ci, merged, parked: bool = False) -> str:
-        return WakeDispatcher.for_runner(self).dead_wait_text(a, kind, target, ci, merged, parked=parked)
+        return _coord_for(self, "wake").dead_wait_text(a, kind, target, ci, merged, parked=parked)
 
-    def _red_success_text(self, target: str, row: dict, sha: str, pid: int, status: str) -> str:
-        return WakeDispatcher.for_runner(self).red_success_text(target, row, sha, pid, status)
-
-    def _red_head_delivered(self, a: Attempt, target: str, sha: str, pid: int, status: str,
-                            generation: str) -> bool:
-        return WakeDispatcher.for_runner(self).red_head_delivered(a, target, sha, pid, status, generation)
-
-    def _blocked_merge_text(self, target: str, row: dict, cause: str, pid: int = 0, status: str = "") -> str:
-        return WakeDispatcher.for_runner(self).blocked_merge_text(target, row, cause, pid=pid, status=status)
-
-    def _delivered_manual_plain_wait(self, a: Attempt, target: str) -> str:
-        return WakeDispatcher.for_runner(self).delivered_manual_plain_wait(a, target)
-
-    def _manual_state_delivered(self, a: Attempt, target: str, sha: str, pid: int, generation: str) -> bool:
-        return WakeDispatcher.for_runner(self).manual_state_delivered(a, target, sha, pid, generation)
-
-    def _result_new_to_agent(self, a: Attempt, target: str, ci: dict, sha: str, pid: int, status: str) -> bool:
-        return WakeDispatcher.for_runner(self).result_new_to_agent(a, target, ci, sha, pid, status)
 
     @staticmethod
     def _foreign_change_text(head: str, card: str, target: str = "") -> str:
@@ -2530,158 +1658,95 @@ class AgentRunner:
     def _dead_change_text(kind: str, target: str, sha: str, pid: int, status: str) -> str:
         return WakeDispatcher.dead_change_text(kind, target, sha, pid, status)
 
-    def _owns_mr(self, a: Attempt, row: dict, target: str) -> bool:
-        return WakeDispatcher.for_runner(self).owns_mr(a, row, target)
-
-    def _foreign_mr_card(self, a, row: dict | None, target: str) -> str | None:
-        return WakeDispatcher.for_runner(self).foreign_mr_card(a, row, target)
-
-    @staticmethod
-    def _mr_text(row: dict) -> str:
-        return WakeDispatcher.mr_text(row)
-
-    def _mr_cards_elsewhere(self, a: Attempt, row: dict, target: str, first: bool = False) -> list[str]:
-        return WakeDispatcher.for_runner(self).mr_cards_elsewhere(a, row, target, first=first)
 
     def _ship_on_head(self, a: Attempt, row: dict, target: str) -> bool:
-        return MergeCoordinator.for_runner(self).ship_on_head(a, row, target)
+        return _coord_for(self, "merge").ship_on_head(a, row, target)
 
-    def _bind_ci_attempt(self, outcome: Outcome, at: str) -> Outcome:
-        return WakeDispatcher.for_runner(self).bind_ci_attempt(outcome, at)
-
-    def _forget_spent_ci_delivery(self, a: Attempt, outcome: Outcome) -> None:
-        WakeDispatcher.for_runner(self).forget_spent_ci_delivery(a, outcome)
 
     def _card_wait_told(self, a: Attempt, outcome: Outcome) -> str:
-        return WakeDispatcher.for_runner(self).card_wait_told(a, outcome)
+        return _coord_for(self, "wake").card_wait_told(a, outcome)
 
     def _drop_sent_back_card_wait(self, a: Attempt, outcome: Outcome, why: str) -> None:
-        WakeDispatcher.for_runner(self).drop_sent_back_card_wait(a, outcome, why)
+        _coord_for(self, "wake").drop_sent_back_card_wait(a, outcome, why)
 
-    def _deployed_wait_told(self, a: Attempt, outcome: Outcome) -> str:
-        return WakeDispatcher.for_runner(self).deployed_wait_told(a, outcome)
-
-    def _asks_an_agent(self, w: dict) -> bool:
-        return WakeDispatcher.for_runner(self).asks_an_agent(w)
 
     def _ci_delivered(self, task_id: str, key: str) -> str:
-        return WakeDispatcher.for_runner(self).ci_delivered(task_id, key)
+        return _coord_for(self, "wake").ci_delivered(task_id, key)
 
     def _own_declared_wait(self, task: dict) -> Outcome | None:
-        return ReviewCoordinator.for_runner(self).own_declared_wait(task)
+        return _coord_for(self, "review").own_declared_wait(task)
 
     def _review_event(self, task: dict, since: dt.datetime, declared: Outcome | None, comments: list[dict]) -> str:
-        return ReviewCoordinator.for_runner(self).review_event(task, since, declared, comments)
+        return _coord_for(self, "review").review_event(task, since, declared, comments)
 
     @staticmethod
     def _qa_infra_refusal(reason: str) -> bool:
         return ReviewCoordinator.qa_infra_refusal(reason)
 
     def _unstartable_hold(self, task: dict, comments: list[dict]) -> str:
-        return ReviewCoordinator.for_runner(self).unstartable_hold(task, comments)
+        return _coord_for(self, "review").unstartable_hold(task, comments)
 
     @staticmethod
     def _review_state_sig(task: dict) -> str:
         return ReviewCoordinator.review_state_sig(task)
 
     def _review_hold(self, task: dict) -> str:
-        return ReviewCoordinator.for_runner(self).review_hold(task)
+        return _coord_for(self, "review").review_hold(task)
 
     def _ship_merge_wait(self, task: dict, mode: str = "review") -> bool:
-        return MergeCoordinator.for_runner(self).ship_merge_wait(task, mode=mode)
+        return _coord_for(self, "merge").ship_merge_wait(task, mode=mode)
 
     def _ship_due_pass(self) -> None:
-        MergeCoordinator.for_runner(self).ship_due_pass()
+        _coord_for(self, "merge").ship_due_pass()
 
     def _ship_due_one(self, tid: str, task: dict | None = None) -> bool:
-        return MergeCoordinator.for_runner(self).ship_due_one(tid, task=task)
+        return _coord_for(self, "merge").ship_due_one(tid, task=task)
 
     def _ship_handed_back(self, a: Attempt) -> None:
-        MergeCoordinator.for_runner(self).ship_handed_back(a)
+        _coord_for(self, "merge").ship_handed_back(a)
 
-    def _review_without_verdict(self, attempt_id: str) -> bool:
-        return ReviewCoordinator.for_runner(self).review_without_verdict(attempt_id)
-
-    def _review_ending(self, attempt_id: str) -> str:
-        return ReviewCoordinator.for_runner(self).review_ending(attempt_id)
-
-    def _review_cap_hold(self, task: dict, comments: list[dict], cap: int) -> str:
-        return ReviewCoordinator.for_runner(self).review_cap_hold(task, comments, cap)
-
-    def _review_cap_hand_up(self, task: dict, starts: int, since: dt.datetime) -> str:
-        return ReviewCoordinator.for_runner(self).review_cap_hand_up(task, starts, since)
-
-    def _review_cap_request(self, task: dict, rec: dict, since: dt.datetime) -> None:
-        ReviewCoordinator.for_runner(self).review_cap_request(task, rec, since)
-
-    def _review_attempt_lines(self, tid: str, since: dt.datetime) -> list[str]:
-        return ReviewCoordinator.for_runner(self).review_attempt_lines(tid, since)
-
-    def _review_mr_heads(self, tid: str) -> str:
-        return ReviewCoordinator.for_runner(self).review_mr_heads(tid)
-
-    def _refeed_max(self) -> dt.timedelta:
-        return ReviewCoordinator.for_runner(self).refeed_max()
 
     def _own_wait_pending(self, declared: Outcome | None, worked: dt.datetime) -> bool:
-        return ReviewCoordinator.for_runner(self).own_wait_pending(declared, worked)
+        return _coord_for(self, "review").own_wait_pending(declared, worked)
 
     def _review_gate_refused(self, task: dict, reason: str) -> None:
-        ReviewCoordinator.for_runner(self).review_gate_refused(task, reason)
+        _coord_for(self, "review").review_gate_refused(task, reason)
 
-    @staticmethod
-    def _hours_since(since: dt.datetime) -> int:
-        return ReviewCoordinator.hours_since(since)
-
-    def _unreviewed(self, task: dict, since: dt.datetime) -> None:
-        ReviewCoordinator.for_runner(self).unreviewed(task, since)
-
-    def _family_hold(self, task: dict) -> str:
-        return GateCoordinator.for_runner(self).family_hold(task)
 
     def _with_override_marks(self, adapter, argv: list[str], task_id: str, harness: str) -> list[str]:
-        return AttemptLifecycle.for_runner(self).with_override_marks(adapter, argv, task_id, harness)
+        return _coord_for(self, "life").with_override_marks(adapter, argv, task_id, harness)
 
     def _effort_choice(self, a: Attempt, comments: list[dict]) -> "effort_policy.Choice | None":
-        return AttemptLifecycle.for_runner(self).effort_choice(a, comments)
+        return _coord_for(self, "life").effort_choice(a, comments)
 
-    def _effort_trigger(self, a: Attempt, comments: list[dict]) -> str:
-        return AttemptLifecycle.for_runner(self).effort_trigger(a, comments)
 
     def _card_verdict(self, comments: list[dict]) -> str:
         """The newest review verdict on the card ('SHIP', 'DO-NOT-SHIP' or ''), read as the review gate
         reads one: another author's verdict line, the lane's own only as a plain verdict line, never a
         request that lists both verdicts. No commit is required: a rejection of any head is current
         until a newer verdict outranks it."""
-        return ReviewCoordinator.for_runner(self).card_verdict(comments)
+        return _coord_for(self, "review").card_verdict(comments)
 
-    def _effort_record(self, a: Attempt, choice: "effort_policy.Choice", log_path: Path,
-                       native_argv: list[str]) -> None:
-        AttemptLifecycle.for_runner(self).effort_record(a, choice, log_path, native_argv)
-
-    def _launch_read_only(self, a: Attempt | None) -> bool:
-        return GateCoordinator.for_runner(self).launch_read_only(a)
 
     def _quota_admission_required(self, a: Attempt | None) -> bool:
-        return GateCoordinator.for_runner(self).quota_admission_required(a)
+        return _coord_for(self, "gate").quota_admission_required(a)
 
     def _hook_env(self, task_id: str, mode: str, phase: str, attempt: Attempt | None = None,
                   gate: dict | None = None, attestation: dict[str, str] | None = None) -> dict:
-        return GateCoordinator.for_runner(self).hook_env(task_id, mode, phase, attempt, gate, attestation)
+        return _coord_for(self, "gate").hook_env(task_id, mode, phase, attempt, gate, attestation)
 
-    LAUNCH_OBS_TTL = 60.0
 
     def _probe_adapter(self, harness: str):
-        return GateCoordinator.for_runner(self).probe_adapter(harness)
+        return _coord_for(self, "gate").probe_adapter(harness)
 
     def _capture_launch(self, task_id: str, attempt: Attempt | None) -> launch_probe.Observation | None:
-        return GateCoordinator.for_runner(self).capture_launch(task_id, attempt)
+        return _coord_for(self, "gate").capture_launch(task_id, attempt)
 
     def _launch_hold_reason(self, obs: launch_probe.Observation) -> str:
-        return GateCoordinator.for_runner(self).launch_hold_reason(obs)
+        return _coord_for(self, "gate").launch_hold_reason(obs)
 
     def _run_hook(self, argv: list[str], env: dict, timeout: int) -> tuple[int, str, str]:
-        return GateCoordinator.for_runner(self).run_hook(argv, env, timeout)
+        return _coord_for(self, "gate").run_hook(argv, env, timeout)
 
     @staticmethod
     def _kv(text: str) -> dict:
@@ -2693,113 +1758,99 @@ class AgentRunner:
 
     def _gate(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = None,
               gate: dict | None = None, *, require_capacity: bool = False) -> tuple[str, dict]:
-        return GateCoordinator.for_runner(self).gate(phase, task_id, mode, attempt, gate, require_capacity=require_capacity)
+        return _coord_for(self, "gate").gate(phase, task_id, mode, attempt, gate, require_capacity=require_capacity)
 
     def _note_route_hold(self, reason: str, at: dt.datetime | None = None) -> bool:
-        return GateCoordinator.for_runner(self).note_route_hold(reason, at)
+        return _coord_for(self, "gate").note_route_hold(reason, at)
 
     def _turn_end(self, task_id: str, mode: str, attempt: Attempt | None, gate: dict, outcome: str,
                   *, require_confirmation: bool = False, attestation: dict[str, str] | None = None) -> bool:
-        return GateCoordinator.for_runner(self).turn_end(task_id, mode, attempt, gate, outcome, require_confirmation=require_confirmation, attestation=attestation)
+        return _coord_for(self, "gate").turn_end(task_id, mode, attempt, gate, outcome, require_confirmation=require_confirmation, attestation=attestation)
 
     def _remember_gate(self, a: Attempt, gate: dict) -> None:
-        GateCoordinator.for_runner(self).remember_gate(a, gate)
+        _coord_for(self, "gate").remember_gate(a, gate)
 
     def _gate_of(self, a: Attempt) -> dict:
-        return GateCoordinator.for_runner(self).gate_of(a)
+        return _coord_for(self, "gate").gate_of(a)
 
     def _log_hold(self, kind: str, task8: str, reason: str, episode: str = "") -> None:
-        GateCoordinator.for_runner(self).log_hold(kind, task8, reason, episode)
+        _coord_for(self, "gate").log_hold(kind, task8, reason, episode)
 
     def _clear_hold_log(self, task8: str, *episodes: str) -> None:
-        GateCoordinator.for_runner(self).clear_hold_log(task8, *episodes)
+        _coord_for(self, "gate").clear_hold_log(task8, *episodes)
 
     def _release_gate(self, a: Attempt, outcome: str) -> None:
-        GateCoordinator.for_runner(self).release_gate(a, outcome)
+        _coord_for(self, "gate").release_gate(a, outcome)
 
     def _pending_releases(self, task_id: str, agent: str | None = None) -> list[dict]:
-        return GateCoordinator.for_runner(self).pending_releases(task_id, agent)
+        return _coord_for(self, "gate").pending_releases(task_id, agent)
 
     def _save_pending(self, task_id: str, items: list[dict]) -> None:
-        GateCoordinator.for_runner(self).save_pending(task_id, items)
+        _coord_for(self, "gate").save_pending(task_id, items)
 
     def _put_pending(self, task_id: str, entry: dict) -> None:
-        GateCoordinator.for_runner(self).put_pending(task_id, entry)
+        _coord_for(self, "gate").put_pending(task_id, entry)
 
     def _drop_pending(self, task_id: str, res: str) -> None:
-        GateCoordinator.for_runner(self).drop_pending(task_id, res)
+        _coord_for(self, "gate").drop_pending(task_id, res)
 
-    def _pending_attestation(self, task_id: str, gate: dict | None) -> dict[str, str]:
-        return GateCoordinator.for_runner(self).pending_attestation(task_id, gate)
 
     def _escalate_gate_release(self, task_id: str, pend: dict, tries: int, at: dt.datetime) -> None:
-        GateCoordinator.for_runner(self).escalate_gate_release(task_id, pend, tries, at)
+        _coord_for(self, "gate").escalate_gate_release(task_id, pend, tries, at)
 
-    def _mark_gate_release_escalated(self, task_id: str, pend: dict, tries: int, at: dt.datetime) -> dict:
-        return GateCoordinator.for_runner(self).mark_gate_release_escalated(task_id, pend, tries, at)
 
     def retry_gate_releases(self) -> None:
-        GateCoordinator.for_runner(self).retry_gate_releases()
+        _coord_for(self, "gate").retry_gate_releases()
 
     def release_stale_gates(self) -> None:
-        GateCoordinator.for_runner(self).release_stale_gates()
+        _coord_for(self, "gate").release_stale_gates()
 
     def _local_writer(self, task_id: str) -> str:
-        return GateCoordinator.for_runner(self).local_writer(task_id)
+        return _coord_for(self, "gate").local_writer(task_id)
 
-    def _renew_gate(self, a: Attempt) -> None:
-        GateCoordinator.for_runner(self).renew_gate(a)
 
     def _current_adapter_profile(self, harness: str) -> str:
-        return GateCoordinator.for_runner(self).current_adapter_profile(harness)
+        return _coord_for(self, "gate").current_adapter_profile(harness)
 
     def _base_adapter_profile(self, harness: str) -> str:
-        return GateCoordinator.for_runner(self).base_adapter_profile(harness)
+        return _coord_for(self, "gate").base_adapter_profile(harness)
 
     def _clear_pool_gate_hold(self, pool_ref: str, *, keep_streak: bool = False) -> None:
-        GateCoordinator.for_runner(self).clear_pool_gate_hold(pool_ref, keep_streak=keep_streak)
+        _coord_for(self, "gate").clear_pool_gate_hold(pool_ref, keep_streak=keep_streak)
 
     def _clear_pool_gate_hold_for_admit(self, task_id: str, gate: dict) -> None:
-        GateCoordinator.for_runner(self).clear_pool_gate_hold_for_admit(task_id, gate)
+        _coord_for(self, "gate").clear_pool_gate_hold_for_admit(task_id, gate)
 
-    def _matching_pool_hold(self, task_id: str, gate: dict | None, *, env_checked: bool) -> dict | None:
-        return GateCoordinator.for_runner(self).matching_pool_hold(task_id, gate, env_checked=env_checked)
 
     def _clear_agent_gate_hold(self) -> None:
-        GateCoordinator.for_runner(self).clear_agent_gate_hold()
+        _coord_for(self, "gate").clear_agent_gate_hold()
 
-    def _lift_overflow_hold(self, task_id: str) -> None:
-        GateCoordinator.for_runner(self).lift_overflow_hold(task_id)
 
     def invalidate_capacity_holds(self, why: str) -> bool:
-        return GateCoordinator.for_runner(self).invalidate_capacity_holds(why)
+        return _coord_for(self, "gate").invalidate_capacity_holds(why)
 
     def _route_event(self) -> None:
-        GateCoordinator.for_runner(self).route_event()
+        _coord_for(self, "gate").route_event()
 
     def _gate_implementation(self) -> str | None:
-        return GateCoordinator.for_runner(self).gate_implementation()
+        return _coord_for(self, "gate").gate_implementation()
 
     def _gate_event(self, task: dict) -> None:
-        GateCoordinator.for_runner(self).gate_event(task)
+        _coord_for(self, "gate").gate_event(task)
 
     def hold_reason(self, task: dict, mode: str, log_change: bool = True) -> str:
-        return GateCoordinator.for_runner(self).hold_reason(task, mode, log_change)
+        return _coord_for(self, "gate").hold_reason(task, mode, log_change)
 
     def _assignment_scope_reason(self, task: dict, mode: str, publish: bool = False) -> str:
-        return GateCoordinator.for_runner(self).assignment_scope_reason(task, mode, publish)
+        return _coord_for(self, "gate").assignment_scope_reason(task, mode, publish)
 
     def _hold_reason(self, task: dict, mode: str, reconcile: bool = False) -> str:
-        return GateCoordinator.for_runner(self)._hold_reason(task, mode, reconcile)
+        return _coord_for(self, "gate")._hold_reason(task, mode, reconcile)
 
-    def _awaits_reviewer(self, task: dict, mode: str) -> bool:
-        return ReviewCoordinator.for_runner(self).awaits_reviewer(task, mode)
 
     def _prep_cleared(self, task: dict, edges: list[dict]) -> bool:
-        return GateCoordinator.for_runner(self).prep_cleared(task, edges)
+        return _coord_for(self, "gate").prep_cleared(task, edges)
 
-    def _blocked_verdict(self, blockers: list[dict]) -> str:
-        return GateCoordinator.for_runner(self).blocked_verdict(blockers)
 
     def _feed(self, cats: tuple[str, ...]) -> dict[str, list[dict]]:
         """The agent's tasks per category from ONE request (``status_category=a,b,c``) instead of
@@ -2848,7 +1899,7 @@ class AgentRunner:
         return out
 
     def _source_review_candidates(self, held: set[str]) -> list[dict]:
-        return ReviewCoordinator.for_runner(self).source_review_candidates(held)
+        return _coord_for(self, "review").source_review_candidates(held)
 
     def _work_order(self, work: list[dict]) -> list[dict]:
         """Priority order, with decision requests addressed to this agent first (an answer frees
@@ -3008,65 +2059,37 @@ class AgentRunner:
     def _break_review_streaks(self) -> None:
         """A hold of the whole runner (quota pause, memory, full worktree pool) means the start gate was
         not asked this tick: refusals on either side of it are not consecutive, so the streaks start over."""
-        ReviewCoordinator.for_runner(self).break_review_streaks()
+        _coord_for(self, "review").break_review_streaks()
 
     def _pool_full(self) -> bool:
-        return WorkspaceCoordinator.for_runner(self).pool_full()
+        return _coord_for(self, "ws").pool_full()
 
-    def _shared_gate_hold(self, default_ttl: float, task_id: str = "") -> tuple[float, dict | None]:
-        return GateCoordinator.for_runner(self).shared_gate_hold(default_ttl, task_id)
-
-    def _record_gate_hold(self, task: dict, reason: str, gate: dict) -> None:
-        GateCoordinator.for_runner(self).record_gate_hold(task, reason, gate)
-
-    def _hold_matching_pool(self, task: dict, mode: str, held: dict, gate: dict, log_kind: str = "start") -> None:
-        GateCoordinator.for_runner(self).hold_matching_pool(task, mode, held, gate, log_kind)
 
     def _start_one(self, task: dict, *, overflow_retry: bool = False,
                    recovery_permission: dict | None = None) -> bool:
-        return AttemptLifecycle.for_runner(self).start_one(task, overflow_retry=overflow_retry, recovery_permission=recovery_permission)
+        return _coord_for(self, "life").start_one(task, overflow_retry=overflow_retry, recovery_permission=recovery_permission)
 
-    def _start_one_permitted(self, task: dict, *, overflow_retry: bool = False,
-                             recovery_permission: dict | None = None) -> bool:
-        return AttemptLifecycle.for_runner(self).start_one_permitted(task, overflow_retry=overflow_retry, recovery_permission=recovery_permission)
 
     def _start_mark(self, name: str) -> None:
-        AttemptLifecycle.for_runner(self).start_mark(name)
+        _coord_for(self, "life").start_mark(name)
 
-    def _log_slow_start(self, a: Attempt) -> None:
-        AttemptLifecycle.for_runner(self).log_slow_start(a)
-
-    def _overflow_refeed(self, task: dict, superseded: Attempt) -> bool:
-        return AttemptLifecycle.for_runner(self).overflow_refeed(task, superseded)
-
-    def _hold_adopted_start(self, a: Attempt) -> bool:
-        # The attempt now owns the transferred journal. Keep it open for resume,
-        # including any restored edits, while releasing the card and turn reservation.
-        return AttemptLifecycle.for_runner(self).hold_adopted_start(a)
 
     def _start_attempt(self, task: dict, mode: str, a: Attempt, backoff: float,
                        *, recovery: dict | None = None, ops: dict | None = None) -> bool:
-        return AttemptLifecycle.for_runner(self).start_attempt(task, mode, a, backoff, recovery=recovery, ops=ops)
+        return _coord_for(self, "life").start_attempt(task, mode, a, backoff, recovery=recovery, ops=ops)
 
-    REPO_PREFLIGHT = "repo_preflight"
 
     def _repo_preflight_refused(self, a: Attempt, task: dict, backoff: float, resume: bool = False, *,
                                 links: list[dict] | None = None, checked_out: bool = False) -> bool:
-        return WorkspaceCoordinator.for_runner(self).repo_preflight_refused(a, task, backoff, resume, links=links, checked_out=checked_out)
+        return _coord_for(self, "ws").repo_preflight_refused(a, task, backoff, resume, links=links, checked_out=checked_out)
 
-    def _repo_access_contact(self) -> str:
-        return WorkspaceCoordinator.for_runner(self).repo_access_contact()
 
     def _repo_preflight_key(self, verdict) -> str:
-        return WorkspaceCoordinator.for_runner(self).repo_preflight_key(verdict)
+        return _coord_for(self, "ws").repo_preflight_key(verdict)
 
     def _repo_preflight_note(self, task_id: str, verdict) -> None:
-        WorkspaceCoordinator.for_runner(self).repo_preflight_note(task_id, verdict)
+        _coord_for(self, "ws").repo_preflight_note(task_id, verdict)
 
-    REPO_HOLD_RECHECK_SECONDS = 600
-
-    def _repo_preflight_hold(self, task: dict, mode: str) -> str:
-        return WorkspaceCoordinator.for_runner(self).repo_preflight_hold(task, mode)
 
     def _remember_children(self, task: dict) -> None:
         try:
@@ -3088,19 +2111,15 @@ class AgentRunner:
             log.warning("%s: move #%s: %s", self.agent.name, task["id"][:8], e)
 
     def recheck_slots(self) -> None:
-        WorkspaceCoordinator.for_runner(self).recheck_slots()
+        _coord_for(self, "ws").recheck_slots()
 
-    def _dead_slot_reason(self, slot: dict) -> str:
-        return WorkspaceCoordinator.for_runner(self).dead_slot_reason(slot)
 
     def free_dead_slots(self) -> list[str]:
-        return WorkspaceCoordinator.for_runner(self).free_dead_slots()
+        return _coord_for(self, "ws").free_dead_slots()
 
-    def _ownership_retire_reason(self, task_id: str, note: dict) -> str:
-        return WorkspaceCoordinator.for_runner(self).ownership_retire_reason(task_id, note)
 
     def retire_ownership_snapshots(self) -> list[str]:
-        return WorkspaceCoordinator.for_runner(self).retire_ownership_snapshots()
+        return _coord_for(self, "ws").retire_ownership_snapshots()
 
     # ------------------------------------------------------------------ tick
     def refresh_me(self) -> None:
@@ -3123,10 +2142,10 @@ class AgentRunner:
         return self.access.lane_repos(self.agent.repos, self.cfg.host_repositories)
 
     def _attempt_repos(self, a: Attempt) -> list:
-        return WorkspaceCoordinator.for_runner(self).attempt_repos(a)
+        return _coord_for(self, "ws").attempt_repos(a)
 
     def _apply_access(self) -> None:
-        WorkspaceCoordinator.for_runner(self).apply_access()
+        _coord_for(self, "ws").apply_access()
 
     def keep_chat(self) -> None:
         """The agent's standing chat session (a bridge types into it), once a minute."""
@@ -3145,7 +2164,7 @@ class AgentRunner:
             # into the base harness, which would start the home command with another harness's env
             asked = raw.get(HARNESS_VAR, "") or self.agent.harness
             env, harness, profile = self._route_env(raw)
-            env = session_env(env)
+            env = runner_env.session_env(env)
             command = self._chat_commands.get(harness)
             if command is None or asked not in supported or harness != asked:
                 return env, None, None        # routed to a harness this session cannot run: held, no foreign env
@@ -3159,7 +2178,7 @@ class AgentRunner:
                 self._chat_hold = "transport: " + reason
                 self._note_chat_hold()
                 return                              # leave any existing pane and retry budget untouched
-            outcome = self.chat.check(env_of)
+            self.chat.check(env_of)
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
             self._chat_error = f"chat session check failed: {type(e).__name__}: {str(e)[:160]}"
             log.warning("%s: %s", self.agent.name, self._chat_error)
@@ -3179,7 +2198,7 @@ class AgentRunner:
         if not held or not self.chat.hold_overdue():
             return False
         at = dt.datetime.fromtimestamp(self.chat.clock(), dt.timezone.utc)
-        since = iso(dt.datetime.fromtimestamp(held, dt.timezone.utc))
+        since = store_mod.iso(dt.datetime.fromtimestamp(held, dt.timezone.utc))
         minutes = int((self.chat.clock() - held) // 60)
         why = ("routed to a harness without a chat command" if self.chat.hold_kind == "route"
                else "a restart waits for an idle moment that does not come")
@@ -3194,7 +2213,7 @@ class AgentRunner:
             return self._tick()
 
     def _tick(self) -> dict:
-        self._check_lane_admission()
+        self._coord("gate").check_lane_admission()
         # progress.step names each phase: a lane bound by the runner republishes its row from
         # inside a long phase, and a slow tick is logged with the phases that took its time
         self._settle_armed = False                 # the mid-tick passes wait for this tick's settle step
@@ -3225,7 +2244,7 @@ class AgentRunner:
         workspace_requests.consume(self.cfg.state_dir, self.agent.name, self._native_rebind_request,
             spool=native_result_rebind.SPOOL, check=native_result_rebind.validate)
         workspace_requests.consume(self.cfg.state_dir, self.agent.name, self._workspace_request)
-        repo_admission.consume(self.cfg.state_dir, self.agent.name, self._repo_admission_request)
+        repo_admission.consume(self.cfg.state_dir, self.agent.name, self._coord("ws").repo_admission_request)
         local_canon.consume(self)
         maintenance.consume(self.cfg.state_dir, self.agent.name, self._maintenance_request)
         self._step("mentions")
@@ -3268,7 +2287,7 @@ class AgentRunner:
         except MeshError as e:
             log.warning("%s: skip states: %s", self.agent.name, e)
             return
-        self._queue_seen = (len(tasks), iso())     # board services read how much work waits
+        self._queue_seen = (len(tasks), store_mod.iso())     # board services read how much work waits
         paused = self.paused()
         self._review_assignment_waits = {
             t["id"]: self._review_assignment_waits[t["id"]]
@@ -3294,7 +2313,7 @@ class AgentRunner:
                     self._review_assignment_waits.pop(t["id"])
                 else:
                     t = fresh
-            if self._awaits_reviewer(t, mode):
+            if self._coord("review").awaits_reviewer(t, mode):
                 states[t["id"]] = {**skip_state(REVIEW_ASSIGNMENT_REASON, self.agent.name),
                                    SKIP_REVISION: t.get("updated_at") or ""}
                 continue
@@ -3347,7 +2366,7 @@ class AgentRunner:
         status loop passes its own store. Two threads iterating one connection get rows reset
         under them (an empty row, "not enough values to unpack", or garbage text)."""
         store = store or self.store
-        cutoff = iso(now() - dt.timedelta(days=OWN_PROFILE_DAYS))
+        cutoff = store_mod.iso(store_mod.now() - dt.timedelta(days=OWN_PROFILE_DAYS))
         own = set()
         for (value,) in store.db.execute(
                 "SELECT value FROM marks WHERE agent=? AND key='auth_launch' AND at>=?", (self.agent.name, cutoff)):
@@ -3390,10 +2409,10 @@ class AgentRunner:
                                 if typed_wait(a.wait) else {})} for a in rows]}
         if self._start_error and time.monotonic() < self._starts_paused_until:
             out["error"] = f"starts paused: {self._start_error}"   # alerting reads this field
-        refusals = self._restore_refusal_rows()
+        refusals = self._coord("ws").restore_refusal_rows()
         if refusals:
             out["restore_refusals"] = refusals         # alerting reads count, target and error
-        refused = self._suspend_refusal_rows()
+        refused = self._coord("ws").suspend_refusal_rows()
         if refused:
             out["suspend_refusals"] = refused          # alerting reads count, site and error
         if self._queue_seen is not None:
@@ -3411,17 +2430,6 @@ class AgentRunner:
         if self.chat is not None:
             out["chat_hold_since"] = int(self.chat.held_since) if self.chat.held_since else 0
         return out
-
-
-STALL_TICKS = 10
-MIN_SLEEP_SECONDS = 5.0                # a slow Mesh must not turn polling into one request a second
-WAKE_DEBOUNCE_SECONDS = 5.0            # events inside this window after a tick start collapse into one wake tick
-STALL_MIN_SECONDS = 900.0              # a first fetch of a big repo may legitimately take minutes
-PULSE_SECONDS = 30.0                   # a lane inside a long tick republishes its row at most this often
-FIRST_STATUS_SECONDS = 30.0            # a new process's first status.json waits at most this long for the lanes' rows
-SLOW_START_SECONDS = 60.0              # a start (reserve gate to spawn) longer than this is logged with its steps
-SLOW_TICK_SECONDS = 120.0              # a tick longer than this is logged with the phases that took its time
-STOP_GRACE_SECONDS = 60.0
 
 
 def _lane_row(row: dict) -> bool:
@@ -3508,6 +2516,14 @@ class ShipDue:
     def due(self, name: str) -> list[str]:
         with self._lock:
             return sorted(self._due.get(name) or {})
+
+
+def chat_lanes(cfg) -> list:
+    """The lanes of the configured chat agents for a chat process: ``AgentRunner`` objects that nothing
+    ticks, each with its own connection to the shared store. Building one starts no session, runs no git
+    and calls nothing remote; ``serve_chat`` asks Mesh who each agent is."""
+    wanted = set(cfg.chat_agents)
+    return [AgentRunner(cfg, a, Store(cfg.state_dir / "runner.sqlite")) for a in cfg.agents if a.name in wanted]
 
 
 class Runner:
@@ -3990,11 +3006,6 @@ class Runner:
         threading.Thread(target=loop, name="execution-observations", daemon=True, args=(router, stop)).start()
         log.info("execution observations for %d workspace(s)", len(hooks))
 
-    def _start_chat(self, stop: threading.Event) -> None:
-        services.start_chat(self, stop)
-
-    def _start_meta_receiver(self, stop: threading.Event) -> None:
-        services.start_meta_receiver(self, stop)
 
     def _native_config_receiver(self, policy):
         return services.native_config_receiver(self, policy)
@@ -4022,13 +3033,12 @@ class Runner:
         if isolated_thread is not None:
             threads.append(isolated_thread)
         self._start_announce(stop)
-        self._start_chat(stop)
+        services.start_chat(self, stop)
         self.answer_desk = answer_desk.build(self.cfg, self.agents)    # None unless cardless_question_lanes
         if self.answer_desk is not None:
             self.answer_desk.start(stop)
-        self._start_meta_receiver(stop)
+        services.start_meta_receiver(self, stop)
         service = self._start_extension(stop)
-        from .service_process import Supervisor
         self.supervisor = Supervisor(self.cfg)       # services listed in service_processes; none = nothing runs
         self.supervisor.start()
         try:

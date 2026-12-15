@@ -5,7 +5,6 @@ import sqlite3
 import urllib.parse
 from unittest import mock
 
-from mesh_runner.store import iso
 from mesh_runner.wake import GitLab
 from fakes import (AGENT_ID, FakeMesh, ask_agent, next_turn, task, wait_card, wait_mr, wait_pipeline, wait_time,
                    write_replies)
@@ -79,6 +78,7 @@ class CIIdleBudget(Bench):
         self.assertEqual((sequence.count('W'), sequence.count('S')), (9, 12))
         r, t, gl = self.setup_flow()
         last_step = sequence.rindex('S') + 1
+        a = None
         for index, kind in enumerate(sequence, 1):
             if index > 1:
                 if kind == 'W':
@@ -150,7 +150,7 @@ class CIIdleBudget(Bench):
                 a = self.turn(r, t, line, first=True)
                 if kind == 'time':
                     # mock: external boundary — only the deadline clock advances.
-                    with mock.patch('mesh_runner.runner.now', return_value=dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=3)):
+                    with mock.patch('mesh_runner.store.now', return_value=dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=3)):
                         r._wake_one(a)
                 elif kind == 'decision':
                     r.mesh.add_comment(t['id'], 'ANSWER: go', author='lead')
@@ -201,7 +201,7 @@ class CIIdleBudget(Bench):
         r._finish(a, 'completed', 'fixture: completed session')
         tomorrow = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
         # mock: external boundary — UTC day roll-over, no budget/DAO mocks.
-        with mock.patch('mesh_runner.store.now', return_value=tomorrow), mock.patch('mesh_runner.runner.now', return_value=tomorrow):
+        with mock.patch('mesh_runner.store.now', return_value=tomorrow):
             a = self.turn(r, other, wait_pipeline('g/app', 3), first=True)
             self.assert_waiting(r, a)
             self.assertEqual(r.store.outcomes_today('builder', other['id']), {'wait': 1})

@@ -10,10 +10,39 @@ import re
 import sqlite3
 import uuid
 from pathlib import Path
+import subprocess
+import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from .mesh import MeshError
 from .workspace import MaintenanceHeld, OwnershipAdmissionRefused, WorkspaceError
+from . import checkout_fence
+from . import checkout_scope
+from . import config as config_mod
+from . import delivery_recovery
+from . import delivery_resolution
+from . import effects as effects_mod
+from . import interactive
+from . import local_canon
+from . import mesh as mesh_mod
+from . import named_result_wait
+from . import path_guard
+from . import prompt as prompts
+from . import repo_access
+from . import repo_admission
+from . import repo_requirements
+from . import runner_env
+from . import runner_messages
+from . import selection as selection_mod
+from . import single_start
+from . import start_gate as start_gate_mod
+from . import store as store_mod
+from . import waiting_worktrees
+from . import workspace as workspace_mod
+from . import workspace_requests
+from . import workspace_scope
+from .adapters import base as adapters_base
+
 
 if TYPE_CHECKING:
     from . import checkout_fence
@@ -25,10 +54,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("mesh_runner")
 
-
-def _runner_mod():
-    from . import runner as runner_mod
-    return runner_mod
 
 
 class WorkspaceCoordinator:
@@ -49,32 +74,29 @@ class WorkspaceCoordinator:
         return fn(*args, **kwargs) if fn is not None else fallback(*args, **kwargs)
 
     def _const(self, name: str) -> Any:
-        return getattr(self.runner, name, getattr(_runner_mod().AgentRunner, name))
+        return getattr(self.runner, name, getattr(runner_env, name))
 
     def _gate_coord(self):
-        from .gate_coordinator import GateCoordinator
-        return GateCoordinator.for_runner(self.runner)
+        return self.runner._coord("gate")
 
     def _life_coord(self):
-        from .attempt_lifecycle import AttemptLifecycle
-        return AttemptLifecycle.for_runner(self.runner)
+        return self.runner._coord("life")
 
     def restore_refused(self, a: Attempt, e: Exception) -> None:
         """Count one refused restore of this card's working copies. A store mark, so a runner
         restart does not reset the streak; status.json carries it (``restore_refusals``) and the
         fleet alerts on it, where a quiet retry with a growing pause used to hide it for hours."""
         r = self.runner
-        rmod = _runner_mod()
         try:
-            held = r.store.mark(r.agent.name, a.task_id, rmod.RESTORE_REFUSALS)
+            held = r.store.mark(r.agent.name, a.task_id, runner_env.RESTORE_REFUSALS)
             try:
                 prev = json.loads(held[0]) if held and held[0] else {}
             except ValueError:
                 prev = {}
-            at = rmod.iso()
+            at = store_mod.iso()
             streak = {"count": int(prev.get("count", 0)) + 1, "first": prev.get("first") or at, "last": at,
                       "target": getattr(e, "target", "") or prev.get("target", ""), "error": str(e)[:300]}
-            r.store.mark(r.agent.name, a.task_id, rmod.RESTORE_REFUSALS, json.dumps(streak))
+            r.store.mark(r.agent.name, a.task_id, runner_env.RESTORE_REFUSALS, json.dumps(streak))
         except sqlite3.Error as err:
             log.warning("%s: #%s restore refusal not counted: %s", r.agent.name, a.task8, err)
             return
@@ -84,21 +106,19 @@ class WorkspaceCoordinator:
     def restore_succeeded(self, a: Attempt) -> None:
         """This card got its working copies (restored, or a fresh start): its refusal streak ends."""
         r = self.runner
-        rmod = _runner_mod()
         try:
-            held = r.store.mark(r.agent.name, a.task_id, rmod.RESTORE_REFUSALS)
+            held = r.store.mark(r.agent.name, a.task_id, runner_env.RESTORE_REFUSALS)
             if held and held[0]:
-                r.store.mark(r.agent.name, a.task_id, rmod.RESTORE_REFUSALS, "")
+                r.store.mark(r.agent.name, a.task_id, runner_env.RESTORE_REFUSALS, "")
         except sqlite3.Error as err:
             log.warning("%s: #%s restore refusal streak not cleared: %s", r.agent.name, a.task8, err)
 
     def restore_refusal_rows(self) -> list[dict]:
         """The cards whose restore was refused lately, for status.json (the alert reads ``count``)."""
         r = self.runner
-        rmod = _runner_mod()
-        cutoff = rmod.now() - dt.timedelta(seconds=rmod.RESTORE_REFUSALS_REPORT_SECONDS)
+        cutoff = store_mod.now() - dt.timedelta(seconds=runner_env.RESTORE_REFUSALS_REPORT_SECONDS)
         try:
-            marked = r.store.marked(r.agent.name, rmod.RESTORE_REFUSALS)
+            marked = r.store.marked(r.agent.name, runner_env.RESTORE_REFUSALS)
         except sqlite3.Error:
             return []
         rows = []
@@ -139,18 +159,17 @@ class WorkspaceCoordinator:
         lines. A store mark, so a restart keeps the streak; status.json carries it
         (``suspend_refusals``) and the fleet alerts on it. A new attempt starts a new streak."""
         r = self.runner
-        rmod = _runner_mod()
         try:
-            held = r.store.mark(r.agent.name, a.task_id, rmod.SUSPEND_REFUSALS)
+            held = r.store.mark(r.agent.name, a.task_id, runner_env.SUSPEND_REFUSALS)
             try:
                 prev = json.loads(held[0]) if held and held[0] else {}
                 count = int(prev.get("count", 0)) if prev.get("attempt") == a.id else 0
             except (ValueError, TypeError, AttributeError):
                 prev, count = {}, 0
-            at = rmod.iso()
+            at = store_mod.iso()
             streak = {"count": count + 1, "first": (prev.get("first") if count else None) or at, "last": at,
                       "attempt": a.id, "site": site, "error": str(e)[:300]}
-            r.store.mark(r.agent.name, a.task_id, rmod.SUSPEND_REFUSALS, json.dumps(streak))
+            r.store.mark(r.agent.name, a.task_id, runner_env.SUSPEND_REFUSALS, json.dumps(streak))
         except sqlite3.Error as err:
             log.warning("%s: #%s suspend refusal not counted: %s", r.agent.name, a.task8, err)
             return
@@ -160,11 +179,10 @@ class WorkspaceCoordinator:
     def suspend_succeeded(self, a: Attempt) -> None:
         """The card's working copies were captured and their leases returned: its refusal streak ends."""
         r = self.runner
-        rmod = _runner_mod()
         try:
-            held = r.store.mark(r.agent.name, a.task_id, rmod.SUSPEND_REFUSALS)
+            held = r.store.mark(r.agent.name, a.task_id, runner_env.SUSPEND_REFUSALS)
             if held and held[0]:
-                r.store.mark(r.agent.name, a.task_id, rmod.SUSPEND_REFUSALS, "")
+                r.store.mark(r.agent.name, a.task_id, runner_env.SUSPEND_REFUSALS, "")
         except sqlite3.Error as err:
             log.warning("%s: #%s suspend refusal streak not cleared: %s", r.agent.name, a.task8, err)
 
@@ -174,10 +192,9 @@ class WorkspaceCoordinator:
         refusal's own text names only the path inside the slot). A slot given back by any path ends
         the report."""
         r = self.runner
-        rmod = _runner_mod()
-        cutoff = rmod.now() - dt.timedelta(seconds=rmod.RESTORE_REFUSALS_REPORT_SECONDS)
+        cutoff = store_mod.now() - dt.timedelta(seconds=runner_env.RESTORE_REFUSALS_REPORT_SECONDS)
         try:
-            marked = r.store.marked(r.agent.name, rmod.SUSPEND_REFUSALS)
+            marked = r.store.marked(r.agent.name, runner_env.SUSPEND_REFUSALS)
         except sqlite3.Error:
             return []
         rows = []
@@ -231,7 +248,6 @@ class WorkspaceCoordinator:
         this same lane needs to decide, with a stated reason, whether the native session may be kept
         (``_ownership_return_verdict``). Only ids and observed state, no prompts or tokens."""
         r = self.runner
-        rmod = _runner_mod()
         if not a.turns:
             return                        # never ran a turn: nothing to carry or explain
         holder = (task.get("assignee_id") or (task.get("assignee") or {}).get("id") or "") if task else ""
@@ -239,12 +255,12 @@ class WorkspaceCoordinator:
         # a decision request is closed (done) when answered and may be reopened by its asker with the next
         # question, which keeps the session (``decision_request_reopened``): the pool keeps its slots aside
         # for that return as for any card that may come back (``WorkspacePool._returning_sources``)
-        request = rmod.DECISION_REQUEST_LABEL in (((task or {}).get("labels")) or [])
+        request = effects_mod.DECISION_REQUEST_LABEL in (((task or {}).get("labels")) or [])
         note = {"task": a.task_id, "lane": r.agent.name, "attempt": a.id, "turn": a.turns,
                 "session_id": a.session_id, "harness": a.harness, "cwd": str(r.agent.profile_dir),
                 "workspaces": list(a.workspaces), "observed_assignee": holder, "observed_status": status,
                 "decision_request": request, "source": "runner_settle"}
-        released = rmod.waiting_worktrees.released(r, a)
+        released = waiting_worktrees.released(r, a)
         if released:
             note["session_workspaces"] = sorted(set(a.workspaces) | set(released.values()))
         if a.workspaces and (status not in ("done", "cancelled") or status == "done" and request):
@@ -254,14 +270,14 @@ class WorkspaceCoordinator:
             proc = r.procs.get(a.id)
             if proc is not None:
                 proc.poll()
-            if rmod.group_alive(a.pid, a.stamp):
+            if adapters_base.group_alive(a.pid, a.stamp):
                 raise WorkspaceError("ownership checkpoint: writer group still alive; lease retained")
             self._call("_suspend_workspaces", self.suspend_workspaces, a, "ownership")
             note["checkpointed"] = True
             if a.mode == "work" and status == "review":
                 _, previous = self._call("_ownership_checkpoint_note", self.ownership_checkpoint_note, a.task_id, task)
                 pins = (previous.get("local_canon_review", {}) if previous.get("attempt") == a.id
-                        else rmod.local_canon.review_handback_pins(r, a))
+                        else local_canon.review_handback_pins(r, a))
                 if pins:
                     note["local_canon_review"] = pins
         r.store.mark(r.agent.name, a.task_id, self._const("OWNERSHIP_LOSS"), json.dumps(note))
@@ -288,7 +304,6 @@ class WorkspaceCoordinator:
 
     def ownership_checkpoint_note(self, task_id: str, task: dict, attempt_id: str = "") -> tuple:
         r = self.runner
-        rmod = _runner_mod()
         raw = r.store.mark(r.agent.name, task_id, self._const("OWNERSHIP_LOSS"))
         try:
             note = json.loads(raw[0]) if raw and raw[0] else {}
@@ -298,7 +313,7 @@ class WorkspaceCoordinator:
                 or not note.get("attempt") or note["attempt"] == attempt_id):
             return None, {}
         reopened = (note.get("observed_status") == "done"
-                    and rmod.DECISION_REQUEST_LABEL in (task.get("labels") or []))
+                    and effects_mod.DECISION_REQUEST_LABEL in (task.get("labels") or []))
         if note.get("observed_status") in ("done", "cancelled") and not reopened:
             return None, {}
         return raw, note
@@ -348,7 +363,6 @@ class WorkspaceCoordinator:
         slots are inherited too. A card closed in between is not started, and the dead-slot pass
         archives the slot as before (``_dead_slot_reason``); a slot it freed is only a preferred path."""
         runner = self.runner
-        rmod = _runner_mod()
         raw = runner.store.mark(runner.agent.name, task_id, self._const("TURN_CAP_CARRY"))
         try:
             note = json.loads(raw[0]) if raw and raw[0] else {}
@@ -361,7 +375,7 @@ class WorkspaceCoordinator:
         if note["attempt"] not in ids:
             return frozenset(), {}
         capped, later = lane[ids.index(note["attempt"])], lane[ids.index(note["attempt"]) + 1:]
-        if capped.state != "completed" or any(b.turns or b.state not in rmod.FINISHED_ATTEMPT for b in later):
+        if capped.state != "completed" or any(b.turns or b.state not in runner_env.FINISHED_ATTEMPT for b in later):
             return frozenset(), {}
         repos = {r.name for r in runner.lane_repos}
         paths = {Path(p).parent.name: p for p in note.get("workspaces") or []
@@ -370,12 +384,11 @@ class WorkspaceCoordinator:
 
     def workspace_candidate_fits(self, task: dict, mode: str) -> bool:
         r = self.runner
-        rmod = _runner_mod()
         try:
-            rmod.single_start.read(r.store, task["id"])
+            single_start.read(r.store, task["id"])
         except (OSError, ValueError):
             return False
-        return rmod.checkout_scope.candidate_fits(r, task, mode)
+        return checkout_scope.candidate_fits(r, task, mode)
 
     def ownership_return_verdict(self, a: Attempt, task: dict) -> tuple[str, str, dict]:
         """(session to keep or "", reason, loss note) for the first turn of an attempt admitted after
@@ -394,7 +407,6 @@ class WorkspaceCoordinator:
         addressee who answers a series of questions on one card needs what it already read, not a cold
         start per question. Every refusal carries its own reason."""
         r = self.runner
-        rmod = _runner_mod()
         raw = r.store.mark(r.agent.name, a.task_id, self._const("OWNERSHIP_LOSS"))
         try:
             note = json.loads(raw[0]) if raw and raw[0] else {}
@@ -413,7 +425,7 @@ class WorkspaceCoordinator:
         if note.get("harness") != r._routed_harness or note.get("cwd") != str(r.agent.profile_dir):
             return "", "cwd_or_harness_changed", note
         reopened_request = (note.get("observed_status") == "done"
-                            and rmod.DECISION_REQUEST_LABEL in ((task or {}).get("labels") or []))
+                            and effects_mod.DECISION_REQUEST_LABEL in ((task or {}).get("labels") or []))
         if note.get("observed_status") in ("done", "cancelled") and not reopened_request:
             return "", "ownership_return", note                # a terminal card in between
         # the session may go on while every working copy it knew is leased to it again at the same path;
@@ -434,7 +446,6 @@ class WorkspaceCoordinator:
         expires, so the token moves to a per-task ``release_pending`` mark that ``retry_releases``
         and the next checkout of the task use."""
         r = self.runner
-        rmod = _runner_mod()
         self._call("_revoke_artifact_peer", self._life_coord().revoke_artifact_peer, a)
         if not a.checkout.get("token"):
             return
@@ -443,11 +454,11 @@ class WorkspaceCoordinator:
         try:
             self._call("_send_release", self.send_release, a.task_id, lease)
         except MeshError as e:
-            first = rmod.now()
+            first = store_mod.now()
             ttl = dt.timedelta(minutes=r.cfg.checkout_ttl_minutes + 1)   # last heartbeat was at most now
-            self._call("_write_pending", self.write_pending, a.task_id, dict(lease, attempt=a.id, tries=0, first_at=rmod.iso(first),
-                                                next_at=rmod.iso(first + dt.timedelta(seconds=rmod.RELEASE_RETRY_SECONDS[0])),
-                                                deadline=rmod.iso(first + ttl), last_reason=str(e)[:200]))
+            self._call("_write_pending", self.write_pending, a.task_id, dict(lease, attempt=a.id, tries=0, first_at=store_mod.iso(first),
+                                                next_at=store_mod.iso(first + dt.timedelta(seconds=runner_env.RELEASE_RETRY_SECONDS[0])),
+                                                deadline=store_mod.iso(first + ttl), last_reason=str(e)[:200]))
             r.store.event(a.id, "release_pending", str(e))
             log.warning("%s: release #%s failed (%s); token kept, retrying", r.agent.name, a.task8, e)
         self._call("_withdraw_fence", self.withdraw_fence, a)
@@ -456,9 +467,8 @@ class WorkspaceCoordinator:
     def fence(self) -> checkout_fence.FenceDir:
         """This lane's fence directory; disabled by ``[runner] checkout_fence = false``."""
         r = self.runner
-        rmod = _runner_mod()
-        root = rmod.checkout_fence.default_dir() if r.cfg.checkout_fence else None
-        return rmod.checkout_fence.FenceDir(root, r.agent_id)
+        root = checkout_fence.default_dir() if r.cfg.checkout_fence else None
+        return checkout_fence.FenceDir(root, r.agent_id)
 
     def publish_fence(self, a: Attempt, *, require_revision: bool = False) -> bool:
         """Write the attempt's lock and the task's current ``input_revision`` for the MCP. False when the
@@ -496,11 +506,10 @@ class WorkspaceCoordinator:
     def sweep_fences(self) -> None:
         """Once per process: drop fence files of attempts that no longer hold their lock (a crash)."""
         r = self.runner
-        rmod = _runner_mod()
         if r._fence_swept or not r.agent_id:
             return
         r._fence_swept = True
-        active = {a.task_id: a.id for a in r.store.by_state(r.agent.name, rmod.ACTIVE) if a.checkout.get("token")}
+        active = {a.task_id: a.id for a in r.store.by_state(r.agent.name, store_mod.ACTIVE) if a.checkout.get("token")}
         try:
             removed = self._call("_fence", self.fence).sweep(active)
         except OSError as e:
@@ -512,8 +521,7 @@ class WorkspaceCoordinator:
 
     def holding(self, task_id: str) -> Attempt | None:
         r = self.runner
-        rmod = _runner_mod()
-        for a in r.store.by_state(r.agent.name, rmod.ACTIVE):
+        for a in r.store.by_state(r.agent.name, store_mod.ACTIVE):
             if a.task_id == task_id and a.checkout.get("token"):
                 return a
         return None
@@ -522,18 +530,16 @@ class WorkspaceCoordinator:
         """Headers of the lock this lane holds on ``task_id`` for the Runner's own writes ({} when none).
         The Runner's notes never send ``input_revision``: a banner is not the agent's result."""
         r = self.runner
-        rmod = _runner_mod()
         if not r.cfg.checkout_fence:
             return {}
         a = self._call("_holding", self.holding, task_id)
-        return rmod.checkout_fence.headers(a.checkout) if a is not None else {}
+        return checkout_fence.headers(a.checkout) if a is not None else {}
 
     def fence_refused(self, task_id: str, code: str, body) -> None:
         """Mesh refused one of the Runner's own fenced writes."""
         r = self.runner
-        rmod = _runner_mod()
         a = self._call("_holding", self.holding, task_id)
-        if a is None or code != rmod.checkout_fence.LOCK_LOST:
+        if a is None or code != checkout_fence.LOCK_LOST:
             return
         self._call("_revoke_artifact_peer", self._life_coord().revoke_artifact_peer, a)
         task = r._safe_task(a.task_id)
@@ -542,12 +548,12 @@ class WorkspaceCoordinator:
         current = r.store.get(a.id)
         if r._settling != a.id:
             return
-        if current is None or current.state not in rmod.ACTIVE:
-            raise rmod.LockLost(f"checkout lost: {why}")       # settle() stops: nothing more under this attempt
+        if current is None or current.state not in store_mod.ACTIVE:
+            raise runner_env.LockLost(f"checkout lost: {why}")       # settle() stops: nothing more under this attempt
         if not current.checkout:
             # the lock went with the card (review, or the turn's own command): this settle pass stops at the
             # refused write; the next one reads the card again and settles it without the fence
-            raise rmod.LockLost(f"checkout released ({why}): settled again on the next tick")
+            raise runner_env.LockLost(f"checkout released ({why}): settled again on the next tick")
 
     def lock_loss_reason(self, a: Attempt, task: dict | None, body=None) -> str:
         """Why the lock is gone, from the task as Mesh shows it now (one line, no secrets)."""
@@ -573,7 +579,6 @@ class WorkspaceCoordinator:
         is written under this attempt; settle ends it with ``why`` (see ``_lock_loss_stop``).
         ``task``: the card as Mesh shows it now, when the caller read it."""
         r = self.runner
-        rmod = _runner_mod()
         self._call("_revoke_artifact_peer", self._life_coord().revoke_artifact_peer, a)
         if self._call("_lock_loss_stop", self.lock_loss_stop, a) is not None:
             return                                   # already stopping this turn
@@ -602,25 +607,25 @@ class WorkspaceCoordinator:
         self._call("_withdraw_fence", self.withdraw_fence, a)
         r.store.update(a, checkout={})
         if a.state == "running" and r._settling != a.id:
-            if a.pid and rmod.group_alive(a.pid, a.stamp):
+            if a.pid and adapters_base.group_alive(a.pid, a.stamp):
                 r.store.event(a.id, "kill", f"checkout lost: {why}")
                 self._call("_kill", self._life_coord().kill, a)
-                if isinstance(r.adapter_for(a.harness), rmod.interactive.InteractiveAdapter):
+                if isinstance(r.adapter_for(a.harness), interactive.InteractiveAdapter):
                     self._call("_close_window", self._life_coord().close_window, a)
             return              # settle (the next tick) ends it with ``why``
         # not running, or settle() is ending this turn now: the attempt ends here
         note = f"checkout lost: {why}"
         intent = a.wait.get("interactive_prompt_intent")
-        if isinstance(intent, dict) and rmod.delivery_resolution.claude_pending_outbox(a, intent):
-            directory = rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name)
-            if not (self._call("_turn_gone", self._life_coord().turn_gone, a) and rmod.delivery_recovery.proven_unsent(
+        if isinstance(intent, dict) and delivery_resolution.claude_pending_outbox(a, intent):
+            directory = interactive.agent_dir(r.cfg.state_dir, r.agent.name)
+            if not (self._call("_turn_gone", self._life_coord().turn_gone, a) and delivery_recovery.proven_unsent(
                     directory, a.id, intent, r.store.other_sessions(a.id))):
                 resolution = intent.get("resolution") or "checkout-lost-before-reconciliation"
                 wait = {**a.wait, "interactive_prompt_intent": {**intent, "resolution": resolution}}
                 if not r.store.update_with_marks(a, {}, expect=a.state, expect_wait=a.wait, wait=wait):
                     return
                 note += f"; HOLD: mandatory delivery pending: {resolution}"
-                self._call("_unknown_alert", self._life_coord().unknown_alert, a, intent, resolution, rmod.delivery_recovery.journal_accepted(directory, a.id, intent))
+                self._call("_unknown_alert", self._life_coord().unknown_alert, a, intent, resolution, delivery_recovery.journal_accepted(directory, a.id, intent))
         self._call("_finish", self._life_coord().finish, a, "failed", note, lock_lost=True)
 
     def left_to_review(self, a: Attempt, task: dict | None) -> bool:
@@ -632,13 +637,12 @@ class WorkspaceCoordinator:
         """The kind and id of a turn command of this agent, recorded in Mesh since this turn started, that
         released the lock (``MESH_RELEASED_ROWS``); "" when there is none; None when Mesh could not be read."""
         r = self.runner
-        rmod = _runner_mod()
         started = ""
         for at, kind, _ in reversed(r.store.events(a.id)):
             if kind == "fence_published":
                 started = at
                 break
-        start = rmod.parse_time(started or self._call("_turn_wall_start", self._life_coord().turn_wall_start, a))
+        start = selection_mod.parse_time(started or self._call("_turn_wall_start", self._life_coord().turn_wall_start, a))
         try:
             rows = r.mesh.turn_outcomes(a.task_id)
         except MeshError as e:
@@ -646,7 +650,7 @@ class WorkspaceCoordinator:
         except OSError:
             return None
         for row in rows:
-            at = rmod.parse_time(row.get("created_at"))
+            at = selection_mod.parse_time(row.get("created_at"))
             if at is None or (start is not None and at <= start):
                 break                                    # newest first: the rest predate this turn
             if row.get("agent_id") == r.agent_id and row.get("kind") in self._const("MESH_RELEASED_ROWS"):
@@ -679,10 +683,9 @@ class WorkspaceCoordinator:
         """Each tick for a running turn: a fenced write the agent's MCP saw refused for a lost lock
         stops the turn now, not at the next heartbeat."""
         runner = self.runner
-        rmod = _runner_mod()
         if not runner.cfg.checkout_fence or not a.checkout.get("token"):
             return
-        lost = [r for r in self._call("_fence_refusals", self.fence_refusals, a) if r.code == rmod.checkout_fence.LOCK_LOST]
+        lost = [r for r in self._call("_fence_refusals", self.fence_refusals, a) if r.code == checkout_fence.LOCK_LOST]
         if lost:
             self._call("_revoke_artifact_peer", self._life_coord().revoke_artifact_peer, a)
             task = runner._safe_task(a.task_id)
@@ -709,14 +712,12 @@ class WorkspaceCoordinator:
 
     def send_release(self, task_id: str, lease: dict) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        r.mesh.release(rmod.Checkout(task_id, lease["token"], lease.get("generation"), "",
+        r.mesh.release(mesh_mod.Checkout(task_id, lease["token"], lease.get("generation"), "",
                                    lease.get("session_id", ""), lease.get("request_id", "")))
 
     def read_pending(self, task_id: str) -> dict | None:
         r = self.runner
-        rmod = _runner_mod()
-        row = r.store.mark(r.agent.name, task_id, rmod.RELEASE_PENDING)
+        row = r.store.mark(r.agent.name, task_id, runner_env.RELEASE_PENDING)
         try:
             data = json.loads(row[0]) if row and row[0] else None
         except ValueError:
@@ -725,32 +726,30 @@ class WorkspaceCoordinator:
 
     def write_pending(self, task_id: str, data: dict | None) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        r.store.mark(r.agent.name, task_id, rmod.RELEASE_PENDING, json.dumps(data) if data else "")
+        r.store.mark(r.agent.name, task_id, runner_env.RELEASE_PENDING, json.dumps(data) if data else "")
 
     def retry_release(self, task_id: str, pend: dict, forced: bool = False) -> bool:
         """One more try of a pending release, at most once per backoff step unless ``forced``.
         True when the record is gone (Mesh answered definitively, or the lease must have expired)."""
         r = self.runner
-        rmod = _runner_mod()
-        t = rmod.now()
-        if not forced and (rmod.parse_time(pend.get("next_at")) or t) > t:
+        t = store_mod.now()
+        if not forced and (selection_mod.parse_time(pend.get("next_at")) or t) > t:
             return False
         tries = int(pend.get("tries") or 0) + 1
         try:
             self._call("_send_release", self.send_release, task_id, pend)
         except MeshError as e:
             reason = str(e)[:200]
-            if (rmod.parse_time(pend.get("deadline")) or t) <= t:
+            if (selection_mod.parse_time(pend.get("deadline")) or t) <= t:
                 self._call("_write_pending", self.write_pending, task_id, None)
                 log.warning("%s: release #%s still failing: %s; lease expired by now, giving up after %d tries",
                             r.agent.name, task_id[:8], reason, tries)
                 return True
-            step = rmod.RELEASE_RETRY_SECONDS[min(tries, len(rmod.RELEASE_RETRY_SECONDS) - 1)]
+            step = runner_env.RELEASE_RETRY_SECONDS[min(tries, len(runner_env.RELEASE_RETRY_SECONDS) - 1)]
             if reason != pend.get("last_reason"):
                 log.warning("%s: release #%s still failing: %s", r.agent.name, task_id[:8], reason)
             self._call("_write_pending", self.write_pending, task_id, dict(pend, tries=tries, last_reason=reason,
-                                              next_at=rmod.iso(t + dt.timedelta(seconds=step))))
+                                              next_at=store_mod.iso(t + dt.timedelta(seconds=step))))
             return False
         self._call("_write_pending", self.write_pending, task_id, None)
         log.info("%s: release #%s retried: ok (try %d)", r.agent.name, task_id[:8], tries)
@@ -759,8 +758,7 @@ class WorkspaceCoordinator:
     def retry_releases(self) -> None:
         """Each tick: resend the releases that failed on the wire, on their own backoff."""
         r = self.runner
-        rmod = _runner_mod()
-        for task_id in list(r.store.marked(r.agent.name, rmod.RELEASE_PENDING)):
+        for task_id in list(r.store.marked(r.agent.name, runner_env.RELEASE_PENDING)):
             pend = self._call("_read_pending", self.read_pending, task_id)
             if pend is None:
                 self._call("_write_pending", self.write_pending, task_id, None)       # unreadable record: nothing to retry with
@@ -773,8 +771,7 @@ class WorkspaceCoordinator:
     def pending_checkout(self, a: Attempt) -> tuple[str, str] | None:
         """(session_id, request_id) of an acquire whose answer was lost, if one is remembered for this task."""
         r = self.runner
-        rmod = _runner_mod()
-        row = r.store.mark(r.agent.name, a.task_id, rmod.CHECKOUT_PENDING)
+        row = r.store.mark(r.agent.name, a.task_id, runner_env.CHECKOUT_PENDING)
         try:
             data = json.loads(row[0]) if row and row[0] else {}
         except ValueError:
@@ -794,7 +791,6 @@ class WorkspaceCoordinator:
         forgets it; a refused replay (the lease was released or expired) is retried once with
         fresh ids."""
         r = self.runner
-        rmod = _runner_mod()
         pending = self._call("_pending_checkout", self.pending_checkout, a)
         if fresh_once and (pending or self._call("_read_pending", self.read_pending, a.task_id) is not None):
             return False
@@ -802,7 +798,7 @@ class WorkspaceCoordinator:
         for _ in range(1 if fresh_once else 3):
             replay = pending is not None
             session_id, request_id = pending or (a.id, str(uuid.uuid4()))
-            r.store.mark(r.agent.name, a.task_id, rmod.CHECKOUT_PENDING,
+            r.store.mark(r.agent.name, a.task_id, runner_env.CHECKOUT_PENDING,
                             json.dumps({"session_id": session_id, "request_id": request_id}))
             try:
                 co = r.mesh.checkout(a.task_id, session_id, request_id, r.cfg.checkout_ttl_minutes)
@@ -820,7 +816,7 @@ class WorkspaceCoordinator:
                     flushed = True
                     if self._call("_retry_release", self.retry_release, a.task_id, held, forced=True):
                         continue
-                r.store.mark(r.agent.name, a.task_id, rmod.CHECKOUT_PENDING, "")
+                r.store.mark(r.agent.name, a.task_id, runner_env.CHECKOUT_PENDING, "")
                 if replay and e.status == 409:
                     pending = None                # the old lease is gone, or never was ours: start over
                     continue
@@ -833,9 +829,9 @@ class WorkspaceCoordinator:
                         "session_id": co.session_id, "request_id": co.request_id}
             if self._call("_needs_peer_lease_expiry", self._life_coord().needs_peer_lease_expiry):
                 checkout["expires_at"] = co.expires_at
-            r.store.update_with_marks(a, {rmod.named_result_wait.CHECKOUT_INCARNATION: incarnation},
+            r.store.update_with_marks(a, {named_result_wait.CHECKOUT_INCARNATION: incarnation},
                                          checkout=checkout)
-            r.store.mark(r.agent.name, a.task_id, rmod.CHECKOUT_PENDING, "")
+            r.store.mark(r.agent.name, a.task_id, runner_env.CHECKOUT_PENDING, "")
             if self._call("_read_pending", self.read_pending, a.task_id) is not None:
                 self._call("_write_pending", self.write_pending, a.task_id, None)      # a new lease: the old token is dead for good
             return True
@@ -845,17 +841,16 @@ class WorkspaceCoordinator:
         # This pending delivery is bound to the verified restored paths. A
         # second checkpoint generation before its ACK would erase that binding.
         runner = self.runner
-        rmod = _runner_mod()
         if "unsent_scope_recovery" in (a.wait or {}):
             return
         if runner._maintenance_held(a):
             return
         own = runner.agent.workspace_wait_release_minutes
         threshold = runner.cfg.workspace_wait_release_minutes if own is None else own
-        started = rmod.parse_time(a.wait.get("started")) or rmod.parse_time(a.updated_at)
+        started = selection_mod.parse_time(a.wait.get("started")) or selection_mod.parse_time(a.updated_at)
         if not requested and self._call("_umbrella_waits", self.umbrella_waits, a):
             requested = True                # an umbrella sleeps on its children: no lease, no delay
-        if not requested and (threshold <= 0 or not started or rmod.now() - started < dt.timedelta(minutes=threshold)):
+        if not requested and (threshold <= 0 or not started or store_mod.now() - started < dt.timedelta(minutes=threshold)):
             return
         if not requested and not self._call("_wait_frees_workspace", self.wait_frees_workspace, a.wait, threshold):
             return
@@ -865,7 +860,7 @@ class WorkspaceCoordinator:
         proc = runner.procs.get(a.id)
         if proc is not None:
             proc.poll()
-        if rmod.group_alive(a.pid, a.stamp):
+        if adapters_base.group_alive(a.pid, a.stamp):
             raise WorkspaceError("checkpoint: writer group still alive; lease retained")
         rows = runner.pool._checkpoint_rows(a.id)
         if rows and all(r["phase"] == "released" for r in rows) and not runner.pool.leased_to(a.id):
@@ -878,9 +873,8 @@ class WorkspaceCoordinator:
         """What a checkpoint manifest records about the attempt it suspends. ``task`` names
         the card in the slim fallback log line."""
         r = self.runner
-        rmod = _runner_mod()
         return {"session_id": a.session_id, "harness": a.harness, "task": a.task_id,
-                "checkpoint_generation": rmod.workspace_requests.generation(a),
+                "checkpoint_generation": workspace_requests.generation(a),
                 "cwd": str(r.agent.profile_dir), "workspaces": a.workspaces, "wait": a.wait}
 
     def umbrella_waits(self, a: Attempt) -> bool:
@@ -888,7 +882,6 @@ class WorkspaceCoordinator:
         when a child changes or someone writes (see ``_family_hold``), so it keeps no worktree
         lease meanwhile. Unreadable children are uncertainty: the lease stays."""
         r = self.runner
-        rmod = _runner_mod()
         if a.mode != "work" or not a.wait.get("kind") or not a.workspaces:
             return False
         if not self._call("_wait_frees_workspace", self.wait_frees_workspace, a.wait, 0):      # CI waits and unknown deadlines keep the tree
@@ -899,7 +892,7 @@ class WorkspaceCoordinator:
             task = r._task(a.task_id)
             if not int(task.get("subtask_count") or 0):
                 return False
-            return any(r.cats.category(k) in rmod.OPEN_CHILD for k in r.mesh.subtasks(a.task_id))
+            return any(r.cats.category(k) in runner_env.OPEN_CHILD for k in r.mesh.subtasks(a.task_id))
         except MeshError:
             return False
 
@@ -915,7 +908,6 @@ class WorkspaceCoordinator:
         A time wait that ends within the threshold would just re-lease at once;
         one with a missing or unreadable deadline keeps the slot too.
         """
-        rmod = _runner_mod()
         kind = wait.get("kind")
         if kind == "pipeline":
             return False
@@ -926,9 +918,9 @@ class WorkspaceCoordinator:
                     or contract.get("predicate") != "merged" or contract.get("state") != "opened"):
                 return False
         if wait.get("kind") == "time":
-            until = rmod.parse_time(wait.get("until"))
+            until = selection_mod.parse_time(wait.get("until"))
             # An unknown remainder is uncertainty, never permission to release.
-            if until is None or until - rmod.now() < dt.timedelta(minutes=threshold_minutes):
+            if until is None or until - store_mod.now() < dt.timedelta(minutes=threshold_minutes):
                 return False
         return True
 
@@ -940,7 +932,6 @@ class WorkspaceCoordinator:
         restart it on every refused admission.
         """
         r = self.runner
-        rmod = _runner_mod()
         own = r.agent.workspace_wait_release_minutes
         threshold = r.cfg.workspace_wait_release_minutes if own is None else own
         if (threshold <= 0 or a.state != "ready" or not r.pool.leased_to(a.id)
@@ -952,11 +943,11 @@ class WorkspaceCoordinator:
             value = json.loads(saved[0]) if saved else {}
         except (ValueError, TypeError):
             value = {}
-        started = rmod.parse_time(value.get("since")) if isinstance(value, dict) and value.get("attempt") == a.id else None
+        started = selection_mod.parse_time(value.get("since")) if isinstance(value, dict) and value.get("attempt") == a.id else None
         if started is None:
-            r.store.mark(a.agent, a.task_id, key, json.dumps({"attempt": a.id, "since": rmod.iso()}))
+            r.store.mark(a.agent, a.task_id, key, json.dumps({"attempt": a.id, "since": store_mod.iso()}))
             return
-        if rmod.now() - started < dt.timedelta(minutes=threshold):
+        if store_mod.now() - started < dt.timedelta(minutes=threshold):
             return
         # A hold never grants ownership. Re-read immediately before capture;
         # unknown ownership retains the source rather than releasing it.
@@ -968,11 +959,10 @@ class WorkspaceCoordinator:
         """Fresh canonical config vs. the one this process runs. Only the requested repo may differ;
         credentials are not compared (rotation is not drift)."""
         runner = self.runner
-        rmod = _runner_mod()
         if runner.cfg.source is None:
             return "no config source", None
         try:
-            fresh = rmod.config_mod.load(runner.cfg.source)
+            fresh = config_mod.load(runner.cfg.source)
         except Exception:
             return "config unreadable", None
 
@@ -1004,7 +994,7 @@ class WorkspaceCoordinator:
             return "repository config drift", None
         if local:
             try:
-                return "", rmod.local_canon.configured_source(fresh, repo_name)
+                return "", local_canon.configured_source(fresh, repo_name)
             except ValueError:
                 return "local canonical source not registered", None
         specs = runner.access.lane_repos(theirs[runner.agent.name].repos, fresh.host_repositories)
@@ -1015,12 +1005,11 @@ class WorkspaceCoordinator:
         """Attach one newly configured repo to a waiting attempt. Existing leases, session and
         checkpoint are untouched; intent mark + lease + commit make a crash at any point retryable."""
         runner = self.runner
-        rmod = _runner_mod()
         a = runner.store.get(request['attempt'])
         if (a is None or a.agent != runner.agent.name or a.task_id != request['task']
                 or a.state != 'waiting'):
             return 'rejected_identity_or_state'
-        if rmod.workspace_requests.generation(a) != request['generation']:
+        if workspace_requests.generation(a) != request['generation']:
             return 'rejected_wait_generation'
         if runner._maintenance_held(a):
             return 'rejected_maintenance_hold'
@@ -1031,11 +1020,11 @@ class WorkspaceCoordinator:
             saved = runner.store.mark(a.agent, a.task_id, key)
             journal = json.loads(saved[0]) if saved and saved[0] else None
             finished = bool(journal and journal.get('phase') == 'done')
-            if journal is None and request['expires'] <= int(rmod.time.time()):
+            if journal is None and request['expires'] <= int(time.time()):
                 return 'expired'
-            if a.pid and rmod.group_alive(a.pid, a.stamp):
+            if a.pid and adapters_base.group_alive(a.pid, a.stamp):
                 return 'rejected_active_writer'
-            if rmod.repo_admission.journal_unsafe(runner.pool, runner.store, a, repo):
+            if repo_admission.journal_unsafe(runner.pool, runner.store, a, repo):
                 return 'rejected_checkpointed'
             if not a.workspaces:
                 return 'rejected_no_workspaces'
@@ -1045,10 +1034,10 @@ class WorkspaceCoordinator:
             if reason:
                 return 'rejected_config'
             if runner.access.mesh and not any(
-                    s.name == repo and rmod.repo_admission.spec_digest(s) == rmod.repo_admission.spec_digest(spec)
+                    s.name == repo and repo_admission.spec_digest(s) == repo_admission.spec_digest(spec)
                     for s in runner.lane_repos):
                 return 'rejected_config'          # under Mesh access a config entry alone grants nothing
-            if rmod.repo_admission.spec_digest(spec) != request['spec']:
+            if repo_admission.spec_digest(spec) != request['spec']:
                 return 'rejected_spec_mismatch'
             pool_name = runner.pool._pool(repo)
             rows = [r for r in runner.pool.rows() if r['attempt'] == a.id]
@@ -1108,11 +1097,11 @@ class WorkspaceCoordinator:
                 if value:
                     message = message.replace(value, '[redacted]')
             error = {'stage': stage, 'type': type(exc).__name__,
-                     'message': rmod.startup_error_excerpt(message)}
+                     'message': runner_messages.startup_error_excerpt(message)}
             log.warning('repo admission failed: request=%s attempt=%s repo=%s stage=%s %s: %s; '
                         'existing workspaces and leases preserved', request['request_id'], a.id,
                         repo, stage, error['type'], error['message'])
-            return {'status': 'failed_preserved', 'at': int(rmod.time.time()), 'error': error}
+            return {'status': 'failed_preserved', 'at': int(time.time()), 'error': error}
 
     def admission_notice(self, a: Attempt, *, reissued: dict[str, str] | None = None) -> str:
         r = self.runner
@@ -1130,12 +1119,11 @@ class WorkspaceCoordinator:
 
     def workspace_request(self, request: dict) -> str:
         r = self.runner
-        rmod = _runner_mod()
         a = r.store.get(request['attempt'])
         if (a is None or a.agent != r.agent.name or a.task_id != request['task']
                 or a.state != 'waiting'):
             return 'rejected_identity_or_state'
-        if rmod.workspace_requests.generation(a) != request['generation']:
+        if workspace_requests.generation(a) != request['generation']:
             return 'rejected_wait_generation'
         if r._maintenance_held(a):
             return 'rejected_maintenance_hold'
@@ -1144,7 +1132,7 @@ class WorkspaceCoordinator:
             leases = r.pool.leased_to(a.id)
             if rows and all(row['phase'] == 'released' for row in rows) and not leases:
                 return 'suspended'  # crash after release, before receipt (even past TTL)
-            if request['expires'] <= int(rmod.time.time()):
+            if request['expires'] <= int(time.time()):
                 return 'expired'
             if not leases:
                 return 'rejected_no_lease'
@@ -1152,7 +1140,7 @@ class WorkspaceCoordinator:
             task = r._task(a.task_id)
             if not r._still_ours(task, a.mode):
                 return 'rejected_ownership'
-            if request['expires'] <= int(rmod.time.time()):
+            if request['expires'] <= int(time.time()):
                 return 'expired'
             self._call("_suspend_waiting", self.suspend_waiting, a, requested=True)
             return 'suspended' if not r.pool.leased_to(a.id) else 'rejected_no_release'
@@ -1171,15 +1159,14 @@ class WorkspaceCoordinator:
         This removes only the exception backoff, never any admission/native gate.
         """
         runner = self.runner
-        rmod = _runner_mod()
         key = (a.id, "resume")
         held = runner._checkpoint_quarantine.get(key)
         if not held or held["deadline"] != runner._quarantine.get(key):
             return
         if (a.state != "ready" or a.agent != runner.agent.name
-                or held["attempt"] != a.id or held["generation"] != rmod.workspace_requests.generation(a)
+                or held["attempt"] != a.id or held["generation"] != workspace_requests.generation(a)
                 or not held["sources"] or held["sources"] != sorted(a.workspaces)
-                or rmod.group_alive(a.pid, a.stamp) or runner.pool.leased_to(a.id)):
+                or adapters_base.group_alive(a.pid, a.stamp) or runner.pool.leased_to(a.id)):
             return
         rows = runner.pool._checkpoint_rows(a.id)
         if (not rows or any(r["phase"] != "released" for r in rows)
@@ -1213,12 +1200,11 @@ class WorkspaceCoordinator:
         check per tick, no git: the wait ends when that attempt ends or releases the slot (and is
         re-examined after TASK_HOLD_SECONDS, in case the holder moved to another branch)."""
         r = self.runner
-        rmod = _runner_mod()
         wait = r._branch_wait.get(a.id)
         if wait is None:
             return False
         holder, path, recheck = wait
-        if rmod.time.monotonic() < recheck and r.pool.attempt_holds_slot(holder, path):
+        if time.monotonic() < recheck and r.pool.attempt_holds_slot(holder, path):
             return True
         del r._branch_wait[a.id]
         return False
@@ -1226,12 +1212,11 @@ class WorkspaceCoordinator:
     def hold_for_branch(self, a: Attempt, exc: BranchInUse) -> None:
         """The branch to restore is checked out elsewhere: a hold, not a failed resume."""
         r = self.runner
-        rmod = _runner_mod()
         if exc.live:
             r._branch_wait[a.id] = (exc.holder_attempt, exc.holder_path,
-                                       rmod.time.monotonic() + rmod.TASK_HOLD_SECONDS)
+                                       time.monotonic() + start_gate_mod.TASK_HOLD_SECONDS)
         else:
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, str(exc)[:200])
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, str(exc)[:200])
         self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, str(exc), episode="resume branch")
 
     def restore_session_verdict(self, a: Attempt, paths: list[str], restored: list[dict]) -> tuple[bool, str]:
@@ -1272,10 +1257,9 @@ class WorkspaceCoordinator:
         interactive driver, whose per-session settings take hooks (tui_driver.harness_argv). Headless
         ``claude -p`` and Codex get no such hook from the runner."""
         r = self.runner
-        rmod = _runner_mod()
         adapter = r.adapter_for(a.harness)
         return (a.harness == "claude" and getattr(adapter, "name", "") == "claude"
-                and isinstance(adapter, rmod.interactive.InteractiveAdapter) and rmod.interactive.GUARD.is_file())
+                and isinstance(adapter, interactive.InteractiveAdapter) and interactive.GUARD.is_file())
 
     def restore_moves(self, a: Attempt, paths: list[str]) -> dict[str, str]:
         """{old: new} of the slots this restore changed, from the checkpoint journal; {} when the journal
@@ -1310,7 +1294,6 @@ class WorkspaceCoordinator:
         """The marks that record a guarded moved restore, and how many slots moved. Each move is recorded
         under the old path and its physical path (the session may have been told either), leading to the
         path the session is told now; earlier moves of the same session follow it (``path_guard.chain``)."""
-        rmod = _runner_mod()
         moves = self._call("_restore_moves", self.restore_moves, a, paths)
         told = dict(zip(paths, self._call("_issued_paths", self.issued_paths, a.id, paths)))
         fresh = {stale: told[new] for old, new in moves.items()
@@ -1318,29 +1301,27 @@ class WorkspaceCoordinator:
         current = set(paths) | set(told.values())
         marks = {}
         for key in (self._const("WORKSPACE_MOVES"), self._const("MOVED_NOTICE")):
-            chained = rmod.path_guard.chain(self._call("_session_moves", self.session_moves, a, key) or {}, fresh, current)
+            chained = path_guard.chain(self._call("_session_moves", self.session_moves, a, key) or {}, fresh, current)
             marks[key] = json.dumps({"session_id": a.session_id, "attempt": a.id, "moves": chained})
         return marks, len(moves)
 
     def moved_notice(self, a: Attempt) -> str:
         """The block that opens the first resumed turn after a move ("" when there is nothing to tell)."""
-        rmod = _runner_mod()
-        return rmod.prompts.moved_workspaces_block(self._call("_session_moves", self.session_moves, a, self._const("MOVED_NOTICE")) or {})
+        return prompts.moved_workspaces_block(self._call("_session_moves", self.session_moves, a, self._const("MOVED_NOTICE")) or {})
 
     def path_guard_launch(self, a: Attempt) -> str | None:
         """Prepare the path guard for resuming ``a``'s session: "" when the session has no moved working
         copies, the map file the driver installs the guard from, or None when the session has moves but
         this launch cannot carry the guard (then it must not resume)."""
         r = self.runner
-        rmod = _runner_mod()
         moves = self._call("_session_moves", self.session_moves, a, self._const("WORKSPACE_MOVES"))
         if moves == {}:
             return ""
         if moves is None or not self._call("_path_guard_ready", self.path_guard_ready, a):
             return None
-        path = rmod.path_guard.moves_path(rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id)
+        path = path_guard.moves_path(interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id)
         try:
-            rmod.path_guard.write(path, moves)
+            path_guard.write(path, moves)
         except OSError as exc:
             log.warning("%s: #%s path guard map not written: %s", r.agent.name, a.task8, exc)
             return None
@@ -1383,16 +1364,15 @@ class WorkspaceCoordinator:
     @staticmethod
     def git_status(path: str, *, write_policy: LaneWritePolicy | None = None) -> list[str] | None:
         """``git status --short`` of a working copy: its lines, or None when it cannot be read."""
-        rmod = _runner_mod()
         try:
             if write_policy is not None:
                 # Git's short format has significant leading spaces on the first line.
-                done = rmod.run_workspace_git(["git", "-C", path, "status", "--short"], env=dict(os.environ),
+                done = workspace_mod._run_git(["git", "-C", path, "status", "--short"], env=dict(os.environ),
                                          timeout=15, write_policy=write_policy)
             else:
-                done = rmod.subprocess.run(["git", "-C", path, "status", "--short"], capture_output=True, text=True,
+                done = subprocess.run(["git", "-C", path, "status", "--short"], capture_output=True, text=True,
                                       timeout=15)
-        except (OSError, WorkspaceError, rmod.subprocess.SubprocessError):
+        except (OSError, WorkspaceError, subprocess.SubprocessError):
             return None
         if done.returncode != 0:
             return None
@@ -1401,12 +1381,11 @@ class WorkspaceCoordinator:
     def pool_full(self) -> bool:
         """Record disk pressure or full repositories. Callers apply the task's workspace plan."""
         runner = self.runner
-        rmod = _runner_mod()
         full = [r.name for r in runner.lane_repos if runner.pool.full(r.name)]
         disk = runner.pool.disk_hold()
         hold = disk
         if full and not disk:
-            held = len(runner.store.by_state(runner.agent.name, rmod.ACTIVE + ("waiting", "ready")))
+            held = len(runner.store.by_state(runner.agent.name, store_mod.ACTIVE + ("waiting", "ready")))
             hold = f"worktree pool full: {', '.join(full)} ({held} open tasks hold them)"
             if stuck := runner.pool.held_slots(full):
                 hold += "; held: " + "; ".join(stuck)
@@ -1422,17 +1401,16 @@ class WorkspaceCoordinator:
         lease or model turn. One durable handoff comment per distinct fact set; transient slot
         waits are left to the existing pool hold. Never changes config, clones or other leases."""
         runner = self.runner
-        rmod = _runner_mod()
         if not runner.gitlab:
             return False
         if links is None:
-            links = rmod.checkout_scope.visible_links(runner, a.task_id)
+            links = checkout_scope.visible_links(runner, a.task_id)
         if not links:
             return False                       # unreadable or absent: the normal path decides
         approved = [s for ag in runner.cfg.agents for s in ag.repos]
         leased = {r["pool"].split("/", 1)[1] for r in runner.pool.rows()
                   if r["attempt"] == a.id and r["state"] == "leased"}
-        verdict = rmod.repo_requirements.check(
+        verdict = repo_requirements.check(
             links, runner.gitlab.base_url, agent_repos=list(runner.lane_repos), approved_repos=approved,
             leased_repos=leased, checkpoint_open=bool(runner.pool._checkpoint_rows(a.id)),
             resuming=bool(a.workspaces), pool_full=runner.pool.full, config_only=resume,
@@ -1507,8 +1485,7 @@ class WorkspaceCoordinator:
         durable fact set is handed off once, like the first one; when nothing durable blocks any more the
         mark is cleared and the ordinary start decides. Unreadable links hold nothing."""
         r = self.runner
-        rmod = _runner_mod()
-        if not r.gitlab or rmod.metadata_only(task, mode):
+        if not r.gitlab or workspace_scope.metadata_only(task, mode):
             return ""
         tid = task["id"]
         seen = r.store.mark(r.agent.name, tid, self._const("REPO_PREFLIGHT"))
@@ -1518,7 +1495,7 @@ class WorkspaceCoordinator:
         stamp = ((task.get("updated_at") or "") + "|" + ",".join(sorted(spec.name for spec in r.lane_repos))
                  + "|" + r.access.stamp())
         cached = r._repo_hold_checked.get(tid)
-        if cached and cached[0] == stamp and rmod.time.monotonic() - cached[1] < self._const("REPO_HOLD_RECHECK_SECONDS"):
+        if cached and cached[0] == stamp and time.monotonic() - cached[1] < self._const("REPO_HOLD_RECHECK_SECONDS"):
             return cached[2]
         try:
             links = r.mesh.vcs_links(tid)
@@ -1527,7 +1504,7 @@ class WorkspaceCoordinator:
         approved = [spec for agent in r.cfg.agents for spec in agent.repos]
         # durable facts only: a full pool is a transient fact of the start path, and letting it into this
         # fingerprint would hand the same refusal off again every time a slot fills or frees
-        verdict = rmod.repo_requirements.check(links, r.gitlab.base_url, agent_repos=list(r.lane_repos),
+        verdict = repo_requirements.check(links, r.gitlab.base_url, agent_repos=list(r.lane_repos),
                                           approved_repos=approved, access=r.access.current)
         reason = ""
         if verdict.durable:
@@ -1538,16 +1515,15 @@ class WorkspaceCoordinator:
             reason = f"repository preflight: {verdict.reason}; required={verdict.project or '-'}"
         else:
             r.store.mark(r.agent.name, tid, self._const("REPO_PREFLIGHT"), "")
-        r._repo_hold_checked[tid] = (stamp, rmod.time.monotonic(), reason)
+        r._repo_hold_checked[tid] = (stamp, time.monotonic(), reason)
         return reason
 
     def recheck_slots(self) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        if rmod.time.monotonic() - r._last_recheck < 600:
+        if time.monotonic() - r._last_recheck < 600:
             return
-        r._last_recheck = rmod.time.monotonic()
-        open_ids = {a.id for a in r.store.by_state(r.agent.name, rmod.ACTIVE + ("waiting", "ready"))}
+        r._last_recheck = time.monotonic()
+        open_ids = {a.id for a in r.store.by_state(r.agent.name, store_mod.ACTIVE + ("waiting", "ready"))}
         try:
             r.pool.audit_admin()             # holds and logs free slots whose admin link went bad
         except Exception as e:
@@ -1582,9 +1558,8 @@ class WorkspaceCoordinator:
         continuation (``_turn_cap_carry``; leases otherwise take free rows only, and a WAIT restores
         into a fresh lease), so only its attempt's own task decides whether anyone will want it."""
         r = self.runner
-        rmod = _runner_mod()
         a = r.store.get(slot["attempt"]) if slot["attempt"] else None
-        if a is None or a.agent != r.agent.name or a.state not in rmod.FINISHED_ATTEMPT:
+        if a is None or a.agent != r.agent.name or a.state not in runner_env.FINISHED_ATTEMPT:
             return ""
         try:
             task = r._task(a.task_id)
@@ -1603,8 +1578,8 @@ class WorkspaceCoordinator:
         if r.store.open_for_task(r.agent.name, a.task_id):
             return ""
         hours = r.cfg.dead_slot_hours
-        held_since = rmod.parse_time(slot["updated_at"])
-        if hours > 0 and held_since and rmod.now() - held_since >= dt.timedelta(hours=hours):
+        held_since = selection_mod.parse_time(slot["updated_at"])
+        if hours > 0 and held_since and store_mod.now() - held_since >= dt.timedelta(hours=hours):
             newer = [b for b in r.store.on_task(a.task_id)
                      if b.agent == r.agent.name and b.id != a.id and b.created_at > a.created_at]
             if not newer:
@@ -1616,16 +1591,15 @@ class WorkspaceCoordinator:
         saving the work on a never-pushed ref. Each slot is looked at once an hour, a few per pass;
         a slot whose work cannot be saved stays held."""
         r = self.runner
-        rmod = _runner_mod()
-        freed, budget, at = [], rmod.DEAD_SLOT_PER_TICK, rmod.time.monotonic()
+        freed, budget, at = [], runner_env.DEAD_SLOT_PER_TICK, time.monotonic()
         for slot in r.pool.rows():
             if budget <= 0:
                 break
             path = slot["path"]
-            if slot["state"] != "held" or slot["note"] != rmod.DIRTY_HOLD_NOTE or not slot["attempt"]:
+            if slot["state"] != "held" or slot["note"] != workspace_mod.DIRTY_HOLD_NOTE or not slot["attempt"]:
                 r._dead_slot_seen.pop(path, None)
                 continue
-            if at - r._dead_slot_seen.get(path, -rmod.DEAD_SLOT_RECHECK) < rmod.DEAD_SLOT_RECHECK:
+            if at - r._dead_slot_seen.get(path, -runner_env.DEAD_SLOT_RECHECK) < runner_env.DEAD_SLOT_RECHECK:
                 continue
             r._dead_slot_seen[path] = at
             budget -= 1
@@ -1653,7 +1627,6 @@ class WorkspaceCoordinator:
         as at settle). A decision request saved as one keeps even empty snapshots: its reopening continues
         the same session, and its few notes cost little. An unreadable card keeps them for a later pass."""
         r = self.runner
-        rmod = _runner_mod()
         if not note.get("snapshot_work") and note.get("decision_request") is not True:
             if not r.pool.checkpoints_hold_work(str(note["attempt"])):
                 return "snapshots hold no work"
@@ -1665,7 +1638,7 @@ class WorkspaceCoordinator:
         if task is None:
             return "task no longer exists"
         category = r.cats.category(task)
-        request = note.get("decision_request") is True or rmod.DECISION_REQUEST_LABEL in (task.get("labels") or [])
+        request = note.get("decision_request") is True or effects_mod.DECISION_REQUEST_LABEL in (task.get("labels") or [])
         if category == "cancelled" or (category == "done" and not request):
             return f"task is {category}"
         return ""
@@ -1679,13 +1652,12 @@ class WorkspaceCoordinator:
         which also orders slots (``WorkspacePool._returning_sources``). A card with an open attempt is left
         alone: that attempt adopts or has adopted the snapshots."""
         r = self.runner
-        rmod = _runner_mod()
         from .pool_ops import OWNERSHIP_KEEP_DAYS
-        since = rmod.iso(rmod.now() - dt.timedelta(days=OWNERSHIP_KEEP_DAYS))
+        since = store_mod.iso(store_mod.now() - dt.timedelta(days=OWNERSHIP_KEEP_DAYS))
         rows = r.store.db.execute(
             "SELECT task_id, value FROM marks WHERE agent=? AND key=? AND value<>'' AND at>=? ORDER BY at",
             (r.agent.name, self._const("OWNERSHIP_LOSS"), since)).fetchall()
-        retired, budget, at = [], rmod.OWNERSHIP_RETIRE_PER_PASS, rmod.time.monotonic()
+        retired, budget, at = [], runner_env.OWNERSHIP_RETIRE_PER_PASS, time.monotonic()
         for task_id, value in rows:
             if budget <= 0:
                 break
@@ -1695,7 +1667,7 @@ class WorkspaceCoordinator:
                 continue
             if not isinstance(note, dict) or not note.get("checkpointed") or not note.get("attempt"):
                 continue
-            if at - r._ownership_seen.get(task_id, -rmod.OWNERSHIP_RETIRE_RECHECK) < rmod.OWNERSHIP_RETIRE_RECHECK:
+            if at - r._ownership_seen.get(task_id, -runner_env.OWNERSHIP_RETIRE_RECHECK) < runner_env.OWNERSHIP_RETIRE_RECHECK:
                 continue
             r._ownership_seen[task_id] = at
             budget -= 1
@@ -1723,8 +1695,7 @@ class WorkspaceCoordinator:
     def attempt_repos(self, a: Attempt) -> list:
         """Ordinary lane grants plus local bindings owned by this exact attempt."""
         r = self.runner
-        rmod = _runner_mod()
-        local = rmod.local_canon.attempt_specs(r, a)
+        local = local_canon.attempt_specs(r, a)
         names = {s.name for s in r.lane_repos}
         if names & {s.name for s in local}:
             raise WorkspaceError("local canonical binding conflicts with lane inventory")
@@ -1735,7 +1706,6 @@ class WorkspaceCoordinator:
         repository stays registered while this lane holds rows of it, so running leases, release
         and restore keep working; only new starts and turns see the narrower list."""
         r = self.runner
-        rmod = _runner_mod()
         if hasattr(r, "_repo_hold_checked"):
             r._repo_hold_checked.clear()       # a new revision re-reads every held card at once
         # and lifts the failed-start backoff an access refusal set: the grant is the input that refusal
@@ -1750,9 +1720,9 @@ class WorkspaceCoordinator:
                     if held is getattr(r, "_resume_hold", None):
                         getattr(r, "_resume_hold_reason", {}).pop(key, None)
             mine.clear()
-        rmod.local_canon.register_held(r)
+        local_canon.register_held(r)
         if not r.access.mesh:
             return
         lane = r.lane_repos
-        rmod.repo_access.sync_pool_inventory(r.pool, r.cfg.host_repositories, lane)
+        repo_access.sync_pool_inventory(r.pool, r.cfg.host_repositories, lane)
         r.access.note_legacy_drift(r.agent.repos, lane)

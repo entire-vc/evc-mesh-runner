@@ -355,9 +355,8 @@ def sync_lane(runner, lane) -> None:
     reload = getattr(runner, "config_reload", None)
     if reload is None or reload.path is None:
         return
-    from .runner import AgentRunner
     cfg = runner.cfg
-    if not isinstance(lane, AgentRunner) or lane.cfg is cfg:
+    if not getattr(lane, "_is_agent_runner", False) or lane.cfg is cfg:
         return
     agent = next(agent for agent in cfg.agents if agent.name == lane.agent.name)
     try:

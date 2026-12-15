@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import uuid
+import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import prechange_verdict, review_cap, source_review
@@ -24,16 +25,31 @@ from .wake import (
     typed_wait,
     vcs_event,
 )
+from . import first_start as first_start_mod
+from . import marks
+from . import runner_env
+from . import runner_messages
+from . import store as store_mod
+from . import wake as wake_mod
+
 
 if TYPE_CHECKING:
     from .runner import AgentRunner
 
 log = logging.getLogger("mesh_runner")
 
-
-def _runner_mod():
-    from . import runner as runner_mod
-    return runner_mod
+REVIEW_UNSTARTABLE = marks.MarkKey("review_unstartable", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+REVIEW_UNSTARTABLE_SIG = marks.MarkKey("review_unstartable_sig", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+REVIEW_GATE_HOLD = marks.MarkKey("review_gate_hold", scope=marks.TASK_SCOPE, codec=marks.ISO, default=None)
+REVIEW_GATE_HOLD_N = marks.MarkKey("review_gate_hold_n", scope=marks.TASK_SCOPE, codec=marks.INT, default=None)
+REVIEW_UNSTARTABLE_TOLD = marks.MarkKey(
+    "review_unstartable_told", scope=marks.TASK_WIDE_SCOPE, codec=marks.STR, default=""
+)
+REVIEW_FED = marks.MarkKey("review_fed", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+REVIEW_REFEED_UNVERDICTED = marks.MarkKey(
+    "review_refeed_unverdicted", scope=marks.TASK_SCOPE, codec=marks.STR, default=""
+)
+REVIEW_REJECTED = marks.MarkKey("review_rejected", scope=marks.TASK_SCOPE, codec=marks.BOOL, default=None)
 
 
 class ReviewCoordinator:
@@ -41,6 +57,10 @@ class ReviewCoordinator:
 
     def __init__(self, runner: AgentRunner | Any) -> None:
         self.runner = runner
+
+    def _marks(self) -> marks.MarkStore:
+        r = self.runner
+        return marks.MarkStore(r.store, agent=getattr(getattr(r, "agent", None), "name", None))
 
     @classmethod
     def for_runner(cls, runner: AgentRunner | Any) -> ReviewCoordinator:
@@ -73,7 +93,7 @@ class ReviewCoordinator:
 
     @staticmethod
     def hours_since(since: dt.datetime) -> int:
-        return int((_runner_mod().now() - since).total_seconds() // 3600)
+        return int((store_mod.now() - since).total_seconds() // 3600)
 
     @staticmethod
     def heads(targets: list[tuple[str, str]], gl: GitLabReads | None) -> list[str] | None:
@@ -105,7 +125,6 @@ class ReviewCoordinator:
 
     def has_verdict_candidate(self, comments: list[dict], since: dt.datetime, theirs, mine) -> bool:
         r = self.runner
-        rmod = _runner_mod()
         for c in reversed(comments):
             at = parse_time(c.get("created_at"))
             if at is None or at < since:
@@ -117,7 +136,7 @@ class ReviewCoordinator:
             pattern = mine if author == r.agent_id else theirs
             if pattern is None:
                 continue
-            if any(not rmod.ENUMERATED_VERDICTS.search(rmod.verdict_line(body, m)[0]) for m in pattern.finditer(body)):
+            if any(not runner_env.ENUMERATED_VERDICTS.search(runner_messages.verdict_line(body, m)[0]) for m in pattern.finditer(body)):
                 return True
         return False
 
@@ -132,7 +151,6 @@ class ReviewCoordinator:
         (exact contract, route record, actor and native execution attestation).
         ``hit``, when given, receives the comment that carries the verdict."""
         r = self.runner
-        rmod = _runner_mod()
         theirs = self._call("_verdict_re", self.verdict_re)
         mine = self._call("_verdict_re", lambda own=True: self.verdict_re(own=own), own=True)
         if not self._call("_has_verdict_candidate", self.has_verdict_candidate, comments, since, theirs, mine):
@@ -142,7 +160,7 @@ class ReviewCoordinator:
         mesh = getattr(r, "mesh", None)
         route = prechange_verdict.lookup_route(tid, home, mesh)
         route_record, store_error = route.record, route.error
-        durable_prechange = r._has_durable_prechange_mark(tid) or route.known
+        durable_prechange = self._call("_has_durable_prechange_mark", r._coord("gate").has_durable_prechange_mark, tid) or route.known
         may_be_truncated = len(comments) >= 20
         if route.inactive:
             closed_at = route.closed_at
@@ -179,7 +197,7 @@ class ReviewCoordinator:
         if not is_legacy_v1 and tid and (
                 isinstance(route_record, dict)
                 or (isinstance(contract, dict) and contract.get("version") == 2)):
-            r._remember_prechange_v2_known(tid)
+            self._call("_remember_prechange_v2_known", r._coord("gate").remember_prechange_v2_known, tid)
 
         for c in reversed(comments):
             at = parse_time(c.get("created_at"))
@@ -193,7 +211,7 @@ class ReviewCoordinator:
             if pattern is None:
                 continue
             found = [m for m in pattern.finditer(body)
-                     if not rmod.ENUMERATED_VERDICTS.search(rmod.verdict_line(body, m)[0])]
+                     if not runner_env.ENUMERATED_VERDICTS.search(runner_messages.verdict_line(body, m)[0])]
             if not found:
                 continue
             m = found[-1]
@@ -225,7 +243,7 @@ class ReviewCoordinator:
                                 (tid or "?")[:8], why)
                     continue
             who = c.get("author_name") or (c.get("author") or {}).get("name") or "someone"
-            line = rmod.verdict_line(body, m)[1].strip() or m.group(0).strip()
+            line = runner_messages.verdict_line(body, m)[1].strip() or m.group(0).strip()
             if hit is not None:
                 hit.append(c)
             return f"review verdict {groups.get('verdict') or m.group(0)} by {who}: {line[:200]}"
@@ -239,10 +257,9 @@ class ReviewCoordinator:
         (Mesh clock, the same clock as everyone else's comments); without one, the
         end of its last turn — never when the runner noticed the attempt closed."""
         r = self.runner
-        rmod = _runner_mod()
         best = None
         for a in r.store.by_state(r.agent.name, ("completed",)):
-            if a.task_id != task_id or a.mode != "work" or not a.turns or a.note.startswith(rmod.LEFT_WHILE_IDLE):
+            if a.task_id != task_id or a.mode != "work" or not a.turns or a.note.startswith(first_start_mod.LEFT_WHILE_IDLE):
                 continue
             closed = parse_time(a.updated_at)
             if closed is None:
@@ -253,7 +270,7 @@ class ReviewCoordinator:
             for c in comments:
                 at = parse_time(c.get("created_at"))
                 author = c.get("author_id") or (c.get("author") or {}).get("id")
-                if (author == r.agent_id and at and begun - rmod.CLOCK_SLACK <= at <= closed + rmod.CLOCK_SLACK
+                if (author == r.agent_id and at and begun - runner_env.CLOCK_SLACK <= at <= closed + runner_env.CLOCK_SLACK
                         and not (c.get("body") or "").startswith("[runner")):   # the runner writes as the agent
                     last = c
             if last is not None:
@@ -278,14 +295,13 @@ class ReviewCoordinator:
         ``ask_agent``), as an Outcome; None when it holds none, Mesh cannot be read, or the wait is one this
         runner does not act on. Text in the agent's comments is not read."""
         r = self.runner
-        rmod = _runner_mod()
         try:
             wait = r.mesh.active_wait(task["id"], r.agent_id)
         except (MeshError, OSError):
             return None
         if not isinstance(wait, dict) or not wait.get("id"):
             return None
-        declared = from_typed({"kind": "wait", "wait_id": wait["id"]}, wait, rmod.now(), task["id"][:8],
+        declared = from_typed({"kind": "wait", "wait_id": wait["id"]}, wait, store_mod.now(), task["id"][:8],
                               merge=r.merge_enabled, shared_result=r.cfg.shared_result_waits)
         if declared.extra.get("ci_default") or declared.extra.get("mr_default"):
             declared = r._default_baseline(declared)
@@ -297,8 +313,6 @@ class ReviewCoordinator:
         (merged, closed, a new head, a pipeline finished), or the wait the agent still holds in Mesh
         (``declared``, see ``_own_declared_wait``) being over."""
         r = self.runner
-        rmod = _runner_mod()
-        from .wake_dispatcher import WakeDispatcher
         if not hasattr(r, "_review_ci_delivery"):
             r._review_ci_delivery = {}
             r._review_ci_observation = {}
@@ -316,10 +330,10 @@ class ReviewCoordinator:
                 who = c.get("author_name") or (c.get("author") or {}).get("name") or "someone"
                 return f"{who} commented: {(c.get('body') or '')[:300]}"
             if task.get("human_gate"):
-                r.store.mark(r.agent.name, task["id"], "gate_seen", "1")
+                self._marks().set(runner_env.GATE_SEEN_MARK, True, task["id"])
                 return ""
-            seen = r.store.mark(r.agent.name, task["id"], "gate_seen")
-            seen_at = parse_time(seen[1]) if seen else None
+            seen = self._marks().get_entry(runner_env.GATE_SEEN_MARK, task["id"])
+            seen_at = seen.at if seen else None
             return "the human gate on your question was lifted" if seen_at and seen_at > since else ""
         try:
             links = r.mesh.vcs_links(task["id"])
@@ -343,7 +357,7 @@ class ReviewCoordinator:
             return f"{who} commented: {(c.get('body') or '')[:300]}"
         ci_delivered = lambda key: self._call(
             "_ci_delivered",
-            lambda tid, k: WakeDispatcher.for_runner(r).ci_delivered(tid, k),
+            lambda tid, k: r._coord("wake").ci_delivered(tid, k),
             task["id"],
             key,
         )
@@ -359,7 +373,7 @@ class ReviewCoordinator:
             except Exception:
                 log.info("%s: #%s typed VCS wait UNKNOWN; baseline retained", r.agent.name, task["id"][:8])
                 return ""
-        event = vcs_event(links, since, rmod.SELF_ECHO)
+        event = vcs_event(links, since, runner_env.SELF_ECHO)
         if event:
             return event
         if declared and declared.kind in ("pipeline", "mr"):
@@ -367,15 +381,15 @@ class ReviewCoordinator:
                 targets.insert(0, (declared.kind, declared.target))
         elif declared and declared.is_wait:
             wait = {"kind": declared.kind, "target": declared.target, "handle": declared.handle,
-                    "until": declared.until.isoformat() if declared.until else "", "since": rmod.iso(since),
-                    "started": rmod.iso(since)}
-            event = rmod.wake_check(r.mesh, r.cats, None, task, wait, r.agent_id, [], rmod.now(),
+                    "until": declared.until.isoformat() if declared.until else "", "since": store_mod.iso(since),
+                    "started": store_mod.iso(since)}
+            event = wake_mod.check(r.mesh, r.cats, None, task, wait, r.agent_id, [], store_mod.now(),
                                     max_wait=dt.timedelta(days=3650))
             if event:
                 return f"your {declared.line.strip()[:120]} is over: {event}"
         for kind, target in targets:
             try:
-                event = changed_since(gl, kind, target, since, rmod.SELF_ECHO)
+                event = changed_since(gl, kind, target, since, runner_env.SELF_ECHO)
             except GitLabDown:
                 break
             except Exception as e:        # unreadable: no event, the hold stands
@@ -389,41 +403,39 @@ class ReviewCoordinator:
         """A refused review sleeps until a comment or its bounded retry.
         Infrastructure recovery can happen without changing the card; reviewer absence cannot."""
         r = self.runner
-        rmod = _runner_mod()
-        stuck = r.store.mark(r.agent.name, task["id"], "review_unstartable")
-        if stuck and stuck[0] and r.cfg.review_gate_hold_minutes <= 0:
-            r.store.mark(r.agent.name, task["id"], "review_unstartable", "")      # the feature was turned off
+        mark_store = self._marks()
+        stuck = mark_store.get_entry(REVIEW_UNSTARTABLE, task["id"])
+        if stuck is not None and r.cfg.review_gate_hold_minutes <= 0:
+            mark_store.clear(REVIEW_UNSTARTABLE, task["id"])      # the feature was turned off
             stuck = None
-        if not (stuck and stuck[0]):
+        if stuck is None:
             return ""
-        infra = self._call("_qa_infra_refusal", self.qa_infra_refusal, stuck[0])
+        infra = self._call("_qa_infra_refusal", self.qa_infra_refusal, stuck.value)
         label = "QA infrastructure unavailable" if infra else "no reviewer could start it"
-        held_since = parse_time(stuck[1]) or rmod.now()
+        held_since = stuck.at or store_mod.now()
         retry = dt.timedelta(minutes=r.cfg.review_unstartable_retry_minutes)
         tid = task["id"]
         if foreign_comment(comments, r.agent_id, held_since) is None:
-            if retry <= dt.timedelta(0) or rmod.now() - held_since < retry:
+            if retry <= dt.timedelta(0) or store_mod.now() - held_since < retry:
                 if retry > dt.timedelta(0):          # a cached hold must not outlive the retry moment
-                    left = (held_since + retry - rmod.now()).total_seconds()
-                    r._hold_deadline[tid] = rmod.time.monotonic() + max(left, 0)
+                    left = (held_since + retry - store_mod.now()).total_seconds()
+                    r._hold_deadline[tid] = time.monotonic() + max(left, 0)
                 return f"review: {label}; waits for a new comment or a retry"
-            sig = r.store.mark(r.agent.name, tid, "review_unstartable_sig")
+            sig = mark_store.get(REVIEW_UNSTARTABLE_SIG, tid)
             # Probe infrastructure again after the retry even if card metadata did not change.
             # The ordinary reviewer-absence hold still needs an observable card change.
             state_sig = self._call("_review_state_sig", self.review_state_sig, task)
-            if not infra and sig and sig[0] and sig[0] == state_sig:
+            if not infra and sig and sig == state_sig:
                 # the retry moment came but nothing on the card moved: the gate would say the same
-                r._hold_deadline[tid] = rmod.time.monotonic() + retry.total_seconds()
+                r._hold_deadline[tid] = time.monotonic() + retry.total_seconds()
                 return "review: no reviewer could start it; waits for a new comment or a change on the card"
             # a retry on a changed card: the streak stays, so a refusal is one hold, not a new grace window
-            streak = r.store.mark(r.agent.name, tid, "review_gate_hold")
-            if streak and streak[0]:
-                r.store.mark(r.agent.name, tid, "review_gate_hold", streak[0])
+            mark_store.touch(REVIEW_GATE_HOLD, tid)
         else:
-            r.store.mark(r.agent.name, tid, "review_gate_hold", "")
-            r.store.mark(r.agent.name, tid, "review_gate_hold_n", "")
-        r.store.mark(r.agent.name, tid, "review_unstartable", "")
-        r.store.mark(r.agent.name, tid, "review_unstartable_sig", "")
+            mark_store.clear(REVIEW_GATE_HOLD, tid)
+            mark_store.clear(REVIEW_GATE_HOLD_N, tid)
+        mark_store.clear(REVIEW_UNSTARTABLE, tid)
+        mark_store.clear(REVIEW_UNSTARTABLE_SIG, tid)
         return ""
 
     def review_hold(self, task: dict) -> str:
@@ -436,8 +448,6 @@ class ReviewCoordinator:
         commented or a SHIP verdict came since. Once fed it is not fed again for a day
         unless someone else wrote on it."""
         r = self.runner
-        rmod = _runner_mod()
-        from .merge_coordinator import MergeCoordinator
         r._review_why.pop(task["id"], None)
         comments = r._comments(task["id"])
         standing = self._call("_unstartable_hold", self.unstartable_hold, task, comments)
@@ -446,11 +456,12 @@ class ReviewCoordinator:
         updated = parse_time(task.get("updated_at"))
         last = comments[-1] if comments else {}
         last_author = last.get("author_id") or (last.get("author") or {}).get("id")
-        if updated and rmod.now() - updated < rmod.REVIEW_MIN_AGE and last_author == r.agent_id:
+        if updated and store_mod.now() - updated < runner_env.REVIEW_MIN_AGE and last_author == r.agent_id:
             return "review: just sent by this agent"
-        fed = r.store.mark(r.agent.name, task["id"], "review_fed")
-        fed_at = parse_time(fed[1]) if fed else None
-        ending = self._call("_review_ending", self.review_ending, fed[0]) if fed_at else ""
+        mark_store = self._marks()
+        fed = mark_store.get_entry(REVIEW_FED, task["id"])
+        fed_at = fed.at if fed else None
+        ending = self._call("_review_ending", self.review_ending, fed.value) if fed and fed_at else ""
         if ending == "none":
             # the fed review ended without anything it decided (a harness error, an unknown attempt
             # closed by the quiet rule or an operator, no readable outcome): nobody reviewed the card,
@@ -461,9 +472,9 @@ class ReviewCoordinator:
                 held = self._call("_review_cap_hold", self.review_cap_hold, task, comments, cap)
                 if held:
                     return held
-            if r.store.claim(r.agent.name, task["id"], "review_refeed_unverdicted", fed[0]):
+            if mark_store.claim(REVIEW_REFEED_UNVERDICTED, fed.value, task["id"]):
                 log.info("%s: #%s review fed again: attempt %s ended without a verdict",
-                         r.agent.name, task["id"][:8], fed[0][:8])
+                         r.agent.name, task["id"][:8], fed.value[:8])
             fed_at = None
         elif ending == "verdict" and review_cap.clear_streak(r.store, r.agent.name, task["id"]):
             log.info("%s: #%s review verdict: the run of review hand-ups is over", r.agent.name, task["id"][:8])
@@ -480,10 +491,9 @@ class ReviewCoordinator:
                 # reviewer's word (someone else's comment, a SHIP verdict) lets it accept.
                 reviewed = (event.startswith("review verdict SHIP ")
                             or foreign_comment(comments, r.agent_id, own[1]) is not None)
-                r._review_why[task["id"]] = {"event": event, "since": rmod.iso(own[1])}
+                r._review_why[task["id"]] = {"event": event, "since": store_mod.iso(own[1])}
                 # durable (survives a restart): the hold below says so and never retries a rejection
-                r.store.mark(r.agent.name, task["id"], "review_rejected",
-                             "1" if event.startswith("review verdict DO-NOT-SHIP ") else "0")
+                mark_store.set(REVIEW_REJECTED, event.startswith("review verdict DO-NOT-SHIP "), task["id"])
                 if getattr(r, "_review_ci_delivery", {}).get(task["id"]):
                     r._review_why[task["id"]]["ci_delivery"] = r._review_ci_delivery[task["id"]]
                 if not reviewed:
@@ -491,7 +501,7 @@ class ReviewCoordinator:
                 return ""
             if own_typed and getattr(r, "_review_ci_observation", {}).get(task["id"]) == "unknown":
                 return "review: typed VCS wait UNKNOWN; baseline retained"
-            if rmod.now() - own[1] < dt.timedelta(hours=hours):
+            if store_mod.now() - own[1] < dt.timedelta(hours=hours):
                 return "review: the agent's own work; waits for someone else to review it"
             if self._call("_own_wait_pending", self.own_wait_pending, declared, own[1]):
                 # the card went to review without the author (its MR merged mid-turn) and the
@@ -502,18 +512,18 @@ class ReviewCoordinator:
             # nobody looked at it for the whole window: the author routes it, not accepts it
             self._call("_unreviewed", self.unreviewed, task, own[1])
             return ""
-        rejected = r.store.mark(r.agent.name, task["id"], "review_rejected")
-        if fed_at and rejected and rejected[0] == "1" and not foreign_comment(comments, r.agent_id, fed_at):
+        rejected = mark_store.get(REVIEW_REJECTED, task["id"])
+        if fed_at and rejected is True and not foreign_comment(comments, r.agent_id, fed_at):
             # a rejection is never retried: not after a restart, not after the refeed window;
             # only a new comment from someone else reopens it
             return "review: already reviewed (DO-NOT-SHIP); waits for a new comment"
         refeed_max = self._call("_refeed_max", self.refeed_max)
-        if fed_at and rmod.now() - fed_at < refeed_max and not foreign_comment(comments, r.agent_id, fed_at):
+        if fed_at and store_mod.now() - fed_at < refeed_max and not foreign_comment(comments, r.agent_id, fed_at):
             return "review: already reviewed; waits for a new comment"
         if (own and not foreign_comment(comments, r.agent_id, own[1])
                 and not self._call(
                     "_ship_since",
-                    lambda t, cmts, s: MergeCoordinator.for_runner(r).ship_since(t, cmts, s),
+                    lambda t, cmts, s: r._coord("merge").ship_since(t, cmts, s),
                     task, comments, own[1],
                 )):
             self._call("_unreviewed", self.unreviewed, task, own[1])         # fed again later: still its own, still unreviewed
@@ -533,15 +543,14 @@ class ReviewCoordinator:
         ``verdict`` (it is over and its last readable outcome decided), or '' (live, unknown, not a
         review, or completed for another reason with nothing decided)."""
         r = self.runner
-        rmod = _runner_mod()
         a = r.store.get(attempt_id) if attempt_id else None
-        if not a or a.mode != "review" or a.state not in (*rmod.FINISHED_ATTEMPT, "aborted-notified"):
+        if not a or a.mode != "review" or a.state not in (*runner_env.FINISHED_ATTEMPT, "aborted-notified"):
             return ""
         decided, failed = False, a.state == "failed"
         for _at, kind, detail in r.store.events(a.id):
             if kind == "readable_outcome":
                 decided = detail != "next"
-            elif kind in rmod.REVIEW_NO_VERDICT_EVENTS:
+            elif kind in runner_env.REVIEW_NO_VERDICT_EVENTS:
                 decided, failed = False, True
         if decided:
             return "verdict"
@@ -559,11 +568,10 @@ class ReviewCoordinator:
         own. ``review_cap.HANDUPS_PER_LEVEL`` hand-ups in a row without a verdict and the next one goes
         one level up."""
         r = self.runner
-        rmod = _runner_mod()
         tid, name = task["id"], r.agent.name
         waiting = review_cap.pending(r.store, name, tid)
         if waiting:
-            handed_at = parse_time(waiting.get("at")) or rmod.now()
+            handed_at = parse_time(waiting.get("at")) or store_mod.now()
             answer = next((c for c in reversed(foreign_comments(comments, r.agent_id, handed_at))
                            if not automation_comment(c)), None)
             if answer is not None:
@@ -588,7 +596,6 @@ class ReviewCoordinator:
 
     def review_cap_hand_up(self, task: dict, starts: int, since: dt.datetime) -> str:
         r = self.runner
-        rmod = _runner_mod()
         tid, name = task["id"], r.agent.name
         prior = review_cap.handup(r.store, name, tid)
         streak = int((prior or {}).get("streak") or 0) + 1
@@ -611,10 +618,10 @@ class ReviewCoordinator:
             text += ("No lead to hand it to" + (f" ({'; '.join(notes)})" if notes else "") + ". The next review "
                      f"starts after a comment here from someone other than {name}, after `mesh-runner "
                      "rearm-review`, or tomorrow (UTC).")
-        if not r._comment(tid, text, key=f"review-cap|{tid}|{rmod.iso(since)}|{streak}"):
+        if not r._comment(tid, text, key=f"review-cap|{tid}|{store_mod.iso(since)}|{streak}"):
             return f"review: {starts} review attempts ended without a verdict; the hand-up note failed, retried"
-        rec = {"id": str(uuid.uuid4()), "at": rmod.iso(), "streak": streak, "level": level, "attempts": starts,
-               "since": rmod.iso(since), "to": (target or {}).get("name") or "", "to_id": (target or {}).get("id") or "",
+        rec = {"id": str(uuid.uuid4()), "at": store_mod.iso(), "streak": streak, "level": level, "attempts": starts,
+               "since": store_mod.iso(since), "to": (target or {}).get("name") or "", "to_id": (target or {}).get("id") or "",
                "request": ""}
         review_cap.record_handup(r.store, name, tid, rec)
         log.info("%s: #%s review cap: %s attempts without a verdict; handed to %s (hand-up %s)",
@@ -628,7 +635,6 @@ class ReviewCoordinator:
         """A request card for the lead the review went up to (a runner note does not reach an
         addressee by itself). Found again by its marker before a second create; the record keeps its id."""
         r = self.runner
-        rmod = _runner_mod()
         tid, name = task["id"], r.agent.name
         token = f"review-cap-request:{tid}:{rec['id']}"
         marker = f"[runner {token}]"
@@ -655,7 +661,7 @@ class ReviewCoordinator:
                                           f"and the count starts again. To change the reviewer, assign #{tid[:8]} to "
                                           "another reviewer. Then move this card to done."),
                           "assignee_id": rec["to_id"], "assignee_type": "agent", "priority": "high",
-                          "labels": list(rmod.MENTION_LABELS)}
+                          "labels": list(runner_env.MENTION_LABELS)}
                 if todo:
                     fields["status_id"] = todo
                 found = r.mesh.create_task(task["project_id"], fields)
@@ -707,15 +713,13 @@ class ReviewCoordinator:
 
     def refeed_max(self) -> dt.timedelta:
         r = self.runner
-        rmod = _runner_mod()
         hours = getattr(r.cfg, "review_refeed_hours", 0) or 0
-        return dt.timedelta(hours=hours) if hours > 0 else rmod.REVIEW_REFEED_MAX
+        return dt.timedelta(hours=hours) if hours > 0 else runner_env.REVIEW_REFEED_MAX
 
     def own_wait_pending(self, declared: Outcome | None, worked: dt.datetime) -> bool:
         """The agent still holds a wait on the card in Mesh (pipeline, mr, card, decision or time) and it
         is still within its bound. The caller has already seen ``_review_event`` return nothing, so the
         wait is not over."""
-        rmod = _runner_mod()
         if not (declared and declared.is_wait):
             return False
         if typed_wait(declared.extra):
@@ -724,7 +728,7 @@ class ReviewCoordinator:
             return True                  # _review_event wakes the author when the moment passes
         # _review_event cannot see a pipeline/mr that was already final when the wait was declared,
         # nor anything without a GitLab client: those holds end after a day, never stand for ever
-        return rmod.now() - worked < self._call("_refeed_max", self.refeed_max)
+        return store_mod.now() - worked < self._call("_refeed_max", self.refeed_max)
 
     def review_gate_refused(self, task: dict, reason: str) -> None:
         """The start gate refused a review feed (reviewer absence or unavailable QA infrastructure).
@@ -732,38 +736,38 @@ class ReviewCoordinator:
         refusals are timed from the first one; past ``review_gate_hold_minutes`` the card gets one
         notice and is left alone until someone else writes on it (assigning a reviewer does)."""
         r = self.runner
-        rmod = _runner_mod()
         minutes = r.cfg.review_gate_hold_minutes
         if minutes <= 0:
             return
         infra = self._call("_qa_infra_refusal", self.qa_infra_refusal, reason)
+        mark_store = self._marks()
         if not infra and not re.search(r.cfg.review_gate_hold_pattern, reason):
             # a quota or capacity hold is not "no reviewer can take it" and breaks the streak
-            r.store.mark(r.agent.name, task["id"], "review_gate_hold", "")
+            mark_store.clear(REVIEW_GATE_HOLD, task["id"])
             return
         retry = r.cfg.review_unstartable_retry_minutes
         held = r._gate_hold.get(task["id"])
         if retry > 0 and held:
             # a no-reviewer gate hold must not outlast the review's own retry moment
-            r._gate_hold[task["id"]] = (held[0], min(held[1], rmod.time.monotonic() + retry * 60), *held[2:])
-        first = r.store.mark(r.agent.name, task["id"], "review_gate_hold")
-        last = parse_time(first[1]) if first else None
-        since = parse_time(first[0]) if first and first[0] else None
-        if since is None or last is None or rmod.now() - last > rmod.REVIEW_REFUSAL_GAP:
-            r.store.mark(r.agent.name, task["id"], "review_gate_hold", rmod.iso())
-            r.store.mark(r.agent.name, task["id"], "review_gate_hold_n", "1")
+            r._gate_hold[task["id"]] = (held[0], min(held[1], time.monotonic() + retry * 60), *held[2:])
+        first = mark_store.get_entry(REVIEW_GATE_HOLD, task["id"])
+        last = first.at if first else None
+        since = first.value if first else None
+        if since is None or last is None or store_mod.now() - last > runner_env.REVIEW_REFUSAL_GAP:
+            mark_store.set(REVIEW_GATE_HOLD, store_mod.now(), task["id"])
+            mark_store.set(REVIEW_GATE_HOLD_N, 1, task["id"])
             return
-        r.store.mark(r.agent.name, task["id"], "review_gate_hold", first[0])     # refreshes the last-refusal time
-        n = r.store.mark(r.agent.name, task["id"], "review_gate_hold_n")
-        refusals = (int(n[0]) if n and n[0].isdigit() else 1) + 1
-        r.store.mark(r.agent.name, task["id"], "review_gate_hold_n", str(refusals))
-        today = rmod.now().date().isoformat()
-        told = r.store.mark(rmod.TASK_WIDE, task["id"], "review_unstartable_told")
-        if not (told and told[0] == today and refusals >= rmod.REVIEW_REFUSALS_AFTER_NOTICE):
+        mark_store.touch(REVIEW_GATE_HOLD, task["id"])     # refreshes the last-refusal time
+        n = mark_store.get(REVIEW_GATE_HOLD_N, task["id"])
+        refusals = (n if n is not None and n >= 0 else 1) + 1
+        mark_store.set(REVIEW_GATE_HOLD_N, refusals, task["id"])
+        today = store_mod.now().date().isoformat()
+        told = mark_store.get(REVIEW_UNSTARTABLE_TOLD, task["id"])
+        if not (told == today and refusals >= runner_env.REVIEW_REFUSALS_AFTER_NOTICE):
             # the card has said its piece today: a comment buys two more refusals, not a whole window
-            if rmod.now() - since < dt.timedelta(minutes=minutes):
+            if store_mod.now() - since < dt.timedelta(minutes=minutes):
                 return
-        if r.store.claim(rmod.TASK_WIDE, task["id"], "review_unstartable_told", today):
+        if mark_store.claim(REVIEW_UNSTARTABLE_TOLD, today, task["id"]):
             retry = r.cfg.review_unstartable_retry_minutes
             try:
                 explanation = ("QA infrastructure could not verify this review" if infra
@@ -778,18 +782,17 @@ class ReviewCoordinator:
                                    key=f"review-unstartable|{today}")
             except MeshError as e:
                 log.warning("%s: comment on #%s failed: %s", r.agent.name, task["id"][:8], e)
-                r.store.mark(rmod.TASK_WIDE, task["id"], "review_unstartable_told", "")   # unclaimed
+                mark_store.clear(REVIEW_UNSTARTABLE_TOLD, task["id"])   # unclaimed
                 return                    # no hold without the notice: the next refusal tries again
-        r.store.mark(r.agent.name, task["id"], "review_unstartable", reason[:200])
+        mark_store.set(REVIEW_UNSTARTABLE, reason[:200], task["id"])
         state_sig = self._call("_review_state_sig", self.review_state_sig, task)
-        r.store.mark(r.agent.name, task["id"], "review_unstartable_sig", state_sig)
+        mark_store.set(REVIEW_UNSTARTABLE_SIG, state_sig, task["id"])
 
     def unreviewed(self, task: dict, since: dt.datetime) -> None:
         r = self.runner
-        rmod = _runner_mod()
         r._review_why[task["id"]] = {
             "event": "",
-            "since": rmod.iso(since),
+            "since": store_mod.iso(since),
             "unreviewed_hours": self._call("_hours_since", self.hours_since, since),
         }
 
@@ -799,7 +802,6 @@ class ReviewCoordinator:
         request that lists both verdicts. No commit is required: a rejection of any head is current
         until a newer verdict outranks it."""
         r = self.runner
-        rmod = _runner_mod()
         theirs = self._call("_verdict_re", self.verdict_re)
         mine = self._call("_verdict_re", lambda own=True: self.verdict_re(own=own), own=True)
         for c in reversed(comments):
@@ -811,7 +813,7 @@ class ReviewCoordinator:
             if pattern is None:
                 continue
             found = [m.groupdict().get("verdict") or "" for m in pattern.finditer(body)
-                     if not rmod.ENUMERATED_VERDICTS.search(rmod.verdict_line(body, m)[0])]
+                     if not runner_env.ENUMERATED_VERDICTS.search(runner_messages.verdict_line(body, m)[0])]
             if found:
                 return found[-1]
         return ""
@@ -851,4 +853,4 @@ class ReviewCoordinator:
         not asked this tick: refusals on either side of it are not consecutive, so the streaks start over."""
         r = self.runner
         if r.cfg.review_gate_hold_minutes > 0:
-            r.store.clear_marks(r.agent.name, "review_gate_hold")
+            self._marks().clear_all(REVIEW_GATE_HOLD)

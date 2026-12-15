@@ -131,7 +131,7 @@ class ZCodeParse(unittest.TestCase):
             self.assertFalse(r.auth_failed)
 
     def test_other_provider_error_is_not_a_quota(self):
-        from mesh_runner.runner import QUOTA_HINT
+        from mesh_runner.runner_messages import QUOTA_HINT
         r = ZCodeAdapter().parse(write(failed("1211", 400, "invalid_request",
                                               "[1211][Unknown Model, please check the model code.][rid]")))
         self.assertTrue(r.is_error)
@@ -145,7 +145,7 @@ class ZCodeParse(unittest.TestCase):
         self.assertTrue(r.is_error and r.auth_failed and r.auth_only)
 
     def test_unknown_session_from_stderr(self):
-        from mesh_runner.runner import NO_SESSION_HINT
+        from mesh_runner.runner_messages import NO_SESSION_HINT
         r = ZCodeAdapter().parse(write([], "ZCode Built-in skipped (not-due)\n"
                                            "Error: Session not found: sess_x (traceId: t)\n"))
         self.assertTrue(r.finished and r.is_error)

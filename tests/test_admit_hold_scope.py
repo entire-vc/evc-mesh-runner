@@ -13,14 +13,9 @@ from fakes import FakeMesh, FakeProfileAdapter, calls, task, wait_time, write_re
 from mesh_runner import runner as rmod
 from mesh_runner.config import ConfigError, load
 from mesh_runner.store import iso, now
-from mesh_runner.runner import (
-    GATE_HOLD,
-    GATE_HOLD_SECONDS,
-    GATE_HOLD_TASK,
-    HOLD_WAKE_GUARD_SECONDS,
-    TASK_HOLD_SECONDS,
-    pool_hold_ref,
-)
+from mesh_runner.runner_messages import pool_hold_ref
+from mesh_runner.start_gate import GATE_HOLD, GATE_HOLD_SECONDS, GATE_HOLD_TASK, TASK_HOLD_SECONDS
+from mesh_runner.runner import HOLD_WAKE_GUARD_SECONDS
 from test_runner import Bench
 
 

@@ -13,13 +13,15 @@ family is unchanged. A card routed to another harness by itself (label, provider
 lane's entry alone; its per-attempt truth stays in the execution observations."""
 from __future__ import annotations
 
+from .adapters import registry as adapters_registry
+
 # the runner's harness names → Mesh's agent_type enum (a harness Mesh has no value for is ``custom``)
-AGENT_TYPE = {"claude": "claude_code", "codex": "codex"}
+AGENT_TYPE = dict(adapters_registry.AGENT_TYPE)
 MODEL_MAX = 128                                  # Mesh: agents.model width
 
 
 def agent_type(harness: str) -> str:
-    return AGENT_TYPE.get(str(harness or ""), "custom")
+    return adapters_registry.agent_type(harness)
 
 
 def profile_patch(me: dict | None, harness: str, model: str | None) -> dict | None:

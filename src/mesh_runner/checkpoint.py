@@ -21,10 +21,8 @@ Checkpoints are retained after restore, including failures, for operator recover
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import errno
 import hashlib
-from functools import lru_cache
 import json
 import logging
 import os
@@ -42,6 +40,7 @@ from pathlib import Path
 
 from . import progress
 from .lane_write_policy import LaneWritePolicy, PolicyNotApplied
+from .platform_boundary import PlatformBoundary, default_platform
 from .workspace import (RESTORE_MARKER, RestoreRefused, TimedLock, WorkspaceError, git,
                         workspace_execution_policy, workspace_write_policy)
 
@@ -771,16 +770,8 @@ def find_excludes(source: Path, names: tuple, submodules: list = ()) -> list:
     return found
 
 
-@lru_cache(maxsize=1)
-def _clonefile():
-    if sys.platform != 'darwin':
-        return None
-    libc = ctypes.CDLL(None, use_errno=True)
-    clone = getattr(libc, 'clonefile', None)
-    if clone is not None:
-        clone.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
-        clone.restype = ctypes.c_int
-    return clone
+def _clonefile(*, platform: PlatformBoundary | None = None):
+    return (platform or default_platform(sys.platform)).clonefile_fn()
 
 
 COPY_CHUNK = 8 << 20                       # a portable copy of a large file beats after each chunk

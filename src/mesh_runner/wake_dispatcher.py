@@ -10,6 +10,7 @@ import logging
 import re
 import urllib.error
 from types import SimpleNamespace
+import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import (
@@ -72,16 +73,18 @@ from .wake import (
     typed_wait,
     wait_generation,
 )
+from . import progress
+from . import prompt as prompts
+from . import runner_env
+from . import store as store_mod
+from . import wake as wake_mod
+
 
 if TYPE_CHECKING:
     from .runner import AgentRunner
 
 log = logging.getLogger("mesh_runner")
 
-
-def _runner_mod():
-    from . import runner as runner_mod
-    return runner_mod
 
 
 class WakeDispatcher:
@@ -102,14 +105,13 @@ class WakeDispatcher:
         return fn(*args, **kwargs) if fn is not None else fallback(*args, **kwargs)
 
     def _const(self, name: str) -> Any:
-        return getattr(self.runner, name, getattr(_runner_mod().AgentRunner, name))
+        return getattr(self.runner, name, getattr(runner_env, name))
 
     def check_wakes(self) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        mono = rmod.time.monotonic()
+        mono = time.monotonic()
         for a in r.store.by_state(r.agent.name, ("failed",)):
-            if not a.note.startswith(rmod.DAILY_CAP_NOTES):
+            if not a.note.startswith(runner_env.DAILY_CAP_NOTES):
                 continue
             if mono - r._last_wake_check.get(a.id, 0) < r.cfg.wake_poll_seconds:
                 continue
@@ -120,7 +122,7 @@ class WakeDispatcher:
         self._call("_scan_lifecycle", self.scan_lifecycle)
         self._call("_scan_recovery", self.scan_recovery)
         self._call("_scan_stall", self.scan_stall)
-        task_env_hold.check_wakes(r, mono, rmod.session_env)
+        task_env_hold.check_wakes(r, mono, runner_env.session_env)
         waiting = r.store.by_state(r.agent.name, ("waiting",))
         waiting_ids = {a.id for a in waiting}
         r._wait_worktrees_to_reconcile.intersection_update(waiting_ids)
@@ -140,7 +142,7 @@ class WakeDispatcher:
             if mono - r._last_wake_check.get(a.id, 0) < r.cfg.wake_poll_seconds:
                 continue
             r._last_wake_check[a.id] = mono
-            rmod.progress.beat()
+            progress.beat()
             r._between()                        # a long wake loop holds neither a reservation nor a hand-back
             r._guard(a, "wake", wake_fn)
             current = r.store.get(a.id)
@@ -201,7 +203,6 @@ class WakeDispatcher:
         transition and the outbox ack commit together: an admission refusal or a crash keeps the
         row pending, and a repeat cannot add a second wake."""
         r = self.runner
-        rmod = _runner_mod()
         if not r.cfg.gmail_watch_v1 or a.mode != "work":
             return
         reg_id = a.wait.get("gmail_reg")
@@ -220,7 +221,7 @@ class WakeDispatcher:
             return True
         if r.life.to_ready(a, marks={"gmail_delivered": key, "met_wake": a.id}, expect="waiting",
                            expect_wait=a.wait, validate=ack_if_pending,
-                           wake_text=rmod.prompts.wake_prompt(task, event)):
+                           wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="gmail delivered")
 
     def wake_registered_on_address(self, a: Attempt, task: dict) -> None:
@@ -229,7 +230,6 @@ class WakeDispatcher:
         For active registrations, the original event remains available to a later wait.
         Stall, queue and native waits keep their own predicate."""
         r = self.runner
-        rmod = _runner_mod()
         if a.mode != "work" or a.state != "waiting":
             return
         since = parse_time(a.wait.get("since")) or parse_time(a.wait.get("started"))
@@ -244,7 +244,7 @@ class WakeDispatcher:
         who = c.get("author_name") or (c.get("author") or {}).get("name") or "someone"
         kind, target = str(a.wait.get("kind") or ""), str(a.wait.get("target") or "")
         if kind == "receipt":
-            guidance = rmod._RECEIPT_WAIT_RETIRED_GUIDANCE
+            guidance = runner_env._RECEIPT_WAIT_RETIRED_GUIDANCE
         else:
             again = (f"wait_for on=registered registration={kind} registration_ref={target}"
                      if kind == "gmail" else f"wait_for on=registered registration={kind}")
@@ -255,7 +255,7 @@ class WakeDispatcher:
         wait = copy.deepcopy(expected)
         r.effects.on_end(a, wait, f"woken: {event[:120]}")
         if r.life.to_ready(a, marks={}, expect="waiting", expect_wait=expected, wait=wait,
-                           wake_text=rmod.prompts.wake_prompt(task, event)):
+                           wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event=event[:200], addressed=True)
             log.info("%s: #%s woke on an address on its %s wait: %s", r.agent.name, a.task8, kind,
                      str(c.get("id") or "")[:8])
@@ -279,8 +279,7 @@ class WakeDispatcher:
         waiting or not: a recovery card created before arming, or finished before the source
         declares its wait, stays pending, never lost. Throttled to the wake poll interval."""
         r = self.runner
-        rmod = _runner_mod()
-        mono = rmod.time.monotonic()
+        mono = time.monotonic()
         if mono - getattr(r, "_last_recovery_scan", -1e9) < r.cfg.wake_poll_seconds:
             return
         r._last_recovery_scan = mono
@@ -294,7 +293,6 @@ class WakeDispatcher:
         """Wake on pending evidence of the exact registration this wait declared; ready + wake
         text + one-shot delivered mark commit together (same outbox as the receipt wait)."""
         r = self.runner
-        rmod = _runner_mod()
         if a.mode != "work":
             return
         try:
@@ -333,20 +331,19 @@ class WakeDispatcher:
         event = recovery_wait.event_text(evidence)
         if r.life.to_ready(a, marks={recovery_wait.DELIVERED_KEY: reg_id, "met_wake": a.id},
                            expect="waiting", expect_wait=a.wait, validate=still,
-                           wake_text=rmod.prompts.wake_prompt(task, event)):
+                           wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="recovery delivered")
 
     def wake_superseded(self, a: Attempt, task: dict, reg_id: str, sup: dict) -> None:
         """An authorized supersede of exactly this generation releases the waiting attempt once
         (same one-shot delivered mark as a real recovery); the gate itself is not satisfied."""
         r = self.runner
-        rmod = _runner_mod()
 
         def still() -> bool:
             return recovery_wait.superseded(r.store, a.agent, a.task_id, reg_id) is not None
         if r.life.to_ready(a, marks={recovery_wait.DELIVERED_KEY: reg_id, "met_wake": a.id},
                            expect="waiting", expect_wait=a.wait, validate=still,
-                           wake_text=rmod.prompts.wake_prompt(task, recovery_wait.supersede_text(sup))):
+                           wake_text=prompts.wake_prompt(task, recovery_wait.supersede_text(sup))):
             r.emit("wake", a, event="recovery gate superseded")
 
     def stall_registration(self, a: Attempt, outcome: Outcome) -> dict | None:
@@ -385,8 +382,7 @@ class WakeDispatcher:
         """Read every armed stall registration of this agent, waiting or not: a result that lands
         between arming and the source's declaration stays pending, never lost."""
         r = self.runner
-        rmod = _runner_mod()
-        mono = rmod.time.monotonic()
+        mono = time.monotonic()
         if mono - getattr(r, "_last_stall_scan", -1e9) < r.cfg.wake_poll_seconds:
             return
         r._last_stall_scan = mono
@@ -400,7 +396,6 @@ class WakeDispatcher:
         """Wake on pending evidence of the exact registration this wait declared; ready + wake
         text + one-shot delivered mark commit together (same outbox as the other event waits)."""
         r = self.runner
-        rmod = _runner_mod()
         if a.mode != "work":
             return
         try:
@@ -431,7 +426,7 @@ class WakeDispatcher:
         event = stall_wait.event_text(evidence)
         if r.life.to_ready(a, marks={stall_wait.DELIVERED_KEY: reg_id, "met_wake": a.id},
                            expect="waiting", expect_wait=a.wait, validate=still,
-                           wake_text=rmod.prompts.wake_prompt(task, event)):
+                           wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="stall delivered")
 
     def lifecycle_registration(self, a: Attempt, outcome: Outcome) -> dict | None:
@@ -462,7 +457,6 @@ class WakeDispatcher:
         """Wake on pending evidence of the exact registration this wait declared; ready + wake
         text + one-shot delivered mark commit together (same outbox as the receipt wait)."""
         r = self.runner
-        rmod = _runner_mod()
         if a.mode != "work":
             return
         try:
@@ -490,16 +484,15 @@ class WakeDispatcher:
         event = lifecycle_wait.event_text(evidence)
         if r.life.to_ready(a, marks={lifecycle_wait.DELIVERED_KEY: reg_id, "met_wake": a.id},
                            expect="waiting", expect_wait=a.wait, validate=still,
-                           wake_text=rmod.prompts.wake_prompt(task, event)):
+                           wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="lifecycle delivered")
 
     def wake_queue(self, a: Attempt, task: dict) -> None:
         # Queue demand never falls through to age/recheck/error-budget wakes.
         r = self.runner
-        rmod = _runner_mod()
         if a.mode != "work":
             return
-        current_time = rmod.time.time()
+        current_time = time.time()
         try:
             req = queue_wait.request(a.wait.get("queue_request"))
         except (ValueError, TypeError, KeyError):
@@ -535,7 +528,7 @@ class WakeDispatcher:
                     queue_wait.key(req): json.dumps(pending),
                     queue_wait.consumed_key(r.agent_id, req["contract"]): "withdrawn"},
                     expect="waiting", expect_wait=a.wait,
-                    wake_text=rmod.prompts.wake_prompt(task, event)):
+                    wake_text=prompts.wake_prompt(task, event)):
                 r.emit("wake", a, event="queue request explicitly withdrawn")
             return
         # Receipt reads are local and cheap. Source polling also detects new
@@ -571,7 +564,7 @@ class WakeDispatcher:
                                               queue_wait.key(replacement): json.dumps(mark)},
                                           expect="waiting", expect_wait=a.wait, wait=wait)
             return
-        finished = rmod.time.time()
+        finished = time.time()
         if (not queue_wait.stamp(finished) or finished < current_time
                 or not queue_wait.available(
                     receipt, req, finished, queue_wait.published_manifest(r.store))):
@@ -583,7 +576,7 @@ class WakeDispatcher:
         # a transaction, so restart cannot replay the effect-completion gap.
 
         def still_fresh():
-            checked = rmod.time.time()
+            checked = time.time()
             return checked >= finished and queue_wait.available(
                 receipt, req, checked, queue_wait.published_manifest(r.store))
         residual = queue_wait.residual_mark(r.agent_id, req, receipt)
@@ -595,7 +588,7 @@ class WakeDispatcher:
                         r.store, a.agent, a.task_id, req["contract"])},
                 expect="waiting", expect_wait=a.wait,
                 validate=still_fresh,
-                wake_text=rmod.prompts.wake_prompt(task, event)):
+                wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event=event)
 
     def first_move(self, a: Attempt, task: dict, req: dict, pending: dict, current_time: float) -> None:
@@ -604,7 +597,6 @@ class WakeDispatcher:
         owner turn per source identity, committed with its delivery mark; this wake is not
         fulfilment, the request stays pending for the actual todo/start."""
         r = self.runner
-        rmod = _runner_mod()
         owner = r.agent_id
         if queue_wait.delivered(r.store, a, owner, req["contract"]):
             return
@@ -624,7 +616,7 @@ class WakeDispatcher:
                                                 r.store, a.agent, a.task_id, req["contract"])})
         if r.life.to_ready(a, marks={queue_wait.key(req): json.dumps(pending)},
                            expect="waiting", expect_wait=a.wait, wait=wait,
-                           wake_text=rmod.prompts.wake_prompt(task, event)):
+                           wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="queue refill first move")
 
     def reconcile_card_wait(self, a: Attempt, task: dict, comments: list[dict]) -> bool:
@@ -642,7 +634,6 @@ class WakeDispatcher:
         the exact wait plus a per-edge mark; an unreadable edge set or a remaining
         unsatisfied blocker leaves the WAIT untouched."""
         r = self.runner
-        rmod = _runner_mod()
         if a.state != "waiting" or not a.wait.get("edge"):
             return False
         try:
@@ -678,7 +669,7 @@ class WakeDispatcher:
             removed_mark[f"{EDGE_REMOVED_MARK}:{wait['target']}"] = edge_id
         if r.life.to_ready(a, marks={key: edge_id, **removed_mark}, expect="waiting", expect_wait=expected,
                            validate=still_removed,
-                           wait=wait, wake_text=rmod.prompts.wake_prompt(task, event)):
+                           wait=wait, wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="card edge removed")
         return True
 
@@ -692,7 +683,6 @@ class WakeDispatcher:
         whichever comes first is the single wake. Only Mesh's own projection counts (never prose, an LLM or another edge);
         an unsatisfied, unknown, foreign or revoked verdict wakes nothing."""
         r = self.runner
-        rmod = _runner_mod()
         if a.state != "waiting" or not (a.wait.get("edge") or a.wait.get("observe_edge")):
             return False
         try:
@@ -718,7 +708,7 @@ class WakeDispatcher:
             except MeshError:
                 return False
         if r.life.to_ready(a, marks={key: edge["id"]}, expect="waiting", expect_wait=expected,
-                           validate=still_satisfied, wait=wait, wake_text=rmod.prompts.wake_prompt(task, event)):
+                           validate=still_satisfied, wait=wait, wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="card edge released", condition=edge["condition"])
         return True
 
@@ -731,7 +721,6 @@ class WakeDispatcher:
         and mark as the first prep; the edges stay open, nothing is released or satisfied here.
         It runs before the stale-observation guard (which holds every open typed edge)."""
         r = self.runner
-        rmod = _runner_mod()
         if (not getattr(r.agent, "next_action_prep", False) or a.state != "waiting"
                 or a.wait.get("kind") != "card"):
             return False
@@ -752,7 +741,7 @@ class WakeDispatcher:
                  "prep stage once; the open typed edges stay open and the final acceptance gates are not released")
         mark = next_action.mark_value(generation, a.id, projection)
         if r.life.to_ready(a, marks={next_action.MARK: mark}, expect="waiting", expect_wait=expected,
-                           wait=copy.deepcopy(expected), wake_text=rmod.prompts.wake_prompt(task, event)):
+                           wait=copy.deepcopy(expected), wake_text=prompts.wake_prompt(task, event)):
             r.store.event(a.id, "next_action_prep", generation)
             r.emit("wake", a, event="next-action prep generation", generation=generation)
         return True
@@ -820,7 +809,6 @@ class WakeDispatcher:
         ``WAKE_READ_FAILURE_SPAN`` the owner is woken with the cause, once per wait: the target is
         UNKNOWN, not done, so the owner checks it and declares the next step."""
         r = self.runner
-        rmod = _runner_mod()
         read_failures_key = self._const("READ_FAILURES")
         stored = r.store.get(a.id)
         if stored is None or stored.state != "waiting":
@@ -831,12 +819,12 @@ class WakeDispatcher:
         generation = wait_generation(stored.wait or {})
         state = self._call("_read_failure_state", self.read_failure_state, stored)
         if state.get("generation") != generation:
-            state = {"attempt": stored.id, "generation": generation, "n": 0, "first": rmod.now().isoformat()}
+            state = {"attempt": stored.id, "generation": generation, "n": 0, "first": store_mod.now().isoformat()}
         state["n"] = int(state.get("n", 0) or 0) + 1
         r._read_failures[stored.id] = state
         r.store.mark(r.agent.name, stored.task_id, read_failures_key, json.dumps(state))
-        first = parse_time(state.get("first")) or rmod.now()
-        span = rmod.now() - first
+        first = parse_time(state.get("first")) or store_mod.now()
+        span = store_mod.now() - first
         if state["n"] < self._const("WAKE_READ_FAILURES") or span < self._const("WAKE_READ_FAILURE_SPAN"):
             return
         wait = copy.deepcopy(stored.wait or {})
@@ -850,7 +838,7 @@ class WakeDispatcher:
             log.warning("%s: #%s wait cleanup after read failures skipped: %r", r.agent.name, stored.task8, e)
         stub = {"id": stored.task_id, "title": stored.title}
         if r.life.to_ready(stored, marks={}, expect="waiting", expect_wait=stored.wait, wait=wait,
-                           wake_text=rmod.prompts.wake_prompt(stub, event)):
+                           wake_text=prompts.wake_prompt(stub, event)):
             r._read_failures[stored.id] = {}
             r.store.mark(r.agent.name, stored.task_id, read_failures_key, "")
             r.store.event(stored.id, "wake_read_failures_woke", str(state["n"]))
@@ -864,7 +852,6 @@ class WakeDispatcher:
         superseded by the agent's own NEXT. Mesh would end the wait anyway when the next outcome replaces it
         or the card closes; resolving it now keeps the card's runtime state honest in between."""
         r = self.runner
-        rmod = _runner_mod()
         current = r.store.get(attempt_id)
         if current and (current.wait or {}).get("kind") == "shared_result":
             # This protocol seals only with a durable claim. Generic met/cancel
@@ -876,7 +863,7 @@ class WakeDispatcher:
         met_after = r.store.mark(r.agent.name, current.task_id, "met_wake")
         met = (current.state == "ready" and met_after is not None and met_after[0] == attempt_id
                and met_after != met_before and not (current.wait or {}).get("superseded"))
-        cause = (rmod.prompts.wake_event(current.wake_text) if current.state == "ready" else current.note) or (
+        cause = (prompts.wake_event(current.wake_text) if current.state == "ready" else current.note) or (
             f"the attempt is {current.state}")
         self._call("_queue_wait_resolve", self.queue_wait_resolve, current, wait_id,
                    "met" if met else "cancelled", cause)
@@ -934,7 +921,6 @@ class WakeDispatcher:
         server-observed wake is never met), so the budget always runs out and the edge is never held
         for good."""
         r = self.runner
-        rmod = _runner_mod()
         if not wait_id:
             return True
         wait_resolved_key = self._const("WAIT_RESOLVED")
@@ -945,7 +931,7 @@ class WakeDispatcher:
         raw = r.store.mark(r.agent.name, a.task_id, wait_resolve_key)
         pending = self._call("_wait_resolve_record", self.wait_resolve_record, raw[0] if raw else None)
         if pending is None or pending["wait"] != wait_id:
-            cause = rmod.prompts.wake_event(a.wake_text) or "the runner stopped observing it"
+            cause = prompts.wake_event(a.wake_text) or "the runner stopped observing it"
             pending = {"attempt": a.id, "wait": wait_id, "resolution": "cancelled",
                        "cause": " ".join(cause.split())[:200], "tries": 0}
             r.store.mark(r.agent.name, a.task_id, wait_resolve_key, json.dumps(pending))
@@ -995,7 +981,6 @@ class WakeDispatcher:
 
     def wake_native(self, a: Attempt, task: dict) -> None:
         r = self.runner
-        rmod = _runner_mod()
         with native_result_config.paths(r.cfg) as native:
             # No generic comment, own NEXT, cycle or age observer on this predicate.
             if a.wait.get("native_delivery_failed"):
@@ -1026,7 +1011,7 @@ class WakeDispatcher:
                     # normal Store CAS. Source/outbox cursor remains UNACKNOWLEDGED.
                     if r.life.to_ready(a, marks={key: packet["event"]},
                             expect="waiting", expect_wait=expected, wait=wait,
-                            wake_text=rmod.prompts.wake_prompt(task, native_result_wait.wake_text(packet))):
+                            wake_text=prompts.wake_prompt(task, native_result_wait.wake_text(packet))):
                         r.emit("wake", a, event="native:" + packet["event"])
                     return
             if wait != expected:
@@ -1099,7 +1084,6 @@ class WakeDispatcher:
 
     def native_rebind_request(self, request: dict) -> str:
         r = self.runner
-        rmod = _runner_mod()
         with native_result_config.paths(r.cfg) as native:
             native_result_rebind.validate(request, r.agent.name)
             a = r.store.get(request["attempt"])
@@ -1109,7 +1093,7 @@ class WakeDispatcher:
             prior = r.store.mark(a.agent, a.task_id, key)
             if prior:
                 return "applied" if json.loads(prior[0])["request"] == request else "rejected_request_reuse"
-            if request["expires"] <= int(rmod.time.time()):
+            if request["expires"] <= int(time.time()):
                 return "expired"
             if r._maintenance_held(a):
                 return "rejected_maintenance_hold"
@@ -1151,7 +1135,6 @@ class WakeDispatcher:
         runner's own schedule of that wait goes (another author's start_after and the gates stay), and
         nothing is counted against the card."""
         r = self.runner
-        rmod = _runner_mod()
         expected = copy.deepcopy(a.wait)
         current = r.store.get(a.id)
         if (not current or current.agent != r.agent.name or current.task_id != a.task_id
@@ -1163,7 +1146,7 @@ class WakeDispatcher:
             wait.pop(key, None)
         wait[flag] = True
         if r.life.to_ready(a, marks={}, expect=a.state, expect_wait=expected,
-                           wait=wait, wake_text=rmod.prompts.wake_prompt(task, guidance)):
+                           wait=wait, wake_text=prompts.wake_prompt(task, guidance)):
             r.store.event(a.id, event)
             r._open_mr_checked.pop(a.id, None)
 
@@ -1179,7 +1162,6 @@ class WakeDispatcher:
         ``vcs_link_count`` of 0 means no links and nothing is read; a task read when the turn started
         may predate the merge request the turn opened."""
         r = self.runner
-        rmod = _runner_mod()
         tid = str(task.get("id") or "")
         if link_count_fresh and task.get("vcs_link_count") == 0:
             return ""
@@ -1195,7 +1177,7 @@ class WakeDispatcher:
         for link in candidates:
             url = str(link.get("url") or "")
             ref = gitlab_mr_targets([link], r.gitlab.base_url) if r.gitlab else []
-            github = rmod.GITHUB_PR_URL.match(url)
+            github = runner_env.GITHUB_PR_URL.match(url)
             if ref:
                 targets.append(ref[0])
             elif github and r.gitlab:
@@ -1225,13 +1207,12 @@ class WakeDispatcher:
         """``_open_mr_time_wait`` for a time wait already sleeping (declared before this rule, or before
         its card's merge request was opened), at most once per ``OPEN_MR_RECHECK_SECONDS``."""
         r = self.runner
-        rmod = _runner_mod()
-        mono = rmod.time.monotonic()
+        mono = time.monotonic()
         if mono < r._open_mr_checked.get(a.id, 0.0):
             return ""
         if len(r._open_mr_checked) > 512:
             r._open_mr_checked = {k: v for k, v in r._open_mr_checked.items() if v > mono}
-        r._open_mr_checked[a.id] = mono + rmod.OPEN_MR_RECHECK_SECONDS
+        r._open_mr_checked[a.id] = mono + runner_env.OPEN_MR_RECHECK_SECONDS
         return self._call("_open_mr_time_wait", self.open_mr_time_wait, task, link_count_fresh=True)
 
     def wake_server_card(self, a: Attempt, task: dict) -> None:
@@ -1239,7 +1220,6 @@ class WakeDispatcher:
         # edge/target readers (the target may sit in a workspace this lane's key cannot read),
         # including when this read fails.
         r = self.runner
-        rmod = _runner_mod()
         expected = copy.deepcopy(a.wait)
         receipt = r.mesh.wait_receipt(a.task_id, expected["mesh_wait_id"])
         try:
@@ -1257,20 +1237,18 @@ class WakeDispatcher:
             wait.pop("card_comment_observation", None)
             cycle = self._call("_wait_cycle", self.wait_cycle, a, wait)
             self._call("_wake_held_card", self.wake_held_card, a, task, expected, wait, cycle or own_card_comment_event(
-                r.mesh.comments(a.task_id), wait, r.agent_id, rmod.now(), comment_wake=r.cfg.comment_wake,
+                r.mesh.comments(a.task_id), wait, r.agent_id, store_mod.now(), comment_wake=r.cfg.comment_wake,
                 agent_name=r.own_handles, always_from=r.cfg.comment_wake_always_from),
                 wait.get("cycle_told") if cycle else None)
             return
         marks = {"met_wake": a.id} if met else {}
         if r.life.to_ready(a, marks=marks, expect="waiting", expect_wait=expected,
-                           wait=copy.deepcopy(expected), wake_text=rmod.prompts.wake_prompt(task, event)):
+                           wait=copy.deepcopy(expected), wake_text=prompts.wake_prompt(task, event)):
             r.store.mark(r.agent.name, a.task_id, self._const("WAIT_RESOLVED"), expected["mesh_wait_id"])
             r.emit("wake", a, event=event)
 
     def wake_one(self, a: Attempt) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        from .merge_coordinator import MergeCoordinator
         if r._maintenance_held(a):
             return                           # WAIT stays exactly as declared until the owner finishes
         if a.wait.get("kind") == "shared_result":
@@ -1331,14 +1309,14 @@ class WakeDispatcher:
                     return
         if a.mode == "work" and a.wait.get("kind") == "time":
             try:
-                source = r._queue_source(task, rmod.time.time())
+                source = r._queue_source(task, time.time())
             except MeshError:
                 return
             if source and not queue_wait.consumed(r.store, a, r.agent_id, source):
                 # The source changes the predicate, not the owner's existing
                 # not-before time. Do not unschedule it via on_end or fall into
                 # a legacy timer/comment wake while that gate is still future.
-                checked = rmod.time.time()
+                checked = time.time()
                 for value in (a.wait.get("until"), task.get("start_after")):
                     if value:
                         until = parse_time(value)
@@ -1346,7 +1324,7 @@ class WakeDispatcher:
                             return
                 req = queue_wait.new_request(a.task_id, source)
                 wait = dict(a.wait, kind="queue", until="", queue_request=req)
-                mark = queue_wait.intent(a, req, r.agent_id, rmod.time.time())
+                mark = queue_wait.intent(a, req, r.agent_id, time.time())
                 # Adopt an already parked typed refill without spending a turn.
                 r.effects.on_end(a, wait, "queue WAIT adopted", close_request=False)
                 r.store.update_with_marks(a, {queue_wait.key(req): json.dumps(mark)},
@@ -1383,7 +1361,7 @@ class WakeDispatcher:
         if target_held:
             self._call("_wake_held_card", self.wake_held_card, a, task, expected_wait, wait,
                        cycle or own_card_comment_event(
-                           comments, wait, r.agent_id, rmod.now(), comment_wake=r.cfg.comment_wake,
+                           comments, wait, r.agent_id, store_mod.now(), comment_wake=r.cfg.comment_wake,
                            agent_name=r.own_handles, always_from=r.cfg.comment_wake_always_from), cycle_sig)
             return
         # A persisted blocking attempt is excluded from new candidates. Deliver the
@@ -1397,7 +1375,7 @@ class WakeDispatcher:
             if wait.get("kind") == "merge":
                 event = self._call(
                     "_merge_event",
-                    lambda att, w: MergeCoordinator.for_runner(r).merge_event(att, w),
+                    lambda att, w: r._coord("merge").merge_event(att, w),
                     a, wait,
                 )
             else:
@@ -1405,8 +1383,8 @@ class WakeDispatcher:
                     comments = r.mesh.comments(a.task_id)
                 event = acp_lifecycle.review_wake(r, a, task, wait, comments)
                 if not event:
-                    event = rmod.wake_check(
-                        r.mesh, r.cats, r.gitlab, task, wait, r.agent_id, comments, rmod.now(),
+                    event = wake_mod.check(
+                        r.mesh, r.cats, r.gitlab, task, wait, r.agent_id, comments, store_mod.now(),
                         max_wait=dt.timedelta(hours=r.cfg.max_wait_hours),
                         first_recheck=dt.timedelta(hours=r.cfg.wait_first_recheck_hours),
                         delivery_reader=lambda key: self._call("_ci_delivered", self.ci_delivered, a.task_id, key),
@@ -1471,7 +1449,7 @@ class WakeDispatcher:
             if r.life.to_ready(a, marks=marks, expect="waiting", expect_wait=expected_wait,
                                validate=claim if cycle_sig or card_delivery else None,
                                wait=wait,
-                               wake_text=rmod.prompts.wake_prompt(task, event, detail)):
+                               wake_text=prompts.wake_prompt(task, event, detail)):
                 r.emit("wake", a, event=event[:200])
                 log.info("%s: #%s woke: %s", r.agent.name, a.task8, event[:120])
         else:
@@ -1479,7 +1457,7 @@ class WakeDispatcher:
             if dead:
                 r.effects.on_end(a, wait, f"sent back: {dead[:120]}")
                 if r.life.to_ready(a, marks={}, expect="waiting", expect_wait=expected_wait, wait=wait,
-                                   wake_text=rmod.prompts.wake_prompt(task, dead)):
+                                   wake_text=prompts.wake_prompt(task, dead)):
                     r.emit("wake", a, event=dead[:200])
                     log.info("%s: #%s woke: %s", r.agent.name, a.task8, dead[:160])
                 return
@@ -1499,7 +1477,6 @@ class WakeDispatcher:
         wake, never ``met`` (the awaited card did not deliver). Without an event nothing is renewed or
         adopted, as before; only a cycle signature told before is kept, so it is not re-read every tick."""
         r = self.runner
-        rmod = _runner_mod()
         if not event:
             if wait != a.wait:
                 r.store.update_with_marks(a, {}, expect="waiting", expect_wait=expected_wait, wait=wait)
@@ -1510,7 +1487,7 @@ class WakeDispatcher:
             return not cycle_sig or self._call("_claim_cycle", self.claim_cycle, a, cycle_sig) is True
         if r.life.to_ready(a, marks={}, expect="waiting", expect_wait=expected_wait,
                            validate=claim if cycle_sig else None, wait=wait,
-                           wake_text=rmod.prompts.wake_prompt(task, event)):
+                           wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event=event[:200], target_held=True)
             log.info("%s: #%s woke (target held by its edge): %s", r.agent.name, a.task8, event[:120])
 
@@ -1604,14 +1581,13 @@ class WakeDispatcher:
         question not told before is a new signature and wakes once. ``True`` is a wait told
         before signatures existed: it stays told."""
         r = self.runner
-        rmod = _runner_mod()
         if wait.get("kind") != "card" or not wait.get("target") or wait.get("cycle_told") is True:
             return ""
         found = self._call("_waiting_on_me", self.waiting_on_me, a, str(wait["target"]))
         if not found:
             return ""
         other, w = found
-        sig = rmod.cycle_signature(str(wait["target"]), other.task_id, w)
+        sig = runner_env.cycle_signature(str(wait["target"]), other.task_id, w)
         if wait.get("cycle_told") == sig:
             return ""                            # this wait already holds this cycle's notice
         wait["cycle_told"] = sig
@@ -1629,8 +1605,7 @@ class WakeDispatcher:
     def told_cycles(self, task_id: str) -> tuple[str | None, list]:
         """The task-wide ``CYCLE_TOLD`` mark: its raw value (None when absent) and the told signatures."""
         r = self.runner
-        rmod = _runner_mod()
-        got = r.store.mark(rmod.TASK_WIDE, task_id, rmod.CYCLE_TOLD)
+        got = r.store.mark(runner_env.TASK_WIDE, task_id, runner_env.CYCLE_TOLD)
         if got is None:
             return None, []
         try:
@@ -1647,17 +1622,16 @@ class WakeDispatcher:
         mark is task-wide: a card reassigned to another agent keeps what it was already told.
         Called inside the wake's transaction, so it is kept only together with the wake."""
         r = self.runner
-        rmod = _runner_mod()
         for _ in range(3):
             raw, told = self._call("_told_cycles", self.told_cycles, a.task_id)
             if raw is None:
-                if r.store.add_mark(rmod.TASK_WIDE, a.task_id, rmod.CYCLE_TOLD, json.dumps([sig])):
+                if r.store.add_mark(runner_env.TASK_WIDE, a.task_id, runner_env.CYCLE_TOLD, json.dumps([sig])):
                     return True
                 continue
             if sig in told:
                 return False
-            if r.store.compare_mark(rmod.TASK_WIDE, a.task_id, rmod.CYCLE_TOLD, raw,
-                                    json.dumps([*told, sig][-rmod.CYCLE_TOLD_KEEP:])):
+            if r.store.compare_mark(runner_env.TASK_WIDE, a.task_id, runner_env.CYCLE_TOLD, raw,
+                                    json.dumps([*told, sig][-runner_env.CYCLE_TOLD_KEEP:])):
                 return True
         return None
 
@@ -1680,23 +1654,21 @@ class WakeDispatcher:
         The same evaluator the wake of a waiting attempt uses, without comments (a comment is a
         separate input) and without any age re-check. A read that fails is not news."""
         r = self.runner
-        rmod = _runner_mod()
-        from .merge_coordinator import MergeCoordinator
         if wait.get("kind") == "merge":
             return self._call(
                 "_merge_cap_event",
-                lambda w: MergeCoordinator.for_runner(r).merge_cap_event(w),
+                lambda w: r._coord("merge").merge_cap_event(w),
                 wait,
             )
         check = copy.deepcopy(wait)
-        check.update(started=rmod.iso(), rechecks=0)
+        check.update(started=store_mod.iso(), rechecks=0)
         check.pop("ci_observation", None)
         check.pop("ci_action_observation", None)
         check.pop("errors", None)
         holder = SimpleNamespace(task_id=task["id"], task8=task["id"][:8])
         try:
-            event = rmod.wake_check(
-                r.mesh, r.cats, r.gitlab, task, check, r.agent_id, [], rmod.now(),
+            event = wake_mod.check(
+                r.mesh, r.cats, r.gitlab, task, check, r.agent_id, [], store_mod.now(),
                 max_wait=dt.timedelta(days=36500), first_recheck=dt.timedelta(days=36500),
                 delivery_reader=lambda key: self._call("_ci_delivered", self.ci_delivered, task["id"], key),
                 allow_action_required=True, merge_gate=r.merge_enabled,
@@ -1886,7 +1858,6 @@ class WakeDispatcher:
     def dead_wait_text(self, a: Attempt, kind: str, target: str, ci, merged, parked: bool = False) -> str:
         """Text for a typed CI/MR wait whose condition nobody will bring about."""
         r = self.runner
-        from .merge_coordinator import MergeCoordinator
         if kind not in ("pipeline", "mr") or r.gitlab is None:
             return ""
         if ci and (ci.get("jobs") or ci.get("attempt")):
@@ -1979,7 +1950,7 @@ class WakeDispatcher:
             return ""
         if merged and r.merge_enabled and self._call(
                 "_ship_on_head",
-                lambda att, mr_row, tgt: MergeCoordinator.for_runner(r).ship_on_head(att, mr_row, tgt),
+                lambda att, mr_row, tgt: r._coord("merge").ship_on_head(att, mr_row, tgt),
                 a, row, target):
             return ""                       # the merge gate reads the SHIP verdict on the head, not the label
         until = "merged" if merged else "change"
@@ -2134,16 +2105,15 @@ class WakeDispatcher:
         no card this agent can read (a commit fragment, a date, a card of another workspace: Mesh
         answers 403 for those) is skipped; any other Mesh error raises: the caller keeps the wait."""
         r = self.runner
-        rmod = _runner_mod()
         mr_text = self._call("_mr_text", self.mr_text, row)
-        names = [m.group(0).lower() for m in rmod.CARD_ID8.finditer(mr_text)]
+        names = [m.group(0).lower() for m in runner_env.CARD_ID8.finditer(mr_text)]
         others = [x.task_id for x in r.store.by_state(r.agent.name, OPEN) if x.task_id != a.task_id]
         seen, out, probes = {a.task8.lower()}, [], 0
         for cand in names + others:
             if cand[:8].lower() in seen:
                 continue
             seen.add(cand[:8].lower())
-            if probes >= rmod.MR_CARD_PROBES:
+            if probes >= runner_env.MR_CARD_PROBES:
                 break
             probes += 1
             tid = cand

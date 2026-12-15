@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from uuid import UUID
 
+from mesh_runner.delivery_recovery import recover
 from mesh_runner.interactive import read_delivery, write_delivery
 from mesh_runner.tui_driver import DriverError, ROLLOUT_HEAD
 from codex_rollout_fixture import Fixture, NATIVE_TURN, PROMPT, append_jsonl
@@ -32,6 +33,9 @@ class Terminal:
                 and self.enters == 1 and not self.busy_captures):
             self.busy_captures += 1
             return CompletedProcess(args, 0, stdout="Working (1s) · esc to interrupt\n", stderr="")
+        if args[0] == "capture-pane" and self.enters == 1 and self.case.case in ("queued", "queued-unknown"):
+            return CompletedProcess(args, 0, stdout="  shift + ← edit last queued message\n"
+                                                   "› Ask Codex to do anything\n", stderr="")
         return CompletedProcess(args, 0, stdout="› [Pasted Content]\n", stderr="")
 
 
@@ -92,6 +96,8 @@ class Caller(unittest.TestCase):
 
     def on_send(self):
         self.sent_at = self.now
+        if self.case in ("queued", "queued-unknown"):
+            return
         self.fixture.notify("Generate a short title: " + PROMPT[:850], str(UUID(int=7)))
         if self.case == "wrong-session":
             self.native_turn(self.root(9))
@@ -144,6 +150,10 @@ class Caller(unittest.TestCase):
             journal = read_delivery(self.driver.dir, self.driver.key)
             self.fail(f"Unproven Codex request accepted: {journal['phase']}, turn={self.driver.turn_id!r}")
         self.now += seconds
+        if self.sent_at is not None and self.case == "queued" and self.now - self.sent_at >= 1.05 and self.path is None:
+            self.assertEqual(read_delivery(self.driver.dir, self.driver.key)["phase"], "send-intent")
+            self.path = self.root()
+            self.native_turn(self.path)
         if self.sent_at is not None and self.case == "delayed-native" and self.now - self.sent_at >= 0.46:
             if not getattr(self, "native_published", False):
                 self.native_turn(self.path)
@@ -156,7 +166,7 @@ class Caller(unittest.TestCase):
                 self.native_published = True
         if self.sent_at is None or self.now - self.sent_at < 0.8:
             return
-        if self.case in ("fresh", "bound", "normalized", "typed-error", "busy-first", "delayed-native",
+        if self.case in ("fresh", "bound", "normalized", "typed-error", "busy-first", "delayed-native", "queued",
                          "incomplete", "preparing", "preparing-refused") and self.driver.prompt_taken:
             self.hold_polls += 1
             self.assertIsNone(self.driver.done(0), "title notify must not end the accepted task")
@@ -199,6 +209,21 @@ class Caller(unittest.TestCase):
     def test_delayed_native_receipt_is_not_submitted_twice(self):
         result = self.positive("delayed-native")
         self.assertEqual(result["event"]["last-assistant-message"], "Synthetic completion")
+
+    def test_queued_first_prompt_waits_for_exact_native_receipt(self):
+        result = self.positive("queued")
+        self.assertEqual(result["event"]["last-assistant-message"], "Synthetic completion")
+
+    def test_queued_first_prompt_without_rollout_stays_operator_held(self):
+        self.refused("queued-unknown")
+        self.assertGreaterEqual(self.now - self.sent_at, self.driver.t["startup_wait"])
+        self.assertLess(self.now - self.sent_at, self.driver.t["startup_wait"] + 0.3)
+        self.assertEqual(self.terminal.enters, 1)
+        journal = read_delivery(self.driver.dir, self.driver.key)
+        self.assertEqual(journal["phase"], "send-intent")
+        self.assertEqual(recover(self.driver.dir, self.driver.key, {"token": journal["token"],
+                         "sha256": journal["sha256"], "prompt": PROMPT}, self.driver.agent, self.terminal),
+                         "session-unbound")
 
     def test_unconfirmed_codex_waits_for_evidence_without_reenter(self):
         self.refused("tool-only")

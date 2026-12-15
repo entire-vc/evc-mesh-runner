@@ -1,3 +1,13 @@
+## 0.2.235 — 2026-12-15
+
+- **Recover a retained lease after switching pool clones.** The owner can
+  checkpoint an admitted former clone and restore at the original path against
+  the current clone.
+
+## 0.2.234 — 2026-12-15
+
+- Handle late startup trust prompts before pasting into a fresh Codex session, and give queued first input a bounded window to appear in the native rollout. A queue without a matching native turn remains held for operator resolution.
+
 ## 0.2.233 — 2026-12-14
 
 - Expand repository lint checks in CI and improve macOS test compatibility.

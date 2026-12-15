@@ -458,16 +458,16 @@ def main(argv: list[str] | None = None) -> int:
         return command(args_in[1:])
     if args_in and args_in[0] == "notify-access-change":
         from .access_recovery import notify_command
-        return notify_command(args_in[1:])
+        return notify_command(args_in[1:], runner_cls=Runner)
     if args_in and args_in[0] == "notify-auth-change":
         from .auth_recovery import notify_command
-        return notify_command(args_in[1:])
+        return notify_command(args_in[1:], runner_cls=Runner)
     if args_in and args_in[0] == "recheck-auth":
         from .auth_recovery import command
-        return command(args_in[1:])
+        return command(args_in[1:], runner_cls=Runner)
     if args_in and args_in[0] == "recheck-access":
         from .access_recovery import command
-        return command(args_in[1:])
+        return command(args_in[1:], runner_cls=Runner)
     if args_in and args_in[0] == "editor-control":
         return _editor_control(args_in[1:])
     if args_in and args_in[0] == "native-result-config":

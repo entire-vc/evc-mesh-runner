@@ -56,6 +56,7 @@ from urllib.parse import urlsplit
 from . import progress
 from . import lane_transfer
 from .lane_write_policy import LaneWritePolicy, PolicyNotApplied
+from .platform_boundary import PlatformBoundary, UnsupportedPlatformError, default_platform
 from .store import OPEN, Attempt, Store, iso
 
 log = logging.getLogger("mesh_runner")
@@ -384,7 +385,7 @@ def _git_locks_before(gitdir: Path | None) -> dict[str, tuple[int, int, int] | N
     return seen
 
 
-def _lock_held(lock: Path) -> bool | None:
+def _lock_held(lock: Path, *, platform: PlatformBoundary | None = None) -> bool | None:
     """True: some live process has the lock open (a git holds its lock file open until it commits it);
     False: none has; None: unknown (lsof failed, /proc unreadable, neither available)."""
     lsof = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None)
@@ -399,27 +400,7 @@ def _lock_held(lock: Path) -> bool | None:
         if r.returncode == 1 and not r.stdout.strip() and not r.stderr.strip():
             return False
         return None
-    if not os.path.isdir("/proc/self/fd"):
-        return None
-    try:
-        want = os.stat(lock)
-        for pid in os.listdir("/proc"):
-            if not pid.isdigit():
-                continue
-            try:
-                fds = os.listdir(f"/proc/{pid}/fd")
-            except FileNotFoundError:
-                continue                        # exited meanwhile
-            for fd in fds:
-                try:
-                    st = os.stat(f"/proc/{pid}/fd/{fd}")
-                except FileNotFoundError:
-                    continue
-                if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino):
-                    return True
-    except OSError:                             # e.g. another user's process: cannot rule a holder out
-        return None
-    return False
+    return (platform or default_platform(sys.platform)).path_has_open_fd(lock)
 
 
 # Kernel file timestamps may trail the wall clock by a coarse tick (Linux: a few ms): a lock made right
@@ -604,39 +585,26 @@ def _copy_file_fd(src: str, dfd: int, name: str) -> None:
         os.close(sfd)
 
 
-def _rename_exchange(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+def _rename_exchange(src_fd: int, src: str, dst_fd: int, dst: str, *,
+                     platform: PlatformBoundary | None = None) -> None:
     """Atomically exchange two existing entries, including a file and an empty directory.
 
     No fallback: without kernel support the source lock must remain untouched.
     """
-    import ctypes
-    import ctypes.util
-    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
-    fn = getattr(libc, "renameatx_np" if sys.platform == "darwin" else "renameat2", None)
-    if fn is None:
-        raise WorkspaceError("no atomic exchange rename on this platform; lock recovery refused")
-    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    if fn(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), 2) != 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), src)
+    try:
+        (platform or default_platform(sys.platform)).rename_exchange(src_fd, src, dst_fd, dst)
+    except UnsupportedPlatformError:
+        raise WorkspaceError("no atomic exchange rename on this platform; lock recovery refused") from None
 
 
-def _rename_noreplace(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+def _rename_noreplace(src_fd: int, src: str, dst_fd: int, dst: str, *,
+                      platform: PlatformBoundary | None = None) -> None:
     """Atomic rename that fails with FileExistsError instead of replacing an existing destination
     (renameatx_np RENAME_EXCL on macOS, renameat2 RENAME_NOREPLACE on Linux). No such primitive -> refuse."""
-    import ctypes
-    import ctypes.util
-    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
-    if sys.platform == "darwin":
-        fn, flag = getattr(libc, "renameatx_np", None), 0x4
-    else:
-        fn, flag = getattr(libc, "renameat2", None), 1
-    if fn is None:
-        raise WorkspaceError("no atomic no-replace rename on this platform; restore refused")
-    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    if fn(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), flag) != 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), dst)
+    try:
+        (platform or default_platform(sys.platform)).rename_noreplace(src_fd, src, dst_fd, dst)
+    except UnsupportedPlatformError:
+        raise WorkspaceError("no atomic no-replace rename on this platform; restore refused") from None
 
 
 def _safe_rel(parts) -> Path:
@@ -1600,6 +1568,42 @@ class WorkspacePool:
                                        if r["phase"] not in ("active", "restored")}}
             raise CheckpointSuspendError(exc, binding) from exc
 
+    def _checkpoint_alias(self, path: Path, repo: RepoSpec, slot: dict, metadata: dict,
+                          saved: dict | None) -> tuple[RepoSpec, dict] | None:
+        """Find the admitted former clone of this exact lease after a pool cutover."""
+        from .checkpoint_admission import clone_identity
+        from .maintenance import lease_token
+
+        if (not repo.project or path.parent != self.root / repo.name or path.is_symlink()
+                or not re.fullmatch(r"slot-[1-9]\d*", path.name)
+                or slot["path"] not in metadata.get("workspaces", [])):
+            return None
+        aliases = [alias for alias in self.repos.values()
+                   if alias.pool_alias_of == repo.name and alias.project == repo.project]
+        if not aliases or (saved is None and not self._admin_check(path, repo, recover_locks=False)[0]):
+            return None
+        for alias in aliases:
+            previous, current = Path(alias.base).resolve(), Path(repo.base).resolve()
+            if previous == current:
+                continue
+            binding = {"alias": alias.name, "old_base": str(previous), "new_base": str(current),
+                       "lease": lease_token(slot)}
+            if saved is not None and saved != binding:
+                continue
+            if os.path.lexists(path):
+                try:
+                    why, _ = self._admin_check(path, alias, recover_locks=False)
+                except WorkspaceError:
+                    continue                  # an unavailable alias grants no source access
+                if why:
+                    continue
+            elif saved is None:
+                continue
+            if (clone_identity(alias, self.env) == repo.project
+                    and clone_identity(repo, self.env) == repo.project):
+                return alias, binding
+        return None
+
     def _suspend(self, attempt_id: str, metadata: dict, *, writer_stopped: bool = False,
                  capture_revoked=None) -> list[str]:
         """Checkpoint every owned lease before release. Caller proves the process group stopped.
@@ -1630,15 +1634,38 @@ class WorkspacePool:
         for slot in rows:
             repo_name = slot["pool"].split("/", 1)[1]
             repo, path = self.repos[repo_name], Path(slot["path"])
-            with base_lock(repo.base, write_policy=self._write_policy):
+            journal = next((r for r in self._checkpoint_rows(attempt_id) if r["repo"] == repo_name), None)
+            saved = None
+            if journal and journal["phase"] in ("verified", "releasing"):
+                manifest = checkpoints.read(Path(journal["checkpoint"]))
+                saved = manifest["metadata"].get("pool_rebind")
+                if saved is not None and (journal["source"] != str(path)
+                        or manifest["metadata"].get("task") != metadata.get("task")
+                        or manifest["metadata"].get("attempt") != attempt_id):
+                    raise WorkspaceError("checkpoint: pool rebind journal identity differs; lease retained")
+            rebound = self._checkpoint_alias(path, repo, slot, metadata, saved)
+            if saved is not None and rebound is None:
+                raise WorkspaceError("checkpoint: previous pool binding changed; lease retained")
+            source_repo, binding = rebound if rebound else (repo, None)
+            with base_lock(source_repo.base, write_policy=self._write_policy):
                 self._maintenance_guard(attempt_id, slot["path"])
+                lease = (str(path), slot["pool"], attempt_id, slot["updated_at"])
+                lease_condition = "path=? AND pool=? AND attempt=? AND updated_at=? AND state='leased'"
+                if rebound:
+                    self._assert_admitted()
+                    if (not self.store.db.execute(f"SELECT 1 FROM slots WHERE {lease_condition}", lease).fetchone()
+                            or self._checkpoint_alias(path, repo, slot, metadata, saved) != rebound):
+                        raise WorkspaceError("checkpoint: previous pool binding changed; lease retained")
+                missing_source = rebound is not None and not os.path.lexists(path)
+                if missing_source and (saved is None or journal["phase"] != "releasing"):
+                    raise WorkspaceError("checkpoint: pool rebind source disappeared; lease retained")
                 # Snapshot, reset and clear below all run git in the slot: never through a foreign admin dir.
-                if self._orphan_admin(path, repo):
+                if not rebound and self._orphan_admin(path, repo):
                     # its admin dir was removed under it (a foreign prune): rebuild it in place from its content
                     self._reseat_orphan(path, repo, attempt_id)
-                if why := self._admin_reason(path, repo):
-                    raise WorkspaceError(f"checkpoint: {path}: {POOL_ADMIN_HOLD_NOTE}: {why}; lease retained")
-                journal = next((r for r in self._checkpoint_rows(attempt_id) if r["repo"] == repo_name), None)
+                if not missing_source:
+                    if why := self._admin_reason(path, source_repo):
+                        raise WorkspaceError(f"checkpoint: {path}: {POOL_ADMIN_HOLD_NOTE}: {why}; lease retained")
                 if journal and journal["phase"] in ("restored", "active"):
                     # A later WAIT needs a new generation; old snapshots remain recoverable.
                     self.store.db.execute("DELETE FROM workspace_checkpoints WHERE owner=? AND attempt=? AND repo=?",
@@ -1648,16 +1675,20 @@ class WorkspacePool:
                     import uuid
                     cp = checkpoints.create(uuid.uuid4().hex, path,
                         {**metadata, "repo": repo_name, "attempt": attempt_id,
+                         **({"pool_rebind": binding} if rebound else {}),
                          "branch": self.run_git(path, "symbolic-ref", "-q", "HEAD", check=False, env=self.env),
-                         "base_sha": self.run_git(path, "rev-parse", f"{repo.remote}/{repo.branch}", env=self.env)})
+                         "base_sha": self.run_git(path, "rev-parse",
+                                                  f"{source_repo.remote}/{source_repo.branch}", env=self.env)})
                     self.store.db.execute(
                         "INSERT INTO workspace_checkpoints VALUES(?,?,?,?,?,?,?)",
                         (self.owner, attempt_id, repo_name, str(cp), str(path), "verified", ""))
                 else:
                     cp = Path(journal["checkpoint"])
+                    if rebound and saved is None:
+                        raise WorkspaceError("checkpoint: pool rebind journal lacks lease proof; lease retained")
                     try:
                         # old-format snapshot: shed regenerable caches, verified swap
-                        checkpoints.compact(cp, base_objects=base_objects_dir(repo.base, self.env))
+                        checkpoints.compact(cp, base_objects=base_objects_dir(source_repo.base, self.env))
                     except (WorkspaceError, OSError) as e:
                         log.warning("checkpoint compact %s skipped: %s", cp.name, e)
                     checkpoints.verify(cp)
@@ -1665,14 +1696,32 @@ class WorkspacePool:
                 # Mark first: a retry must finish returning this lease, never recapture it.
                 self.store.db.execute("UPDATE workspace_checkpoints SET phase='releasing' "
                     "WHERE owner=? AND attempt=? AND repo=?", (self.owner, attempt_id, repo_name))
-                self.run_git(path, "reset", "--hard", "--quiet", env=self.env)
-                _clear_tree(path)
-                self.run_git(path, "checkout", "--quiet", "--force", "--detach",
-                    f"{repo.remote}/{repo.branch}", env=self.env)
-                self._forget_restore(path)
-                self._set(path, repo_name, "free")
-                self.store.db.execute("UPDATE workspace_checkpoints SET phase='released' "
-                    "WHERE owner=? AND attempt=? AND repo=?", (self.owner, attempt_id, repo_name))
+                if not missing_source:
+                    self.run_git(path, "reset", "--hard", "--quiet", env=self.env)
+                    _clear_tree(path)
+                    self.run_git(path, "checkout", "--quiet", "--force", "--detach",
+                                 f"{source_repo.remote}/{source_repo.branch}", env=self.env)
+                    self._forget_restore(path)
+                    if rebound:
+                        self._unlock(path, source_repo)
+                        self.run_git(source_repo.base, "worktree", "remove", str(path), env=self.env)
+                released = ("UPDATE workspace_checkpoints SET phase='released' "
+                            "WHERE owner=? AND attempt=? AND repo=?")
+                key = (self.owner, attempt_id, repo_name)
+                if not rebound:
+                    self._set(path, repo_name, "free")
+                    self.store.db.execute(released, key)
+                else:
+                    # Atomically retire the old lease and record the checkpoint for same-path restore.
+                    self.store.db.execute("BEGIN IMMEDIATE")
+                    try:
+                        if self.store.db.execute(f"DELETE FROM slots WHERE {lease_condition}", lease).rowcount != 1:
+                            raise WorkspaceError("checkpoint: pool rebind lease changed before release")
+                        self.store.db.execute(released, key)
+                        self.store.db.execute("COMMIT")
+                    except BaseException:
+                        self.store.db.execute("ROLLBACK")
+                        raise
                 result.append(str(cp))
         # Crash after slot free but before journal advance: never touch its new occupant.
         for row in self._checkpoint_rows(attempt_id):

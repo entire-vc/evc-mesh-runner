@@ -5,7 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
-from mesh_runner.chat_lane import ChatLane, chat_lanes, lane_of
+from mesh_runner.chat_lane import ChatLane, lane_of
+from mesh_runner.runner import chat_lanes
 
 
 class LaneSurface(unittest.TestCase):

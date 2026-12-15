@@ -468,7 +468,7 @@ class ChatSplit(unittest.TestCase):
                 stop.set()
                 return True
             return False
-        with mock.patch("mesh_runner.chat_lane.chat_lanes", return_value=["LANE"]) as lanes, \
+        with mock.patch("mesh_runner.runner.chat_lanes", return_value=["LANE"]) as lanes, \
                 mock.patch("mesh_runner.services.serve_chat", serve), \
                 mock.patch.object(threading.Event, "wait", lambda self, t=None: self.is_set()):
             self.assertEqual(sp.run_chat(cfg, stop), sp.EXIT_OK)

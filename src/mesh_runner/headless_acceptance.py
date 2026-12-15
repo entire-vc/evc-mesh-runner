@@ -18,6 +18,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mesh_runner import interactive
+from mesh_runner.adapters import registry as adapters_registry
 
 
 def receipt_key(key: str, token: str) -> str:
@@ -82,7 +83,8 @@ def accepted(directory: Path, key: str, intent: dict) -> bool:
 def stream_verdict(harness: str, events: list[dict], session_id: str, finished: bool,
                    accepted: bool) -> tuple[str, str]:
     mismatch = "headless-native-terminal-mismatch", ""
-    if harness == "claude":
+    mode = adapters_registry.headless_acceptance_mode(harness)
+    if mode == "claude":
         # A background task can add its own result before or after this turn.
         # Every terminal in this process must belong to the same session.
         terminals = [event for event in events if event.get("type") == "result"]
@@ -90,7 +92,7 @@ def stream_verdict(harness: str, events: list[dict], session_id: str, finished: 
             return mismatch
         if not terminals and not accepted:
             return mismatch
-    elif harness in ("kimi", "zcode", "agy"):
+    elif mode == "print":
         # Print modes acknowledge delivery with a finished, session-bound stream.
         if not finished:
             return mismatch

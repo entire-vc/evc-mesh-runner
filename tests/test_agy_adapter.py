@@ -20,7 +20,8 @@ from pathlib import Path
 from mesh_runner import auth, interactive, turn_usage
 from mesh_runner.adapters.agy import AgyAdapter, LANE_PERMISSIONS, READ_ONLY_PERMISSIONS, write_workspace_mcp
 from mesh_runner.adapters.base import Launch, LaunchProbeDenied
-from mesh_runner.runner import EGRESS_HINT, NO_SESSION_HINT, PROVIDER_OUTAGE_HINT, QUOTA_HINT
+from mesh_runner.runner import EGRESS_HINT, PROVIDER_OUTAGE_HINT
+from mesh_runner.runner_messages import NO_SESSION_HINT, QUOTA_HINT
 
 CID = "00000000-0000-4000-8000-0000000000a1"
 INIT = {"event": "init", "conversation_id": CID, "init": {

@@ -5,73 +5,34 @@ supervisor. It neither creates an anchor nor transfers an open descriptor.
 """
 from __future__ import annotations
 
-import errno
 import fcntl
 import os
 from pathlib import Path
 import stat
 import sys
 
+if __package__:
+    from .platform_boundary import PlatformBoundary, PlatformError, default_platform
+else:
+    from platform_boundary import PlatformBoundary, PlatformError, default_platform
+
 
 class Refused(RuntimeError):
     """The configured lane cannot safely own its shared supervisor lock."""
 
 
-def _no_acl(path: Path) -> None:
+def _no_acl(path: Path, *, platform: PlatformBoundary | None = None) -> None:
     try:
-        if sys.platform == 'linux':
-            # A trusted ancestor may grant traversal without directory read access.
-            _check_linux_acl(os.listxattr(path, follow_symlinks=False))
-            return
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-        try:
-            require_no_acl(fd)
-        finally:
-            os.close(fd)
-    except (OSError, AttributeError, ValueError):
+        (platform or default_platform(sys.platform)).require_no_acl_path(path)
+    except (OSError, AttributeError, ValueError, PlatformError):
         raise Refused('unsafe_lane_writer_anchor') from None
 
 
-def _check_linux_acl(names: list[str]) -> None:
-    if any(name in ('system.posix_acl_access', 'system.posix_acl_default') for name in names):
-        raise Refused('unsafe_lane_writer_anchor')
-
-
-def require_no_acl(fd: int) -> None:
+def require_no_acl(fd: int, *, platform: PlatformBoundary | None = None) -> None:
     # Mode bits alone do not rule out additional Darwin ACL permissions.
     try:
-        if sys.platform == 'darwin':
-            import ctypes
-            libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
-            libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
-            libc.acl_get_fd_np.restype = ctypes.c_void_p
-            libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int,
-                                          ctypes.POINTER(ctypes.c_void_p)]
-            libc.acl_get_entry.restype = ctypes.c_int
-            libc.acl_free.argtypes = [ctypes.c_void_p]
-            libc.acl_free.restype = ctypes.c_int
-            ctypes.set_errno(0)
-            acl = libc.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
-            error = ctypes.get_errno()
-            if not acl:
-                # Darwin also returns ENOENT for an absent extended ACL. The
-                # open descriptor distinguishes that from a nonexistent path.
-                if error == errno.ENOENT:
-                    return
-                raise Refused('unsafe_lane_writer_anchor')
-            try:
-                entry = ctypes.c_void_p()
-                ctypes.set_errno(0)
-                result = libc.acl_get_entry(acl, 0, ctypes.byref(entry))  # ACL_FIRST_ENTRY
-                if result != -1 or ctypes.get_errno() != errno.EINVAL:
-                    raise Refused('unsafe_lane_writer_anchor')
-            finally:
-                libc.acl_free(acl)
-        elif sys.platform == 'linux':
-            _check_linux_acl(os.listxattr(fd))
-        else:
-            raise Refused('unsafe_lane_writer_anchor')
-    except (OSError, AttributeError, ValueError):
+        (platform or default_platform(sys.platform)).require_no_acl_fd(fd)
+    except (OSError, AttributeError, ValueError, PlatformError):
         raise Refused('unsafe_lane_writer_anchor') from None
 
 

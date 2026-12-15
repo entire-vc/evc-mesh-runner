@@ -54,7 +54,7 @@ class ForeignScheduleHold(Bench):
         self.assertEqual(r.mesh.tasks[t["id"]]["start_after"], when)        # the date is untouched
         self.assertEqual(compare_clears(r.mesh), [])
         self.assertEqual(r.mesh.tasks[t["id"]]["assignee_id"], AGENT_ID)
-        self.assertTrue(any(f"held: start_after " in line and f"({where}" in line for line in logs.output),
+        self.assertTrue(any("held: start_after " in line and f"({where}" in line for line in logs.output),
                         logs.output)
         self.assertEqual(r.store.starts_today(self.agent.name, t["id"]), 1)  # only the turn that ran
         before = len(calls(self.calls))
@@ -66,7 +66,7 @@ class ForeignScheduleHold(Bench):
         """The date passes, nothing else changes: one start, in the same session, the date never cleared."""
         before = len(calls(self.calls))
         later = lambda: dt.datetime.now(dt.timezone.utc) + LATER + dt.timedelta(hours=1)   # noqa: E731
-        with mock.patch("mesh_runner.runner.now", side_effect=later):
+        with mock.patch("mesh_runner.store.now", side_effect=later):
             r.tick()
             resumed = self.finish_turn(r)
             r.tick()

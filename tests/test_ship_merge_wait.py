@@ -728,7 +728,7 @@ class HandOffVerdictLine(ShipBench):
     def test_the_line_is_read_from_the_verdict_word(self):
         import re
         from mesh_runner.config import DEFAULT_VERDICT_PATTERN
-        from mesh_runner.runner import verdict_line
+        from mesh_runner.runner_messages import verdict_line
         m = list(re.compile(DEFAULT_VERDICT_PATTERN, re.I | re.M).finditer(self.NOTE))[-1]
         self.assertEqual(verdict_line(self.NOTE, m), (f"Verify: SHIP @{SHA}", f"Verify: SHIP @{SHA}"))
         plain = f"Verify: SHIP @{SHA}"                       # positive control: the one-line verdict

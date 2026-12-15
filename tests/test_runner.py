@@ -19,7 +19,8 @@ from test_workspace import make_repo
 
 from mesh_runner.adapters.base import group_alive, proc_stamp
 from mesh_runner.config import AgentConfig, RunnerConfig
-from mesh_runner.runner import AgentRunner, AlreadyRunning, Runner, public_harness_error, startup_error_excerpt
+from mesh_runner.runner import AgentRunner, AlreadyRunning, Runner
+from mesh_runner.runner_messages import public_harness_error, startup_error_excerpt
 from mesh_runner.store import Store
 from mesh_runner.workspace import RepoSpec
 
@@ -398,7 +399,7 @@ class Loop(Bench):
         t = task(1)
         mesh = FakeMesh([t], max_concurrent=1)
         r = self.runner(mesh)
-        a = self.error_envelope(r, t, "x", errors=["ERROR: -32600 invalid request: bad params"], turns=2)
+        self.error_envelope(r, t, "x", errors=["ERROR: -32600 invalid request: bad params"], turns=2)
         self.assertEqual(r.store.mark(self.agent.name, t["id"], "session_restart"), None)
 
     def test_cap_bounds_parallel_sessions_and_waits_free_slots(self):
@@ -493,7 +494,7 @@ class Loop(Bench):
         mesh = FakeMesh([t], max_concurrent=1)
         gate = self.root / "background"
         self.agent.inline_env["FAKE_BG_GATE"] = str(gate)
-        write_replies(self.replies, {t["id"][:8]: slow(f"BG:GATE:", wait_time(why="soak window"))})
+        write_replies(self.replies, {t["id"][:8]: slow("BG:GATE:", wait_time(why="soak window"))})
         r = self.runner(mesh)
         r.tick()
         a = r.store.by_state(self.agent.name, ("running",))[0]
@@ -585,7 +586,7 @@ class Loop(Bench):
 
 class TeardownWaitsForKilledGroups(Bench):
     def test_a_surviving_runner_owned_group_is_reported_and_a_planted_pid_is_not(self):
-        import subprocess, signal
+        import subprocess
         t = task(950)
         r = self.runner(FakeMesh([t]))
         own = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
@@ -612,7 +613,7 @@ class ReviewFindings(Bench):
     def test_one_broken_task_does_not_stop_the_others_or_heartbeats(self):
         t1, t2 = task(1, "high"), task(2)
         mesh = FakeMesh([t1, t2], max_concurrent=2)
-        write_replies(self.replies, {t1["id"][:8]: slow(f"SLEEP:1:", wait_time(why="soak window")), t2["id"][:8]: slow(f"SLEEP:3:", wait_time(why="soak window"))})
+        write_replies(self.replies, {t1["id"][:8]: slow("SLEEP:1:", wait_time(why="soak window")), t2["id"][:8]: slow("SLEEP:3:", wait_time(why="soak window"))})
         r = self.runner(mesh)
         r.tick()
         mesh.broken_tasks.add(t1["id"])           # settling t1 now fails every tick
@@ -890,7 +891,7 @@ class ReviewFindings(Bench):
         t = task(1)
         mesh = FakeMesh([t], max_concurrent=1)
         self.cfg.max_turn_minutes = 0
-        write_replies(self.replies, {t["id"][:8]: slow(f"SLEEP:60:", wait_time(why="soak window"))})
+        write_replies(self.replies, {t["id"][:8]: slow("SLEEP:60:", wait_time(why="soak window"))})
         r = self.runner(mesh)
         r.tick()
         time.sleep(1.1)
@@ -914,7 +915,7 @@ class ReviewFindings(Bench):
         t = task(1)
         mesh = FakeMesh([t], max_concurrent=1)
         self.cfg.straggler_grace_minutes = 0
-        write_replies(self.replies, {t["id"][:8]: slow(f"BG:120:", wait_time(why="soak window"))})
+        write_replies(self.replies, {t["id"][:8]: slow("BG:120:", wait_time(why="soak window"))})
         r = self.runner(mesh)
         r.tick()
         self.settle_all(r, timeout=20)
@@ -1309,7 +1310,7 @@ class MeshEffects(Bench):
     def test_runtime_state_follows_the_attempt(self):
         t = task(1)
         mesh = FakeMesh([t], max_concurrent=1)
-        write_replies(self.replies, {t["id"][:8]: slow(f"SLEEP:1:", wait_time(why="soak window"))})
+        write_replies(self.replies, {t["id"][:8]: slow("SLEEP:1:", wait_time(why="soak window"))})
         r = self.runner(mesh)
         r.tick()
         self.assertEqual(mesh.runtime[t["id"]]["kind"], "working")
@@ -1326,7 +1327,7 @@ class MeshEffects(Bench):
         t1, t2, t3 = task(1), task(2), task(3)
         mesh = FakeMesh([blocker, t1, t2, t3], max_concurrent=1)
         mesh.deps[t3["id"]] = [{"dependency_type": "blocks", "depends_on_task_id": blocker["id"]}]
-        write_replies(self.replies, {t1["id"][:8]: slow(f"SLEEP:1:", wait_time(why="soak window")), t2["id"][:8]: "✅ done"})
+        write_replies(self.replies, {t1["id"][:8]: slow("SLEEP:1:", wait_time(why="soak window")), t2["id"][:8]: "✅ done"})
         r = self.runner(mesh)
         r.tick()
         self.assertEqual(mesh.runtime[t1["id"]]["kind"], "working")
@@ -2245,9 +2246,8 @@ class FastWaits(Bench):
         mesh = FakeMesh([t, delayed], max_concurrent=1)
         self.cfg.review_unstartable_retry_minutes = 0.01           # 0.6 s, advanced deterministically
         r = self.runner(mesh)
-        with mock.patch("mesh_runner.runner.now", clock.now), \
-                mock.patch("mesh_runner.store.now", clock.now), \
-                mock.patch("mesh_runner.runner.time", type("ClockTime", (), {"monotonic": clock.monotonic})()):
+        with mock.patch("mesh_runner.store.now", clock.now), \
+                mock.patch("time.monotonic", clock.monotonic):
             # A CI deschedule longer than the window before the first observation must not
             # be confused with a live hold; this was the flaky boundary in the old sleep test.
             r.store.mark("builder", delayed["id"], "review_unstartable", "qa_refused:x")
@@ -2692,7 +2692,7 @@ class Hardening(Bench):
         mesh = FakeMesh([t], max_concurrent=1)
         self.cfg.max_compactions = 2
         self.agent.lead = "lead"
-        write_replies(self.replies, {t["id"][:8]: slow(f"COMPACT:2:", wait_time(why="soak window"))})
+        write_replies(self.replies, {t["id"][:8]: slow("COMPACT:2:", wait_time(why="soak window"))})
         r = self.runner(mesh)
         r.tick()
         self.settle_all(r)
@@ -4348,7 +4348,7 @@ class CappedEventObservation(Bench):
         self.r.store.db.close()
         self.r = self.runner(self.mesh, self.gl)
         tomorrow = dt.datetime.fromisoformat(a.updated_at) + dt.timedelta(days=1)
-        with patch("mesh_runner.runner.now", return_value=tomorrow), patch("mesh_runner.store.now", return_value=tomorrow):
+        with patch("mesh_runner.store.now", return_value=tomorrow):
             self.r.tick()
             self.settle_all(self.r)
             self.assertEqual(len(calls(self.calls)), 1)
@@ -4415,7 +4415,7 @@ class CappedEventObservation(Bench):
         self.r.store.db.close()
         self.r = self.runner(self.mesh, self.gl)
         future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=6)
-        with patch("mesh_runner.runner.now", return_value=future), patch("mesh_runner.store.now", return_value=future):
+        with patch("mesh_runner.store.now", return_value=future):
             self.r.tick()
             self.settle_all(self.r)
         self.assertEqual(len(calls(self.calls)), 2)
@@ -4593,7 +4593,7 @@ class CappedEventObservation(Bench):
         # automatic release at the next UTC day.
         latest = self.r.store.by_state("builder", ("failed",))[-1]
         tomorrow = dt.datetime.fromisoformat(latest.updated_at) + dt.timedelta(days=1)
-        with mock.patch("mesh_runner.runner.now", return_value=tomorrow), mock.patch("mesh_runner.store.now", return_value=tomorrow):
+        with mock.patch("mesh_runner.store.now", return_value=tomorrow):
             self.assertTrue(self.r.hold_reason(dict(self.mesh.tasks[self.t["id"]]), "work").startswith(
                 "wait correction required;"))
         self.assert_spent_budget_holds_after_rewait()
@@ -5203,7 +5203,7 @@ class WaitWorkspaceCheckpoint(Bench):
         path = r.pool.lease(a.id, 'app')
         r.store.update(a, state='waiting', workspaces=[str(path)], wait={
             'started': (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).isoformat()})
-        with patch('mesh_runner.runner.group_alive', return_value=True):
+        with patch('mesh_runner.adapters.base.group_alive', return_value=True):
             from mesh_runner.workspace import WorkspaceError
             with self.assertRaisesRegex(WorkspaceError, 'still alive'):
                 r._suspend_waiting(a)
@@ -5392,7 +5392,6 @@ class ResumeInventoryFixedAtAdmission(Bench):
 
     def test_permanent_refusal_backs_off_and_is_not_retried_in_the_hold(self):
         from unittest.mock import patch
-        from mesh_runner import runner as runner_mod
         from mesh_runner.workspace import InventoryError
         mesh, t, a = self.suspended_one_repo_attempt(84)
         r = self.runner(mesh)

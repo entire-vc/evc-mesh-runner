@@ -87,6 +87,7 @@ CODEX_READY_RE = re.compile(r"(ask codex to do anything|\? for shortcuts)", re.I
 # "the prompt started a turn", and a queued prompt has started nothing.
 CODEX_STARTUP_RE = re.compile(r"waiting for startup", re.I)
 CODEX_RESUMING_RE = re.compile(r"resuming session", re.I)
+CODEX_QUEUED_INPUT_RE = re.compile(r"(?im)^[ \t]*\S[^\n]{0,40}[ \t]+edit last queued message[ \t]*$")
 STARTUP_TAIL_LINES = 8         # the markers count in the last lines only: older text may quote them
 # Claude Code 2.1.330 also asks once per --add-dir whose repository was never trusted ("Adding a new
 # directory: <path> ... This directory is part of the repository at <repo>. Trusting it trusts that whole
@@ -645,9 +646,17 @@ class Driver:
         open task in it is a running turn even when the screen shows no spinner."""
         deadline = self.clock() + seconds
         last = None
+        fresh_codex = self.harness == "codex" and self.mode == "start" and not (self.meta.get("session_id") or self.sid)
         while self.clock() < deadline:
             self.check_cancel()
             self.beat()
+            if fresh_codex:
+                screen = self.screen()
+                # The composer can be drawn before Codex opens its startup trust menu.
+                if TRUST_RE.search(screen) or self.starting(screen):
+                    self.wait_ready()
+                    last = None
+                    continue
             size = self.progress_size() if self.harness == "codex" else self.transcript_size()
             if not self.busy() and size == last and not (self.harness == "codex" and self.rollout_open()):
                 return True
@@ -1653,11 +1662,17 @@ class Driver:
                 self.interrupt(base)
             if self.window_state() != "alive":
                 raise DriverError("interactive session exited: " + self.tail(), close=True)
+            if native_deadline is None and self.harness == "codex" and not thread:
+                lines = [line for line in self.screen().splitlines() if line.strip()]
+                if CODEX_QUEUED_INPUT_RE.search("\n".join(lines[-STARTUP_TAIL_LINES:])):
+                    # The composer queued Enter, but the first native turn has not been proven.
+                    # Remember the first observation so a stale queue cannot keep extending the wait.
+                    native_deadline = self.clock() + self.t["startup_wait"]
             if native_deadline is not None:
                 # Keep the deadline if a record is partially written or the screen goes quiet.
                 if self.clock() > native_deadline:
-                    raise DriverError("the session did not take the prompt after the native turn started: "
-                                      + self.tail(), close=True)
+                    reason = "after the native turn started" if thread else "while the first input was queued"
+                    raise DriverError(f"the session did not take the prompt {reason}: " + self.tail(), close=True)
                 self.sleep(self.t["poll"])
                 continue
             if self.busy():                              # queued behind running work: not refused
