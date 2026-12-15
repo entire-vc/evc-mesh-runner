@@ -6,6 +6,7 @@ import time
 from . import access_recovery, delivery_resolution
 from .adapters.neurohub import WORK_ELIGIBLE_VAR
 from .limit_routing import ReleasedAdmission
+from .runner_env import OVERFLOW_KEY as OVERFLOW_KEY
 from .runner_messages import gate_hold_reason, pool_hold_ref, writer_hold, _quota_only_gate_refusal
 from .store import Attempt
 
@@ -15,7 +16,6 @@ GATE_HOLD = 75                      # start gate exit code: hold starts of this 
 GATE_HOLD_TASK = 76                 # start gate exit code: hold this task only; try the agent's next
 GATE_HOLD_SECONDS = 120
 TASK_HOLD_SECONDS = 600                # a hold of one task (gate exit 76): re-asked when the task changes
-OVERFLOW_KEY = "TASK_ROUTE_OVERFLOW"
 # Runner-owned metadata on a successful reserve. The hook output parser only
 # accepts uppercase names, and _hook_env keeps this key out of child processes.
 LIMIT_WORK_INTAKE = "_limit_work_intake"

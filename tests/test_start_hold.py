@@ -20,8 +20,8 @@ from unittest import mock
 from fakes import FakeMesh, calls, task
 from mesh_runner import operator_alert, start_hold
 from mesh_runner.config import AgentConfig
-from mesh_runner.runner import AgentRunner, START_REFUSED, startup_error_excerpt
-from mesh_runner.store import Store
+from mesh_runner.runner import AgentRunner, START_REFUSED
+from mesh_runner.runner_messages import startup_error_excerpt
 from test_headless_start_refused import (FRESH, REFUSED, REFUSED_STDERR, ZCODE_STDERR, HeadlessStartRefused,
                                          MODEL_ERROR)
 
@@ -292,7 +292,7 @@ class StartHold(HeadlessStartRefused):
 
     def test_a_route_change_without_a_refused_start_still_goes_to_the_owner(self):
         # control: a launch that is not a proven refused start never moves to another harness
-        a = self.held_pair()
+        self.held_pair()
         Path(self.intent["log_path"]).with_suffix(".stderr").write_text("")
         Path(self.intent["log_path"]).write_text(json.dumps(FRESH[0]) + "\n")
         self.r._resume_one(self.r.store.get(self.cards["B"][0].id))

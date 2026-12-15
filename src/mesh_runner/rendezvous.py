@@ -7,14 +7,12 @@ No expiry, reconnect, saved acknowledgment or Runner restart admits a window.
 """
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import json
 import os
 import selectors
 import socket
 import stat
-import struct
 import subprocess
 import sys
 import threading
@@ -23,7 +21,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .adapters.base import proc_stamp
+from .platform_boundary import PlatformBoundary, default_platform, is_descendant
+from .proc_stamp import proc_stamp
 
 MAX_LEASE = 900
 MAX_BYTES = 8192
@@ -84,45 +83,18 @@ def validate(b: dict) -> None:
         raise Refused('invalid_lease')
 
 
-def peer_identity(sock: socket.socket) -> tuple[int, int]:
+def peer_identity(sock: socket.socket, *, platform: PlatformBoundary | None = None) -> tuple[int, int]:
     """Kernel PID and effective UID, never caller-supplied identity.
 
     Darwin constants are SOL_LOCAL / LOCAL_PEERPID from sys/un.h; getpeereid(3)
     supplies UID. Linux uses SO_PEERCRED. Unknown platforms fail closed.
     """
-    if sys.platform == 'darwin':
-        pid = struct.unpack('i', sock.getsockopt(0, 0x002, struct.calcsize('i')))[0]
-        uid, gid = ctypes.c_uint(), ctypes.c_uint()
-        libc = ctypes.CDLL(None, use_errno=True)
-        if libc.getpeereid(sock.fileno(), ctypes.byref(uid), ctypes.byref(gid)):
-            raise OSError('peer_unavailable')
-        return pid, uid.value
-    if sys.platform.startswith('linux'):
-        pid, uid, _ = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        return pid, uid
-    raise OSError('peer_unavailable')
+    return (platform or default_platform(sys.platform)).peer_identity(sock)
 
 
-def _descendant(pid: int, native_pid: int) -> bool:
+def _descendant(pid: int, native_pid: int, *, platform: PlatformBoundary | None = None) -> bool:
     """Kernel ancestry only; no command line, environment or transcript reads."""
-    seen = set()
-    for _ in range(64):
-        if pid == native_pid:
-            return True
-        if pid <= 1 or pid in seen:
-            return False
-        seen.add(pid)
-        try:
-            if sys.platform.startswith('linux'):
-                raw = Path(f'/proc/{pid}/stat').read_text()
-                pid = int(raw.rsplit(')', 1)[1].split()[1])
-            else:
-                r = subprocess.run(['/bin/ps', '-o', 'ppid=', '-p', str(pid)],
-                                   capture_output=True, text=True, timeout=2, check=True)
-                pid = int(r.stdout.strip())
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return False
-    return False
+    return is_descendant(pid, native_pid, platform=platform or default_platform(sys.platform))
 
 
 def exchange(endpoint: str | Path, request: dict, *, timeout: float = MAX_LEASE + 2) -> dict:

@@ -130,7 +130,7 @@ class ReadyMaintenance(Bench):
                         'attempt': 'foreign' if refusal == 'other-attempt' else a.id,
                         'since': iso(now() + dt.timedelta(hours=1)) if refusal == 'future-clock' else
                                  '2000-01-01T00:00:00Z'}))
-                with patch('mesh_runner.runner.group_alive', return_value=refusal == 'writer'):
+                with patch('mesh_runner.adapters.base.group_alive', return_value=refusal == 'writer'):
                     if refusal == 'disk':
                         with patch('mesh_runner.checkpoint.shutil.disk_usage',
                                    return_value=type('D', (), {'free': 0})()):

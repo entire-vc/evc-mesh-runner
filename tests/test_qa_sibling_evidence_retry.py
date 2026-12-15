@@ -10,8 +10,9 @@ import time
 from unittest import mock
 
 from test_runner import Bench
-from fakes import FakeGitLab, FakeMesh, calls, task, write_replies, FUTURE_AT, wait_time
+from fakes import FakeGitLab, FakeMesh, calls, task, write_replies, wait_time
 import mesh_runner.runner as mod
+import mesh_runner.runner_messages as runner_messages
 import mesh_runner.start_gate as start_gate
 import mesh_runner.store as store_clock
 
@@ -126,10 +127,9 @@ class SiblingEvidenceRetry(Bench):
             self.assertEqual(calls(self.calls), [])
 
         try:
-            with mock.patch.object(mod, 'now', clock.now), \
-                 mock.patch.object(store_clock, 'now', clock.now), \
+            with mock.patch.object(store_clock, 'now', clock.now), \
                  mock.patch.object(start_gate, 'time', clock), \
-                 mock.patch.object(mod, 'time', clock):
+                 mock.patch('time.monotonic', clock.monotonic):
                 r = boot()
                 signature = r._review_state_sig(t)
                 r.start_new(1)
@@ -228,14 +228,14 @@ class SiblingEvidenceRetry(Bench):
     def test_wire_reason_keeps_only_the_finite_tag(self):
         for prefix in ('', 'route: '):
             wire = prefix + REASON + ' profile=PRIVATE trace=PRIVATE'
-            self.assertEqual(mod.gate_hold_reason(wire), REASON)
+            self.assertEqual(runner_messages.gate_hold_reason(wire), REASON)
         for suffix in (':extra', 'suffix', '_future'):
-            cleaned = mod.gate_hold_reason('route: ' + REASON + suffix + ' trace=PRIVATE')
+            cleaned = runner_messages.gate_hold_reason('route: ' + REASON + suffix + ' trace=PRIVATE')
             self.assertEqual(cleaned, 'qa_no_selection: review admission unavailable')
             self.assertFalse(mod.AgentRunner._qa_infra_refusal(cleaned))
         route = 'qa_no_selection:no_available_route'
-        self.assertEqual(mod.gate_hold_reason('route: ' + route + ' profile=PRIVATE trace=PRIVATE'), route)
-        self.assertEqual(mod.gate_hold_reason('route: ' + route + '_future trace=PRIVATE'),
+        self.assertEqual(runner_messages.gate_hold_reason('route: ' + route + ' profile=PRIVATE trace=PRIVATE'), route)
+        self.assertEqual(runner_messages.gate_hold_reason('route: ' + route + '_future trace=PRIVATE'),
                          'qa_no_selection: review admission unavailable')
-        self.assertEqual(mod.gate_hold_reason('HOLD_REASON_CODE=unknown\nroute: ' + REASON),
+        self.assertEqual(runner_messages.gate_hold_reason('HOLD_REASON_CODE=unknown\nroute: ' + REASON),
                          'held by the start gate')

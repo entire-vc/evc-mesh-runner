@@ -14,27 +14,97 @@ import tempfile
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
+import subprocess
+import sys
+import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from .adapters.base import LaunchExecError, LaunchProbeDenied
 from .mesh import MeshError
 from .neurohub_work import TaskEnvHeld
 from .workspace import BranchInUse, InventoryError, OwnershipAdmissionRefused, RestoreRefused, WorkspaceError
+from . import acp_bridge
+from . import acp_lifecycle
+from . import api_mode
+from . import artifact_peer
+from . import asks
+from . import auth
+from . import bob_checkout_scope
+from . import checkout_fence
+from . import checkout_scope
+from . import config_ops_start
+from . import delivery_recovery
+from . import delivery_requests
+from . import delivery_resolution
+from . import effects as effects_mod
+from . import effort_policy
+from . import first_start as first_start_mod
+from . import gate_owner
+from . import gmail_watch
+from . import harness_hold
+from . import headless_acceptance
+from . import interactive
+from . import launch_probe
+from . import launch_readiness
+from . import lifecycle_wait
+from . import local_canon
+from . import mesh as mesh_mod
+from . import named_result_wait
+from . import native_result_config
+from . import native_result_resume
+from . import native_result_wait
+from . import neurohub_work as neurohub_work_mod
+from . import next_action
+from . import op_resolve
+from . import outcome as outcome_mod
+from . import pricing
+from . import proc_stamp as proc_stamp_mod
+from . import profile_runtime
+from . import prompt as prompts
+from . import queue_wait
+from . import receipt_spend
+from . import recovery_wait
+from . import rendezvous
+from . import rendezvous_requests
+from . import repo_admission
+from . import runner_env
+from . import runner_messages
+from . import runtime_identity
+from . import selection as selection_mod
+from . import shared_result_resume
+from . import shared_result_wait
+from . import single_start
+from . import source_review
+from . import spend
+from . import spend_attribution
+from . import stall_wait
+from . import start_gate as start_gate_mod
+from . import start_hold
+from . import store as store_mod
+from . import task_env_hold
+from . import turn_usage
+from . import unsent_owner_pause
+from . import waiting_worktrees
+from . import wake as wake_mod
+from . import watchdog
+from . import workspace_scope
+from .adapters import acp as adapters_acp
+from .adapters import base as adapters_base
+from .adapters import neurohub
+from .adapters import registry as adapters_registry
+
 
 if TYPE_CHECKING:
     from . import artifact_peer, effort_policy, watchdog
     from .adapters.base import Adapter, TurnResult
     from .config import AgentConfig
     from .outcome import Outcome
-    from .runner import AgentRunner, OutcomeRead
+    from .runner import AgentRunner
+    from .runner_env import OutcomeRead
     from .store import Attempt
 
 log = logging.getLogger("mesh_runner")
 
-
-def _runner_mod():
-    from . import runner as runner_mod
-    return runner_mod
 
 
 class AttemptLifecycle:
@@ -55,27 +125,22 @@ class AttemptLifecycle:
         return fn(*args, **kwargs) if fn is not None else fallback(*args, **kwargs)
 
     def _const(self, name: str) -> Any:
-        return getattr(self.runner, name, getattr(_runner_mod().AgentRunner, name))
+        return getattr(self.runner, name, getattr(runner_env, name))
 
     def _gate_coord(self):
-        from .gate_coordinator import GateCoordinator
-        return GateCoordinator.for_runner(self.runner)
+        return self.runner._coord("gate")
 
     def _ws_coord(self):
-        from .workspace_coordinator import WorkspaceCoordinator
-        return WorkspaceCoordinator.for_runner(self.runner)
+        return self.runner._coord("ws")
 
     def _merge_coord(self):
-        from .merge_coordinator import MergeCoordinator
-        return MergeCoordinator.for_runner(self.runner)
+        return self.runner._coord("merge")
 
     def _review_coord(self):
-        from .review_coordinator import ReviewCoordinator
-        return ReviewCoordinator.for_runner(self.runner)
+        return self.runner._coord("review")
 
     def _wake_coord(self):
-        from .wake_dispatcher import WakeDispatcher
-        return WakeDispatcher.for_runner(self.runner)
+        return self.runner._coord("wake")
 
     def turns_of(self, attempt_id: str) -> int:
         r = self.runner
@@ -154,20 +219,18 @@ class AttemptLifecycle:
         with no assignee at all (a move_task to todo without assignee_id clears it).
         A task assigned to another agent is not a hand-back."""
         r = self.runner
-        rmod = _runner_mod()
         if not task:
             return False
         assignee = task.get("assignee_id") or (task.get("assignee") or {}).get("id")
-        return assignee in (r.agent_id, None, "") and r.cats.category(task) in rmod.WORKING
+        return assignee in (r.agent_id, None, "") and r.cats.category(task) in runner_env.WORKING
 
     @staticmethod
     def window_mark(value: str, attempt_id: str) -> dict | None:
-        rmod = _runner_mod()
         try:
             held = json.loads(value) if value else None
         except ValueError:
             return None
-        if not isinstance(held, dict) or held.get("attempt") != attempt_id or rmod.parse_time(held.get("since")) is None:
+        if not isinstance(held, dict) or held.get("attempt") != attempt_id or selection_mod.parse_time(held.get("since")) is None:
             return None
         return held
 
@@ -175,19 +238,17 @@ class AttemptLifecycle:
         """Start of the turn this attempt's pending correction is for, while no settle has read the
         turn outcomes since that turn was settled as "no outcome"; None otherwise."""
         r = self.runner
-        rmod = _runner_mod()
         if a.no_outcome <= 0:
             return None
-        row = r.store.mark(r.agent.name, a.task_id, rmod.NO_OUTCOME_WINDOW)
+        row = r.store.mark(r.agent.name, a.task_id, runner_env.NO_OUTCOME_WINDOW)
         held = self._call("_window_mark", self.window_mark, row[0] if row else "", a.id)
-        return rmod.parse_time(held["since"]) if held else None
+        return selection_mod.parse_time(held["since"]) if held else None
 
     def close_no_outcome_window(self, a: Attempt) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        row = r.store.mark(r.agent.name, a.task_id, rmod.NO_OUTCOME_WINDOW)
+        row = r.store.mark(r.agent.name, a.task_id, runner_env.NO_OUTCOME_WINDOW)
         if row and row[0]:
-            r.store.mark(r.agent.name, a.task_id, rmod.NO_OUTCOME_WINDOW, "")
+            r.store.mark(r.agent.name, a.task_id, runner_env.NO_OUTCOME_WINDOW, "")
 
     def late_outcome(self, a: Attempt, task: dict) -> bool:
         """Before the correction of a turn settled as "no outcome" is issued: a turn command the session
@@ -197,13 +258,12 @@ class AttemptLifecycle:
         correction, naming what was recorded. True when the resume stops here: the outcome was acted on
         (the next tick resumes whatever it left ready), or Mesh could not be read and the resume is retried."""
         r = self.runner
-        rmod = _runner_mod()
         window = self._call("_no_outcome_window", self.no_outcome_window, a)
         if window is None:
             return False
         typed = self._call("_typed_outcome", self.typed_outcome, a, window)
-        if typed is rmod.TYPED_UNREADABLE:
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS,
+        if typed is runner_env.TYPED_UNREADABLE:
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS,
                                   "turn outcomes unreadable on Mesh; the correction waits")
             self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, "turn outcomes unreadable on Mesh; the correction waits")
             return True
@@ -217,27 +277,26 @@ class AttemptLifecycle:
         log.info("%s: #%s a turn command (%s) was recorded after the turn settled without an outcome; "
                  "it is that turn's outcome", r.agent.name, a.task8, outcome.kind)
         self._call("_close_no_outcome_window", self.close_no_outcome_window, a)
-        self._call("_settle_outcome", self.settle_outcome, a, task, rmod.TurnResult(), r._comments(a.task_id), rmod.OutcomeRead(outcome, at, "typed"),
+        self._call("_settle_outcome", self.settle_outcome, a, task, adapters_base.TurnResult(), r._comments(a.task_id), runner_env.OutcomeRead(outcome, at, "typed"),
                              late=True)
         return True
 
     def finish(self, a: Attempt, state: str, note: str = "", report: bool = False,
                 lock_lost: bool = False, emit: bool = True) -> None:
         runner = self.runner
-        rmod = _runner_mod()
         self._call("_release_gate", self._gate_coord().release_gate, a, state)            # no-op unless a gate is still held (crash paths)
-        if a.mode == rmod.source_review.MODE and state != "completed":
-            unit = rmod.source_review.unit_for(runner, a.task_id, a)
+        if a.mode == source_review.MODE and state != "completed":
+            unit = source_review.unit_for(runner, a.task_id, a)
             if unit and unit.get("type") == "manifest-review":
-                rmod.source_review.manifest_review.fail(runner, unit, a.id)
-        if a.wait and a.mode != rmod.source_review.MODE:
+                source_review.manifest_review.fail(runner, unit, a.id)
+        if a.wait and a.mode != source_review.MODE:
             wait = dict(a.wait)
             runner.effects.on_end(a, wait, f"the attempt is {state}", close_request=False)
-        if not lock_lost and a.mode != rmod.source_review.MODE:
+        if not lock_lost and a.mode != source_review.MODE:
             # a lost lock: the card may be another holder's now; its decision and runtime state are not ours
             runner.effects.close_terminal_decision(a)
             runner.effects.clear_state(a.task_id)
-        if a.mode != rmod.source_review.MODE:
+        if a.mode != source_review.MODE:
             runner.effects.taken(a.task_id)          # nothing of a skip state is left to clear
         self._call("_release_checkout", self._ws_coord().release_checkout, a)
         try:
@@ -257,7 +316,7 @@ class AttemptLifecycle:
         runner._neurohub_admits.pop(a.id, None)
         if runner.observations is not None:
             runner.observations.attempt_ended(a.id, state)
-        if report and a.mode != rmod.source_review.MODE and state == "completed" and a.turns and runner.cfg.completion_comment:
+        if report and a.mode != source_review.MODE and state == "completed" and a.turns and runner.cfg.completion_comment:
             runner._comment(a.task_id, self._call("_completion_line", self.completion_line, a)[len("[runner] "):], key=f"completion|{a.id}")
 
     def observe_start(self, a: Attempt, adapter, native_argv: list[str], env: dict) -> None:
@@ -293,7 +352,6 @@ class AttemptLifecycle:
         """``(context, source)``: the model the harness itself recorded for the turn (stream
         or session context/SQLite telemetry), never the configured one."""
         runner = self.runner
-        rmod = _runner_mod()
         started_at = ""
         if getattr(runner, "store", None) is not None or "_turn_wall_start" in getattr(runner, "__dict__", {}):
             started_at = self._call("_turn_wall_start", self.turn_wall_start, a)
@@ -302,8 +360,8 @@ class AttemptLifecycle:
             ctx = getattr(codex, "base", codex).observed_context(r.session_id or a.session_id,
                                                                   runner._obs_home.get(a.id) or {})
             if ctx and started_at and ctx.get("at"):
-                ctx_at = rmod.parse_time(str(ctx["at"]))
-                turn_at = rmod.parse_time(str(started_at))
+                ctx_at = selection_mod.parse_time(str(ctx["at"]))
+                turn_at = selection_mod.parse_time(str(started_at))
                 if ctx_at is not None and turn_at is not None and ctx_at < turn_at:
                     return {}, "adapter_turn_context"
             return ctx or {}, "adapter_turn_context"
@@ -326,12 +384,11 @@ class AttemptLifecycle:
     @staticmethod
     def prechange_attestation(a: Attempt, r: TurnResult,
                                observed: tuple[dict, str] | None) -> dict[str, str]:
-        rmod = _runner_mod()
         ctx, src = observed if observed is not None else ({}, "")
         model = str((ctx or {}).get("model") or "").strip()
         if not model:
             return {"actual_model": "", "actual_provider": "", "actual_family": "", "actual_source": ""}
-        provider_name, family_name = rmod.turn_usage.attested_identity(model)
+        provider_name, family_name = turn_usage.attested_identity(model)
         return {
             "actual_model": model,
             "actual_provider": provider_name,
@@ -344,12 +401,11 @@ class AttemptLifecycle:
         actually ran on (``profile_runtime``). One report on a change, none otherwise; never fails a turn,
         a failed report is tried again after the next turn."""
         runner = self.runner
-        rmod = _runner_mod()
         try:
             if not runner._lane_route.get(a.id, False):
                 return                            # the card's own harness, or a launch this process never saw
             ctx, _ = observed if observed is not None else self._call("_observed_turn", self.observed_turn, a, r)
-            patch = rmod.profile_runtime.profile_patch(runner.me, a.harness, (ctx or {}).get("model"))
+            patch = profile_runtime.profile_patch(runner.me, a.harness, (ctx or {}).get("model"))
             if not patch:
                 return
             runner.mesh.report_runtime(patch)
@@ -377,10 +433,9 @@ class AttemptLifecycle:
         stays local; the accepted Mesh fields and the estimated list price retain their meanings.
         """
         runner = self.runner
-        rmod = _runner_mod()
         for execution, event in r.usage_receipts.items():
             try:
-                usage = rmod.receipt_spend.usage(event)
+                usage = receipt_spend.usage(event)
                 if event["request_id"] != execution:
                     raise ValueError("native execution key mismatch")
                 report_id = "neurohub:tokens:" + execution
@@ -388,26 +443,26 @@ class AttemptLifecycle:
                           if runner.cfg.spend_report_turn_fields else None)
                 if fields:
                     fields = {k: v for k, v in fields.items() if k not in ("started_at", "ended_at", "provider")}
-                    provider = rmod.turn_usage.provider(event["model"], "pi")
+                    provider = turn_usage.provider(event["model"], "pi")
                     if provider:
                         fields["provider"] = provider
-                rmod.receipt_spend.claim(runner.store, runner.agent.name, a.task_id, event,
+                receipt_spend.claim(runner.store, runner.agent.name, a.task_id, event,
                     dict(tokens_in=event["usage"]["input_tokens"], tokens_out=usage["output_tokens"],
-                         model=event["model"], cost=rmod.pricing.estimate(usage, event["model"], runner.cfg.prices),
+                         model=event["model"], cost=pricing.estimate(usage, event["model"], runner.cfg.prices),
                          report_id=report_id, turn=fields, keyed=runner.cfg.idempotency_keys))
             except ValueError:
                 log.warning("%s: #%s native usage proof conflicts with its stored report", runner.agent.name, a.task8)
         # A previous execution need not appear in the next log. Its original owner drains the
         # durable outbox on every settle, including after a restart or a different task's turn.
-        for execution, task_id, report in rmod.receipt_spend.pending(runner.store, runner.agent.name):
+        for execution, task_id, report in receipt_spend.pending(runner.store, runner.agent.name):
             try:
                 # Turning keys off cannot safely resend a previously keyed, unacknowledged write.
                 if report["keyed"] != runner.cfg.idempotency_keys:
                     continue
-                if not report["keyed"] and not rmod.receipt_spend.mark_sent(runner.store, execution):
+                if not report["keyed"] and not receipt_spend.mark_sent(runner.store, execution):
                     continue
                 runner.mesh.session_report(task_id, **{k: v for k, v in report.items() if k != "keyed"})
-                rmod.receipt_spend.mark_sent(runner.store, execution)
+                receipt_spend.mark_sent(runner.store, execution)
             except MeshError as exc:
                 log.warning("%s: native session report #%s: %s", runner.agent.name, task_id[:8], exc)
 
@@ -418,7 +473,6 @@ class AttemptLifecycle:
         Claude's cost and ``modelUsage`` are session totals on a resumed turn: the turn reports
         their increment over the session's previous turn (``spend`` and ``turn_cost``)."""
         runner = self.runner
-        rmod = _runner_mod()
         turn = f"{a.id}:{a.turns}"
         if runner.cfg.session_reports:
             self._call("_report_native_spend", self.report_native_spend, a, r)
@@ -427,7 +481,7 @@ class AttemptLifecycle:
         if r.cost_is_turn:
             cost, u, base = r.cost_usd, r.unreceipted_usage if r.usage_receipts else r.usage, None
         else:
-            cost, u, base = rmod.spend.turn_spend(runner.store, runner.agent.name, a.task_id, a.id,
+            cost, u, base = spend.turn_spend(runner.store, runner.agent.name, a.task_id, a.id,
                                              r.session_id or a.session_id, turn, r.cost_usd, r.model_usage, r.usage)
         if not runner.cfg.session_reports:
             return base
@@ -448,7 +502,7 @@ class AttemptLifecycle:
         # no provider price (interactive Claude, Codex, Kimi, ZCode): the tokens at the model's list
         # tariff; a model without one stays unknown. A provider price was already turned into a delta.
         if cost is None:
-            cost = rmod.pricing.estimate(u, model, runner.cfg.prices)
+            cost = pricing.estimate(u, model, runner.cfg.prices)
         # the turn fields only when configured: without them the call and the body are as before
         fields = self._call("_turn_fields", self.turn_fields, a, r, turn, u) if runner.cfg.spend_report_turn_fields else None
         extra = {"turn": fields} if fields else {}
@@ -470,7 +524,6 @@ class AttemptLifecycle:
         last write. Kept on first use, so a resend of the report (same Idempotency-Key, which Mesh
         binds to the body) carries the same fields. Never fails the report."""
         runner = self.runner
-        rmod = _runner_mod()
         try:
             kept = runner.store.mark(runner.agent.name, a.task_id, "spend_turn")
             try:
@@ -490,7 +543,7 @@ class AttemptLifecycle:
                 ended = Path(a.log_path).stat().st_mtime if a.log_path else None
             except OSError:
                 ended = None
-            fields = rmod.turn_usage.turn_fields(turn, usage, r.model, a.harness, launch, ended)
+            fields = turn_usage.turn_fields(turn, usage, r.model, a.harness, launch, ended)
             runner.store.mark(runner.agent.name, a.task_id, "spend_turn", json.dumps({"turn": turn, "fields": fields}))
             return fields
         except Exception as e:                      # the tokens and cost still go
@@ -500,22 +553,21 @@ class AttemptLifecycle:
     def completion_line(self, a: Attempt) -> str:
         """Same shape as the long-standing completion comments cost tools parse."""
         r = self.runner
-        rmod = _runner_mod()
         cost, out_tok, cache_rd, tok_in = 0.0, 0, 0, 0
         results = []
-        for log_path in sorted(r.log_dir().glob(f"{a.id}.turn*.jsonl"), key=rmod._turn_number):
+        for log_path in sorted(r.log_dir().glob(f"{a.id}.turn*.jsonl"), key=runner_env._turn_number):
             parts = log_path.name.split(".")              # <id>.turn<n>[.<harness>].jsonl
             harness = parts[-2] if len(parts) == 4 else a.harness
             results.append(r.adapter_for(harness).parse(log_path))
-        base_for = lambda sid: rmod.spend.attempt_base(r.store, r.agent.name, a.task_id, a.id, sid)  # noqa: E731
-        for turn_cost, u in rmod.spend.attempt_spend(results, base_for):
+        base_for = lambda sid: spend.attempt_base(r.store, r.agent.name, a.task_id, a.id, sid)  # noqa: E731
+        for turn_cost, u in spend.attempt_spend(results, base_for):
             cost += turn_cost or 0.0
             out_tok += int(u.get("output_tokens") or 0)
             cache_rd += int(u.get("cache_read_input_tokens") or u.get("cached_input_tokens") or 0)
             tok_in += sum(int(u.get(key) or 0) for key in
                           ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
-        started = rmod.parse_time(a.created_at) or rmod.now()
-        minutes = max(1, int((rmod.now() - started).total_seconds() // 60))
+        started = selection_mod.parse_time(a.created_at) or store_mod.now()
+        minutes = max(1, int((store_mod.now() - started).total_seconds() // 60))
         head = f"[runner] ✅ completed in ~{minutes}m · session={a.session_id[:8]} · {a.turns} turns · "
         if any(result.usage_receipts for result in results):
             return (head + f"{a.harness} · in {tok_in / 1000:.1f}k tok, cached {cache_rd / 1000:.1f}k, "
@@ -561,27 +613,25 @@ class AttemptLifecycle:
                first_prompt=None, before_spawn=None, env=None, prompt_is_complete=False,
                handoff_guard=None, shared_permit=None, rendezvous_record=None) -> bool:
         r = self.runner
-        rmod = _runner_mod()
-        return rmod.gate_owner.spawn(r, (a, prompt_text, resume, expect, first_prompt, before_spawn, env,
+        return gate_owner.spawn(r, (a, prompt_text, resume, expect, first_prompt, before_spawn, env,
                                       prompt_is_complete, handoff_guard, shared_permit, rendezvous_record))
 
     def spawn_admitted(self, a: Attempt, prompt_text: str, resume: bool, expect: tuple[str, ...],
                first_prompt=None, before_spawn=None, env=None, prompt_is_complete=False,
                handoff_guard=None, shared_permit=None, rendezvous_record=None) -> bool:
         r = self.runner
-        rmod = _runner_mod()
         self._call("_check_lane_admission", self._gate_coord().check_lane_admission)
         metadata = rendezvous_record is not None
         if metadata:
             if not resume or not self._call("_rendezvous_fresh", self.rendezvous_fresh, a, rendezvous_record):
                 return False
-        if not metadata and a.wait.get("kind") == "shared_result" and not rmod.shared_result_resume.allowed(
+        if not metadata and a.wait.get("kind") == "shared_result" and not shared_result_resume.allowed(
                 r, a, shared_permit, resume=resume, complete=prompt_is_complete):
-            rmod.shared_result_resume.hold(r, a, "shared-result native launch requires a fresh in-process permit")
+            shared_result_resume.hold(r, a, "shared-result native launch requires a fresh in-process permit")
             return False
         try:
-            recovery = rmod.single_start.launch(r.store, a, resume=resume)
-        except rmod.single_start.Denied as exc:
+            recovery = single_start.launch(r.store, a, resume=resume)
+        except single_start.Denied as exc:
             # Do not mutate an existing intent, checkout or wake on a second launch.
             self._call("_log_hold", self._gate_coord().log_hold, "single start", a.task8, str(exc))
             return False
@@ -593,25 +643,20 @@ class AttemptLifecycle:
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, str(exc), expect)
             return False
         if self._call("_neurohub_route_changed", self._gate_coord().neurohub_route_changed, a, env):
-            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, rmod.NEUROHUB_ROUTE_CHANGED, expect)
+            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, runner_env.NEUROHUB_ROUTE_CHANGED, expect)
             return False
         routed = r._routed_harness
         rebind_harness = routed != a.harness and (routed == r.agent.harness or routed in r.alt_adapters)
         launch_harness = routed if rebind_harness else a.harness
         write_policy = getattr(r, "_lane_write_policy", None)
         pinned_routes = r.cfg.headless_route_pins.get(r.agent.name)
-        guarded_zcode = launch_harness == 'zcode' and pinned_routes is not None and 'zcode' in pinned_routes
-        if (write_policy is not None and launch_harness not in ('claude', 'codex')
-                and not guarded_zcode):
+        if write_policy is not None and not adapters_registry.allows_write_policy(launch_harness, pinned_routes):
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "lane-write-boundary-unsupported-route", expect)
             return False
         gate = self._call("_gate_of", self._gate_coord().gate_of, a)
         expected_review_family = gate.get("ORIGINAL_REVIEW_CROSS_FAMILY")
-        launch_family = {"agy": "google", "zcode": "glm"}.get(launch_harness, launch_harness)
-        if launch_harness == "pi":
-            # Use only the reservation checked against the live paid route above.
-            launch_family = {"neurohub/claude/api": "claude",
-                             "neurohub/gemini/api": "google"}.get(gate.get("RES_PROFILE"), "pi")
+        # For pi, resolve against the reservation checked against the live paid route above.
+        launch_family = adapters_registry.launch_family(launch_harness, gate.get("RES_PROFILE"))
         if expected_review_family and launch_family != expected_review_family:
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, f"cross-family review route drifted: expected {expected_review_family}, "
                                 f"launch uses {launch_family}", expect)
@@ -623,14 +668,14 @@ class AttemptLifecycle:
         if not self._call("_launch_ready", self._gate_coord().launch_ready, a, env, expect):
             return False
         try:
-            rmod.local_canon.validate_paths(r, a)
+            local_canon.validate_paths(r, a)
             issued = [r.pool.issue(a.id, p) for p in a.workspaces]
         except WorkspaceError as exc:
             log.warning("%s: #%s workspace issue refused: %s", r.agent.name, a.task8, exc)
             self._call("_release_gate", self._gate_coord().release_gate, a, "workspace-issue-held")
             self._call("_release_checkout", self._ws_coord().release_checkout, a)
             r.store.update(a, pid=0, stamp="", note=str(exc)[:200])
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, str(exc)[:200])
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, str(exc)[:200])
             return False
         workspaces = [Path(p) for p in issued]
         if resume and issued != list(a.workspaces) and not prompt_is_complete:
@@ -638,18 +683,18 @@ class AttemptLifecycle:
                             + json.dumps(issued) + ". Use only these physical paths; the earlier paths "
                             + json.dumps([p for p, i in zip(a.workspaces, issued) if p != i])
                             + " are aliases of them and are not available to you.\n")
-        lane_route = not getattr(r, "_card_routed", False) and routed not in rmod.neurohub.HARNESSES
+        lane_route = not getattr(r, "_card_routed", False) and not adapters_registry.is_neurohub(routed)
         fresh_admit = r._neurohub_admits.pop(a.id, None)
-        if routed in rmod.neurohub.HARNESSES:
-            account = rmod.neurohub.account_ref(routed, env)
-            route_bound = bool(r.agent.api_optin and account and env.get(rmod.neurohub.PILOT_VAR) == "1"
-                               and rmod.neurohub.route_generation(env))
+        if adapters_registry.is_neurohub(routed):
+            account = neurohub.account_ref(routed, env)
+            route_bound = bool(r.agent.api_optin and account and env.get(neurohub.PILOT_VAR) == "1"
+                               and neurohub.route_generation(env))
             reservation = self._call("_neurohub_reservation", self._gate_coord().neurohub_reservation, a, self._call("_gate_of", self._gate_coord().gate_of, a))
             if not route_bound:
                 refusal = "requires per-lane API opt-in and scoped pilot route"
             elif not reservation or reservation != fresh_admit:
                 refusal = "requires a consumed server reservation for the exact paid profile"
-            elif env.get(rmod.neurohub.WORK_VAR) == '1':
+            elif env.get(neurohub.WORK_VAR) == '1':
                 refusal = ''
                 try:
                     self._call("_neurohub_work_scope", self._gate_coord().neurohub_work_scope, a, env)
@@ -669,7 +714,7 @@ class AttemptLifecycle:
                 self._call("_release_gate", self._gate_coord().release_gate, a, "api-held")
                 self._call("_release_checkout", self._ws_coord().release_checkout, a)
                 r.life.to_ready(a, pid=0, stamp="", note=note)
-                self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, note)
+                self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, note)
                 return False
             api_route = None
         else:
@@ -677,7 +722,7 @@ class AttemptLifecycle:
         if api_route is False:
             return False
         # an API turn is its own auth profile (the key's presence, never its value, is fingerprinted)
-        auth_env = rmod.api_mode.fingerprint_env(env) if api_route else env
+        auth_env = api_mode.fingerprint_env(env) if api_route else env
         profile = self._call("_auth_profile_id", self._gate_coord().auth_profile_id, routed, auth_env)
         blocked = self._call("_auth_blocked", self._gate_coord().auth_blocked, a, auth_env)
         if blocked:
@@ -687,14 +732,14 @@ class AttemptLifecycle:
             return False
         if self._call("_start_refusal_held", self._gate_coord().start_refusal_held, a, routed):
             return False
-        if r.cfg.runtime_identity is not None and rmod.runtime_identity.resume_held(r.store, a):
-            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, rmod.runtime_identity.RESUME_NOTE, expect)
+        if r.cfg.runtime_identity is not None and runtime_identity.resume_held(r.store, a):
+            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, runtime_identity.RESUME_NOTE, expect)
             return False
         if r.cfg.runtime_identity is not None and resume and a.session_id:
             # A pinned runtime can resume only a session it can verify locally.
             session_adapter = r.adapter_for(a.harness)
             try:
-                if isinstance(session_adapter, rmod.ACPAdapter):
+                if isinstance(session_adapter, adapters_acp.ACPAdapter):
                     present = bool(a.log_path) and session_adapter.session_receipt_verified(
                         Path(a.log_path), a.session_id, a.turns)
                 else:
@@ -732,19 +777,19 @@ class AttemptLifecycle:
                 r.store.update(a, harness=routed)
             a = r.store.get(a.id) or a
         adapter = r.adapter_for(a.harness)
-        interactive_driver = isinstance(adapter, rmod.interactive.InteractiveAdapter)
+        interactive_driver = isinstance(adapter, interactive.InteractiveAdapter)
         if write_policy is not None and interactive_driver and (
                 adapter.write_policy != write_policy or adapter.tmux_socket != r._lane_tmux_socket):
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "lane-write-boundary-unsupported-route", expect)
             return False
-        container_acp = isinstance(adapter, rmod.ACPAdapter)
+        container_acp = isinstance(adapter, adapters_acp.ACPAdapter)
         fenced_acp = container_acp and adapter.config.mesh_checkout_fence
         if container_acp and (len(workspaces) != 1 or (a.turns and (not resume or not a.session_id))):
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "ACP requires one workspace and continuity of an accepted session", expect)
             return False
         acp_gitlab = None
         if container_acp and adapter.config.gitlab_publish:
-            acp_gitlab = rmod.checkout_scope.acp_gitlab_target(r, a)
+            acp_gitlab = checkout_scope.acp_gitlab_target(r, a)
             if acp_gitlab is None:
                 self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "ACP GitLab publication requires an authorized leased repository", expect)
                 return False
@@ -781,13 +826,13 @@ class AttemptLifecycle:
             resume, prompt_text, guard_file = False, first_prompt(), ""
         turn_name = f"{a.id}.turn{a.turns + 1}"
         log_path = r.log_dir() / f"{turn_name}.{a.harness}.jsonl"
-        if a.harness in rmod.neurohub.HARNESSES and log_path.exists():
+        if adapters_registry.is_neurohub(a.harness) and log_path.exists():
             # A typed refusal restores the prior turn count. Keep that launch's log as
             # durable evidence and give the new child an empty stream of its own.
             log_path = r.log_dir() / f"{turn_name}-retry{uuid.uuid4().hex}.{a.harness}.jsonl"
         sid = a.session_id or (str(uuid.uuid4()) if adapter.session_id_known_upfront else "")
         # taken before the snapshot: a source that lands between the read and the spawn is not 'read'
-        source_read_at = rmod.iso()
+        source_read_at = store_mod.iso()
         comments = r._comments(a.task_id)
         anchor = r._anchor(comments)
         effort_choice = self._call("_effort_choice", self.effort_choice, a, comments)
@@ -799,7 +844,7 @@ class AttemptLifecycle:
                 fence_path = self._call("_fence", self._ws_coord().fence).path(a.task_id).absolute() if fenced_acp else None
                 return adapter.bind_turn(argv, log_path.parent, log_path, a, r.cfg.mesh_url,
                                          fence_path=fence_path, gitlab_target=acp_gitlab)
-            if env.get(rmod.neurohub.WORK_VAR) == '1' and a.mode != 'work':
+            if env.get(neurohub.WORK_VAR) == '1' and a.mode != 'work':
                 argv = adapter.with_read_only(argv)
             return self._call("_with_override_marks", self.with_override_marks, adapter, argv, a.task_id, a.harness)
 
@@ -820,10 +865,10 @@ class AttemptLifecycle:
             except OSError:
                 known = True
             if not known and first_prompt is not None:
-                if rmod.gate_owner.pinned_task(r.agent, a.task_id):
+                if gate_owner.pinned_task(r.agent, a.task_id):
                     self._call("_release_gate", self._gate_coord().release_gate, a, "exact-owner-session-missing")
                     self._call("_release_checkout", self._ws_coord().release_checkout, a)
-                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS,
+                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS,
                                           "exact owner session unavailable")
                     return False
                 # The account the lane runs on now holds no copy of the session and none could be
@@ -839,26 +884,26 @@ class AttemptLifecycle:
                 sid = str(uuid.uuid4()) if adapter.session_id_known_upfront else ""
                 argv = build_argv()
         # A persisted retry prompt can still carry retired admission instructions.
-        prompt_text = rmod._strip_retired_admissions(prompt_text)
+        prompt_text = runner_env._strip_retired_admissions(prompt_text)
         alias_prefix = '[runner] Explicit pool aliases: '
         prompt_text = '\n'.join(line for line in prompt_text.split('\n') if not line.startswith(alias_prefix))
         prompt_text += self._call("_pool_alias_notice", self._ws_coord().pool_alias_notice, a, issued, alias_prefix)
         metadata_suffix = ""
-        scope = r.store.mark(r.agent.name, a.task_id, rmod.RECEIPT_KEY)
-        if (not workspaces and rmod.metadata_receipt(scope[0] if scope else None, a.id)
+        scope = r.store.mark(r.agent.name, a.task_id, workspace_scope.RECEIPT_KEY)
+        if (not workspaces and workspace_scope.metadata_receipt(scope[0] if scope else None, a.id)
                 and not r.pool.leased_to(a.id)):
             if reason := r.pool.disk_hold():
                 self._call("_release_gate", self._gate_coord().release_gate, a, "disk-held")
                 self._call("_release_checkout", self._ws_coord().release_checkout, a)
                 r.life.to_ready(a, pid=0, stamp="", note=reason)
-                self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, reason)
+                self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, reason)
                 return False
             try:
-                sandboxed = rmod.read_only(r._task(a.task_id))
+                sandboxed = workspace_scope.read_only(r._task(a.task_id))
             except MeshError:
                 sandboxed = True
             if not prompt_is_complete:
-                metadata_suffix = rmod.metadata_instructions(sandboxed)
+                metadata_suffix = workspace_scope.metadata_instructions(sandboxed)
                 prompt_text += metadata_suffix
             if sandboxed:
                 try:
@@ -870,10 +915,10 @@ class AttemptLifecycle:
                     self._call("_release_gate", self._gate_coord().release_gate, a, "read-only-unavailable")
                     self._call("_release_checkout", self._ws_coord().release_checkout, a)
                     r.life.to_ready(a, pid=0, stamp="", note=reason)
-                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, reason)
+                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, reason)
                     return False
         if not metadata:
-            prompt_text = rmod.prompts.ensure_turn_rule(prompt_text, a.harness)
+            prompt_text = prompts.ensure_turn_rule(prompt_text, a.harness)
         # Session preparation may have consumed free space.
         # Check again before the durable authorization callback or writer creation.
         if disk_reason := r.pool.disk_hold():
@@ -883,7 +928,7 @@ class AttemptLifecycle:
         # tick's gate, and a session started into an exhausted swap or an overloaded CPU does not take its
         # prompt in time. After a hold the ramp spaces the starts. Same hold as disk: nothing changes on
         # the card, and the tick's start loop stops at it.
-        held, hold_for = "", rmod.GATE_HOLD_SECONDS
+        held, hold_for = "", start_gate_mod.GATE_HOLD_SECONDS
         weight = r._ramp_weight(a.task_id, resuming="ready" in expect)
         if r.memgate.check(fresh=True):
             held = "host short of memory (%s)" % r.memgate.describe()
@@ -905,7 +950,7 @@ class AttemptLifecycle:
             self._call("_release_gate", self._gate_coord().release_gate, a, "fence-held")
             self._call("_release_checkout", self._ws_coord().release_checkout, a)
             r.store.update(a, pid=0, stamp="", note="start held: checkout fence file not written")
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS,
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS,
                                   "start held: checkout fence file not written")
             return False
         if metadata and interactive_driver:
@@ -915,13 +960,13 @@ class AttemptLifecycle:
             # can finish after another task has changed the lane's active profile.
             r.store.mark(r.agent.name, a.task_id, "auth_launch",
                             json.dumps({"attempt": a.id, "turn": a.turns + 1, "profile": profile,
-                                        "account": rmod.neurohub.account_ref(routed, auth_env) or
-                                                   rmod.auth.account_label(routed, auth_env, r.agent.profile_dir)}))
+                                        "account": neurohub.account_ref(routed, auth_env) or
+                                                   auth.account_label(routed, auth_env, r.agent.profile_dir)}))
         # The spend report's launch facts of this turn (turn_usage.py): when it started and the account
         # and billing mode of the environment it actually runs with. Recorded for every harness.
-        started_at = rmod.iso()
+        started_at = store_mod.iso()
         try:
-            facts = rmod.turn_usage.launch_facts(routed, auth_env, api_route.account if api_route else "",
+            facts = turn_usage.launch_facts(routed, auth_env, api_route.account if api_route else "",
                                             r.cfg.account_refs, r.agent.profile_dir)
         except Exception as e:                      # a label never costs the turn its launch
             log.warning("%s: #%s turn launch facts skipped: %s", r.agent.name, a.task8, type(e).__name__)
@@ -933,15 +978,15 @@ class AttemptLifecycle:
         if (a.wait or {}).get("native_packet"):
             try:
                 if not resume or a.harness != "codex" or sid != a.session_id:
-                    raise rmod.native_result_wait.Refused("native receiver requires the exact Codex resume")
-                with rmod.native_result_config.paths(r.cfg) as native:
+                    raise native_result_wait.Refused("native receiver requires the exact Codex resume")
+                with native_result_config.paths(r.cfg) as native:
                     if native.journal is None:
-                        raise rmod.native_result_wait.Refused("native_result_dir is not configured")
-                    prompt_text, native_grant = rmod.native_result_resume.prepare_prompt(
-                        rmod.native_result_wait.Ledger(native.journal),
+                        raise native_result_wait.Refused("native_result_dir is not configured")
+                    prompt_text, native_grant = native_result_resume.prepare_prompt(
+                        native_result_wait.Ledger(native.journal),
                         dataclasses.asdict(a), r._task(a.task_id), r.agent_id, env,
                         prompt_text, complete=prompt_is_complete)
-            except (rmod.native_result_wait.Refused, OSError) as exc:
+            except (native_result_wait.Refused, OSError) as exc:
                 self._call("_hold_native", self._wake_coord().hold_native, a, str(exc))
                 return False
         rendezvous_spec = None
@@ -952,20 +997,20 @@ class AttemptLifecycle:
         shared_launch_permit = None
         if not metadata and a.wait.get("kind") == "shared_result":
             try:
-                prompt_text, shared_permit = rmod.shared_result_resume.prompt(r, a, shared_permit,
+                prompt_text, shared_permit = shared_result_resume.prompt(r, a, shared_permit,
                     resume=resume, complete=prompt_is_complete, session=sid, workspaces=issued)
-                prompt_text = rmod._strip_retired_admissions(prompt_text)
+                prompt_text = runner_env._strip_retired_admissions(prompt_text)
                 prompt_text += self._call("_pool_alias_notice", self._ws_coord().pool_alias_notice, a, issued, alias_prefix) + metadata_suffix
-                shared_launch_permit = rmod.shared_result_resume.seal(r, a, shared_permit, prompt_text)
+                shared_launch_permit = shared_result_resume.seal(r, a, shared_permit, prompt_text)
             except (ValueError, MeshError):
-                rmod.shared_result_resume.hold(r, a, "shared-result fresh native readback unavailable")
+                shared_result_resume.hold(r, a, "shared-result fresh native readback unavailable")
                 self._call("_release_gate", self._gate_coord().release_gate, a, "shared-result-readback-held")
                 self._call("_release_checkout", self._ws_coord().release_checkout, a)
                 return False
-        if not rmod.gate_owner.admitted(r, a, resume, sid):
+        if not gate_owner.admitted(r, a, resume, sid):
             self._call("_release_gate", self._gate_coord().release_gate, a, "exact-owner-held")
             self._call("_release_checkout", self._ws_coord().release_checkout, a)
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "exact owner admission differs")
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "exact owner admission differs")
             return False
         pending_wait = dict(a.wait or {})
         if native_grant is not None:
@@ -981,8 +1026,8 @@ class AttemptLifecycle:
                             ("turns", "session_id", "log_path", "turn_started_at", "source_read_at")}}
         # Journal first: a crash between the two writes leaves an orphan journal that no intent
         # names (harmless), never an intent without a journal that recovery cannot classify.
-        delivery_directory = rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name)
-        rmod.interactive.write_delivery(delivery_directory, a.id,
+        delivery_directory = interactive.agent_dir(r.cfg.state_dir, r.agent.name)
+        interactive.write_delivery(delivery_directory, a.id,
                                    {"version": 1, "token": intent["token"], "sha256": intent["sha256"],
                                     "phase": "reserved"})
         if not r.life.to_starting(a, expect=expect,
@@ -995,24 +1040,24 @@ class AttemptLifecycle:
             spawn_wait = dict(a.wait or {})
             try:
                 ok = r.life.to_running(a, marks={}, expect=expect, wait=spawn_wait,
-                                       pid=proc.pid, stamp=rmod.proc_stamp(proc.pid),
+                                       pid=proc.pid, stamp=proc_stamp_mod.proc_stamp(proc.pid),
                                        log_path=str(log_path), session_id=sid, turns=a.turns + 1,
                                        turn_started_at=anchor,
                                        source_read_at="",
                                        wake_text=a.wake_text, leader_done_at="", note="")
             except Exception:
-                rmod.interrupt_group(proc.pid, signal.SIGTERM)
+                adapters_base.interrupt_group(proc.pid, signal.SIGTERM)
                 r.procs.pop(a.id, None)
                 raise
             if not ok:   # the attempt changed under us: do not leave an untracked writer behind
-                rmod.interrupt_group(proc.pid, signal.SIGTERM)
+                adapters_base.interrupt_group(proc.pid, signal.SIGTERM)
                 r.procs.pop(a.id, None)
                 raise RuntimeError("attempt state changed while starting; session stopped")
             producer = self._call("_artifact_peer_producer", self.artifact_peer_producer)
             isolated = getattr(r, "isolated_operation", None)
             if interactive_driver and adapter.fresh_pane and (producer is not None or isolated is not None):
-                pane = rmod.artifact_peer.PaneDelivery(
-                    rmod.interactive.delivery_path(delivery_directory, a.id), intent["token"], intent["sha256"],
+                pane = artifact_peer.PaneDelivery(
+                    interactive.delivery_path(delivery_directory, a.id), intent["token"], intent["sha256"],
                     adapter.write_policy)
                 if producer is not None:
                     producer.register(a, issued, pane=pane)
@@ -1028,16 +1073,16 @@ class AttemptLifecycle:
         if container_acp:
             if launch_env.get("MESH_RUNNER_TASK") != a.task_id or not r.agent.key:
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "acp_writer_changed")
-            launch_env[rmod.ACP_MESH_KEY_ENV] = r.agent.key
-        if routed in rmod.neurohub.HARNESSES and (launch_env.get("MESH_RUNNER_TASK") != a.task_id
+            launch_env[acp_bridge.MESH_KEY_ENV] = r.agent.key
+        if adapters_registry.is_neurohub(routed) and (launch_env.get("MESH_RUNNER_TASK") != a.task_id
                 or launch_env.get("MESH_RUNNER_LANE") != r.agent.name
                 or launch_env.get("MESH_RUNNER_CHECKOUT_GENERATION") != str(a.checkout.get("generation"))):
             return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "neurohub_writer_changed")
-        if routed in rmod.neurohub.HARNESSES:
+        if adapters_registry.is_neurohub(routed):
             try:
-                context = rmod.neurohub.payment_context(r._task(a.task_id), r.mesh.vcs_links(a.task_id))
+                context = neurohub.payment_context(r._task(a.task_id), r.mesh.vcs_links(a.task_id))
                 launch_env.update(self._call("_hook_env", self._gate_coord().hook_env, a.task_id, a.mode, 'paid-recheck', a, self._call("_gate_of", self._gate_coord().gate_of, a)))
-                launch_env[rmod.neurohub.PAYMENT_CONTEXT_VAR] = json.dumps(context, sort_keys=True)
+                launch_env[neurohub.PAYMENT_CONTEXT_VAR] = json.dumps(context, sort_keys=True)
                 if self._call("_neurohub_work_scope", self._gate_coord().neurohub_work_scope, a, env):
                     scope = dict(version=1, task_id=a.task_id, attempt_id=a.id,
                                  lane=r.agent.name, mode=a.mode,
@@ -1046,8 +1091,8 @@ class AttemptLifecycle:
                                  checkout_generation=str(a.checkout['generation']),
                                  read_only='--read-only' in argv, workspaces=issued,
                                  git_scopes=[r.pool.native_scope(a.id, p) for p in a.workspaces])
-                    launch_env[rmod.neurohub.SCOPE_VAR] = json.dumps(scope, sort_keys=True)
-                    rmod.neurohub_work.record_scope(r, a, env)
+                    launch_env[neurohub.SCOPE_VAR] = json.dumps(scope, sort_keys=True)
+                    neurohub_work_mod.record_scope(r, a, env)
             except (MeshError, OSError, ValueError, TypeError, WorkspaceError, TaskEnvHeld):
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, 'neurohub_payment_context_unreadable')
         # Codex hands its MCP children an allowlisted env: name the carrier for the Mesh MCP.
@@ -1063,12 +1108,12 @@ class AttemptLifecycle:
         if intent:
             launch_env["_MESH_RUNNER_PROMPT_INTENT"] = intent["token"]
             launch_env["_MESH_RUNNER_PROMPT_SHA256"] = intent["sha256"]
-            if routed in rmod.neurohub.HARNESSES:
+            if adapters_registry.is_neurohub(routed):
                 # The supervisor consumes private delivery variables before native exec.
                 # The receipt journal needs this separate, non-secret caller-turn selector.
-                launch_env[rmod.neurohub.TURN_VAR] = intent["token"]
+                launch_env[neurohub.TURN_VAR] = intent["token"]
         if guard_file and resume:
-            launch_env[rmod.interactive.PATH_GUARD_ENV] = guard_file     # the driver installs the guard from it
+            launch_env[interactive.PATH_GUARD_ENV] = guard_file     # the driver installs the guard from it
         probed = self._call("_probe_adapter", self._gate_coord().probe_adapter, a.harness) is not None
         expected = ""
         if probed:
@@ -1079,7 +1124,7 @@ class AttemptLifecycle:
                 # The supervisor observes the exact native argv/env/cwd it is about to Popen (transport
                 # variables already removed) and refuses exec on anything but a matching available answer.
                 launch_env["_MESH_RUNNER_LAUNCH_PROBE"] = json.dumps(
-                    {"argv": rmod.launch_probe.helper_command(r.agent.launch_probe_command,
+                    {"argv": launch_probe.helper_command(r.agent.launch_probe_command,
                                                             r.agent.launch_probe_version),
                      "version": r.agent.launch_probe_version})
                 if expected:
@@ -1088,47 +1133,47 @@ class AttemptLifecycle:
         if api_route:
             # the key goes into this process's environment only: not argv, not a log, not a mark
             try:
-                launch_env = rmod.api_mode.turn_env(launch_env, rmod.api_mode.read_key(
+                launch_env = api_mode.turn_env(launch_env, api_mode.read_key(
                     self._call("_api_cfg", self._gate_coord().api_cfg).credentials[api_route.credential_ref]))
-            except rmod.api_mode.Refused as exc:
+            except api_mode.Refused as exc:
                 r.store.event(a.id, "api_refused", exc.reason)
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, exc.reason)
-            argv = rmod.api_mode.with_budget(argv, min(self._call("_api_cfg", self._gate_coord().api_cfg).pools[p].run for p in api_route.pools))
+            argv = api_mode.with_budget(argv, min(self._call("_api_cfg", self._gate_coord().api_cfg).pools[p].run for p in api_route.pools))
             api_attempt = f"{a.id}:turn{intent['turn']}"
         native_policy = None if interactive_driver else write_policy
-        if not interactive_driver and a.harness == "claude":
-            directory = rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name)
+        if not interactive_driver and adapters_registry.has_headless_acceptance_hook(a.harness):
+            directory = interactive.agent_dir(r.cfg.state_dir, r.agent.name)
             if native_policy is not None:
                 try:
-                    receipt = rmod.headless_acceptance.prepare_receipt(directory, a.id, intent['token'])
+                    receipt = headless_acceptance.prepare_receipt(directory, a.id, intent['token'])
                     native_policy = native_policy.with_event_file(receipt)
                 except (OSError, ValueError):
                     return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, 'lane_write_acceptance_unavailable')
-            argv = rmod.headless_acceptance.claude_argv(argv, directory, a.id, intent,
+            argv = headless_acceptance.claude_argv(argv, directory, a.id, intent,
                                                     precreated=native_policy is not None)
         # Last recheck before any native child: a hold/revocation that landed after admission denies.
         from . import access_recovery
         if access_recovery.held(r.store, r.agent.name, a.task_id):
             return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "access_hold")
-        if rmod.single_start.pause_blocks(r, recovery):          # a pause that landed during admission/preparation
+        if single_start.pause_blocks(r, recovery):          # a pause that landed during admission/preparation
             return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "op_pause", hold=False)
         if probed:
             # Observe the exact snapshot BEFORE any one-time reservation (before_spawn) is consumed; the
             # supervisor repeats it on the real Popen arguments (a late change still cannot start native).
             transport = ("_MESH_RUNNER_PROMPT_INTENT", "_MESH_RUNNER_PROMPT_SHA256",
-                         "_MESH_RUNNER_LAUNCH_PROBE", "_MESH_RUNNER_LAUNCH_EXPECT", rmod.interactive.PATH_GUARD_ENV)
+                         "_MESH_RUNNER_LAUNCH_PROBE", "_MESH_RUNNER_LAUNCH_EXPECT", interactive.PATH_GUARD_ENV)
             try:
                 # Interactive Codex: the driver execs the tail after "--" in tmux, so that tail is the
                 # native argv; the env is exactly what the driver receives.
-                context = rmod.launch_probe.build_context(
-                    rmod.interactive.native_tail(argv) if interactive_driver else argv,
+                context = launch_probe.build_context(
+                    interactive.native_tail(argv) if interactive_driver else argv,
                     {k: v for k, v in launch_env.items() if k not in transport
-                     and not (api_attempt and k == rmod.api_mode.KEY_VAR)}, r.agent.profile_dir)
-                obs = rmod.launch_probe.observe(rmod.launch_probe.helper_command(
+                     and not (api_attempt and k == api_mode.KEY_VAR)}, r.agent.profile_dir)
+                obs = launch_probe.observe(launch_probe.helper_command(
                     r.agent.launch_probe_command, r.agent.launch_probe_version), context,
                     version=r.agent.launch_probe_version, write_policy=write_policy)
             except (ValueError, OSError):
-                obs = rmod.launch_probe.unknown(rmod.launch_probe.LOCAL["invalid"])
+                obs = launch_probe.unknown(launch_probe.LOCAL["invalid"])
             if (interactive_driver and not obs.available and obs.status != "quota_blocked"
                     and not self._call("_quota_admission_required", self._gate_coord().quota_admission_required, a)):
                 # Evidence the helper cannot prove (e.g. an argv form it does not know yet) must not
@@ -1138,13 +1183,13 @@ class AttemptLifecycle:
             if obs is not None and (not obs.available or (expected and obs.account_ref != expected)):
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait,
                                          obs.reason if not obs.available else "snapshot_identity_mismatch")
-        if rmod.single_start.pause_blocks(r, recovery):          # ... or during the (slow) probe: before any reservation
+        if single_start.pause_blocks(r, recovery):          # ... or during the (slow) probe: before any reservation
             return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "op_pause", hold=False)
         if api_attempt:
             # admission of money: the spend pool's budget, reserved before any child exists
             try:
                 self._call("_api_ledger", self._gate_coord().api_ledger).reserve(api_attempt, api_route.pools)
-            except rmod.api_mode.Refused as exc:
+            except api_mode.Refused as exc:
                 log.warning("%s: #%s API turn refused: %s", r.agent.name, a.task8, exc.reason)
                 r.store.event(a.id, "api_refused", exc.reason)
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, exc.reason)
@@ -1162,49 +1207,49 @@ class AttemptLifecycle:
             if metadata and not self._call("_rendezvous_fresh", self.rendezvous_fresh, a, rendezvous_record):
                 self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "rendezvous identity changed")
-            if not metadata and a.wait.get("kind") == "shared_result" and not rmod.shared_result_resume.consume(
+            if not metadata and a.wait.get("kind") == "shared_result" and not shared_result_resume.consume(
                     r, a, shared_launch_permit, intent, prompt_text):
                 self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait,
                     "shared-result native permit changed before launch", before_spawn if reserved else None)
-            if not rmod.gate_owner.admitted(r, a, resume, sid, at_launch=True):
+            if not gate_owner.admitted(r, a, resume, sid, at_launch=True):
                 self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "exact owner admission differs",
                                          before_spawn if reserved else None)
-            if delivery_hold := rmod.delivery_resolution.pending_reason(r.store, a.task_id, own_launch=a.id):
+            if delivery_hold := delivery_resolution.pending_reason(r.store, a.task_id, own_launch=a.id):
                 self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, delivery_hold,
                                          before_spawn if reserved else None)
             if container_acp and resume:
-                argv = adapter.route_resume_argv(argv, a, rmod.acp_lifecycle.current_routing_head(r, a))
+                argv = adapter.route_resume_argv(argv, a, acp_lifecycle.current_routing_head(r, a))
             wrapper_pin = adapter.headless_wrapper_pin(
                 a.harness, pinned_routes, argv, interactive_driver)
-            if rmod.neurohub.account_ref(routed, env) == "neurohub/gemini":
+            if neurohub.account_ref(routed, env) == "neurohub/gemini":
                 # Drop the incoming values. Only the admitted Runner can place
                 # its private dispatch writer into the canonical bridge.
-                launch_env.pop(rmod.spend_attribution.JOURNAL_VAR, None)
-                launch_env.pop(rmod.spend_attribution.MODULE_VAR, None)
-                if env.get(rmod.neurohub.WORK_VAR) == "1":
+                launch_env.pop(spend_attribution.JOURNAL_VAR, None)
+                launch_env.pop(spend_attribution.MODULE_VAR, None)
+                if env.get(neurohub.WORK_VAR) == "1":
                     try:
-                        if gate.get(rmod.spend_attribution.GATE_PROTOCOL) != str(rmod.spend_attribution.SCHEMA_VERSION):
-                            raise rmod.spend_attribution.Refused("incompatible spend bridge protocol")
-                        launch_env.update(rmod.spend_attribution.prepare_launch(
+                        if gate.get(spend_attribution.GATE_PROTOCOL) != str(spend_attribution.SCHEMA_VERSION):
+                            raise spend_attribution.Refused("incompatible spend bridge protocol")
+                        launch_env.update(spend_attribution.prepare_launch(
                             r.cfg.state_dir / "spend-attribution.sqlite", intent["token"],
                             r.agent.name, r.agent_id, a.task_id, a.mode,
-                            gate[rmod.spend_attribution.GATE_HEAD]))
-                    except (KeyError, OSError, sqlite3.Error, rmod.spend_attribution.Refused):
+                            gate[spend_attribution.GATE_HEAD]))
+                    except (KeyError, OSError, sqlite3.Error, spend_attribution.Refused):
                         return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "neurohub_spend_journal_unavailable",
                                                  before_spawn if reserved else None)
-            ops_guard = (rmod.config_ops_start.runner_phase(r, recovery, a.task_id, fresh_task=True)
+            ops_guard = (config_ops_start.runner_phase(r, recovery, a.task_id, fresh_task=True)
                          if recovery and "directory" in recovery else nullcontext())
             with ops_guard:
-                proc = adapter.spawn(rmod.Launch(argv, r.agent.profile_dir,
+                proc = adapter.spawn(adapters_base.Launch(argv, r.agent.profile_dir,
                                            launch_env, prompt_text,
-                                           registered, None if interactive_driver else rmod.interactive.delivery_path(
-                                               rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id),
+                                           registered, None if interactive_driver else interactive.delivery_path(
+                                               interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id),
                                            rendezvous=rendezvous_spec, wrapper_pin=wrapper_pin,
                                            write_policy=native_policy), log_path)
-        except rmod.config_ops_start.InvalidPhase:
+        except config_ops_start.InvalidPhase:
             self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
             return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "config_ops_phase_changed",
                                      before_spawn if reserved else None, hold=False)
@@ -1219,13 +1264,13 @@ class AttemptLifecycle:
                                   pid=0, stamp="", leader_done_at="", **intent["prior"])
             expect = ("starting",)
             # Re-observe after failure so a late permission loss is held until repair.
-            if not isinstance(adapter, rmod.interactive.InteractiveAdapter):
-                observation = rmod.launch_readiness.check(adapter.binary, r.agent.profile_dir, env,
-                    additional_binaries=(rmod.sys.executable,), required_files=(Path(rmod.__file__).with_name("spawn_gate.py"),))
+            if not isinstance(adapter, interactive.InteractiveAdapter):
+                observation = launch_readiness.check(adapter.binary, r.agent.profile_dir, env,
+                    additional_binaries=(sys.executable,), required_files=(Path(__file__).with_name("spawn_gate.py"),))
             else:
-                observation = rmod.launch_readiness.check(adapter.python, r.agent.profile_dir, env,
-                    additional_binaries=(adapter.base.binary, adapter.tmux), required_files=(rmod.interactive.DRIVER,))
-            return self._call("_hold_launch_readiness", self._gate_coord().hold_launch_readiness, a, rmod.launch_readiness.Observation(
+                observation = launch_readiness.check(adapter.python, r.agent.profile_dir, env,
+                    additional_binaries=(adapter.base.binary, adapter.tmux), required_files=(interactive.DRIVER,))
+            return self._call("_hold_launch_readiness", self._gate_coord().hold_launch_readiness, a, launch_readiness.Observation(
                 "exec-denied", f"intended-exec-failed:{exc.errno}", observation.fingerprint), expect)
         except BaseException:
             if a.id not in r.procs:      # no child was registered: the budget reservation goes back
@@ -1237,17 +1282,17 @@ class AttemptLifecycle:
             r.store.event(a.id, "launch_readiness_restored", "intended-exec-succeeded")
         if self._call("_quota_admission_required", self._gate_coord().quota_admission_required, a):
             r.store.mark(r.agent.name, a.task_id, "quota_admission_required", "")
-        r._last_beat[a.id] = rmod.time.monotonic()
+        r._last_beat[a.id] = time.monotonic()
         reason = self._call("_record_launch", self.record_launch, a, resume, intent["token"])
         # ``delivery`` pairs this start with an unsent end of the same launch (prompt_unsent_reconciled)
         r.emit("resume" if resume else "start", a, title=a.title[:120], session=sid, delivery=intent["token"])
         self._call("_keep_launch_home", self.keep_launch_home, a, env)
         r._lane_route[a.id] = lane_route
         if r.observations is not None:
-            self._call("_observe_start", self.observe_start, a, adapter, rmod.interactive.native_tail(argv) if interactive_driver else argv, env)
+            self._call("_observe_start", self.observe_start, a, adapter, interactive.native_tail(argv) if interactive_driver else argv, env)
         if effort_choice is not None:
             self._call("_effort_record", self.effort_record, a, effort_choice, log_path,
-                                rmod.interactive.native_tail(argv) if interactive_driver else argv)
+                                interactive.native_tail(argv) if interactive_driver else argv)
         log.info("%s: %s #%s (%s) pid %s%s", r.agent.name, "resumed" if resume else "started",
                  a.task8, a.title[:60], proc.pid, f" reason={reason}" if reason else "")
         return True
@@ -1257,7 +1302,6 @@ class AttemptLifecycle:
         """Refuse a native start: same session, pending input retained, one-time reservations returned,
         only a bounded local hold (no WAIT, start_after or park)."""
         r = self.runner
-        rmod = _runner_mod()
         undo = getattr(before_spawn, "undo", None)
         if undo is not None:
             undo()
@@ -1269,7 +1313,7 @@ class AttemptLifecycle:
         self._call("_release_gate", self._gate_coord().release_gate, a, "launch-probe-denied")
         self._call("_release_checkout", self._ws_coord().release_checkout, a)
         if hold:                                        # a pause needs no timer: paused() gates the retry
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS,
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS,
                                   "launch observation refused native exec: " + reason)
         return False
 
@@ -1281,7 +1325,6 @@ class AttemptLifecycle:
         A ``jobs=[...]`` wait never falls back to the plain wait: the pipeline aggregate can stay
         ``manual`` forever, so without a baseline it is sent back instead."""
         r = self.runner
-        rmod = _runner_mod()
         plain = dataclasses.replace(out, extra={})
         jobs = (out.extra.get("ci_default") or {}).get("jobs")
         if r.gitlab is None:
@@ -1301,7 +1344,7 @@ class AttemptLifecycle:
                 if jobs:
                     return self._call("_jobs_baseline_refused", self.jobs_baseline_refused, out, "its merge request is not open")
                 return plain                    # merged, closed or in transit: nothing a baseline could wait for
-            sha, pid, status = rmod.ci_observation(r.gitlab, out.kind, out.target, row=row)
+            sha, pid, status = wake_mod.ci_observation(r.gitlab, out.kind, out.target, row=row)
         except Exception as e:                  # noqa: BLE001 - unreadable: the plain wait stands
             log.info("%s: default CI baseline for %s unreadable: %r", r.agent.name, out.target, e)
             return self._call("_jobs_baseline_refused", self.jobs_baseline_refused, out, "its pipeline could not be read") if jobs else plain
@@ -1309,15 +1352,14 @@ class AttemptLifecycle:
             # read from the named jobs: a final pipeline status (manual) says nothing about them
             return dataclasses.replace(out, extra={"ci_change": {
                 "predicate": predicate, "sha": sha, "pipeline": pid, "status": status, "jobs": jobs}})
-        if status in rmod.PIPELINE_DONE:
+        if status in wake_mod.PIPELINE_DONE:
             return plain                        # already final: the plain wait wakes on the next check
         return dataclasses.replace(out, extra={"ci_change": {
             "predicate": predicate, "sha": sha, "pipeline": pid, "status": status}})
 
     @staticmethod
     def jobs_baseline_refused(out: Outcome, why: str) -> Outcome:
-        rmod = _runner_mod()
-        return rmod.Outcome("unparsed", line=out.line, note=(
+        return outcome_mod.Outcome("unparsed", line=out.line, note=(
             f"`jobs=[...]` wait on {out.target} sent back: {why}, so there is no baseline to read the "
             "named jobs from; declare it again, or with an explicit `after=<sha>:<pipeline-id>:<status>`"))
 
@@ -1329,8 +1371,7 @@ class AttemptLifecycle:
         outcome is a wait: the row names only the wait's id). When Mesh cannot be read the result is
         ``deferred``: the turn is not settled as "no outcome"."""
         r = self.runner
-        rmod = _runner_mod()
-        started = turn_start = rmod.parse_time(a.turn_started_at)
+        started = turn_start = selection_mod.parse_time(a.turn_started_at)
         window = self._call("_no_outcome_window", self.no_outcome_window, a)
         widened = window is not None and (started is None or window < started)
         if widened:
@@ -1339,16 +1380,16 @@ class AttemptLifecycle:
             # command of this turn was refused on the lease Mesh had already released).
             started = window
         typed = self._call("_typed_outcome", self.typed_outcome, a, started)
-        if typed is rmod.TYPED_UNREADABLE:
-            return rmod.OutcomeRead(None, "", deferred=True)
+        if typed is runner_env.TYPED_UNREADABLE:
+            return runner_env.OutcomeRead(None, "", deferred=True)
         if typed is not None:
             outcome, at = typed
-            recorded = rmod.parse_time(at)
+            recorded = selection_mod.parse_time(at)
             if widened and turn_start is not None and recorded is not None and recorded <= turn_start:
                 r.store.event(a.id, "late_typed_outcome",
                                  f"{str((outcome.typed or {}).get('kind') or '')}:{outcome.kind}"[:200])
-            return rmod.OutcomeRead(outcome, at, "typed")
-        return rmod.OutcomeRead(None, r._anchor(comments))
+            return runner_env.OutcomeRead(outcome, at, "typed")
+        return runner_env.OutcomeRead(None, r._anchor(comments))
 
     def typed_outcome(self, a: Attempt, started: dt.datetime | None, *, prompt_wait: bool = False):
         """(Outcome, its created_at) of the newest turn outcome this agent recorded through Mesh's turn
@@ -1359,22 +1400,21 @@ class AttemptLifecycle:
         superseded or cancelled since is an ``unparsed`` outcome that says so, never a silent "nothing".
         For prompt recovery, only a parseable wait with its exact active receipt is proof."""
         r = self.runner
-        rmod = _runner_mod()
         try:
             rows = r.mesh.turn_outcomes(a.task_id)
         except MeshError as e:
             if e.status in (404, 405, 501):
                 return None
-            return rmod.TYPED_UNREADABLE
+            return runner_env.TYPED_UNREADABLE
         except OSError:
-            return rmod.TYPED_UNREADABLE
+            return runner_env.TYPED_UNREADABLE
         for row in rows:
-            at = rmod.parse_time(row.get("created_at"))
+            at = selection_mod.parse_time(row.get("created_at"))
             if at is None or (started is not None and at <= started):
                 break                                    # newest first: the rest predate this turn
             if row.get("agent_id") != r.agent_id:
                 continue
-            if a.harness == "acp" and (row.get("task_id"), row.get("session_id"), row.get("turn_id")) != (
+            if adapters_registry.is_container(a.harness) and (row.get("task_id"), row.get("session_id"), row.get("turn_id")) != (
                     a.task_id, a.id, str(a.turns)):
                 continue
             if prompt_wait and (
@@ -1393,18 +1433,18 @@ class AttemptLifecycle:
                     else:
                         wait = r.mesh.active_wait(a.task_id, r.agent_id)
                 except (MeshError, OSError):
-                    return rmod.TYPED_UNREADABLE
+                    return runner_env.TYPED_UNREADABLE
                 if not wait or (row.get("wait_id") and wait.get("id") != row.get("wait_id")):
                     if prompt_wait:
                         return None
-                    outcome = rmod.typed_unparsed(row, None, "its wait is no longer the active one on this card "
+                    outcome = outcome_mod.typed_unparsed(row, None, "its wait is no longer the active one on this card "
                                                         "(met, superseded or cancelled since)")
                     r.store.event(a.id, "typed_outcome", f"{row.get('kind')}:{row.get('id') or ''}")
                     return outcome, row.get("created_at") or ""
                 if prompt_wait and (wait.get("task_id") not in (None, "", a.task_id)
                                     or wait.get("agent_id") not in (None, "", r.agent_id)):
                     return None
-            outcome = rmod.from_typed(row, wait, rmod.now(), a.task8, merge=r.merge_enabled,
+            outcome = outcome_mod.from_typed(row, wait, store_mod.now(), a.task8, merge=r.merge_enabled,
                                  shared_result=r.cfg.shared_result_waits)
             if outcome.extra.get("ci_default") or outcome.extra.get("mr_default"):
                 outcome = self._call("_default_baseline", self.default_baseline, outcome)
@@ -1418,24 +1458,23 @@ class AttemptLifecycle:
         """True when the turn's whole process group is gone. Enforces the turn
         time limit and the grace for children left behind by the leader."""
         r = self.runner
-        rmod = _runner_mod()
         proc = r.procs.get(a.id)
         if proc is not None:
             proc.poll()                         # reap our child so its pid can disappear
-        if not rmod.group_alive(a.pid, a.stamp):
+        if not adapters_base.group_alive(a.pid, a.stamp):
             return True
-        leader_alive = (proc.returncode is None) if proc is not None else bool(rmod.proc_stamp(a.pid))
-        current = rmod.now()
+        leader_alive = (proc.returncode is None) if proc is not None else bool(proc_stamp_mod.proc_stamp(a.pid))
+        current = store_mod.now()
         if not leader_alive:
             if not a.leader_done_at:
-                r.store.update(a, leader_done_at=rmod.iso())
+                r.store.update(a, leader_done_at=store_mod.iso())
                 return False
-            done_at = rmod.parse_time(a.leader_done_at)
+            done_at = selection_mod.parse_time(a.leader_done_at)
             if done_at and current - done_at > dt.timedelta(minutes=r.cfg.straggler_grace_minutes):
                 r.store.event(a.id, "kill", "children outlived the agent's turn")
                 self._call("_kill", self.kill, a)
             return False
-        turn_start = rmod.parse_time(self._call("_turn_wall_start", self.turn_wall_start, a))
+        turn_start = selection_mod.parse_time(self._call("_turn_wall_start", self.turn_wall_start, a))
         if turn_start and current - turn_start > dt.timedelta(minutes=r.cfg.max_turn_minutes):
             r.store.event(a.id, "kill", f"turn exceeded {r.cfg.max_turn_minutes} min")
             self._call("_kill", self.kill, a)
@@ -1447,24 +1486,23 @@ class AttemptLifecycle:
         """Where the running turn stands. An interactive turn's log stays empty until it ends, so
         its driver reports in a progress file; a headless turn is judged by its log."""
         r = self.runner
-        rmod = _runner_mod()
         key = Path(a.log_path).name.split(".")[0] if a.log_path else a.id
-        report = rmod.interactive.read_progress(rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), key)
+        report = interactive.read_progress(interactive.agent_dir(r.cfg.state_dir, r.agent.name), key)
         if report and int(report.get("pid") or 0) == a.pid:           # not an earlier turn's file
-            return rmod.watchdog.Signal("driver", str(report.get("phase") or "launcher"),
+            return watchdog.Signal("driver", str(report.get("phase") or "launcher"),
                                    float(report.get("progress_at") or started), bool(report.get("external_wait")),
                                    float(report.get("updated") or 0), bool(report.get("held")),
                                    float(report.get("released_at") or 0))
-        if isinstance(r.adapter_for(a.harness), rmod.interactive.InteractiveAdapter):
+        if isinstance(r.adapter_for(a.harness), interactive.InteractiveAdapter):
             if started < r._boot:
                 return None                  # a driver of an older runner reports nothing: cannot be judged
-            return rmod.watchdog.Signal("driver", "launcher", started)
+            return watchdog.Signal("driver", "launcher", started)
         try:
             st = Path(a.log_path).stat()
         except OSError:
             return None
         # A headless log is a progress clock only (first output is not judged from it).
-        return rmod.watchdog.Signal("log", "log", st.st_mtime if st.st_size else started)
+        return watchdog.Signal("log", "log", st.st_mtime if st.st_size else started)
 
     def watch_progress(self, a: Attempt, started: float) -> None:
         """End a turn that shows no first output / no progress beyond the configured limits.
@@ -1472,13 +1510,12 @@ class AttemptLifecycle:
         and everything saved in it stay; the next tick settles it and the usual paths resume
         or hand the task on."""
         r = self.runner
-        rmod = _runner_mod()
         cfg = r.cfg
         if not (cfg.turn_first_output_minutes > 0 or cfg.turn_idle_minutes > 0 or cfg.turn_external_wait_minutes > 0):
             return
         if (a.id, a.turns) in r._watchdog_fired or self._call("_watchdog_recorded", self.watchdog_recorded, a):
             return
-        reason = rmod.watchdog.judge(self._call("_progress_signal", self.progress_signal, a, started), started=started, now=rmod.time.time(),
+        reason = watchdog.judge(self._call("_progress_signal", self.progress_signal, a, started), started=started, now=time.time(),
                                 first_output_minutes=cfg.turn_first_output_minutes,
                                 idle_minutes=cfg.turn_idle_minutes,
                                 external_wait_minutes=cfg.turn_external_wait_minutes)
@@ -1489,7 +1526,7 @@ class AttemptLifecycle:
         r.store.event(a.id, "watchdog", reason)
         r.store.event(a.id, "kill", f"turn watchdog: {reason}")
         self._call("_kill", self.kill, a)                        # the driver first: no process may type into the session after this
-        if isinstance(r.adapter_for(a.harness), rmod.interactive.InteractiveAdapter):
+        if isinstance(r.adapter_for(a.harness), interactive.InteractiveAdapter):
             self._call("_close_window", self.close_window, a)
 
     def watchdog_recorded(self, a: Attempt) -> bool:
@@ -1509,17 +1546,15 @@ class AttemptLifecycle:
         the next turn resumes (it resumes by session id in a fresh window). Only called after
         the turn's driver is gone."""
         r = self.runner
-        rmod = _runner_mod()
-        if rmod.group_alive(a.pid, a.stamp):
+        if adapters_base.group_alive(a.pid, a.stamp):
             return                           # the driver outlived the kill: leave the window to it
         key = Path(a.log_path).name.split(".")[0] if a.log_path else a.id
-        r._tmux.kill_window(rmod.interactive.session_name(r.agent.name), key)
-        rmod.interactive.forget(rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), key)
+        r._tmux.kill_window(interactive.session_name(r.agent.name), key)
+        interactive.forget(interactive.agent_dir(r.cfg.state_dir, r.agent.name), key)
 
     def turn_wall_start(self, a: Attempt) -> str:
         r = self.runner
-        rmod = _runner_mod()
-        return rmod.turn_usage.wall_start(r.store.events(a.id), a.turns)
+        return turn_usage.wall_start(r.store.events(a.id), a.turns)
 
     def artifact_peer_producer(self) -> artifact_peer.Producer | None:
         r = self.runner
@@ -1544,31 +1579,30 @@ class AttemptLifecycle:
 
     def kill(self, a: Attempt) -> None:
         r = self.runner
-        rmod = _runner_mod()
         self._call("_revoke_artifact_peer", self.revoke_artifact_peer, a)
         proc = r.procs.get(a.id)
 
         def alive() -> bool:
             if proc is not None:
                 proc.poll()            # reap our child, or its zombie keeps the group "alive"
-            return rmod.group_alive(a.pid, a.stamp)
+            return adapters_base.group_alive(a.pid, a.stamp)
 
         # A live child of ours holds its pid (even as a zombie until reaped); once it is gone
         # or reaped, the pid can belong to a different process.
         ours_alive = proc is not None and proc.poll() is None
-        if not ours_alive and rmod.pid_reused(a.pid, a.stamp):
+        if not ours_alive and adapters_base.pid_reused(a.pid, a.stamp):
             # The pid now belongs to a different process: the attempt's group is gone, and
             # signalling would hit an unrelated group.
             log.warning("attempt %s: pid %s was reused (stamp %r differs); not signalling",
                         a.id, a.pid, a.stamp)
             return
-        rmod.interrupt_group(a.pid, signal.SIGTERM)
-        deadline = rmod.time.monotonic() + 10
-        while rmod.time.monotonic() < deadline and alive():
-            rmod.time.sleep(0.2)
+        adapters_base.interrupt_group(a.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and alive():
+            time.sleep(0.2)
         if alive():
-            rmod.interrupt_group(a.pid, signal.SIGKILL)
-            rmod.time.sleep(0.2)
+            adapters_base.interrupt_group(a.pid, signal.SIGKILL)
+            time.sleep(0.2)
             alive()
 
     def settle(self, a: Attempt, mesh_wait: OutcomeRead | None = None) -> None:
@@ -1585,15 +1619,14 @@ class AttemptLifecycle:
 
     def _settle(self, a: Attempt, mesh_wait: OutcomeRead | None = None) -> None:
         r = self.runner
-        rmod = _runner_mod()
         gate = self._call("_gate_of", self._gate_coord().gate_of, a)
         prechange_gate = self._call("_is_prechange_gate", self._gate_coord().is_prechange_gate, gate)
         if prechange_gate:
             try:
                 result = (r.adapter_for(a.harness).parse_turn(Path(a.log_path), r._obs_home.get(a.id) or {},
-                                                               self._call("_turn_wall_start", self.turn_wall_start, a)) if a.log_path else rmod.TurnResult())
+                                                               self._call("_turn_wall_start", self.turn_wall_start, a)) if a.log_path else adapters_base.TurnResult())
             except Exception:
-                result = rmod.TurnResult()
+                result = adapters_base.TurnResult()
             try:
                 observed = self._call("_observed_turn", self.observed_turn, a, result)
             except Exception as e:
@@ -1613,7 +1646,7 @@ class AttemptLifecycle:
             else:
                 self._call("_release_gate", self._gate_coord().release_gate, a, "turn-end")
             result = (r.adapter_for(a.harness).parse_turn(Path(a.log_path), r._obs_home.get(a.id) or {},
-                                                           self._call("_turn_wall_start", self.turn_wall_start, a)) if a.log_path else rmod.TurnResult())
+                                                           self._call("_turn_wall_start", self.turn_wall_start, a)) if a.log_path else adapters_base.TurnResult())
         stderr = ""
         if a.log_path:
             try:
@@ -1645,8 +1678,8 @@ class AttemptLifecycle:
             # stopped for a lost lock: no outcome is read and nothing is written on the card
             self._call("_finish", self.finish, a, "failed", f"checkout lost: {lost}", lock_lost=True)
             return
-        if a.mode == rmod.source_review.MODE:
-            rmod.source_review.settle(r, a, result)
+        if a.mode == source_review.MODE:
+            source_review.settle(r, a, result)
             return
         task = r._task(a.task_id)
         if mesh_wait is not None:
@@ -1657,7 +1690,7 @@ class AttemptLifecycle:
         if r._still_ours(task, a.mode) and not self._call("_settle_native", self._wake_coord().settle_native, a, task):
             return
         auth_profile = None
-        if a.harness in rmod.AUTH_HARNESSES and (result.auth_failed or result.verification_required):
+        if a.harness in runner_env.AUTH_HARNESSES and (result.auth_failed or result.verification_required):
             # The process's exact profile is evidence even if ownership/status
             # changed before settle. Record it before releasing this attempt.
             auth_profile = self._call("_record_authentication_failure", self._gate_coord().record_authentication_failure, a, result.auth_only, result.verification_required)
@@ -1684,28 +1717,28 @@ class AttemptLifecycle:
             return
         resume_details = f"{stderr} {result.error_details or result.error}"
         refused_resume = ((not result.finished or result.is_error)
-                          and (rmod.NO_SESSION_HINT.search(resume_details)
-                               or rmod.UNSUPPORTED_RESUME_HINT.search(resume_details)
+                          and (runner_messages.NO_SESSION_HINT.search(resume_details)
+                               or runner_env.UNSUPPORTED_RESUME_HINT.search(resume_details)
                                or result.provider_status == 'session_missing'))
         if pinned_resume and (refused_resume or changed_session):
             # Durable across service restarts and retry deadlines; SID, local
             # leases, wake text and guards stay. Only an exact operator rearm
             # after reconciliation permits another same-session resume.
             cause = 'session_changed' if changed_session else 'resume_refused'
-            if rmod.runtime_identity.hold_resume(r.store, a, cause):
+            if runtime_identity.hold_resume(r.store, a, cause):
                 self._call("_release_checkout", self._ws_coord().release_checkout, a)
-                self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, rmod.runtime_identity.RESUME_NOTE)
-                self._call("_log_hold", self._gate_coord().log_hold, 'native resume', a.task8, rmod.runtime_identity.RESUME_NOTE)
+                self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, runtime_identity.RESUME_NOTE)
+                self._call("_log_hold", self._gate_coord().log_hold, 'native resume', a.task8, runtime_identity.RESUME_NOTE)
             return
-        if rmod.acp_lifecycle.settle_result(r, a, task, result, changed_session=changed_session):
+        if acp_lifecycle.settle_result(r, a, task, result, changed_session=changed_session):
             return
         stream_never_began = (not result.finished and not result.is_error and not result.final_text
                               and not result.session_id and bool(stderr.strip()))
         outage_turn = (result.provider_status in ("rate_limit", "unavailable", "session_missing")
-            or (result.is_error or stream_never_began) and bool(rmod.PROVIDER_OUTAGE_HINT.search(
+            or (result.is_error or stream_never_began) and bool(runner_env.PROVIDER_OUTAGE_HINT.search(
             f"{result.error_details or result.error} {result.final_text} {stderr[-500:]}"))
             or result.upgrade_required
-            or (result.is_error and bool(rmod.EGRESS_HINT.search(result.error_details or result.error))))
+            or (result.is_error and bool(runner_env.EGRESS_HINT.search(result.error_details or result.error))))
         capped = (a.turns - r.store.auth_turns(a.id) >= r.cfg.max_turns and not outage_turn
                   and not self._call("_cap_at_resume", self._gate_coord().cap_at_resume, a))
         if capped and result.provider_refusal:
@@ -1716,8 +1749,8 @@ class AttemptLifecycle:
         if capped:
             self._call("_give_up", self.give_up, a, task, f"stopped after {a.turns} turns on this task")
             return
-        no_session = rmod.NO_SESSION_HINT.search(f"{stderr} {result.error_details or result.error}")
-        unsupported = a.turns > 1 and rmod.UNSUPPORTED_RESUME_HINT.search(
+        no_session = runner_messages.NO_SESSION_HINT.search(f"{stderr} {result.error_details or result.error}")
+        unsupported = a.turns > 1 and runner_env.UNSUPPORTED_RESUME_HINT.search(
             f"{stderr} {result.error_details or result.error}") and (not result.finished or result.is_error)
         restarted = r.store.mark(r.agent.name, a.task_id, "session_restart")
         if unsupported and restarted and restarted[0] == a.id:
@@ -1753,27 +1786,27 @@ class AttemptLifecycle:
             return
         if result.is_error:
             if result.provider_status == "rate_limit":
-                delay = max(rmod.GATE_HOLD_SECONDS, result.retry_after_seconds or 0)
+                delay = max(start_gate_mod.GATE_HOLD_SECONDS, result.retry_after_seconds or 0)
                 r.store.event(a.id, "auth_only_turn", str(a.turns))
                 r.life.to_ready(a, pid=0, stamp="", note=result.error)
-                self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + delay, result.error)
+                self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + delay, result.error)
                 return
             if result.provider_status == "unavailable":
                 self._call("_provider_outage", self._gate_coord().provider_outage, a, task, result.error, fleet_pause=False)
                 return
-            text = (result.error if a.harness in rmod.neurohub.HARNESSES else
+            text = (result.error if adapters_registry.is_neurohub(a.harness) else
                     f"{result.error_details or result.error} {result.final_text} {stderr[-500:]}")
-            public_error = rmod.public_harness_error(text)
-            if rmod.EGRESS_HINT.search(result.error_details or result.error):
+            public_error = runner_messages.public_harness_error(text)
+            if runner_env.EGRESS_HINT.search(result.error_details or result.error):
                 # the adapter's typed verdict only: not a quota, not a login, not a fault of the task
                 self._call("_provider_outage", self._gate_coord().provider_outage, a, task, public_error, fleet_pause=False)
                 return
-            if rmod.PROVIDER_OUTAGE_HINT.search(text):
+            if runner_env.PROVIDER_OUTAGE_HINT.search(text):
                 self._call("_provider_outage", self._gate_coord().provider_outage, a, task, public_error)
                 return
             if r.store.mark(r.agent.name, a.task_id, "outage_since"):
                 r.store.mark(r.agent.name, a.task_id, "outage_since", "")
-            if result.quota_limited or rmod.QUOTA_HINT.search(text) or result.rate_limit_rejected:
+            if result.quota_limited or runner_messages.QUOTA_HINT.search(text) or result.rate_limit_rejected:
                 # The terminal error requires fresh account admission, not a card
                 # schedule or a pause of unrelated work on this lane. The gate
                 # checks the existing catalog policy, including allowed reserves.
@@ -1784,7 +1817,7 @@ class AttemptLifecycle:
                 # the limit's own words only: the model's final text and stderr may name any time
                 switched = self._call("_route_limit", self._gate_coord().route_limit, a, limit, lambda: result.error_details or result.error)
                 r.life.to_ready(a, pid=0, stamp="",
-                    wake_text=rmod.prompts.wake_prompt(task,
+                    wake_text=prompts.wake_prompt(task,
                         "the provider limit was hit; account routing selected another account"
                         if switched else "the provider limit was hit; fresh account capacity admission is required"))
                 return
@@ -1792,11 +1825,11 @@ class AttemptLifecycle:
             failures = a.no_outcome + 1
             startup = not result.session_id        # the harness reported none (Claude's pre-assigned a.session_id does not count)
             if startup:
-                public_error += f" — startup: `{rmod.startup_error_excerpt(text)}`"
+                public_error += f" — startup: `{runner_messages.startup_error_excerpt(text)}`"
             if startup and failures >= r.cfg.max_startup_failures:
                 # no session ever began: every retry dies the same way, so stop early and say why
                 self._call("_give_up", self.give_up, a, task, f"the harness did not start a session in {failures} turns: {public_error}")
-            elif rmod.POLICY_REFUSAL_HINT.search(text):
+            elif runner_messages.POLICY_REFUSAL_HINT.search(text):
                 # the provider refuses this content; the same prompt on the same harness is
                 # refused again, so hand the task up now instead of spending max_failures turns
                 self._call("_give_up", self.give_up, a, task, f"the harness refused the content: {public_error}")
@@ -1804,7 +1837,7 @@ class AttemptLifecycle:
                 self._call("_give_up", self.give_up, a, task, f"stopped after {failures} failed turns: {public_error}")
             else:
                 r.life.to_ready(a, no_outcome=failures,
-                                   wake_text=rmod.prompts.wake_prompt(task, f"the previous turn failed: {public_error}"))
+                                   wake_text=prompts.wake_prompt(task, f"the previous turn failed: {public_error}"))
             return
         if result.compactions and self._call("_over_compaction_cap", self.over_compaction_cap, a, task, result.compactions):
             return
@@ -1821,15 +1854,14 @@ class AttemptLifecycle:
         """Act on the outcome read for the turn: also (``late``) for a command recorded after its turn
         was settled as "no outcome" (``_late_outcome``), where ``result`` is empty."""
         runner = self.runner
-        rmod = _runner_mod()
         outcome, at = read.outcome, read.at
-        late_at = (at or rmod.iso()) if late else ""
+        late_at = (at or store_mod.iso()) if late else ""
         self._call("_forget_lease_mesh_released", self._ws_coord().forget_lease_mesh_released, a, outcome)
         if outcome is not None and outcome.kind == "time":
             # Settlement is the admission boundary. A typed time wait was built from Mesh's own fields
             # (outcome.from_typed checks them); its line is only a rendering and is not parsed back.
-            if rmod.quota_time_wait({"kind": "time", "line": outcome.line, **outcome.extra}):
-                outcome = rmod.Outcome("unparsed", note=rmod.QUOTA_TIME_WAIT_GUIDANCE, line=outcome.line)
+            if outcome_mod.quota_time_wait({"kind": "time", "line": outcome.line, **outcome.extra}):
+                outcome = outcome_mod.Outcome("unparsed", note=outcome_mod.QUOTA_TIME_WAIT_GUIDANCE, line=outcome.line)
             elif a.mode == "work" and (refusal := self._call("_open_mr_time_wait", self._wake_coord().open_mr_time_wait, task)):
                 # A timer standing in for the card's own MR/CI event. Refused like any time wait this runner
                 # cannot act on: corrected once in the same session, held for a correction when repeated
@@ -1840,14 +1872,14 @@ class AttemptLifecycle:
         rules = [runner.store.mark(runner.agent.name, a.task_id, key)
                  for key in ("neurohub_text_rule", "neurohub_work_rule")]
         if ((outcome is None or outcome.kind == "unparsed")
-                and a.harness in rmod.neurohub.WORK_HARNESSES
+                and adapters_registry.is_neurohub_work(a.harness)
                 and any(rule and rule[0] == a.id for rule in rules)
                 and result.finished and not result.is_error and result.final_text):
             # The CLI has delivered a billable answer. A missing Mesh command is
             # an operator acceptance step, never another model request.
             receipt = runner.cfg.state_dir / f"neurohub-result-{a.id}-{a.turns}.json"
             calls = {}
-            for event in rmod.read_events(Path(a.log_path)):
+            for event in adapters_base.read_events(Path(a.log_path)):
                 if event.get("type") == "model_call" and event.get("request_id"):
                     calls[event["request_id"]] = event
             data = {"task": a.task_id, "attempt": a.id, "turn": a.turns,
@@ -1859,7 +1891,7 @@ class AttemptLifecycle:
             os.replace(stream.name, receipt)
             self._call("_release_gate", self._gate_coord().release_gate, a, "neurohub-result")
             self._call("_release_checkout", self._ws_coord().release_checkout, a)
-            runner.life.to_waiting(a, wait={"kind": "neurohub-result", "since": rmod.iso(),
+            runner.life.to_waiting(a, wait={"kind": "neurohub-result", "since": store_mod.iso(),
                                          "receipt": str(receipt)}, wake_text="", no_outcome=0)
             runner.store.event(a.id, "neurohub_result", str(receipt))
             requests = ", ".join(calls) or "not reported"
@@ -1876,7 +1908,7 @@ class AttemptLifecycle:
         mesh_ask = outcome is not None and (
             (outcome.kind == "decision" and bool(outcome.typed.get("decision_request_id")))
             or (outcome.kind == "blocking" and bool(outcome.typed.get("human_gate_ref"))))
-        if outcome is not None and outcome.note == rmod.QUOTA_TIME_WAIT_GUIDANCE:
+        if outcome is not None and outcome.note == outcome_mod.QUOTA_TIME_WAIT_GUIDANCE:
             self._call("_reject_quota_time_wait", self._wake_coord().reject_quota_time_wait, a, task)
             return
         if ((outcome is None or outcome.kind in ("unparsed", "next"))
@@ -1904,14 +1936,14 @@ class AttemptLifecycle:
             # to review again (finish_task to=review). Mesh moved nothing, so the turn used to be
             # refused as unsettled and the author asked its lead for a route. The card is where
             # it should be: the review router assigns the reviewer; the attempt ends here.
-            self._call("_finish", self.finish, a, "completed", rmod.OWN_REVIEW_RESENT)
+            self._call("_finish", self.finish, a, "completed", runner_env.OWN_REVIEW_RESENT)
             return
         if outcome is None and (changed := [r for r in self._call("_fence_refusals", self._ws_coord().fence_refusals, a)
-                                            if r.code == rmod.checkout_fence.REVISION_CHANGED]):
+                                            if r.code == checkout_fence.REVISION_CHANGED]):
             # Mesh refused the turn's closing write because the task changed under it: the agent was
             # told to read it again. Not a turn without an outcome; the next turn starts from the new text.
             runner.store.event(a.id, "input_revision_changed", str(changed[-1].input_revision))
-            runner.life.to_ready(a, no_outcome=0, wake_text=rmod.prompts.wake_prompt(
+            runner.life.to_ready(a, no_outcome=0, wake_text=prompts.wake_prompt(
                 task, "the task's title, description or custom fields changed while the previous turn ran, "
                       "so Mesh refused its closing write (input_revision_changed). Read the task again "
                       "(get_task) and then end the turn with one Mesh turn command."))
@@ -1925,28 +1957,28 @@ class AttemptLifecycle:
         queue_contract = None
         if a.mode == "work" and outcome.kind in ("time", "queue"):
             try:
-                queue_contract = runner._queue_source(task, rmod.time.time())
+                queue_contract = runner._queue_source(task, time.time())
                 if queue_contract and outcome.kind == "queue":
                     # After a served ANY wake only the targets it did not cover remain.
-                    queue_contract = rmod.queue_wait.effective(runner.store, a, runner.agent_id, queue_contract)
-                elif queue_contract and rmod.queue_wait.served(runner.store, a, runner.agent_id, queue_contract):
+                    queue_contract = queue_wait.effective(runner.store, a, runner.agent_id, queue_contract)
+                elif queue_contract and queue_wait.served(runner.store, a, runner.agent_id, queue_contract):
                     queue_contract = None
             except MeshError:
                 return  # retry settlement, without another turn or a stale source
         if outcome.kind == "queue" and (queue_contract is None or outcome.target != a.task8):
             # No typed source, an already served one, or another card's id: nothing to observe.
-            self._call("_no_outcome", self.no_outcome, a, task, rmod.Outcome("unparsed", line=outcome.line, note=rmod.QUEUE_WAIT_GUIDANCE), late=late_at, seen=at)
+            self._call("_no_outcome", self.no_outcome, a, task, outcome_mod.Outcome("unparsed", line=outcome.line, note=outcome_mod.QUEUE_WAIT_GUIDANCE), late=late_at, seen=at)
             return
         native_receiver = None
         if outcome.kind == "native":
             try:
-                with rmod.native_result_config.paths(runner.cfg) as native:
+                with native_result_config.paths(runner.cfg) as native:
                     if native.journal is None:
-                        raise rmod.native_result_wait.Refused("native_result_dir is not configured")
-                    native_receiver = rmod.native_result_wait.arm(
-                        rmod.native_result_wait.Ledger(native.journal), outcome.target,
+                        raise native_result_wait.Refused("native_result_dir is not configured")
+                    native_receiver = native_result_wait.arm(
+                        native_result_wait.Ledger(native.journal), outcome.target,
                         dataclasses.asdict(a), runner._task(a.task_id), runner.agent_id)
-            except (rmod.native_result_wait.Refused, OSError) as exc:
+            except (native_result_wait.Refused, OSError) as exc:
                 # Invalid registration is not a supported wait or a retry timer.
                 # Preserve the declaration and explicit owner/grounds for repair.
                 blocked = {"owner": runner.agent_id, "reason": str(exc)[:512]}
@@ -1966,7 +1998,7 @@ class AttemptLifecycle:
             self._call("_no_outcome", self.no_outcome,
                 a,
                 task,
-                rmod.Outcome("unparsed", line=outcome.line, note=rmod._RECEIPT_WAIT_RETIRED_GUIDANCE),
+                outcome_mod.Outcome("unparsed", line=outcome.line, note=runner_env._RECEIPT_WAIT_RETIRED_GUIDANCE),
                 late=late_at,
                 seen=at,
             )
@@ -1975,28 +2007,28 @@ class AttemptLifecycle:
         if outcome.kind == "gmail":
             gmail_reg = self._call("_gmail_registration", self._wake_coord().gmail_registration, a, outcome)
             if gmail_reg is None:
-                self._call("_no_outcome", self.no_outcome, a, task, rmod.Outcome("unparsed", line=outcome.line, note=rmod.gmail_watch.WAIT_GUIDANCE), late=late_at, seen=at)
+                self._call("_no_outcome", self.no_outcome, a, task, outcome_mod.Outcome("unparsed", line=outcome.line, note=gmail_watch.WAIT_GUIDANCE), late=late_at, seen=at)
                 return
         recovery_reg = None
         if outcome.kind == "recovery":
             recovery_reg = self._call("_recovery_registration", self._wake_coord().recovery_registration, a, outcome)
             if recovery_reg is None:
-                self._call("_no_outcome", self.no_outcome, a, task, rmod.Outcome("unparsed", line=outcome.line, note=rmod.recovery_wait.WAIT_GUIDANCE), late=late_at, seen=at)
+                self._call("_no_outcome", self.no_outcome, a, task, outcome_mod.Outcome("unparsed", line=outcome.line, note=recovery_wait.WAIT_GUIDANCE), late=late_at, seen=at)
                 return
         stall_reg = None
         if outcome.kind == "stall":
             stall_reg = self._call("_stall_registration", self._wake_coord().stall_registration, a, outcome)
             if stall_reg is None:
-                self._call("_no_outcome", self.no_outcome, a, task, rmod.Outcome("unparsed", line=outcome.line, note=rmod.stall_wait.WAIT_GUIDANCE), late=late_at, seen=at)
+                self._call("_no_outcome", self.no_outcome, a, task, outcome_mod.Outcome("unparsed", line=outcome.line, note=stall_wait.WAIT_GUIDANCE), late=late_at, seen=at)
                 return
         if outcome.kind == "manual" and not self._call("_manual_wait_allowed", self.manual_wait_allowed, a, task, outcome):
-            self._call("_no_outcome", self.no_outcome, a, task, rmod.Outcome("unparsed", line=outcome.line, note=rmod.MANUAL_WAIT_GUIDANCE), late=late_at, seen=at)
+            self._call("_no_outcome", self.no_outcome, a, task, outcome_mod.Outcome("unparsed", line=outcome.line, note=outcome_mod.MANUAL_WAIT_GUIDANCE), late=late_at, seen=at)
             return
         lifecycle_reg = None
         if outcome.kind == "lifecycle":
             lifecycle_reg = self._call("_lifecycle_registration", self._wake_coord().lifecycle_registration, a, outcome)
             if lifecycle_reg is None:
-                self._call("_no_outcome", self.no_outcome, a, task, rmod.Outcome("unparsed", line=outcome.line, note=rmod.lifecycle_wait.WAIT_GUIDANCE), late=late_at, seen=at)
+                self._call("_no_outcome", self.no_outcome, a, task, outcome_mod.Outcome("unparsed", line=outcome.line, note=lifecycle_wait.WAIT_GUIDANCE), late=late_at, seen=at)
                 return
         outcome = self._call("_bind_ci_attempt", self._wake_coord().bind_ci_attempt, outcome, at)
         missing = self._call("_missing_pipeline_wait", self._wake_coord().missing_pipeline_wait, a, outcome)
@@ -2007,7 +2039,7 @@ class AttemptLifecycle:
             runner.store.outcome(a, "wait")
             if self._call("_over_budget", self._gate_coord().over_budget, a, task):
                 return
-            runner.life.to_ready(a, no_outcome=0, wake_text=rmod.prompts.wake_prompt(task, missing))
+            runner.life.to_ready(a, no_outcome=0, wake_text=prompts.wake_prompt(task, missing))
             log.info("%s: #%s wait on %s sent back: the pipeline does not exist on its host",
                      runner.agent.name, a.task8, outcome.target)
             return
@@ -2019,7 +2051,7 @@ class AttemptLifecycle:
             runner.store.outcome(a, "wait")
             if self._call("_over_budget", self._gate_coord().over_budget, a, task):
                 return
-            runner.life.to_ready(a, no_outcome=0, wake_text=rmod.prompts.wake_prompt(task, jobs_problem))
+            runner.life.to_ready(a, no_outcome=0, wake_text=prompts.wake_prompt(task, jobs_problem))
             log.info("%s: #%s wait on jobs of %s sent back", runner.agent.name, a.task8, outcome.target)
             return
         dead, dead_again = self._call("_canceled_pipeline_wait", self._wake_coord().canceled_pipeline_wait, a, outcome)
@@ -2031,7 +2063,7 @@ class AttemptLifecycle:
             runner.store.outcome(a, "wait")
             if self._call("_over_budget", self._gate_coord().over_budget, a, task):
                 return
-            runner.life.to_ready(a, no_outcome=0, wake_text=rmod.prompts.wake_prompt(task, dead))
+            runner.life.to_ready(a, no_outcome=0, wake_text=prompts.wake_prompt(task, dead))
             log.info("%s: #%s wait on %s sent back: the pipeline is in a terminal canceled state",
                      runner.agent.name, a.task8, outcome.target)
             return
@@ -2047,7 +2079,7 @@ class AttemptLifecycle:
             runner.store.outcome(a, "wait")
             if self._call("_over_budget", self._gate_coord().over_budget, a, task):
                 return
-            runner.life.to_ready(a, no_outcome=0, wake_text=rmod.prompts.wake_prompt(task, stale))
+            runner.life.to_ready(a, no_outcome=0, wake_text=prompts.wake_prompt(task, stale))
             log.info("%s: #%s CI wait with a stale baseline sent back", runner.agent.name, a.task8)
             return
         unattended = "" if dead_again else self._call("_unattended_ci_wait", self._wake_coord().unattended_ci_wait, a, outcome)
@@ -2060,7 +2092,7 @@ class AttemptLifecycle:
             runner.store.outcome(a, "wait")
             if self._call("_over_budget", self._gate_coord().over_budget, a, task):
                 return
-            runner.life.to_ready(a, no_outcome=0, wake_text=rmod.prompts.wake_prompt(task, unattended))
+            runner.life.to_ready(a, no_outcome=0, wake_text=prompts.wake_prompt(task, unattended))
             log.info("%s: #%s %s wait on %s sent back: it cannot complete on its own",
                      runner.agent.name, a.task8, outcome.kind, outcome.target)
             return
@@ -2076,7 +2108,7 @@ class AttemptLifecycle:
             runner.store.outcome(a, "wait")
             if self._call("_over_budget", self._gate_coord().over_budget, a, task):
                 return
-            runner.life.to_ready(a, no_outcome=0, wake_text=rmod.prompts.wake_prompt(task, idle_card))
+            runner.life.to_ready(a, no_outcome=0, wake_text=prompts.wake_prompt(task, idle_card))
             log.info("%s: #%s card wait on #%s sent back: %s", runner.agent.name, a.task8, outcome.target,
                      # cut at the sentence end, not the first ';': the human-gate kind carries its own
                      # ("human gate; decision → @lead") and the log would lose the addressee
@@ -2091,7 +2123,7 @@ class AttemptLifecycle:
             runner.store.outcome(a, "wait")
             if self._call("_over_budget", self._gate_coord().over_budget, a, task):
                 return
-            runner.life.to_ready(a, no_outcome=0, wake_text=rmod.prompts.wake_prompt(task, undeployable))
+            runner.life.to_ready(a, no_outcome=0, wake_text=prompts.wake_prompt(task, undeployable))
             log.info("%s: #%s card wait on #%s until=deployed sent back: %s", runner.agent.name, a.task8,
                      outcome.target, undeployable.partition(". No deploy")[0].removeprefix(f"#{outcome.target} "))
             return
@@ -2136,32 +2168,32 @@ class AttemptLifecycle:
             if self._call("_over_budget", self._gate_coord().over_budget, a, task):
                 return
             runner.life.to_ready(a, no_outcome=0,
-                               wake_text=rmod.prompts.wake_prompt(task, "you asked to continue (continue_next)")
+                               wake_text=prompts.wake_prompt(task, "you asked to continue (continue_next)")
                                + ("\n" + outcome.extra["hint"] if outcome.extra.get("hint") else ""))
             return
         wait = {"kind": outcome.kind, "target": outcome.target, "handle": outcome.handle,
                 "line": outcome.line[:400],
                 "until": outcome.until.isoformat() if outcome.until else "",
                 "since": at,                 # Mesh clock: only comments after this wake the task
-                "started": rmod.iso(),            # runner clock: age of the wait for its re-checks
+                "started": store_mod.iso(),            # runner clock: age of the wait for its re-checks
                 "note": outcome.note}
         if queue_contract:
-            wait.update(kind="queue", until="", queue_request=rmod.queue_wait.new_request(a.task_id, queue_contract))
+            wait.update(kind="queue", until="", queue_request=queue_wait.new_request(a.task_id, queue_contract))
         if native_receiver is not None:
             wait["native_receiver"] = native_receiver
         if outcome.kind == "result":
             wait["result_binding"] = outcome.extra["result_binding"]
             wait["result_receiver_session_id"] = outcome.extra["result_receiver_session_id"]
-            wait["result_fence"] = rmod.named_result_wait.fence(runner, a)
+            wait["result_fence"] = named_result_wait.fence(runner, a)
         if outcome.kind == "shared_result":
             receipt = dict(id=outcome.typed.get("wait_id"), task_id=a.task_id,
                            agent_id=runner.agent_id, kind="shared_result", **outcome.extra)
             try:
                 if runner.cfg.shared_result_waits is not True:
                     raise ValueError("shared-result observer disabled")
-                wait.update(rmod.shared_result_wait.park(runner, a, receipt))
+                wait.update(shared_result_wait.park(runner, a, receipt))
             except ValueError:
-                self._call("_no_outcome", self.no_outcome, a, task, rmod.Outcome("unparsed", line="Shared result wait",
+                self._call("_no_outcome", self.no_outcome, a, task, outcome_mod.Outcome("unparsed", line="Shared result wait",
                     note="Shared-result receiver incarnation is unavailable; repair the exact binding."),
                     late=late_at, seen=at)
                 return
@@ -2201,12 +2233,12 @@ class AttemptLifecycle:
                               f"`{outcome.kind}:{outcome.target}`. The event wait is retained with no "
                               "timer/start_after. Restore this lane's GitLab observer or route the "
                               "integration repair to its owner; a timer cannot resolve this dependency.", key=f"gitlab-observer-blocked|{a.id}|{a.turns}")
-        if wait["kind"] in ("mr", "pipeline") and runner.gitlab is not None and not rmod.typed_wait(wait):
+        if wait["kind"] in ("mr", "pipeline") and runner.gitlab is not None and not wake_mod.typed_wait(wait):
             try:
                 # what is already there: a result that is final now wakes the wait on the
                 # next check (waiting for it would never end); anything else is the
                 # baseline a later change is measured against
-                seeded = runner.gitlab.seed(wait["kind"], outcome.target, rmod.now())
+                seeded = runner.gitlab.seed(wait["kind"], outcome.target, store_mod.now())
                 prev = a.wait or {}
                 if prev.get("kind") == wait["kind"] and prev.get("target") == outcome.target:
                     # the same wait again after being woken on this very state: the agent
@@ -2305,22 +2337,22 @@ class AttemptLifecycle:
         runner.effects.on_wait(a, task, wait, runner.me)
         if wait.get("kind") == "queue":
             req = wait["queue_request"]
-            mark = rmod.queue_wait.intent(a, req, runner.agent_id, rmod.time.time())
-            marks = {rmod.queue_wait.key(req): json.dumps(mark)}
+            mark = queue_wait.intent(a, req, runner.agent_id, time.time())
+            marks = {queue_wait.key(req): json.dumps(mark)}
             # turn_started_at is the comment cursor (newest comment's created_at); a source in the
             # task description has no comment, so the spawn time is the evidence the turn read it.
-            read = [t for t in (rmod.parse_time(a.turn_started_at), rmod.parse_time(a.source_read_at)) if t is not None]
+            read = [t for t in (selection_mod.parse_time(a.turn_started_at), selection_mod.parse_time(a.source_read_at)) if t is not None]
             if read and max(read).timestamp() >= req["contract"]["observed_at"]:
                 # The turn that just ended read the thread with this request in it: it is
                 # the owner's first move, so it is not woken a second time for it.
-                marks[rmod.queue_wait.delivered_key(runner.agent_id, req["contract"])] = "delivered"
-                marks[rmod.queue_wait.FLOOR_KEY] = rmod.queue_wait.raised_floor(
+                marks[queue_wait.delivered_key(runner.agent_id, req["contract"])] = "delivered"
+                marks[queue_wait.FLOOR_KEY] = queue_wait.raised_floor(
                     runner.store, runner.agent.name, a.task_id, req["contract"])
             runner.life.to_waiting(a, marks=marks, expect=a.state, wait=wait, no_outcome=0)
         else:
             runner.life.to_waiting(a, wait=wait, no_outcome=0)
         if a.state == "waiting":
-            rmod.waiting_worktrees.release(runner, a)
+            waiting_worktrees.release(runner, a)
         runner.emit("wait", a, wait=wait["kind"], target=wait.get("target") or wait.get("handle") or wait.get("until"))
         log.info("%s: #%s waits: %s %s", runner.agent.name, a.task8, wait["kind"],
                  wait.get("target") or wait.get("handle") or wait.get("until"))
@@ -2397,18 +2429,17 @@ class AttemptLifecycle:
         ``seen`` (created_at of the row this settle read): the window for a late command opens after it,
         so the row already counted here is never read again as the late one."""
         r = self.runner
-        rmod = _runner_mod()
         line = outcome.line if outcome else ""
         got = r.store.mark(r.agent.name, a.task_id, "compactions")
         compacted = bool(got and got[0].startswith(a.id + ":") and got[0].split(":")[1] not in ("", "0"))
         # a review session's first prompt carries the review protocol, not the outcome contract: the
         # pointer to "the contract in this session's first prompt" would point at nothing there
-        prompt = rmod.prompts.no_outcome_prompt(task, line, outcome.note if outcome else "", merge=r.merge_enabled,
+        prompt = prompts.no_outcome_prompt(task, line, outcome.note if outcome else "", merge=r.merge_enabled,
                                            full=compacted or a.mode == "review", named_result=r.cfg.named_result_wait_prompts,
-                                           **rmod.shared_result_resume.prompt_capabilities(r))
+                                           **shared_result_resume.prompt_capabilities(r))
         if late:
             r.store.event(a.id, "late_outcome_refused", line.strip()[:200])
-            r.life.to_ready(a, marks={rmod.NO_OUTCOME_WINDOW: json.dumps(
+            r.life.to_ready(a, marks={runner_env.NO_OUTCOME_WINDOW: json.dumps(
                 {"attempt": a.id, "turn": a.turns, "since": late})}, wake_text=prompt)
             return
         r.store.event(a.id, "no_outcome", line.strip()[:200])
@@ -2422,9 +2453,9 @@ class AttemptLifecycle:
             # An interactive session can go on after this settle and record a command: from this turn's
             # start on it is this turn's outcome, read before the correction is issued and at its settle.
             since = a.turn_started_at
-            if (read := rmod.parse_time(seen)) is not None and ((start := rmod.parse_time(since)) is None or read > start):
+            if (read := selection_mod.parse_time(seen)) is not None and ((start := selection_mod.parse_time(since)) is None or read > start):
                 since = seen
-            r.life.to_ready(a, marks={rmod.NO_OUTCOME_WINDOW: json.dumps(
+            r.life.to_ready(a, marks={runner_env.NO_OUTCOME_WINDOW: json.dumps(
                 {"attempt": a.id, "turn": a.turns, "since": since})},
                 no_outcome=a.no_outcome + 1, wake_text=prompt)
             return
@@ -2503,7 +2534,6 @@ class AttemptLifecycle:
         When Mesh raised nothing, the agent is told why,
         once per reason; after that the wait holds until someone comments."""
         r = self.runner
-        rmod = _runner_mod()
         # A real gate remains authoritative even if this turn names a bad handle
         # or the roster is unavailable. Never bypass an existing human hold.
         try:
@@ -2533,7 +2563,7 @@ class AttemptLifecycle:
                             a, task, outcome, wait, recipient.get("id"), unable):
                         return ""
                     if (not addressee or addressee.get("id") != recipient.get("id")
-                            or addressee.get("id") == r.agent_id or unable.startswith(rmod.NO_LANE_HERE)):
+                            or addressee.get("id") == r.agent_id or unable.startswith(runner_env.NO_LANE_HERE)):
                         # a question to yourself, or to an agent no lane of which serves this workspace,
                         # is answered by nobody, and there is no lead to take it: waiting would park the
                         # card (and whatever waits on it) for good
@@ -2582,11 +2612,11 @@ class AttemptLifecycle:
                 if fresh.get("human_gate"):
                     wait["kind"] = "blocking"
                     return ""
-        since = rmod.parse_time(at)
+        since = selection_mod.parse_time(at)
         refusal = next((c for c in reversed(r._comments(a.task_id))
                         if (c.get("system_code") == "repeat_ask_refused"
                             or (c.get("body") or "").startswith(("🔁 Auto: human_gate not armed", "🔒 Gate on ")))
-                        and (since is None or (rmod.parse_time(c.get("created_at")) or since) >= since)), None)
+                        and (since is None or (selection_mod.parse_time(c.get("created_at")) or since) >= since)), None)
         # keyed on what was refused, not on the notice: Mesh posts a new notice (new id)
         # for every repeat of the same already-answered question
         params = (refusal or {}).get("system_params") or {}
@@ -2602,7 +2632,7 @@ class AttemptLifecycle:
                                   "No retry timer was created")
             return ""
         r.store.mark(r.agent.name, a.task_id, "ask_not_raised", reason)
-        return rmod.prompts.ask_not_raised_prompt(task, outcome.handle, (refusal or {}).get("body") or "")
+        return prompts.ask_not_raised_prompt(task, outcome.handle, (refusal or {}).get("body") or "")
 
     def login_ask_refusal(self, a: Attempt, task: dict, outcome: Outcome) -> str:
         """A question to a person about logging in that the account registry already answers
@@ -2611,7 +2641,6 @@ class AttemptLifecycle:
         configured command; a failure of it, or the same question declared again, lets the
         question through, so a person is never lost behind it."""
         r = self.runner
-        rmod = _runner_mod()
         argv, note = r.cfg.login_ask_check, (outcome.note or "").strip()
         if not argv or outcome.kind != "decision" or not note:
             return ""
@@ -2620,9 +2649,9 @@ class AttemptLifecycle:
         if prev and prev[0] == asked:
             return ""
         try:
-            res = rmod.subprocess.run([*argv, "--task", a.task8], input=note, capture_output=True, text=True,
+            res = subprocess.run([*argv, "--task", a.task8], input=note, capture_output=True, text=True,
                                  timeout=30)
-        except (OSError, ValueError, rmod.subprocess.SubprocessError) as e:   # ValueError: undecodable output
+        except (OSError, ValueError, subprocess.SubprocessError) as e:   # ValueError: undecodable output
             log.warning("%s: #%s login-ask check: %s", r.agent.name, a.task8, e)
             return ""
         if res.returncode != 10 or not res.stdout.strip():
@@ -2630,19 +2659,18 @@ class AttemptLifecycle:
         r.store.mark(r.agent.name, a.task_id, "login_ask_refused", asked)
         log.info("%s: #%s login ask to @%s answered by the registry; told the agent", r.agent.name,
                  a.task8, outcome.handle)
-        return rmod.prompts.login_ask_refused_prompt(task, outcome.handle, res.stdout)
+        return prompts.login_ask_refused_prompt(task, outcome.handle, res.stdout)
 
     def person_ask_redirect(self, task: dict, outcome: Outcome, recipient: dict) -> tuple[str, bool] | None:
         """(why, soft) when a question to this person goes to the project lead instead of
         raising a human gate; None when the person is asked. A configured test or service user is
         never asked. A soft question (no hard rule of asks.py) goes to the lead."""
         r = self.runner
-        rmod = _runner_mod()
         slug = str(recipient.get("slug") or "").casefold()
         flagged = any(recipient.get(k) is True for k in ("is_test", "is_service", "is_bot", "test_user"))
         if r.cfg.unanswerable_ask_to_lead and (flagged or slug in r.cfg.unanswerable_users):
             return f"@{outcome.handle} is a test or service account that does not answer", False
-        verdict = rmod.asks.classify(outcome.note, task.get("labels"), r.cfg.hard_ask_patterns,
+        verdict = asks.classify(outcome.note, task.get("labels"), r.cfg.hard_ask_patterns,
                                 r.cfg.hard_ask_labels)
         if verdict.hard:
             return None
@@ -2691,7 +2719,6 @@ class AttemptLifecycle:
         usual: the addressee has a lane here, or it cannot be told (a failed read, an agent not run here, a
         lane whose key is not read yet)."""
         r = self.runner
-        rmod = _runner_mod()
         try:
             addressee = r.effects._resolve_agent(outcome.handle, r.me)
         except MeshError:
@@ -2699,7 +2726,7 @@ class AttemptLifecycle:
         if not addressee or not addressee.get("id") or addressee.get("id") == r.agent_id:
             return ""
         unable = self._call("_unavailable", self.unavailable, str(addressee.get("name") or outcome.handle), str(addressee["id"]))
-        if not unable.startswith(rmod.NO_LANE_HERE):
+        if not unable.startswith(runner_env.NO_LANE_HERE):
             return ""
         return self._call("_invalid_ask", self.invalid_ask, a, task, outcome.handle, unable)
 
@@ -2710,8 +2737,7 @@ class AttemptLifecycle:
         normal failed-attempt gate applies its comment/cooldown policy.
         """
         r = self.runner
-        rmod = _runner_mod()
-        if reason.startswith(rmod.NO_LANE_HERE):
+        if reason.startswith(runner_env.NO_LANE_HERE):
             text = (f"Task #{a.task8}: cannot route recipient @{handle}: {reason}. No request card was filed. "
                     "Ask an agent that answers in this workspace, ask a person with ask_human, choose a real "
                     "card/event to wait on, or make the decision and continue.")
@@ -2766,8 +2792,7 @@ class AttemptLifecycle:
         it stays, or the cards circle between the same agents. A lead that itself
         started the task ``daily_start_cap`` times today is skipped for the next one up."""
         r = self.runner
-        rmod = _runner_mod()
-        today = rmod.now().date().isoformat()
+        today = store_mod.now().date().isoformat()
         handed = r.store.mark(r.agent.name, task["id"], "handed_up")
         came_back = bool(handed and handed[0] == today)
         leads, notes = self._call("_lead_chain", self.lead_chain, task)
@@ -2804,8 +2829,7 @@ class AttemptLifecycle:
 
     def handed(self, task_id: str) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        r.store.mark(r.agent.name, task_id, "handed_up", rmod.now().date().isoformat())
+        r.store.mark(r.agent.name, task_id, "handed_up", store_mod.now().date().isoformat())
 
     def keep_handback_wait(self, a: Attempt, result: TurnResult) -> None:
         """A review session that moved the task back into the work statuses, still assigned to this
@@ -2814,30 +2838,28 @@ class AttemptLifecycle:
         of on "new input" (measured: a reviewer's ``WAIT merge:`` after its own hand-back was lost,
         and the start cap held the task with nothing that could ever wake it)."""
         r = self.runner
-        rmod = _runner_mod()
         try:
             read = self._call("_read_outcome", self.read_outcome, a, result, r._comments(a.task_id))
         except MeshError:
             return
         outcome, at = read.outcome, read.at
-        if outcome is None or outcome.kind not in rmod.VCS_CAP_WAITS or not outcome.target:
+        if outcome is None or outcome.kind not in runner_env.VCS_CAP_WAITS or not outcome.target:
             return
         wait = {"kind": outcome.kind, "target": outcome.target, "handle": outcome.handle,
                 "line": outcome.line[:400], "until": outcome.until.isoformat() if outcome.until else "",
-                "since": at, "started": rmod.iso(), "note": outcome.note}
+                "since": at, "started": store_mod.iso(), "note": outcome.note}
         for key in ("ci_change", "mr_state"):
             if outcome.extra.get(key):
                 wait[key] = outcome.extra[key]
         if outcome.kind == "merge":
             wait["merge"] = {**outcome.extra["merge"], "runs": 0}
-        r.store.mark(r.agent.name, a.task_id, rmod.HANDBACK_WAIT, json.dumps({"attempt": a.id, "wait": wait}))
+        r.store.mark(r.agent.name, a.task_id, runner_env.HANDBACK_WAIT, json.dumps({"attempt": a.id, "wait": wait}))
         log.info("%s: #%s review handed the task back with %s %s; kept for its next start",
                  r.agent.name, a.task8, outcome.kind, outcome.target)
 
     def handback_wait(self, task_id: str) -> dict | None:
         r = self.runner
-        rmod = _runner_mod()
-        mark = r.store.mark(r.agent.name, task_id, rmod.HANDBACK_WAIT)
+        mark = r.store.mark(r.agent.name, task_id, runner_env.HANDBACK_WAIT)
         if not mark or not mark[0]:
             return None
         try:
@@ -2845,7 +2867,7 @@ class AttemptLifecycle:
         except ValueError:
             return None
         wait = rec.get("wait") if isinstance(rec, dict) else None
-        return wait if isinstance(wait, dict) and wait.get("kind") in rmod.VCS_CAP_WAITS and wait.get("target") else None
+        return wait if isinstance(wait, dict) and wait.get("kind") in runner_env.VCS_CAP_WAITS and wait.get("target") else None
 
     def same_pool(self, other: AgentConfig) -> bool:
         """Another agent that can take this agent's work: the same ``pool`` name when either sets
@@ -2884,9 +2906,8 @@ class AttemptLifecycle:
                        if ar is not r and ws and str((ar.me or {}).get("workspace_id") or "") == ws})
 
     def no_lane_reason(self) -> str:
-        rmod = _runner_mod()
         here = self._call("_lanes_in_workspace", self.lanes_in_workspace)
-        return (rmod.NO_LANE_HERE + " (its lanes serve other workspaces), so a request card would never be answered; "
+        return (runner_env.NO_LANE_HERE + " (its lanes serve other workspaces), so a request card would never be answered; "
                 + ("agents answering in this workspace: " + ", ".join(here) if here
                    else "no other agent answers in this workspace")
                 + "; a person is asked with ask_human")
@@ -2916,9 +2937,8 @@ class AttemptLifecycle:
         and not itself waiting for input on it. A task a cap already moved here today is not moved
         on again, or it circles."""
         r = self.runner
-        rmod = _runner_mod()
-        today = rmod.now().date().isoformat()
-        moved = r.store.mark(r.agent.name, task["id"], rmod.CAP_REASSIGNED)
+        today = store_mod.now().date().isoformat()
+        moved = r.store.mark(r.agent.name, task["id"], runner_env.CAP_REASSIGNED)
         if moved and moved[0] == today:
             return None
         cap = r.cfg.daily_start_cap
@@ -2926,7 +2946,7 @@ class AttemptLifecycle:
         for ag in r.cfg.agents:
             if ag.name == r.agent.name or not self._call("_same_pool", self.same_pool, ag) or self._call("_unavailable", self.unavailable, ag.name):
                 continue
-            if rmod.static_skip_reason(plain, ag.policy, rmod.now()):
+            if selection_mod.static_skip_reason(plain, ag.policy, store_mod.now()):
                 continue
             if cap and r.store.starts_today(ag.name, task["id"]) >= cap:
                 continue
@@ -2944,14 +2964,13 @@ class AttemptLifecycle:
         """HEAD and uncommitted diff of the attempt's leased worktrees ('' = none or unreadable).
         Equal digests at turn start and end mean the turn left no work behind."""
         r = self.runner
-        rmod = _runner_mod()
         parts = []
         for path in sorted(a.workspaces or []):
             try:
                 head = r.pool.run_git(Path(path), "rev-parse", "HEAD", timeout=20)
                 diff = r.pool.run_git(Path(path), "diff", "HEAD", timeout=20) + "\0" + \
                     r.pool.run_git(Path(path), "status", "--porcelain", "-uall", timeout=20)
-            except (WorkspaceError, OSError, rmod.subprocess.SubprocessError):
+            except (WorkspaceError, OSError, subprocess.SubprocessError):
                 return ""
             parts.append(f"{path}:{head}:{hashlib.sha1(diff.encode(errors='surrogateescape')).hexdigest()}")
         return hashlib.sha1("\n".join(parts).encode()).hexdigest() if parts else ""
@@ -2960,15 +2979,14 @@ class AttemptLifecycle:
         """What the agent itself wrote on the card during this turn, one text per comment, runner
         notes left out. Judged by Mesh's clock, like ``_read_outcome``."""
         r = self.runner
-        rmod = _runner_mod()
-        started = rmod.parse_time(a.turn_started_at)
+        started = selection_mod.parse_time(a.turn_started_at)
         if started is None:
             return []
         texts = []
         for c in comments:
             author = c.get("author_id") or (c.get("author") or {}).get("id")
             body = c.get("body") or ""
-            at = rmod.parse_time(c.get("created_at"))
+            at = selection_mod.parse_time(c.get("created_at"))
             if author != r.agent_id or body.startswith("[runner") or at is None or at <= started:
                 continue
             text = body.strip()
@@ -2982,9 +3000,8 @@ class AttemptLifecycle:
         strings, dates, times, hex ids / shas (7+ hex characters) or numbers, punctuation and
         whitespace collapsed. "still waiting for pipeline 21234 (checked 14:05)" and the same line
         an hour later have the same gist."""
-        rmod = _runner_mod()
         t = text.lower()
-        for pattern, repl in rmod.LOOP_COMMENT_NOISE:
+        for pattern, repl in runner_env.LOOP_COMMENT_NOISE:
             t = pattern.sub(repl, t)
         return re.sub(r"[\W_]+", " ", t).strip()
 
@@ -3027,12 +3044,11 @@ class AttemptLifecycle:
         not the agent's own NEXT, a runner re-check above all. A standing wait that is checked
         and kept is not an agent loop; how often it is woken is the wake policy's concern."""
         r = self.runner
-        rmod = _runner_mod()
         limit = r.cfg.loop_streak_limit
         if limit <= 0:
             return False
         agent, tid = r.agent.name, a.task_id
-        got = r.store.mark(agent, tid, rmod.LOOP_STREAK)
+        got = r.store.mark(agent, tid, runner_env.LOOP_STREAK)
         try:
             state = json.loads(got[0]) if got and got[0] else {}
         except ValueError:
@@ -3044,7 +3060,7 @@ class AttemptLifecycle:
         news = False
         for g in dict.fromkeys(gists):                  # a comment is news once per window
             hashed = hashlib.sha1(g.encode()).hexdigest()[:16]
-            if len(g) >= rmod.LOOP_COMMENT_MIN and hashed not in seen_gists:
+            if len(g) >= runner_env.LOOP_COMMENT_MIN and hashed not in seen_gists:
                 news = True
             if g:
                 seen_gists.append(hashed)
@@ -3091,27 +3107,24 @@ class AttemptLifecycle:
         # else: the standing wait, accepted, declared again after a wake (a re-check included): neutral
         if is_wait and signature not in window:
             window.append(signature)
-        new = {"log": streak[-max(limit, 1):], "sig": signature, "seen": window[-rmod.LOOP_WINDOW:],
-               "cmts": seen_gists[-rmod.LOOP_WINDOW:],
+        new = {"log": streak[-max(limit, 1):], "sig": signature, "seen": window[-runner_env.LOOP_WINDOW:],
+               "cmts": seen_gists[-runner_env.LOOP_WINDOW:],
                "st": status or state.get("st", ""), "met": met_at or state.get("met", ""),
                "last": "next" if outcome.kind == "next" else "wait"}
         if len(streak) < limit:
-            r.store.mark(agent, tid, rmod.LOOP_STREAK, json.dumps(new))
+            r.store.mark(agent, tid, runner_env.LOOP_STREAK, json.dumps(new))
             return False
         why = (f"{len(streak)} turns in a row without progress (nothing changed in the worktree, no new "
                f"comment from {agent}, no new wait): " +
                "; ".join(f"{i}. {line}" for i, line in enumerate(streak[-limit:], 1)))
-        r.store.mark(agent, tid, rmod.LOOP_STREAK, "")        # a fresh start begins a fresh streak
+        r.store.mark(agent, tid, runner_env.LOOP_STREAK, "")        # a fresh start begins a fresh streak
         r.store.event(a.id, "loop", why)
         log.info("%s: #%s loop: %s", agent, a.task8, why)
         self._call("_hand_up", self.hand_up, a, task, "🔁 LOOP", why, "loop")
         return True
 
     def context_rotate_limit(self, harness: str) -> int:
-        r = self.runner
-        if harness == "agy":
-            return r.cfg.agy_context_rotate_tokens
-        return r.cfg.context_rotate_tokens if harness in ("claude", "codex") else 0
+        return adapters_registry.context_rotate_limit(harness, self.runner.cfg)
 
     def note_context_overheat(self, a: Attempt, result: TurnResult) -> None:
         """One model call of this turn reached its context limit (``TurnResult.peak_context``, not the sum). The
@@ -3229,21 +3242,20 @@ class AttemptLifecycle:
         its first miss is corrected like any other. False (nothing done) when it was already re-fed
         today or the card could not be moved to todo."""
         r = self.runner
-        rmod = _runner_mod()
-        today = rmod.now().date().isoformat()
-        done = r.store.mark(r.agent.name, a.task_id, rmod.GAVE_UP_REFED)
+        today = store_mod.now().date().isoformat()
+        done = r.store.mark(r.agent.name, a.task_id, runner_env.GAVE_UP_REFED)
         if done and done[0] == today:
             return False
         if not self._call("_back_to_todo", self._gate_coord().back_to_todo, task):
             log.warning("%s: #%s gave up: could not move it to todo; not started again", r.agent.name, a.task8)
             return False
-        r.store.mark(r.agent.name, a.task_id, rmod.GAVE_UP_REFED, today)
-        r.store.mark(r.agent.name, a.task_id, rmod.CAP_WAIT, "")
+        r.store.mark(r.agent.name, a.task_id, runner_env.GAVE_UP_REFED, today)
+        r.store.mark(r.agent.name, a.task_id, runner_env.CAP_WAIT, "")
         r._task_backoff.pop(a.task_id, None)
         r._budget_backoff.pop(a.task_id, None)
         r.store.event(a.id, "gave_up_refed", why[:200])
         r.store.event(a.id, "no_outcome_reset", "gave up: started again in a fresh session")
-        self._call("_finish", self.finish, a, "completed", f"{rmod.GAVE_UP_REFED_NOTE}: {why}")
+        self._call("_finish", self.finish, a, "completed", f"{first_start_mod.GAVE_UP_REFED_NOTE}: {why}")
         r.emit("gave_up_refed", a, why=why[:200])
         log.info("%s: #%s gave up with no lead: started again in a fresh session", r.agent.name, a.task8)
         r._comment(a.task_id, f"{banner}: {why}; no lead to hand it to, so it starts again once in a fresh "
@@ -3306,10 +3318,9 @@ class AttemptLifecycle:
 
     def heartbeat(self) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        mono = rmod.time.monotonic()
+        mono = time.monotonic()
         self._call("_sweep_fences", self._ws_coord().sweep_fences)
-        for a in r.store.by_state(r.agent.name, rmod.ACTIVE):
+        for a in r.store.by_state(r.agent.name, store_mod.ACTIVE):
             if a.state != "running" and not (a.wait or {}).get("interactive_prompt_intent"):
                 continue               # only this protocol's pending outbox keeps its existing lease
             if a.state == "running":
@@ -3321,12 +3332,11 @@ class AttemptLifecycle:
 
     def beat(self, a: Attempt) -> None:
         r = self.runner
-        rmod = _runner_mod()
         try:
             self._call("_renew_gate", self._gate_coord().renew_gate, a)
         except Exception as e:                     # never cost the checkout heartbeat
             log.warning("%s: renew gate #%s: %s", r.agent.name, a.task8, e)
-        co = rmod.Checkout(a.task_id, a.checkout["token"], a.checkout.get("generation"), "",
+        co = mesh_mod.Checkout(a.task_id, a.checkout["token"], a.checkout.get("generation"), "",
                       a.checkout.get("session_id", a.id), a.checkout.get("request_id", ""))
         try:
             expires_at = r.mesh.heartbeat(co, r.cfg.checkout_ttl_minutes)
@@ -3397,16 +3407,15 @@ class AttemptLifecycle:
         conversation (``HEADLESS_START_UNSENT``): the attempt's journal names that very launch and its log
         reads so with the intent's own harness."""
         r = self.runner
-        rmod = _runner_mod()
         harness = str(intent.get("harness") or "")
         if harness != r.agent.harness and harness not in r.alt_adapters:
             return False                        # no adapter of that harness reads this log any more
         try:
             if hashlib.sha256(intent["prompt"].encode("utf-8")).hexdigest() != intent.get("sha256"):
                 return False
-            if any(e.get("type") == "mesh_runner.prompt_ack" for e in rmod.read_events(Path(intent["log_path"]))):
+            if any(e.get("type") == "mesh_runner.prompt_ack" for e in adapters_base.read_events(Path(intent["log_path"]))):
                 return False
-            return self._call("_headless_verdict", self.headless_verdict, dataclasses.replace(a, harness=harness), intent)[0] == rmod.HEADLESS_START_UNSENT
+            return self._call("_headless_verdict", self.headless_verdict, dataclasses.replace(a, harness=harness), intent)[0] == runner_env.HEADLESS_START_UNSENT
         except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError):
             return False
 
@@ -3420,14 +3429,13 @@ class AttemptLifecycle:
         admission, as a pre-send quota failure is.
         ``result``: the adapter's reading of the intent's log, when the caller already has it."""
         r = self.runner
-        rmod = _runner_mod()
         harness = intent.get("harness")
-        if intent.get("kind") != "headless" or harness not in ("kimi", *rmod.neurohub.HARNESSES):
+        if intent.get("kind") != "headless" or not adapters_registry.supports_headless_quota_unbound(harness):
             return False
         try:
             if hashlib.sha256(intent["prompt"].encode("utf-8")).hexdigest() != intent.get("sha256"):
                 return False
-            journal = rmod.interactive.read_delivery(rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id)
+            journal = interactive.read_delivery(interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id)
             if (journal.get("token") != intent.get("token") or journal.get("sha256") != intent.get("sha256")
                     or journal.get("phase") not in ("native-exec-confirmed", "native-exited")):
                 return False
@@ -3437,20 +3445,20 @@ class AttemptLifecycle:
             adapter = r.adapter_for(harness)
             if result is None:
                 result = adapter.parse(path)
-            if harness in rmod.neurohub.HARNESSES:
-                return self._call("_neurohub_unsent", self.neurohub_unsent, adapter, rmod.read_events(path), result, journal) == rmod.HEADLESS_QUOTA_UNBOUND
+            if adapters_registry.is_neurohub(harness):
+                return self._call("_neurohub_unsent", self.neurohub_unsent, adapter, adapters_base.read_events(path), result, journal) == runner_env.HEADLESS_QUOTA_UNBOUND
             # every terminal failure the log names, when the CLI can name more than one: a limit line
             # beside a different typed failure is contradictory evidence, not proof
             named = adapter.failure_sources(path)
-            if any(e.get("type") == "mesh_runner.prompt_ack" for e in rmod.read_events(path)):
+            if any(e.get("type") == "mesh_runner.prompt_ack" for e in adapters_base.read_events(path)):
                 return False
         except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError):
             return False
         failure = result.error_details or result.error
         return (result.finished and result.is_error and not result.session_id and not result.auth_failed
                 and not result.upgrade_required and not result.verification_required
-                and (result.quota_limited or bool(rmod.QUOTA_HINT.search(failure))) and bool(named)
-                and all(rmod.QUOTA_HINT.search(x) for x in named))
+                and (result.quota_limited or bool(runner_messages.QUOTA_HINT.search(failure))) and bool(named)
+                and all(runner_messages.QUOTA_HINT.search(x) for x in named))
 
     @staticmethod
     def start_refusal_text(path: Path, result: TurnResult, typed_first: bool = False) -> str:
@@ -3479,9 +3487,8 @@ class AttemptLifecycle:
         The gate writes ``native-exited`` only after it saw the CLI exit: a Runner stop signals the whole
         process group, the gate with it, and leaves the journal at ``native-exec-confirmed``."""
         r = self.runner
-        rmod = _runner_mod()
         code = journal.get("returncode")
-        if (a.mode == rmod.source_review.MODE
+        if (a.mode == source_review.MODE
                 or journal.get("phase") != "native-exited" or type(code) is not int or code <= 0
                 or result.session_id or r.adapter_for(a.harness).stream_opened(events)):
             return False
@@ -3489,9 +3496,9 @@ class AttemptLifecycle:
         return bool(text) and not (
             result.auth_failed or result.verification_required or result.upgrade_required
             or result.provider_refusal or result.rate_limit_rejected or result.quota_limited
-            or rmod.QUOTA_HINT.search(text) or rmod.PROVIDER_OUTAGE_HINT.search(text) or rmod.EGRESS_HINT.search(text)
-            or rmod.POLICY_REFUSAL_HINT.search(text) or rmod.NO_SESSION_HINT.search(text)
-            or rmod.UNSUPPORTED_RESUME_HINT.search(text) or rmod.harness_hold.is_upgrade_required(text))
+            or runner_messages.QUOTA_HINT.search(text) or runner_env.PROVIDER_OUTAGE_HINT.search(text) or runner_env.EGRESS_HINT.search(text)
+            or runner_messages.POLICY_REFUSAL_HINT.search(text) or runner_messages.NO_SESSION_HINT.search(text)
+            or runner_env.UNSUPPORTED_RESUME_HINT.search(text) or harness_hold.is_upgrade_required(text))
 
     def end_after_start_refusals(self, a: Attempt, intent: dict) -> bool:
         """A headless start refused before any conversation (``HEADLESS_START_UNSENT``) is counted per attempt
@@ -3501,11 +3508,10 @@ class AttemptLifecycle:
         wake deliveries stay undelivered) and the card goes up naming the CLI's words, as a turn whose
         session never began does in ``settle``. True when the attempt ended."""
         r = self.runner
-        rmod = _runner_mod()
         path = Path(intent["log_path"])
         text = self._call("_start_refusal_text", self.start_refusal_text, path, r.adapter_for(a.harness).parse(path), typed_first=True)
-        excerpt = rmod.startup_error_excerpt(text)
-        if rmod.single_start.hold(r.store, r.agent.name, a.task_id, resume=True):
+        excerpt = runner_messages.startup_error_excerpt(text)
+        if single_start.hold(r.store, r.agent.name, a.task_id, resume=True):
             # Preserve the exact unsent evidence. It requires operator resolution;
             # neither the per-host fallback nor max_startup_failures may retry it.
             if r.store.add_mark(r.agent.name, a.task_id, "single_start_refused:" + a.id,
@@ -3516,25 +3522,25 @@ class AttemptLifecycle:
         # harness. With another card refused within the window the harness is held: the card is not the
         # cause, so it keeps its unsent prompt and its executor and its own run of refusals does not count.
         fp = str(intent.get("start_fp") or self._call("_start_fingerprint", self._gate_coord().start_fingerprint, a.harness, a.task_id))
-        held, added = rmod.start_hold.observe(r.store, a.harness, r.agent.name, a.task_id, fp, excerpt)
+        held, added = start_hold.observe(r.store, a.harness, r.agent.name, a.task_id, fp, excerpt)
         if held:
-            raw, record = rmod.start_hold.route(r.store, r.agent.name, a.harness)
-            if record.get("state") == rmod.start_hold.PROBING and record.get("task") == a.task_id:
+            raw, record = start_hold.route(r.store, r.agent.name, a.harness)
+            if record.get("state") == start_hold.PROBING and record.get("task") == a.task_id:
                 # the probe of a lane back from its fallback was refused too: its next held launch may move it
-                rmod.start_hold.set_route(r.store, r.agent.name, a.harness, raw,
-                                     {**record, "state": rmod.start_hold.RETURNED, "cause": "probe_refused",
-                                      "probe": False, "at": rmod.iso()})
-            if (r.store.mark(r.agent.name, a.task_id, rmod.START_REFUSED) or ("",))[0]:
-                r.store.mark(r.agent.name, a.task_id, rmod.START_REFUSED, "")
+                start_hold.set_route(r.store, r.agent.name, a.harness, raw,
+                                     {**record, "state": start_hold.RETURNED, "cause": "probe_refused",
+                                      "probe": False, "at": store_mod.iso()})
+            if (r.store.mark(r.agent.name, a.task_id, runner_env.START_REFUSED) or ("",))[0]:
+                r.store.mark(r.agent.name, a.task_id, runner_env.START_REFUSED, "")
             r.store.event(a.id, "start_hold", json.dumps({"harness": a.harness, "since": held.get("since")}))
             log.warning("%s: #%s turn %s: the %s CLI exited before it opened a conversation; host start hold "
                         "since %s: %s", r.agent.name, a.task8, intent.get("turn"), a.harness,
                         held.get("since"), excerpt)
             self._call("_signal_start_hold", self._gate_coord().signal_start_hold, a.harness, held, added)
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.start_hold.PAUSE_SECONDS,
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_hold.PAUSE_SECONDS,
                                   f"{a.harness} CLI refuses to start on this host; held")
             return False
-        got = r.store.mark(r.agent.name, a.task_id, rmod.START_REFUSED)
+        got = r.store.mark(r.agent.name, a.task_id, runner_env.START_REFUSED)
         try:
             run = json.loads(got[0]) if got and got[0] else {}
         except ValueError:
@@ -3545,18 +3551,18 @@ class AttemptLifecycle:
             count = int(run.get("count") or 0)          # this launch was counted already
         else:
             count = (int(run.get("count") or 0) if same else 0) + 1
-            r.store.mark(r.agent.name, a.task_id, rmod.START_REFUSED,
+            r.store.mark(r.agent.name, a.task_id, runner_env.START_REFUSED,
                             json.dumps({"attempt": a.id, "harness": a.harness, "count": count, "token": token}))
             r.store.event(a.id, "headless_start_refused", json.dumps({"harness": a.harness, "count": count}))
             log.warning("%s: #%s turn %s: the %s CLI exited before it opened a conversation (%d in a row): %s",
                         r.agent.name, a.task8, intent.get("turn"), a.harness, count, excerpt)
         if count < r.cfg.max_startup_failures:
             # the retry waits a pause: a refusal of another card in it shows the cause is the host's
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.start_hold.PAUSE_SECONDS,
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_hold.PAUSE_SECONDS,
                                   f"{a.harness} CLI refused to start; retry after a pause")
             r._start_pause_read.add(a.id)
-            r.store.mark(r.agent.name, a.task_id, rmod.START_PAUSE, json.dumps(
-                {"attempt": a.id, "until": rmod.iso(rmod.now() + dt.timedelta(seconds=rmod.start_hold.PAUSE_SECONDS))}))
+            r.store.mark(r.agent.name, a.task_id, runner_env.START_PAUSE, json.dumps(
+                {"attempt": a.id, "until": store_mod.iso(store_mod.now() + dt.timedelta(seconds=start_hold.PAUSE_SECONDS))}))
             return False
         try:
             task = r._task(a.task_id)
@@ -3565,8 +3571,8 @@ class AttemptLifecycle:
         if not r._still_ours(task, a.mode):
             return False                    # the card left: the ordinary paths end the attempt
         wait = {k: v for k, v in a.wait.items() if k != "interactive_prompt_intent"}
-        record = json.dumps({"intent": intent, "reason": "headless start refused", "at": rmod.iso()})
-        if not r.store.update_with_marks(a, {"start_refused_intent:" + a.id: record, rmod.START_REFUSED: ""},
+        record = json.dumps({"intent": intent, "reason": "headless start refused", "at": store_mod.iso()})
+        if not r.store.update_with_marks(a, {"start_refused_intent:" + a.id: record, runner_env.START_REFUSED: ""},
                                             expect=a.state, expect_wait=a.wait, wait=wait):
             return False
         a = r.store.get(a.id)
@@ -3574,7 +3580,7 @@ class AttemptLifecycle:
         # like ``prompt_unsent_reconciled``: names the launch it cancels, so a metric drops that start
         r.emit("prompt_ended_by_start_refusal", a, harness=a.harness, count=count, delivery=intent["token"],
                   launched_turn=intent.get("turn"), delivered=False)
-        public_error = rmod.public_harness_error(text) + f" — startup: `{excerpt}`"
+        public_error = runner_messages.public_harness_error(text) + f" — startup: `{excerpt}`"
         self._call("_give_up", self.give_up, a, task, f"the {a.harness} CLI did not start a session in {count} launches "
                                f"(it exited before it opened a conversation): {public_error}")
         return True
@@ -3586,7 +3592,6 @@ class AttemptLifecycle:
         never an admission. Archive it without acknowledging its pending wake deliveries.
         """
         r = self.runner
-        rmod = _runner_mod()
         try:
             task = r._task(a.task_id)
         except MeshError:
@@ -3594,7 +3599,7 @@ class AttemptLifecycle:
         archive = "busy_unsent_intent:" + a.id
         if not r.store.mark(r.agent.name, a.task_id, archive):
             r.store.mark(r.agent.name, a.task_id, archive,
-                            json.dumps({"intent": intent, "reason": "idle timeout before paste", "at": rmod.iso()}))
+                            json.dumps({"intent": intent, "reason": "idle timeout before paste", "at": store_mod.iso()}))
             r.store.event(a.id, "prompt_ended_before_paste_busy", intent["token"])
             r.emit("prompt_ended_before_paste_busy", a, delivery=intent["token"],
                       launched_turn=intent.get("turn"), delivered=False)
@@ -3604,7 +3609,7 @@ class AttemptLifecycle:
         else:
             self._call("_finish", self.finish, a, "completed", "idle timeout before paste; card left this attempt", lock_lost=True)
         ended = r.store.get(a.id)
-        if ended.state not in rmod.ACTIVE:
+        if ended.state not in store_mod.ACTIVE:
             self._call("_retire_proven_unsent_intent", self.retire_proven_unsent_intent, ended)
 
     def recover_headless_prompt(self, a: Attempt, intent: dict) -> str:
@@ -3621,7 +3626,6 @@ class AttemptLifecycle:
     @staticmethod
     def neurohub_unsent(adapter: Adapter, events: list[dict], result: TurnResult, journal: dict,
                          *, recovery: bool = False) -> str:
-        rmod = _runner_mod()
         if (journal.get("phase") != "native-exited" or type(journal.get("returncode")) is not int
                 or journal["returncode"] <= 0 or not result.finished or adapter.stream_opened(events)
                 or any(e.get("type") == "mesh_runner.prompt_ack" for e in events)):
@@ -3637,11 +3641,11 @@ class AttemptLifecycle:
                                 for key in ("calls", "receipts"))):
                     return "unsent"
         return {
-            "auth": rmod.NEUROHUB_AUTH_UNSENT,
-            "quota": rmod.HEADLESS_QUOTA_UNBOUND,
-            "rate_limit": rmod.NEUROHUB_BACKOFF_UNSENT,
-            "unavailable": rmod.NEUROHUB_BACKOFF_UNSENT,
-            "session_missing": rmod.NEUROHUB_SESSION_MISSING,
+            "auth": runner_env.NEUROHUB_AUTH_UNSENT,
+            "quota": runner_env.HEADLESS_QUOTA_UNBOUND,
+            "rate_limit": runner_env.NEUROHUB_BACKOFF_UNSENT,
+            "unavailable": runner_env.NEUROHUB_BACKOFF_UNSENT,
+            "session_missing": runner_env.NEUROHUB_SESSION_MISSING,
         }.get(result.provider_status, "")
 
     def headless_verdict(self, a: Attempt, intent: dict, *, require_provider_ok=False) -> tuple[str, str]:
@@ -3649,8 +3653,7 @@ class AttemptLifecycle:
         ``("completed", <evidence>)`` when it acknowledges this exact input (``_recover_headless_prompt``
         then writes the ack), else the unresolved reason and ``""``."""
         r = self.runner
-        rmod = _runner_mod()
-        journal = rmod.interactive.read_delivery(rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id)
+        journal = interactive.read_delivery(interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id)
         if journal.get("token") != intent.get("token") or journal.get("sha256") != intent.get("sha256"):
             return "identity-mismatch", ""
         if journal.get("phase") in ("reserved", "received", "native-exec-error", "launch-probe-denied",
@@ -3660,21 +3663,21 @@ class AttemptLifecycle:
             return "headless-exec-unconfirmed", ""
         path = Path(intent["log_path"])
         adapter = r.adapter_for(a.harness)
-        events = rmod.read_events(path)
-        if isinstance(adapter, rmod.ACPAdapter):
+        events = adapters_base.read_events(path)
+        if isinstance(adapter, adapters_acp.ACPAdapter):
             return adapter.delivery_verdict(events, intent, journal)
         result = adapter.parse(path)
-        if a.harness in rmod.neurohub.HARNESSES:
+        if adapters_registry.is_neurohub(a.harness):
             disposition = self._call("_neurohub_unsent", self.neurohub_unsent, adapter, events, result, journal, recovery=False)
-            if disposition == rmod.NEUROHUB_SESSION_MISSING and not intent.get("resume"):
-                return rmod.HEADLESS_START_UNSENT, ""
+            if disposition == runner_env.NEUROHUB_SESSION_MISSING and not intent.get("resume"):
+                return runner_env.HEADLESS_START_UNSENT, ""
             if disposition:
                 return disposition, ""
             if result.provider_status == "delivery_unknown":
-                return rmod.NEUROHUB_DELIVERY_UNKNOWN, ""
+                return runner_messages.NEUROHUB_DELIVERY_UNKNOWN, ""
             if not result.finished or result.provider_status == "error":
                 if self._call("_headless_start_refused", self.headless_start_refused, a, journal, path, events, result):
-                    return rmod.HEADLESS_START_UNSENT, ""
+                    return runner_env.HEADLESS_START_UNSENT, ""
                 if not result.finished:
                     return "headless-native-result-incomplete", ""
             if not intent.get("session_id") or result.session_id != intent["session_id"]:
@@ -3686,28 +3689,29 @@ class AttemptLifecycle:
             if require_provider_ok and result.provider_status != "ok":
                 return "headless-native-provider-failed", ""
             return "completed", "headless.bound-terminal"
-        accepted = (rmod.headless_acceptance.accepted(
-            rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent)
-            if a.harness == "claude" else
+        acceptance_mode = adapters_registry.headless_acceptance_mode(a.harness)
+        accepted = (headless_acceptance.accepted(
+            interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent)
+            if acceptance_mode == "claude" else
             [e.get("thread_id") for e in events if e.get("type") == "thread.started"] == [result.session_id]
             and bool(result.session_id)
             and len([e for e in events if e.get("type") == "turn.started"]) == 1)
         refused_start = not accepted and self._call("_headless_start_refused", self.headless_start_refused, a, journal, path, events, result)
         if not result.finished and not accepted and not refused_start:
             return "headless-native-result-incomplete", ""
-        if not result.session_id and accepted and a.harness == "claude":
+        if not result.session_id and accepted and acceptance_mode == "claude":
             result.session_id = intent["session_id"]
         if not result.session_id and self._call("_headless_quota_unbound", self.headless_quota_unbound, a, intent, result):
-            return rmod.HEADLESS_QUOTA_UNBOUND, ""
+            return runner_env.HEADLESS_QUOTA_UNBOUND, ""
         if a.harness == "agy" and not result.session_id and result.is_error and not events:
-            if rmod.EGRESS_HINT.search(result.error_details):
+            if runner_env.EGRESS_HINT.search(result.error_details):
                 # the egress wrapper refused before the native CLI started: no stream, no conversation
                 return "unsent", ""
             if result.auth_failed:
                 # the CLI refused its login before it opened a conversation: the prompt reached no model
-                return rmod.AGY_AUTH_UNSENT, ""
+                return runner_env.AGY_AUTH_UNSENT, ""
         if refused_start:
-            return rmod.HEADLESS_START_UNSENT, ""
+            return runner_env.HEADLESS_START_UNSENT, ""
         if not result.session_id or (intent.get("session_id") and result.session_id != intent["session_id"]):
             return "headless-native-session-mismatch", ""
         # A unique per-turn file is owned by the registered process group. The
@@ -3715,7 +3719,7 @@ class AttemptLifecycle:
         # native terminal result acknowledges this input, including an error result;
         # delivery is not task success. Without a terminal, an exact native input
         # acceptance receipt is required. Ambiguous terminal evidence never ACKs.
-        return rmod.headless_acceptance.stream_verdict(a.harness, events, result.session_id, result.finished, accepted)
+        return headless_acceptance.stream_verdict(a.harness, events, result.session_id, result.finished, accepted)
 
     def prompt_wait_outcome(self, a: Attempt) -> OutcomeRead | None:
         """Read a wait accepted by Mesh during this launch, with its active receipt.
@@ -3724,23 +3728,21 @@ class AttemptLifecycle:
         transaction. Use the launch clock since the comment cursor can predate
         an earlier turn on the same task.
         """
-        rmod = _runner_mod()
-        started = rmod.parse_time(self._call("_turn_wall_start", self.turn_wall_start, a))
+        started = selection_mod.parse_time(self._call("_turn_wall_start", self.turn_wall_start, a))
         if started is None or self._call("_lock_loss_stop", self._ws_coord().lock_loss_stop, a) is not None:
             return None
         typed = self._call("_typed_outcome", self.typed_outcome, a, started, prompt_wait=True)
-        if typed is None or typed is rmod.TYPED_UNREADABLE:
+        if typed is None or typed is runner_env.TYPED_UNREADABLE:
             return None
         outcome, at = typed
-        return rmod.OutcomeRead(outcome, at, "typed")
+        return runner_env.OutcomeRead(outcome, at, "typed")
 
     def consume_prompt_intent(self, a: Attempt, intent: dict, *, native_ack: bool = True) -> bool:
         r = self.runner
-        rmod = _runner_mod()
-        if native_ack and intent.get("kind") == "headless" and a.harness in rmod.neurohub.HARNESSES:
+        if native_ack and intent.get("kind") == "headless" and adapters_registry.is_neurohub(a.harness):
             try:
                 if self._call("_headless_verdict", self.headless_verdict, a, intent, require_provider_ok=True)[0] == "completed":
-                    rmod.spend_attribution.confirm_settle(r.cfg.state_dir / "spend-attribution.sqlite", intent["token"],
+                    spend_attribution.confirm_settle(r.cfg.state_dir / "spend-attribution.sqlite", intent["token"],
                                                      r.agent.name, r.agent_id, a.task_id)
             except (OSError, sqlite3.Error, ValueError) as exc:
                 log.warning("%s: #%s spend settlement unavailable: %s", r.agent.name, a.task8, type(exc).__name__)
@@ -3756,11 +3758,11 @@ class AttemptLifecycle:
                 marks[delivery["key"]] = delivery["value"]
                 marks.update(delivery.get("terminal_marks", {}))
                 if key == "queue_delivery":
-                    marks[rmod.queue_wait.FLOOR_KEY] = delivery["floor"]
-        if (r.store.mark(r.agent.name, a.task_id, rmod.START_REFUSED) or ("",))[0]:
-            marks[rmod.START_REFUSED] = ""       # a delivered prompt ends a run of refused starts
+                    marks[queue_wait.FLOOR_KEY] = delivery["floor"]
+        if (r.store.mark(r.agent.name, a.task_id, runner_env.START_REFUSED) or ("",))[0]:
+            marks[runner_env.START_REFUSED] = ""       # a delivered prompt ends a run of refused starts
         harness, fp = str(intent.get("harness") or a.harness), str(intent.get("start_fp") or "")
-        if native_ack and fp and rmod.start_hold.succeeded(r.store, harness, fp):
+        if native_ack and fp and start_hold.succeeded(r.store, harness, fp):
             # the probe (or a launch of the same configuration) got a conversation: the host's start
             # hold of that configuration lifts for every lane
             r.store.event(a.id, "start_hold_lifted", harness)
@@ -3780,7 +3782,6 @@ class AttemptLifecycle:
         accepted Mesh wait.
         """
         r = self.runner
-        rmod = _runner_mod()
         intent = (a.wait or {}).get("interactive_prompt_intent")
         if not isinstance(intent, dict):
             return True                     # attempts predating this protocol are unchanged
@@ -3795,7 +3796,7 @@ class AttemptLifecycle:
             return any(e.get("type") == "mesh_runner.prompt_ack"
                        and e.get("token") == intent.get("token")
                        and e.get("sha256") == intent.get("sha256")
-                       for e in rmod.read_events(Path(intent["log_path"])))
+                       for e in adapters_base.read_events(Path(intent["log_path"])))
         ack = exact_ack()
         resolution = "ack-identity-mismatch"
         if not ack:
@@ -3803,33 +3804,33 @@ class AttemptLifecycle:
                 if intent.get("kind") == "headless":
                     resolution = self._call("_recover_headless_prompt", self.recover_headless_prompt, a, intent)
                 else:
-                    resolution = rmod.delivery_recovery.recover(
-                        rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent, r.agent.name, r._tmux,
+                    resolution = delivery_recovery.recover(
+                        interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent, r.agent.name, r._tmux,
                         r.store.other_sessions(a.id))
             except (OSError, ValueError, KeyError, TypeError):
                 resolution = "native-evidence-unreadable"
-            if (intent.get("harness") in rmod.neurohub.HARNESSES and intent.get("resolution") == rmod.NEUROHUB_DELIVERY_UNKNOWN
+            if (adapters_registry.is_neurohub(intent.get("harness")) and intent.get("resolution") == runner_messages.NEUROHUB_DELIVERY_UNKNOWN
                     and resolution != "completed"):
                 # Losing the original log or journal cannot establish that the paid request was unsent.
-                resolution = rmod.NEUROHUB_DELIVERY_UNKNOWN
-            if resolution == rmod.HEADLESS_START_UNSENT:
+                resolution = runner_messages.NEUROHUB_DELIVERY_UNKNOWN
+            if resolution == runner_env.HEADLESS_START_UNSENT:
                 if self._call("_end_after_start_refusals", self.end_after_start_refusals, a, intent):
                     return False
                 resolution = "unsent"           # below the limit: the exact prompt is kept for the next start
             if resolution == "busy-unsent":
                 self._call("_end_before_paste_busy", self.end_before_paste_busy, a, intent)
                 return False
-            if resolution in ("unsent", "quota-unsent", rmod.HEADLESS_QUOTA_UNBOUND, rmod.AGY_AUTH_UNSENT,
-                              rmod.NEUROHUB_AUTH_UNSENT, rmod.NEUROHUB_BACKOFF_UNSENT, rmod.NEUROHUB_SESSION_MISSING):
+            if resolution in ("unsent", "quota-unsent", runner_env.HEADLESS_QUOTA_UNBOUND, runner_env.AGY_AUTH_UNSENT,
+                              runner_env.NEUROHUB_AUTH_UNSENT, runner_env.NEUROHUB_BACKOFF_UNSENT, runner_env.NEUROHUB_SESSION_MISSING):
                 backoff = None
-                if resolution == rmod.NEUROHUB_BACKOFF_UNSENT:
+                if resolution == runner_env.NEUROHUB_BACKOFF_UNSENT:
                     result = r.adapter_for(a.harness).parse(Path(intent["log_path"]))
-                    delay = max(rmod.GATE_HOLD_SECONDS, result.retry_after_seconds or 0)
-                    backoff = rmod.time.time() + delay
+                    delay = max(start_gate_mod.GATE_HOLD_SECONDS, result.retry_after_seconds or 0)
+                    backoff = time.time() + delay
                     resolution = "unsent"
-                if resolution == rmod.NEUROHUB_SESSION_MISSING:
+                if resolution == runner_env.NEUROHUB_SESSION_MISSING:
                     resolution = "unsent"
-                if resolution in (rmod.AGY_AUTH_UNSENT, rmod.NEUROHUB_AUTH_UNSENT):
+                if resolution in (runner_env.AGY_AUTH_UNSENT, runner_env.NEUROHUB_AUTH_UNSENT):
                     # the login of that launch is held; the next admission meets the hold and runs the
                     # ordinary auth path (operator signal, on_auth route). Not an auth-only turn: the
                     # unsent path below already restores the prior turn count, so the budget is untouched.
@@ -3851,7 +3852,7 @@ class AttemptLifecycle:
                 # from an empty log. The former driver is gone (or never registered).
                 # A headless quota end ran the native process, but bound no session
                 # the next turn could resume: the same exact prompt is kept.
-                unbound = resolution == rmod.HEADLESS_QUOTA_UNBOUND
+                unbound = resolution == runner_env.HEADLESS_QUOTA_UNBOUND
                 prior = intent["prior"]
                 retry = {**intent, "retryable": True}
                 if backoff is not None:
@@ -3862,7 +3863,7 @@ class AttemptLifecycle:
                          note=("the provider limit ended the native turn before it bound a session" if unbound
                                else "native send never began")
                               + ("; single-start fence requires operator recovery"
-                                 if rmod.single_start.hold(r.store, r.agent.name, a.task_id, resume=True)
+                                 if single_start.hold(r.store, r.agent.name, a.task_id, resume=True)
                                  else "; exact pending prompt will use normal admission"), **prior):
                     kind = "prompt_quota_unbound_reconciled" if unbound else "prompt_unsent_reconciled"
                     r.store.event(a.id, kind, intent["token"])
@@ -3894,7 +3895,7 @@ class AttemptLifecycle:
                                  note="HOLD: mandatory delivery pending: " + resolution
                                       + "; native evidence or operator resolution required"):
                 r.store.event(a.id, "prompt_delivery_unknown", resolution)
-                if a.harness in rmod.neurohub.HARNESSES and a.log_path == intent.get("log_path"):
+                if adapters_registry.is_neurohub(a.harness) and a.log_path == intent.get("log_path"):
                     partial = r.adapter_for(a.harness).parse(Path(a.log_path))
                     if partial.usage or partial.cost_usd is not None:
                         self._call("_report_spend", self.report_spend, a, partial)
@@ -3905,10 +3906,10 @@ class AttemptLifecycle:
                     stderr = ""
                 # Diagnose a refused/crashed harness without turning its prose into
                 # delivery evidence or authorizing another writer.
-                diagnostic = ("; " + rmod.public_harness_error(stderr)) if stderr.strip() else ""
-                taken = (resolution == rmod.delivery_recovery.TAKEN_THEN_FAILED or rmod.delivery_recovery.journal_accepted(
-                    rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent))
-                r._comment(a.task_id, rmod.unknown_comment(resolution, diagnostic, taken),
+                diagnostic = ("; " + runner_messages.public_harness_error(stderr)) if stderr.strip() else ""
+                taken = (resolution == delivery_recovery.TAKEN_THEN_FAILED or delivery_recovery.journal_accepted(
+                    interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent))
+                r._comment(a.task_id, runner_messages.unknown_comment(resolution, diagnostic, taken),
                               key=f"unknown|{a.id}|{a.turns}")
                 r.emit("prompt_delivery_unknown", a, pending=True, reason=resolution,
                           action="native-evidence-reconciliation")
@@ -3924,22 +3925,21 @@ class AttemptLifecycle:
         outbox survives settlement and blocks a fresh attempt. No card write is made after loss of authority.
         """
         r = self.runner
-        rmod = _runner_mod()
         if intent.get("turn") != a.turns:
             return False
         lost = self._call("_lock_loss_stop", self._ws_coord().lock_loss_stop, a)
         if lost is None:
             return False
         wait = dict(a.wait)
-        claude_held = (rmod.delivery_resolution.claude_pending_outbox(a, intent)
-                       and not rmod.delivery_recovery.journal_accepted(
-                           rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent))
+        claude_held = (delivery_resolution.claude_pending_outbox(a, intent)
+                       and not delivery_recovery.journal_accepted(
+                           interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent))
         if claude_held:
             wait["interactive_prompt_intent"] = {**intent, "resolution": resolution}
-        elif not rmod.delivery_resolution.needs_codex_resolution(a, intent):
+        elif not delivery_resolution.needs_codex_resolution(a, intent):
             wait.pop("interactive_prompt_intent")
         record = json.dumps({"intent": intent, "reason": "checkout lost: " + lost, "observed": resolution,
-                             "at": rmod.iso()})
+                             "at": store_mod.iso()})
         if not r.store.update_with_marks(a, {"lock_lost_intent:" + a.id: record}, expect=a.state,
                                             expect_wait=a.wait, wait=wait):
             return False
@@ -3981,18 +3981,17 @@ class AttemptLifecycle:
         ``accepted`` is left to the ``unknown`` path: there the delivery itself is unproven. False when the Runner
         did not cut this turn, the session did not take this prompt, or the attempt moved."""
         r = self.runner
-        rmod = _runner_mod()
         if intent.get("turn") != a.turns:
             return False
         cut = self._call("_own_cut", self.own_cut, a)
-        if cut is None or not rmod.delivery_recovery.journal_accepted(
-                rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent):
+        if cut is None or not delivery_recovery.journal_accepted(
+                interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent):
             return False
         wait = dict(a.wait)
-        codex_held = rmod.delivery_resolution.needs_codex_resolution(a, intent)
+        codex_held = delivery_resolution.needs_codex_resolution(a, intent)
         if not codex_held:
             wait.pop("interactive_prompt_intent")
-        record = json.dumps({"intent": intent, "reason": cut, "observed": resolution, "at": rmod.iso()})
+        record = json.dumps({"intent": intent, "reason": cut, "observed": resolution, "at": store_mod.iso()})
         if not r.store.update_with_marks(a, {"own_cut_intent:" + a.id: record}, expect=a.state,
                                             expect_wait=a.wait, wait=wait):
             return False
@@ -4001,7 +4000,7 @@ class AttemptLifecycle:
         r.store.event(a.id, "prompt_ended_by_own_cut", resolution)
         r.emit("prompt_ended_by_own_cut", a, reason=cut, observed=resolution)
         message = ("[runner] The Codex turn ended without a confirmed result. A new launch waits for "
-                   "native evidence or operator resolution." if codex_held else rmod.own_cut_comment(cut))
+                   "native evidence or operator resolution." if codex_held else runner_messages.own_cut_comment(cut))
         r._comment(a.task_id, message, key=f"own-cut|{a.id}|{a.turns}")
         log.info("%s: #%s turn %s cut by the Runner (%s) after the session took its prompt: archived, not replayed",
                  r.agent.name, a.task8, intent.get("turn"), cut)
@@ -4010,9 +4009,8 @@ class AttemptLifecycle:
 
     def recover_restored_unsent_scope(self, a: Attempt) -> bool:
         r = self.runner
-        rmod = _runner_mod()
-        directory = rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name)
-        if (a.agent != r.agent.name or not rmod.delivery_recovery.unknown_restored_unsent(
+        directory = interactive.agent_dir(r.cfg.state_dir, r.agent.name)
+        if (a.agent != r.agent.name or not delivery_recovery.unknown_restored_unsent(
                 r.store.db, directory, a.id, r.agent.name, r._tmux)):
             return False
         task = r._task(a.task_id)
@@ -4021,8 +4019,8 @@ class AttemptLifecycle:
         intent = a.wait["interactive_prompt_intent"]
         wait = dict(a.wait)
         wait.pop("interactive_prompt_intent")
-        journal = rmod.interactive.read_delivery(directory, a.id)
-        if not rmod.delivery_recovery.legacy_journal_unsent(journal, intent):
+        journal = interactive.read_delivery(directory, a.id)
+        if not delivery_recovery.legacy_journal_unsent(journal, intent):
             return False
         wait["unsent_scope_recovery"] = {"intent": intent, "journal": journal,
                                         "workspaces": list(a.workspaces)}
@@ -4032,7 +4030,7 @@ class AttemptLifecycle:
         def still_owned():
             current = r.store.get(a.id)
             return (current is not None and current.workspaces == a.workspaces
-                    and rmod.delivery_recovery.legacy_writer_stopped(
+                    and delivery_recovery.legacy_writer_stopped(
                         directory, a.id, intent, r.agent.name, r._tmux))
         return r.life.to_ready(a, marks={archive: json.dumps(intent),
             archive + ":journal": json.dumps(journal)}, expect="unknown",
@@ -4041,7 +4039,6 @@ class AttemptLifecycle:
 
     def restored_unsent_ready(self, a: Attempt) -> bool:
         r = self.runner
-        rmod = _runner_mod()
         saved = a.wait.get("unsent_scope_recovery") if a else None
         if (not isinstance(saved, dict) or a.pid or a.state != "ready" or a.session_id
                 or "interactive_prompt_intent" in a.wait):
@@ -4053,22 +4050,21 @@ class AttemptLifecycle:
                                  "unsent_scope_archive:" + a.id + ":" + str(intent.get("token")))
         journal_mark = r.store.mark(r.agent.name, a.task_id,
             "unsent_scope_archive:" + a.id + ":" + str(intent.get("token")) + ":journal")
-        directory = rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name)
+        directory = interactive.agent_dir(r.cfg.state_dir, r.agent.name)
         try:
             return (archive is not None and json.loads(archive[0]) == intent
                     and journal_mark is not None and json.loads(journal_mark[0]) == saved.get("journal")
-                    and rmod.delivery_recovery.legacy_journal_unsent(saved.get("journal"), intent)
-                    and rmod.delivery_recovery.recovery_journal_safe(directory, a.id, saved["journal"])
-                    and rmod.delivery_recovery.restored_scope_inventory(
+                    and delivery_recovery.legacy_journal_unsent(saved.get("journal"), intent)
+                    and delivery_recovery.recovery_journal_safe(directory, a.id, saved["journal"])
+                    and delivery_recovery.restored_scope_inventory(
                         r.store.db, a.id, r.agent.name, intent, list(a.workspaces))
-                    and rmod.delivery_recovery.legacy_processes_stopped(
+                    and delivery_recovery.legacy_processes_stopped(
                         directory, a.id, intent, r.agent.name, r._tmux))
         except (ValueError, TypeError, KeyError):
             return False
 
     def delivery_recheck_request(self, request: dict) -> str:
         r = self.runner
-        rmod = _runner_mod()
         if "archive" in request:
             from .terminal_delivery_archive import apply
 
@@ -4076,16 +4072,16 @@ class AttemptLifecycle:
             if not a or a.agent != r.agent.name or a.agent != request["agent"] or a.task_id != request["task"]:
                 return "rejected_owner"
             return apply(r, a, request)
-        if request['expires'] <= int(rmod.time.time()):
+        if request['expires'] <= int(time.time()):
             return "rejected_expired"
         a = r.store.get(request['attempt'])
         if not a or a.agent != r.agent.name or a.task_id != request['task']:
             return "rejected_owner"
         try:
-            expected = rmod.delivery_requests.identity(a)
+            expected = delivery_requests.identity(a)
             if any(request[k] != v for k, v in expected.items()):
                 return "rejected_identity"
-            if rmod.delivery_requests.evidence(r.cfg.state_dir, a) != request['evidence_sha256']:
+            if delivery_requests.evidence(r.cfg.state_dir, a) != request['evidence_sha256']:
                 return "rejected_evidence_changed"
         except (OSError, ValueError, KeyError, TypeError):
             return "unresolved:native-evidence-unreadable"
@@ -4116,15 +4112,14 @@ class AttemptLifecycle:
         (`delivery_recovery.proven_unsent`). A terminal state alone is not proof; anything unproven keeps the
         intent and with it the drain guard. Compare-and-set on the row, so a concurrent change wins."""
         r = self.runner
-        rmod = _runner_mod()
         intent = (a.wait or {}).get("interactive_prompt_intent")
         if not isinstance(intent, dict) or intent.get("kind") != "interactive":
             return False
-        if a.pid and rmod.group_alive(a.pid, a.stamp):
+        if a.pid and adapters_base.group_alive(a.pid, a.stamp):
             return False
         try:
-            proven = rmod.delivery_recovery.proven_unsent(
-                rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent,
+            proven = delivery_recovery.proven_unsent(
+                interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent,
                 r.store.other_sessions(a.id))
         except (OSError, ValueError, KeyError, TypeError):
             return False
@@ -4132,7 +4127,7 @@ class AttemptLifecycle:
             return False
         wait = {k: v for k, v in a.wait.items() if k != "interactive_prompt_intent"}
         marks = {}
-        if a.state not in rmod.OPEN and a.turns == intent.get("turn") and a.log_path == intent.get("log_path"):
+        if a.state not in store_mod.OPEN and a.turns == intent.get("turn") and a.log_path == intent.get("log_path"):
             marks["terminal_unsent_turn:" + a.id] = str(a.turns)
         if r.store.update_with_marks(a, marks, expect=a.state, expect_wait=a.wait, wait=wait):
             r.store.event(a.id, "prompt_intent_retired", intent.get("token", ""))
@@ -4152,22 +4147,21 @@ class AttemptLifecycle:
         that (no ack, a mismatch, an unreadable journal or log) keeps the intent and the guard. Compare-and-set
         on the row, so a concurrent change wins."""
         r = self.runner
-        rmod = _runner_mod()
         intent = (a.wait or {}).get("interactive_prompt_intent")
-        if (a.state not in rmod.FINISHED_ATTEMPT or not isinstance(intent, dict)
+        if (a.state not in runner_env.FINISHED_ATTEMPT or not isinstance(intent, dict)
                 or intent.get("kind") != "interactive"):
             return False
-        if a.pid and rmod.group_alive(a.pid, a.stamp):
+        if a.pid and adapters_base.group_alive(a.pid, a.stamp):
             return False
         if a.turns != intent.get("turn") or a.log_path != intent.get("log_path"):
             return False
         try:
-            journal = rmod.interactive.read_delivery(rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id)
+            journal = interactive.read_delivery(interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id)
             if (journal.get("token") != intent.get("token") or journal.get("sha256") != intent.get("sha256")
                     or journal.get("phase") != "accepted"):
                 return False
             if not any(e.get("type") == "mesh_runner.prompt_ack" and e.get("token") == intent.get("token")
-                       and e.get("sha256") == intent.get("sha256") for e in rmod.read_events(Path(intent["log_path"]))):
+                       and e.get("sha256") == intent.get("sha256") for e in adapters_base.read_events(Path(intent["log_path"]))):
                 return False
         except (OSError, ValueError, KeyError, TypeError):
             return False
@@ -4179,7 +4173,7 @@ class AttemptLifecycle:
                 marks[delivery["key"]] = delivery["value"]
                 marks.update(delivery.get("terminal_marks", {}))
                 if key == "queue_delivery":
-                    marks[rmod.queue_wait.FLOOR_KEY] = delivery["floor"]
+                    marks[queue_wait.FLOOR_KEY] = delivery["floor"]
         wait.pop("interactive_prompt_intent")
         wait.pop("unsent_scope_recovery", None)
         if r.store.update_with_marks(a, marks, expect=a.state, expect_wait=a.wait, wait=wait):
@@ -4190,50 +4184,44 @@ class AttemptLifecycle:
 
     def retire_terminal_intent(self, a: Attempt) -> bool:
         r = self.runner
-        rmod = _runner_mod()
-        return rmod.delivery_resolution.retire_terminal_intent(r, a)
+        return delivery_resolution.retire_terminal_intent(r, a)
 
     def operator_resolution(self, a: Attempt) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        rmod.delivery_resolution.operator_resolution(r, a)
+        delivery_resolution.operator_resolution(r, a)
 
     def end_unknown(self, a: Attempt, reason: str, event: str, note: str) -> bool:
         r = self.runner
-        rmod = _runner_mod()
-        return rmod.delivery_resolution.end_unknown(r, a, reason, event, note)
+        return delivery_resolution.end_unknown(r, a, reason, event, note)
 
     def turn_gone(self, a: Attempt) -> bool:
-        rmod = _runner_mod()
-        return not a.pid or not rmod.group_alive(a.pid, a.stamp)
+        return not a.pid or not adapters_base.group_alive(a.pid, a.stamp)
 
     def unknown_alert(self, a: Attempt, intent: dict, resolution: str, taken: bool = False) -> None:
         """One operator signal per attempt and prompt whose delivery needs resolution.
         The structured ``operator_alert`` event is used by the host's events bridge. ``taken``:
         the driver's journal shows the session took this prompt."""
         r = self.runner
-        rmod = _runner_mod()
         key = "unknown:" + a.id + ":" + str(intent.get("token") or "")
-        if not r.store.add_mark("_runtime", "_operator_alert_" + key, "sent", rmod.iso()):
+        if not r.store.add_mark("_runtime", "_operator_alert_" + key, "sent", store_mod.iso()):
             return
         what = ("the session took the prompt, worked and then failed"
-                if resolution == rmod.delivery_recovery.TAKEN_THEN_FAILED else
+                if resolution == delivery_recovery.TAKEN_THEN_FAILED else
                 "the session took the prompt; the end of its turn could not be read" if taken else
                 "the session did not confirm it took the prompt")
-        if resolution == rmod.NEUROHUB_DELIVERY_UNKNOWN:
+        if resolution == runner_messages.NEUROHUB_DELIVERY_UNKNOWN:
             text = (f"{r.agent.name} #{a.task8}: the request may have reached NeuroHub ({resolution}). "
                     f"The card needs delivery evidence or operator resolution at resolve.d/{a.id}.")
         else:
             text = (f"{r.agent.name} #{a.task8}: {what} ({resolution}); "
                     f"the card waits for native evidence or an operator decision at resolve.d/{a.id}.")
         log.warning("operator alert [%s]: %s", key, text)
-        r.emit("operator_alert", a, alert=key, since=rmod.iso(), text=text[:500], reason=resolution)
+        r.emit("operator_alert", a, alert=key, since=store_mod.iso(), text=text[:500], reason=resolution)
 
     def quiet_resolution(self, a: Attempt) -> None:
         """Retire a proven-unsent prompt held by a scope change after restored-scope recovery has had time
         to run. The timer gives that recovery a chance. Delivery proof comes from the earlier reconciliation."""
         r = self.runner
-        rmod = _runner_mod()
         a = r.store.get(a.id) or a
         intent = (a.wait or {}).get("interactive_prompt_intent")
         if a.state != "unknown" or not isinstance(intent, dict) or intent.get("retryable") is not True:
@@ -4243,7 +4231,7 @@ class AttemptLifecycle:
             r.store.mark(r.agent.name, a.task_id, key, "")       # alive: the quiet clock starts again
             return
         try:
-            seen = rmod.delivery_requests.evidence(r.cfg.state_dir, a)
+            seen = delivery_requests.evidence(r.cfg.state_dir, a)
         except (OSError, ValueError, KeyError, TypeError):
             # a read that fails (a file changing under it, a corrupt or unreadable file) is no proof of quiet: the clock starts again
             r.store.mark(r.agent.name, a.task_id, key, "")
@@ -4254,17 +4242,17 @@ class AttemptLifecycle:
         except ValueError:
             last = {}
         if not isinstance(last, dict) or last.get("evidence") != seen or not isinstance(last.get("since"), (int, float)):
-            r.store.mark(r.agent.name, a.task_id, key, json.dumps({"evidence": seen, "since": rmod.time.time()}))
+            r.store.mark(r.agent.name, a.task_id, key, json.dumps({"evidence": seen, "since": time.time()}))
             return
-        quiet = rmod.time.time() - float(last["since"])
-        if quiet < rmod.UNKNOWN_QUIET_MINUTES * 60:
+        quiet = time.time() - float(last["since"])
+        if quiet < runner_messages.UNKNOWN_QUIET_MINUTES * 60:
             return
         reason = (f"runner: the turn process is gone and its evidence did not change for {int(quiet // 60)} min "
                   "(unsent prompt, scope changed)")
         if not self._call("_end_unknown", self.end_unknown, a, reason, "quiet_resolution", reason):
             return
         r.store.mark(r.agent.name, a.task_id, key, "")
-        r._comment(a.task_id, rmod.unsent_scope_comment(int(quiet // 60)),
+        r._comment(a.task_id, runner_messages.unsent_scope_comment(int(quiet // 60)),
                       key=f"quiet|{a.id}|{a.turns}")
         log.info("%s: #%s unknown attempt ended after %d quiet min (unsent, scope changed), no replay; "
                  "the card returns to the queue", r.agent.name, a.task8, quiet // 60)
@@ -4272,36 +4260,33 @@ class AttemptLifecycle:
     def settle_terminal_intents(self) -> None:
         """Retire proven-unsent or proven-delivered intents left on ended attempts, at most once a minute."""
         r = self.runner
-        rmod = _runner_mod()
-        if rmod.time.monotonic() < getattr(r, "_terminal_intent_next", 0):
+        if time.monotonic() < getattr(r, "_terminal_intent_next", 0):
             return
-        r._terminal_intent_next = rmod.time.monotonic() + 60
+        r._terminal_intent_next = time.monotonic() + 60
         for a in r.store.terminal_with_intent(r.agent.name):
             self._call("_guard", self._gate_coord().guard, a, "retire-intent", getattr(r, "_retire_terminal_intent", self.retire_terminal_intent))
 
     def settle_finished(self) -> None:
         r = self.runner
-        rmod = _runner_mod()
         self._call("settle_terminal_intents", self.settle_terminal_intents)
         self._call("_release_ended", self.release_ended, fresh=True)        # every ended turn's reservation first: one settle may take minutes
-        for a in r.store.by_state(r.agent.name, rmod.ACTIVE):
+        for a in r.store.by_state(r.agent.name, store_mod.ACTIVE):
             self._call("_release_ended", self.release_ended)              # and of a turn that ended while an earlier one settled
             current = r.store.get(a.id)
-            if current is not None and current.state in rmod.ACTIVE:
+            if current is not None and current.state in store_mod.ACTIVE:
                 self._call("_settle_attempt", self.settle_attempt, current)
         r._settle_armed = True
 
     def settle_attempt(self, a: Attempt) -> None:
         """Settle one active attempt if its turn is over (the body of ``settle_finished``)."""
         r = self.runner
-        rmod = _runner_mod()
         if self._call("_settle_rendezvous", self.settle_rendezvous, a):
             return
-        if a.state == "unknown" and rmod.delivery_resolution.operator_cleanup_pending(a):
+        if a.state == "unknown" and delivery_resolution.operator_cleanup_pending(a):
             self._call("_guard", self._gate_coord().guard, a, "operator-resolution", getattr(r, "_operator_resolution", self.operator_resolution))
             return
         if (a.wait or {}).get("interactive_prompt_intent"):
-            if a.state == "unknown" and rmod.op_resolve.read(r.cfg.state_dir, a.id) is not None:
+            if a.state == "unknown" and op_resolve.read(r.cfg.state_dir, a.id) is not None:
                 self._call("_guard", self._gate_coord().guard, a, "operator-resolution", getattr(r, "_operator_resolution", self.operator_resolution))
                 return
             self._call("_guard", self._gate_coord().guard, a, "prompt-delivery", lambda x:
@@ -4311,8 +4296,8 @@ class AttemptLifecycle:
                 self._call("_guard", self._gate_coord().guard, current, "quiet-resolution", getattr(r, "_quiet_resolution", self.quiet_resolution))
             return
         if not a.pid:
-            created = rmod.parse_time(a.created_at)
-            if created and rmod.now() - created > dt.timedelta(minutes=5):
+            created = selection_mod.parse_time(a.created_at)
+            if created and store_mod.now() - created > dt.timedelta(minutes=5):
                 # crashed between reservation and spawn in an earlier run: nothing ran
                 self._call("_guard", self._gate_coord().guard, a, "abort", lambda x: self._call("_finish", self.finish, x, "aborted", "no process was started"))
             return
@@ -4323,13 +4308,12 @@ class AttemptLifecycle:
         (``Popen.poll`` keeps its exit status), so its leader is not left a zombie; a leader still
         running costs one non-blocking ``waitpid`` and nothing else."""
         r = self.runner
-        rmod = _runner_mod()
         if a.state != "running" or not a.pid:
             return False
         proc = r.procs.get(a.id)
         if proc is not None and proc.poll() is None:
             return False
-        return not rmod.group_alive(a.pid, a.stamp)
+        return not adapters_base.group_alive(a.pid, a.stamp)
 
     def settles_on_its_ack(self, a: Attempt) -> bool:
         """A turn that is over goes to ``settle()`` (whose first act is the gate release): no prompt
@@ -4338,8 +4322,7 @@ class AttemptLifecycle:
         else may keep the card's authority, and its writer slot, in UNKNOWN: the release waits for
         the settle step to decide."""
         r = self.runner
-        rmod = _runner_mod()
-        if getattr(r, "store", None) is not None and rmod.rendezvous_requests.active(r.store, a):
+        if getattr(r, "store", None) is not None and rendezvous_requests.active(r.store, a):
             return False
         gate = (self._call("_gate_of", self._gate_coord().gate_of, a) if (getattr(r, "store", None) is not None
                                      or "_gate_of" in getattr(r, "__dict__", {}))
@@ -4359,11 +4342,10 @@ class AttemptLifecycle:
             return False
 
     def prompt_acked(self, intent: dict) -> bool:
-        rmod = _runner_mod()
         return any(e.get("type") == "mesh_runner.prompt_ack"
                    and e.get("token") == intent.get("token")
                    and e.get("sha256") == intent.get("sha256")
-                   for e in rmod.read_events(Path(intent["log_path"])))
+                   for e in adapters_base.read_events(Path(intent["log_path"])))
 
     def release_ended(self, fresh: bool = False) -> list[str]:
         """Give back the gate reservation of every running turn that has ended, before any of them is
@@ -4447,9 +4429,8 @@ class AttemptLifecycle:
 
     def runtime_rendezvous_request(self, request: dict) -> str:
         r = self.runner
-        rmod = _runner_mod()
         try:
-            rmod.rendezvous_requests.validate(request, r.agent.name)
+            rendezvous_requests.validate(request, r.agent.name)
         except (ValueError, KeyError, TypeError):
             return "rejected_schema"
         if r._lane_write_policy is not None:
@@ -4464,33 +4445,29 @@ class AttemptLifecycle:
             return "rejected_ownership"
         if r.agent.policy.human_gate and task.get('human_gate'):
             return "rejected_human_gate"
-        return rmod.rendezvous_requests.activate(r.store, r.agent.name, request, r.life)
+        return rendezvous_requests.activate(r.store, r.agent.name, request, r.life)
 
     def rendezvous_context(self, a: Attempt) -> str:
         # Correlation only. The independent host observer proves the executable,
         # profile, effective guard and credential scope against its own pins.
         r = self.runner
-        rmod = _runner_mod()
-        return rmod.rendezvous.digest(dict(harness=a.harness, profile=str(r.agent.profile_dir),
+        return rendezvous.digest(dict(harness=a.harness, profile=str(r.agent.profile_dir),
             codex_profile=r.agent.codex_profile, workspaces=a.workspaces,
             start=self._call("_start_fingerprint", self._gate_coord().start_fingerprint, a.harness, a.task_id)))
 
     def rendezvous_fresh(self, a: Attempt, record: dict) -> bool:
         r = self.runner
-        rmod = _runner_mod()
         current = r.store.get(a.id)
-        return bool(current and rmod.rendezvous_requests.fresh(
+        return bool(current and rendezvous_requests.fresh(
             r.store, current, record, self._call("_rendezvous_context", self.rendezvous_context, current)))
 
     def rendezvous_prompt(self, record: dict) -> tuple[dict, str]:
         r = self.runner
-        rmod = _runner_mod()
-        return rmod.rendezvous_requests.prompt(r.cfg.state_dir, record)
+        return rendezvous_requests.prompt(r.cfg.state_dir, record)
 
     def settle_rendezvous(self, a: Attempt, *, cancelled=False) -> bool:
         r = self.runner
-        rmod = _runner_mod()
-        record = rmod.rendezvous_requests.active(r.store, a)
+        record = rendezvous_requests.active(r.store, a)
         if not record or not record.get("metadata_only"):
             return False
         proc = r.procs.get(a.id)
@@ -4501,29 +4478,27 @@ class AttemptLifecycle:
                 if cancel is not None:
                     cancel()  # close the keepalive; supervisor terminates only its bound child
             return True
-        if rmod.group_alive(a.pid, a.stamp):
+        if adapters_base.group_alive(a.pid, a.stamp):
             return True  # restart recovery never kills an unobserved process
         self._call("_close_window", self.close_window, a)
         self._call("_release_gate", self._gate_coord().release_gate, a, "metadata-end")
         r.procs.pop(a.id, None)
-        rmod.rendezvous_requests.complete(r.store, a, "closed" if fresh else "invalidated", r.life)
+        rendezvous_requests.complete(r.store, a, "closed" if fresh else "invalidated", r.life)
         return True
 
     def maintain_rendezvous(self) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        for a in r.store.by_state(r.agent.name, rmod.ACTIVE + ("ready",)):
-            record = rmod.rendezvous_requests.active(r.store, a)
+        for a in r.store.by_state(r.agent.name, store_mod.ACTIVE + ("ready",)):
+            record = rendezvous_requests.active(r.store, a)
             if record and record.get("metadata_only"):
                 if record['phase'] == 'claimed':
                     self._call("_settle_rendezvous", self.settle_rendezvous, a)
-                elif rmod.rendezvous_requests.eligible(a, record['request'], r.agent.name):
+                elif rendezvous_requests.eligible(a, record['request'], r.agent.name):
                     self._call("_settle_rendezvous", self.settle_rendezvous, a, cancelled=True)
 
     def resume_ready(self, room: int) -> int:
         r = self.runner
-        rmod = _runner_mod()
-        if r.paused() or rmod.time.monotonic() < r._starts_paused_until or self._call("_outage_paused", self._gate_coord().outage_paused):
+        if r.paused() or time.monotonic() < r._starts_paused_until or self._call("_outage_paused", self._gate_coord().outage_paused):
             return room                       # a limit error: do not burn resumes either
         if r.host_hold() or not r.ramp.open():
             return room
@@ -4537,7 +4512,7 @@ class AttemptLifecycle:
                 break
             self._call("_between", self.between)
             self._call("_recheck_checkpoint_quarantine", self._ws_coord().recheck_checkpoint_quarantine, a)
-            if rmod.time.monotonic() < max(r._quarantine.get((a.id, "resume"), 0), self._call("_resume_hold_until", self._gate_coord().resume_hold_until, a)):
+            if time.monotonic() < max(r._quarantine.get((a.id, "resume"), 0), self._call("_resume_hold_until", self._gate_coord().resume_hold_until, a)):
                 continue
             if self._call("_branch_blocked", self._ws_coord().branch_blocked, a) or r._maintenance_held(a):
                 continue
@@ -4551,17 +4526,16 @@ class AttemptLifecycle:
 
     def legacy_handoff_ready(self, a: Attempt, route: str) -> bool:
         r = self.runner
-        rmod = _runner_mod()
         intent = ((a.wait or {}).get("interactive_prompt_intent") or {}) if a else {}
         return (a is not None and not a.pid and a.state == "ready" and route == "codex"
                 and (route == r.agent.harness or route in r.alt_adapters)
                 and intent.get("workspaces") == list(a.workspaces)
                 and (a.harness == "claude" and a.session_id == intent.get("session_id")
                      or a.harness == route and not a.session_id)
-                and rmod.delivery_recovery.proven_legacy_unsent(
-                    rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent)
-                and rmod.delivery_recovery.legacy_writer_stopped(
-                    rmod.interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent,
+                and delivery_recovery.proven_legacy_unsent(
+                    interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent)
+                and delivery_recovery.legacy_writer_stopped(
+                    interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id, intent,
                     r.agent.name, r._tmux))
 
     def release_legacy_gate(self, a: Attempt) -> bool:
@@ -4583,11 +4557,10 @@ class AttemptLifecycle:
 
     def resume_one(self, a: Attempt) -> None:
         r = self.runner
-        rmod = _runner_mod()
-        record = rmod.rendezvous_requests.active(r.store, a)
+        record = rendezvous_requests.active(r.store, a)
         metadata = bool(record and record.get("metadata_only"))
         if metadata and (r._lane_write_policy is not None or record['phase'] != 'armed'
-                         or rmod.rendezvous_requests.eligible(a, record['request'], r.agent.name)):
+                         or rendezvous_requests.eligible(a, record['request'], r.agent.name)):
             self._call("_settle_rendezvous", self.settle_rendezvous, a, cancelled=True)
             return
         try:
@@ -4597,20 +4570,19 @@ class AttemptLifecycle:
                 current = r.store.get(a.id)
                 if current is not None and not current.pid and a.id not in r.procs:
                     self._call("_release_gate", self._gate_coord().release_gate, current, "metadata-not-started")
-                    rmod.rendezvous_requests.complete(r.store, current, "not_started", r.life)
+                    rendezvous_requests.complete(r.store, current, "not_started", r.life)
 
     def resume_one_ordinary(self, a: Attempt, *, metadata=False) -> None:
         runner = self.runner
-        rmod = _runner_mod()
-        if rmod.unsent_owner_pause.held(runner, a):
+        if unsent_owner_pause.held(runner, a):
             self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, "exact unsent owner prompt is operator-paused")
             return
-        if a.mode == rmod.source_review.MODE:
+        if a.mode == source_review.MODE:
             # A source unit is one bounded execution. A crash/ambiguous launch
             # must be inspected, never resumed as a delivery owner's task turn.
-            unit = rmod.source_review.unit_for(runner, a.task_id, a)
+            unit = source_review.unit_for(runner, a.task_id, a)
             if unit:
-                runner.store.mark(runner.agent.name, a.task_id, rmod.source_review.mark_key(unit), "interrupted")
+                runner.store.mark(runner.agent.name, a.task_id, source_review.mark_key(unit), "interrupted")
             self._call("_finish", self.finish, a, "failed", "interrupted source review; requires explicit revalidation")
             return
         if runner._maintenance_held(a):
@@ -4634,7 +4606,7 @@ class AttemptLifecycle:
         if self._call("_awaits_reviewer", self._review_coord().awaits_reviewer, task, a.mode):
             runner._review_assignment_waits[a.task_id] = task
             self._call("_retire_proven_unsent_intent", self.retire_proven_unsent_intent, a)
-            self._call("_finish", self.finish, runner.store.get(a.id) or a, "aborted", rmod.REVIEW_ASSIGNMENT_REASON)
+            self._call("_finish", self.finish, runner.store.get(a.id) or a, "aborted", effects_mod.REVIEW_ASSIGNMENT_REASON)
             return
         if label := self._call("_park_label", self._gate_coord().park_label, task):
             # the start path holds a parked card; a ready attempt (NEXT, reprompt, wake) must not bypass it
@@ -4643,10 +4615,10 @@ class AttemptLifecycle:
             return
         if self._call("_late_outcome", self.late_outcome, a, task):
             return                               # the late command settled the turn: no correction on a dead lease
-        if runner.cfg.runtime_identity is not None and rmod.runtime_identity.resume_held(runner.store, a):
-            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, rmod.runtime_identity.RESUME_NOTE, ('ready',))
+        if runner.cfg.runtime_identity is not None and runtime_identity.resume_held(runner.store, a):
+            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, runtime_identity.RESUME_NOTE, ('ready',))
             return
-        if reason := rmod.single_start.hold(runner.store, runner.agent.name, a.task_id, resume=True):
+        if reason := single_start.hold(runner.store, runner.agent.name, a.task_id, resume=True):
             self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, reason)
             return
         if not a.wait.get("quota_wait_rejected") and self._call("_schedule_hold_reason", self._gate_coord().schedule_hold_reason, a, task):
@@ -4668,22 +4640,22 @@ class AttemptLifecycle:
                 plain["checked_out_by"] = None
             if gate_held(plain) is False and plain.get("human_gate") and gate_admitted:
                 plain["_gate_decision"] = gate_admitted[0]   # the answer's one turn, shared below
-            reason = rmod.static_skip_reason(plain, runner.agent.policy, rmod.now())
+            reason = selection_mod.static_skip_reason(plain, runner.agent.policy, store_mod.now())
             if reason:
                 self._call("_release_gate", self._gate_coord().release_gate, a, "quota-wait-policy-held")
                 self._call("_release_checkout", self._ws_coord().release_checkout, a)
                 self._call("_suspend_held_ready", self._ws_coord().suspend_held_ready, a)
-                self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, reason)
+                self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, reason)
                 self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, reason)
                 return
-        scope = runner.store.mark(runner.agent.name, a.task_id, rmod.RECEIPT_KEY)
-        prior_scope = rmod.recorded_scope(scope[0] if scope else None, a.id)
+        scope = runner.store.mark(runner.agent.name, a.task_id, workspace_scope.RECEIPT_KEY)
+        prior_scope = workspace_scope.recorded_scope(scope[0] if scope else None, a.id)
         was_metadata = prior_scope == "metadata-only"
         if prior_scope and gate_held(task):
             self._call("_release_gate", self._gate_coord().release_gate, a, "human-held")
             self._call("_release_checkout", self._ws_coord().release_checkout, a)
             self._call("_suspend_held_ready", self._ws_coord().suspend_held_ready, a)
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "waiting for a human decision")
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "waiting for a human decision")
             return
         if disk_reason := runner.pool.disk_hold():
             # Existing leases do not grant permission to start below the floor.
@@ -4695,7 +4667,7 @@ class AttemptLifecycle:
                 leased = {r["pool"].split("/", 1)[1] for r in runner.pool.rows()
                           if r["attempt"] == a.id and r["state"] == "leased"}
                 if verified and leased <= verified:
-                    if rmod.group_alive(a.pid, a.stamp):
+                    if adapters_base.group_alive(a.pid, a.stamp):
                         raise WorkspaceError("checkpoint: writer group still alive")
                     self._call("_suspend_workspaces", self._ws_coord().suspend_workspaces, a, "resume")
             finally:
@@ -4722,14 +4694,14 @@ class AttemptLifecycle:
             runner.store.update(a, wait=wait)
         if a.mode == "review" and (unstartable := self._call("_unstartable_hold", self._review_coord().unstartable_hold, task, runner._comments(a.task_id))):
             self._call("_suspend_held_ready", self._ws_coord().suspend_held_ready, a)
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, unstartable)
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, unstartable)
             return                               # the gate keeps refusing this review: noticed, not retried
         if reason := self._call("_assignment_scope_reason", self._gate_coord().assignment_scope_reason, task, a.mode, publish=True):
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, reason)
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, reason)
             self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, reason)
             return                               # preserve this attempt's leases and session
-        if not rmod.metadata_only(task, a.mode) and self._call("_repo_preflight_refused", self._ws_coord().repo_preflight_refused,
-                a, task, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, resume=True):
+        if not workspace_scope.metadata_only(task, a.mode) and self._call("_repo_preflight_refused", self._ws_coord().repo_preflight_refused,
+                a, task, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, resume=True):
             return                               # before any Mesh checkout or model turn
         held = self._call("_resume_human_hold", self._gate_coord().resume_human_hold, a, task)
         if not held and task.get("human_gate"):
@@ -4740,7 +4712,7 @@ class AttemptLifecycle:
             self._call("_release_gate", self._gate_coord().release_gate, a, "human-held")
             self._call("_release_checkout", self._ws_coord().release_checkout, a)
             self._call("_suspend_held_ready", self._ws_coord().suspend_held_ready, a)
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, held)
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, held)
             self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, held)
             return
         try:
@@ -4748,10 +4720,10 @@ class AttemptLifecycle:
         except TaskEnvHeld as exc:
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, str(exc), ("ready",))
             return
-        if rmod.task_env_hold.route_changed(runner.store, a, runner._routed_harness, env):
+        if task_env_hold.route_changed(runner.store, a, runner._routed_harness, env):
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, a.note, ("ready",))
             return
-        account = rmod.neurohub.account_ref(runner._routed_harness, env)
+        account = neurohub.account_ref(runner._routed_harness, env)
         checked_profile = f"{account}/api" if account else ""
         if not self._call("_launch_ready", self._gate_coord().launch_ready, a, env, ("ready",)):
             return
@@ -4764,24 +4736,24 @@ class AttemptLifecycle:
         retry = (a.wait or {}).get("interactive_prompt_intent") or {}
         scope_recovery = (a.wait or {}).get("unsent_scope_recovery") if not retry else None
         if scope_recovery and not self._call("_restored_unsent_ready", self.restored_unsent_ready, a):
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "restored workspace scope pending")
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "restored workspace scope pending")
             return
         legacy_candidate = (retry.get("harness") == "claude" and runner._routed_harness == "codex"
                             and retry.get("retryable") and not self._call("_quota_admission_required", self._gate_coord().quota_admission_required, a))
         if legacy_candidate and (not self._call("_legacy_handoff_ready", self.legacy_handoff_ready, a, runner._routed_harness)
                                  or not self._call("_release_legacy_gate", self.release_legacy_gate, a)):
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS,
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS,
                                   "legacy unsent writer or reservation is not proven stopped")
             self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, "legacy unsent writer or reservation is not proven stopped")
             return
         writer = self._call("_local_writer", self._gate_coord().local_writer, a.task_id)
         if writer:
-            runner._resume_hold[a.id] = rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS
+            runner._resume_hold[a.id] = time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS
             self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, writer, episode="writer")
             return
         shared_permit = None
         if not metadata and a.wait.get("kind") == "shared_result":
-            shared_permit = rmod.shared_result_resume.prepare(runner, a)
+            shared_permit = shared_result_resume.prepare(runner, a)
             if shared_permit is None:
                 return
         for feed in (1, 2):
@@ -4794,11 +4766,11 @@ class AttemptLifecycle:
                     break
                 if not a.checkout.get("token") and not self._call("_acquire", self._ws_coord().acquire, a):
                     self._call("_turn_end", self._gate_coord().turn_end, a.task_id, a.mode, a, gate, "not-started")
-                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "checkout refused")
+                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "checkout refused")
                     return
                 a = runner.store.get(a.id) or a
                 reason, gate = self._call("_gate", self._gate_coord().gate, "admit", a.task_id, a.mode, a, gate, require_capacity=bool(legacy_candidate or scope_recovery))
-            if not (reason and feed == 1 and rmod.overflow_requested(gate)):
+            if not (reason and feed == 1 and runner_env.overflow_requested(gate)):
                 break
             self._call("_turn_end", self._gate_coord().turn_end, a.task_id, a.mode, a, gate, "held")
             if a.checkout.get("token"):            # the next feed checks the card out again
@@ -4812,9 +4784,9 @@ class AttemptLifecycle:
             if a.checkout.get("token"):            # nobody heartbeats a held checkout
                 self._call("_release_checkout", self._ws_coord().release_checkout, a)
             self._call("_note_resume_human_hold", self._gate_coord().note_resume_human_hold, a, task, reason, gate)
-            until, _ = self._call("_shared_gate_hold", self._gate_coord().shared_gate_hold, rmod.GATE_HOLD_SECONDS, a.task_id)
+            until, _ = self._call("_shared_gate_hold", self._gate_coord().shared_gate_hold, start_gate_mod.GATE_HOLD_SECONDS, a.task_id)
             self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, until, reason)
-            if rmod._is_capacity_hold_reason(reason):
+            if runner_messages._is_capacity_hold_reason(reason):
                 runner._capacity_resume.add(a.id)
             else:
                 runner._capacity_resume.discard(a.id)
@@ -4837,14 +4809,14 @@ class AttemptLifecycle:
         except TaskEnvHeld as exc:
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, str(exc), ("ready",), profile=checked_profile)
             return
-        except (RuntimeError, OSError, rmod.subprocess.SubprocessError):
+        except (RuntimeError, OSError, subprocess.SubprocessError):
             self._call("_release_gate", self._gate_coord().release_gate, a, "quota-route-environment-unavailable")
             self._call("_release_checkout", self._ws_coord().release_checkout, a)
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "quota route environment unavailable")
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "quota route environment unavailable")
             raise
-        if (rmod.task_env_hold.route_changed(runner.store, a, runner._routed_harness, env)
+        if (task_env_hold.route_changed(runner.store, a, runner._routed_harness, env)
                 or self._call("_neurohub_route_changed", self._gate_coord().neurohub_route_changed, a, env)):
-            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, rmod.NEUROHUB_ROUTE_CHANGED, ("ready",), profile=checked_profile)
+            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, runner_env.NEUROHUB_ROUTE_CHANGED, ("ready",), profile=checked_profile)
             return
         if mismatch := self._call("_prechange_env_mismatch", self._gate_coord().prechange_env_mismatch,
                 self._call("_gate_of", self._gate_coord().gate_of, a), env, runner._routed_harness, task_id=a.task_id, mode=a.mode):
@@ -4857,15 +4829,15 @@ class AttemptLifecycle:
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, str(exc), ("ready",), profile=checked_profile)
             return
         if text_only:
-            runner.store.mark(runner.agent.name, a.task_id, rmod.RECEIPT_KEY,
+            runner.store.mark(runner.agent.name, a.task_id, workspace_scope.RECEIPT_KEY,
                             json.dumps({"attempt": a.id, "scope": "neurohub-text"}))
         restored = []
         fresh_paths: list[str] = []
         admission_recorded = False
         prior_workspaces = list(a.workspaces)
-        merge_sha = rmod.checkout_scope.merge_wake(runner, a)
+        merge_sha = checkout_scope.merge_wake(runner, a)
         try:
-            released = rmod.waiting_worktrees.released(runner, a)
+            released = waiting_worktrees.released(runner, a)
             blocked = self._call("_auth_blocked", self._gate_coord().auth_blocked, a, env)
             if blocked:
                 self._call("_authentication_failed", self._gate_coord().authentication_failed, a, blocked, current_route=True)
@@ -4880,7 +4852,7 @@ class AttemptLifecycle:
                     self._call("_release_gate", self._gate_coord().release_gate, a, "human-held")
                     self._call("_release_checkout", self._ws_coord().release_checkout, a)
                     self._call("_suspend_held_ready", self._ws_coord().suspend_held_ready, a)
-                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "waiting for a human decision")
+                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "waiting for a human decision")
                     return
             if a.turns - runner.store.auth_turns(a.id) >= runner.cfg.max_turns:
                 # An auth failure after real work can exhaust the existing cap.
@@ -4891,30 +4863,30 @@ class AttemptLifecycle:
                     self._call("_give_up", self.give_up, a, task, f"stopped after {a.turns} turns on this task")
                 return
             ordinary = not (metadata or retry.get("retryable") or scope_recovery or text_only
-                            or rmod.metadata_only(fresh_task, a.mode))
+                            or workspace_scope.metadata_only(fresh_task, a.mode))
             merge_scoped = ordinary and merge_sha is not None
             targets = None
-            saved_bob = rmod.bob_checkout_scope.saved_pin(runner, a)
+            saved_bob = bob_checkout_scope.saved_pin(runner, a)
             if ordinary or saved_bob:
-                scope = (rmod.checkout_scope.read_merge(runner, a, merge_sha) if merge_scoped
-                         else rmod.checkout_scope.read(runner, fresh_task, a.mode, fresh=True, expected=saved_bob))
+                scope = (checkout_scope.read_merge(runner, a, merge_sha) if merge_scoped
+                         else checkout_scope.read(runner, fresh_task, a.mode, fresh=True, expected=saved_bob))
                 if saved_bob and scope.pin != saved_bob:
                     self._call("_release_gate", self._gate_coord().release_gate, a, "workspace-admission-held")
                     self._call("_release_checkout", self._ws_coord().release_checkout, a)
-                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS,
+                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS,
                                           "Bob checkout scope changed before resume")
                     return
             if ordinary:
-                if self._call("_repo_preflight_refused", self._ws_coord().repo_preflight_refused, a, fresh_task, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS,
+                if self._call("_repo_preflight_refused", self._ws_coord().repo_preflight_refused, a, fresh_task, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS,
                                                 resume=True, links=scope.links):
                     self._call("_release_gate", self._gate_coord().release_gate, a, "repository-preflight-held")
                     self._call("_release_checkout", self._ws_coord().release_checkout, a)
                     return
                 targets = scope.targets(runner, runner.lane_repos)
                 if merge_scoped and targets is None:
-                    raise rmod.checkout_scope.MergeScopeRefused("post-merge checkout: exact repository pool unavailable")
+                    raise checkout_scope.MergeScopeRefused("post-merge checkout: exact repository pool unavailable")
                 if scope.pin and not saved_bob:
-                    rmod.bob_checkout_scope.record(runner, a, scope.pin)
+                    bob_checkout_scope.record(runner, a, scope.pin)
                 from .revoked_lease_capture import separate_for_resume
                 separate_for_resume(runner, a)
             journal = runner.pool._checkpoint_rows(a.id)
@@ -4931,7 +4903,7 @@ class AttemptLifecycle:
                 else:
                     targets |= needed_on_wake
             if merge_scoped:
-                rmod.checkout_scope.validate_merge_inventory(runner, a, attempt_repos, journal, runner.pool.rows())
+                checkout_scope.validate_merge_inventory(runner, a, attempt_repos, journal, runner.pool.rows())
             if targets is not None or needed_on_wake:
                 # Slots already verified for this attempt stay in its plan even when links change.
                 owned = {r["pool"].split("/", 1)[1] for r in runner.pool.rows()
@@ -4942,7 +4914,7 @@ class AttemptLifecycle:
                        for name in (targets or needed_on_wake) - owned):
                     self._call("_release_gate", self._gate_coord().release_gate, a, "workspace-admission-held")
                     self._call("_release_checkout", self._ws_coord().release_checkout, a)
-                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "no free worktree")
+                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "no free worktree")
                     return
             normal_rows = runner.pool.rows() if not journal else []
             normal_leased_rows = [r for r in normal_rows
@@ -4955,7 +4927,7 @@ class AttemptLifecycle:
             normal_configured_repos = {r.name for r in attempt_repos}
             local = normal_configured_repos - {r.name for r in runner.lane_repos}
             preserved = normal_leased_repos if merge_scoped else normal_leased_repos | normal_held_repos | local
-            plan = rmod.repo_admission.workspace_plan(attempt_repos, targets, preserved)
+            plan = repo_admission.workspace_plan(attempt_repos, targets, preserved)
             planned_repos = {r.name for r in plan}
             needs_normal_admission = (
                 not a.workspaces
@@ -4973,7 +4945,7 @@ class AttemptLifecycle:
                     or normal_leased_repos != normal_configured_repos and not journal):
                 self._call("_release_gate", self._gate_coord().release_gate, a, "metadata-workspaces-changed")
                 return
-            pins = rmod.local_canon.handback_pins(runner, a)
+            pins = local_canon.handback_pins(runner, a)
             if pins and all(r["phase"] == "active" for r in journal):
                 raise InventoryError("checkpoint: local canonical handback journal missing or already active")
             if journal and any(r["phase"] != "active" for r in journal):
@@ -4985,7 +4957,7 @@ class AttemptLifecycle:
                                 if r["attempt"] == a.id and r["state"] == "leased"}
                 if (any(r["phase"] in ("verified", "releasing") for r in journal)
                         or leased_repos - journal_repos):
-                    if rmod.group_alive(a.pid, a.stamp):
+                    if adapters_base.group_alive(a.pid, a.stamp):
                         raise WorkspaceError("checkpoint: writer group still alive")
                     self._call("_suspend_workspaces", self._ws_coord().suspend_workspaces, a, "resume")
                 journal = runner.pool._checkpoint_rows(a.id)
@@ -5005,7 +4977,7 @@ class AttemptLifecycle:
                     # quarantine the resume. Hold it like a start does, without an error.
                     self._call("_release_gate", self._gate_coord().release_gate, a, "workspace-admission-held")
                     self._call("_release_checkout", self._ws_coord().release_checkout, a)
-                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "no free worktree")
+                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "no free worktree")
                     self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, "no free worktree", episode="resume workspace")
                     return
                 try:
@@ -5032,17 +5004,17 @@ class AttemptLifecycle:
                 if reason == "workspace_restore_moved":
                     moved_marks, count = self._call("_moved_marks", self._ws_coord().moved_marks, a, paths)
                     runner.store.event(a.id, "workspace_moved", json.dumps({"count": count}))
-                moved_marks.update(rmod.local_canon.restored_marks(runner, a, paths))
+                moved_marks.update(local_canon.restored_marks(runner, a, paths))
                 # the guard's map and the kept session land together: never a kept session without it
                 if not runner.pool.activate_restore(a, paths, moved_marks, expect="ready",
                                                   session_id=a.session_id if keep else "", pid=0, stamp=""):
                     raise InventoryError("checkpoint: attempt changed before restore completed")
             elif not journal and needs_normal_admission:
                 owned = [r for r in runner.pool.rows() if r["attempt"] == a.id]
-                if not (text_only or (was_metadata and rmod.metadata_only(task, a.mode) and not owned)):
+                if not (text_only or (was_metadata and workspace_scope.metadata_only(task, a.mode) and not owned)):
                     # Fence the code transition before the first lease. A crash or
                     # label toggle cannot turn partially leased work back into metadata.
-                    runner.store.mark(runner.agent.name, a.task_id, rmod.RECEIPT_KEY,
+                    runner.store.mark(runner.agent.name, a.task_id, workspace_scope.RECEIPT_KEY,
                                     json.dumps({"attempt": a.id, "scope": "workspace"}))
                     held_paths = {r["path"] for r in owned if r["state"] == "held"}
                     leased = [r for r in owned if r["state"] == "leased"]
@@ -5062,14 +5034,14 @@ class AttemptLifecycle:
                         self._call("_release_gate", self._gate_coord().release_gate, a, "workspace-admission-held")
                         self._call("_release_checkout", self._ws_coord().release_checkout, a)
                         runner.store.update(a, pid=0, stamp="")
-                        self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "workspace admission held")
+                        self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "workspace admission held")
                         return
                     paths = []
                     for repo in plan:
                         if repo.name in by_repo:
                             paths.append(by_repo[repo.name]["path"])
                         else:
-                            path = rmod.waiting_worktrees.lease(runner, a, repo.name, released)
+                            path = waiting_worktrees.lease(runner, a, repo.name, released)
                             paths.append(path)
                             fresh_paths.append(path)
                             runner.pool.between_repos()
@@ -5081,7 +5053,7 @@ class AttemptLifecycle:
             if not (metadata or retry.get("retryable") or scope_recovery):
                 # A repository added to the lane while this attempt waited reaches it now, not only new
                 # attempts. Retry/scope recovery pin the exact workspaces of an unsent prompt: left alone.
-                added = rmod.repo_admission.resume_repositories(runner, a, targets, previous={**released, **carried},
+                added = repo_admission.resume_repositories(runner, a, targets, previous={**released, **carried},
                                                            inherit_from=carried_from)
                 fresh_paths.extend(p for p in added if Path(p).parent.name in needed_on_wake - carried.keys())
                 required = targets if targets is not None else needed_on_wake
@@ -5091,15 +5063,15 @@ class AttemptLifecycle:
                     if required - usable:
                         self._call("_release_gate", self._gate_coord().release_gate, a, "workspace-admission-held")
                         self._call("_release_checkout", self._ws_coord().release_checkout, a)
-                        self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "workspace admission held")
+                        self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "workspace admission held")
                         return
-        except rmod.checkout_scope.MergeScopeRefused as exc:
+        except checkout_scope.MergeScopeRefused as exc:
             self._call("_release_gate", self._gate_coord().release_gate, a, "workspace-admission-held")
             self._call("_release_checkout", self._ws_coord().release_checkout, a)
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, str(exc))
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, str(exc))
             self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, str(exc), episode="resume workspace")
             return
-        except (WorkspaceError, MeshError, RuntimeError, OSError, rmod.subprocess.SubprocessError) as exc:
+        except (WorkspaceError, MeshError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
             # Only an unfinished explicit plan rolls back here. The legacy path reconciles
             # partial leases on retry. Both still track fresh leases for the launch check.
             if fresh_paths and targets is not None and not admission_recorded:
@@ -5109,26 +5081,26 @@ class AttemptLifecycle:
             if isinstance(exc, BranchInUse):
                 self._call("_hold_for_branch", self._ws_coord().hold_for_branch, a, exc)
                 return
-            delay = rmod.GATE_HOLD_SECONDS
+            delay = start_gate_mod.GATE_HOLD_SECONDS
             if isinstance(exc, InventoryError):
                 # A permanent refusal only changes with the config or the journal: back off
                 # exponentially per (attempt, config) and say why, instead of a 2 min loop.
                 key = (a.id, tuple(sorted(r.name for r in self._call("_attempt_repos", self._ws_coord().attempt_repos, a))))
                 n = runner._inventory_failures[key] = runner._inventory_failures.get(key, 0) + 1
-                delay = min(rmod.GATE_HOLD_SECONDS * 2 ** (n - 1), rmod.TASK_HOLD_SECONDS)
+                delay = min(start_gate_mod.GATE_HOLD_SECONDS * 2 ** (n - 1), start_gate_mod.TASK_HOLD_SECONDS)
                 log.warning("%s: attempt %s refused resume (%s) workspaces=%d config=%s; retry in %ds",
                             runner.agent.name, a.id[:8], exc, len(a.workspaces), key[1], delay)
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + delay, str(exc)[:200])
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + delay, str(exc)[:200])
             raise
         self._call("_clear_hold_log", self._gate_coord().clear_hold_log, a.task8)                 # resumed: every hold episode of this task is over
-        if not rmod.waiting_worktrees.keep_session(runner, a, released):
-            rmod.waiting_worktrees.reconcile_refused_launch(runner, a, fresh_paths, released, prior_workspaces)
+        if not waiting_worktrees.keep_session(runner, a, released):
+            waiting_worktrees.reconcile_refused_launch(runner, a, fresh_paths, released, prior_workspaces)
             return
         needs_first_start = a.turns == 0 and not a.session_id
         before_spawn = observed = None
         moved = ""                                # the moved-workspaces block this turn's prompt opens with
         first_text = None
-        workspace_notice = rmod.waiting_worktrees.notice(a, released) + self._call("_admission_notice", self._ws_coord().admission_notice, a, reissued=released)
+        workspace_notice = waiting_worktrees.notice(a, released) + self._call("_admission_notice", self._ws_coord().admission_notice, a, reissued=released)
         def first():
             text = (first_text if first_text is not None else
                     self._call("_first_prompt", self.first_prompt, task, a.mode, a.workspaces, attempt_id=a.id))
@@ -5146,7 +5118,7 @@ class AttemptLifecycle:
    # noqa: E731
         try:
             if metadata:
-                record = rmod.rendezvous_requests.claim(runner.store, a, self._call("_rendezvous_context", self.rendezvous_context, a))
+                record = rendezvous_requests.claim(runner.store, a, self._call("_rendezvous_context", self.rendezvous_context, a))
                 if record is not None:
                     self._call("_spawn", self.spawn, a, "", True, ("ready",), env=env, rendezvous_record=record)
                 return
@@ -5160,8 +5132,8 @@ class AttemptLifecycle:
                     and not a.pid and self._call("_quota_admission_required", self._gate_coord().quota_admission_required, a)
                     and (routed == runner.agent.harness or routed in runner.alt_adapters)
                     and (a.harness == retry.get("harness") or (a.harness == routed and not a.session_id))
-                    and (rmod.delivery_recovery.proven_quota_unsent(
-                        rmod.interactive.agent_dir(runner.cfg.state_dir, runner.agent.name), a.id, retry)
+                    and (delivery_recovery.proven_quota_unsent(
+                        interactive.agent_dir(runner.cfg.state_dir, runner.agent.name), a.id, retry)
                          if retry.get("kind") == "interactive" else self._call("_headless_quota_unbound", self.headless_quota_unbound, a, retry)))
                 legacy_handoff = legacy_candidate and self._call("_legacy_handoff_ready", self.legacy_handoff_ready, a, routed)
                 # A headless start its CLI refused before any conversation reached no model either: the
@@ -5174,16 +5146,16 @@ class AttemptLifecycle:
                 native_handoff = False
                 missing_session = False
                 pending_prompt = retry.get("prompt")
-                if (retry.get("kind") == "headless" and retry.get("harness") in rmod.neurohub.HARNESSES and not a.pid
+                if (retry.get("kind") == "headless" and adapters_registry.is_neurohub(retry.get("harness")) and not a.pid
                         and isinstance(pending_prompt, str)
                         and hashlib.sha256(pending_prompt.encode("utf-8")).hexdigest() == retry.get("sha256")):
                     native_route = dataclasses.replace(a, harness=retry["harness"])
                     outcome, _ = self._call("_headless_verdict", self.headless_verdict, native_route, retry)
-                    missing_session = outcome == rmod.NEUROHUB_SESSION_MISSING and bool(retry.get("resume"))
+                    missing_session = outcome == runner_env.NEUROHUB_SESSION_MISSING and bool(retry.get("resume"))
                     native_handoff = (retry["harness"] != routed
-                        and outcome in (rmod.NEUROHUB_AUTH_UNSENT, rmod.NEUROHUB_BACKOFF_UNSENT, rmod.NEUROHUB_SESSION_MISSING))
+                        and outcome in (runner_env.NEUROHUB_AUTH_UNSENT, runner_env.NEUROHUB_BACKOFF_UNSENT, runner_env.NEUROHUB_SESSION_MISSING))
                 handoff = quota_handoff or legacy_handoff or start_handoff or native_handoff or missing_session
-                if (not rmod.same_workspaces(retry.get("workspaces"), a.workspaces)
+                if (not runner_env.same_workspaces(retry.get("workspaces"), a.workspaces)
                         or (retry.get("harness") != a.harness and not handoff)
                         or (retry.get("harness") != routed and not handoff)):
                     runner.life.to_unknown(a, expect="ready",
@@ -5201,7 +5173,7 @@ class AttemptLifecycle:
                         if not runner.store.update(a, expect="ready", session_id=""):
                             return
                         runner.store.event(a.id, "session_restart",
-                                         rmod.NEUROHUB_SESSION_MISSING if missing_session else rmod.HEADLESS_QUOTA_UNBOUND)
+                                         runner_env.NEUROHUB_SESSION_MISSING if missing_session else runner_env.HEADLESS_QUOTA_UNBOUND)
                     # _spawn handles a harness change. Either reset's pre-outbox crash state
                     # (routed harness, empty session, old journal) is safe to retry here too.
                     pending_wake = a.wake_text if not a.session_id and not restored else ""
@@ -5265,9 +5237,9 @@ class AttemptLifecycle:
                 declared = (a.wait or {}).get("runner_declared") and a.wake_text
                 if declared and a.mode == "review":
                     # a merge wait the runner declared on SHIP woke: the author's first session starts on it
-                    runner._review_why[a.task_id] = {"event": rmod.prompts.wake_event(a.wake_text) or a.wake_text[:600],
+                    runner._review_why[a.task_id] = {"event": prompts.wake_event(a.wake_text) or a.wake_text[:600],
                                                    "since": str(a.wait.get("since") or "")}
-                first_text, before_spawn, observed = rmod.first_start.prepare(runner, a, task)
+                first_text, before_spawn, observed = first_start_mod.prepare(runner, a, task)
                 keep = ""
                 if (declared and a.mode == "work") or (ordinary and journal):
                     keep = self._call("_ownership_return_verdict", self._ws_coord().ownership_return_verdict, a, task)[0]
@@ -5286,22 +5258,22 @@ class AttemptLifecycle:
                                       **({"before_spawn": before_spawn} if before_spawn else {}))
             else:
                 moved = self._call("_moved_notice", self._ws_coord().moved_notice, a)
-                text = (moved + (a.wake_text or rmod.prompts.wake_prompt(task, "resumed")) + self._call("_news_since_last_turn", self.news_since_last_turn, a)
+                text = (moved + (a.wake_text or prompts.wake_prompt(task, "resumed")) + self._call("_news_since_last_turn", self.news_since_last_turn, a)
                         + (self._call("_evidence_edges", self.evidence_edges, a.task_id, a.task8) if a.mode == "work" else "")
                         + workspace_notice)
                 started = self._call("_spawn", self.spawn, a, text, resume=True, expect=("ready",), first_prompt=first, env=env,
                                       shared_permit=shared_permit)
             if not started:
-                rmod.waiting_worktrees.reconcile_refused_launch(runner, a, fresh_paths, released, prior_workspaces)
+                waiting_worktrees.reconcile_refused_launch(runner, a, fresh_paths, released, prior_workspaces)
             if started:
                 if needs_first_start:
-                    rmod.first_start.record_success(runner, a, task, observed)
+                    first_start_mod.record_success(runner, a, task, observed)
                 # A passing start gate alone does not end the hold: fresh human,
                 # auth and workspace admission can still refuse the same attempt.
                 runner.store.mark(a.agent, a.task_id, "workspace_ready_hold", "")
                 runner.store.mark(a.agent, a.task_id, self._const("ADMISSION_NOTICE"), "")
                 if released:
-                    runner.store.mark(a.agent, a.task_id, rmod.waiting_worktrees.key(a), "")
+                    runner.store.mark(a.agent, a.task_id, waiting_worktrees.key(a), "")
                 if moved:                          # told once: later turns already have it in history
                     runner.store.mark(a.agent, a.task_id, self._const("MOVED_NOTICE"), "")
         except BaseException:
@@ -5312,12 +5284,11 @@ class AttemptLifecycle:
 
     def news_since_last_turn(self, a: Attempt) -> str:
         r = self.runner
-        rmod = _runner_mod()
-        since = rmod.parse_time(a.turn_started_at)
+        since = selection_mod.parse_time(a.turn_started_at)
         if since is None:
             return ""
         try:
-            return rmod.prompts.new_comments_block(rmod.foreign_comments(r.mesh.comments(a.task_id), r.agent_id, since))
+            return prompts.new_comments_block(wake_mod.foreign_comments(r.mesh.comments(a.task_id), r.agent_id, since))
         except MeshError:
             return ""
 
@@ -5325,10 +5296,9 @@ class AttemptLifecycle:
         """The open evidence edges waiting on this card, read at turn start; '' when there are
         none. An unreadable or malformed edge set drops the block with one runner.log line, never the turn."""
         r = self.runner
-        rmod = _runner_mod()
         try:
-            return rmod.prompts.evidence_edges_block(task_id, r.mesh.dependencies(task_id),
-                                                closed=lambda status_id: rmod.known_category(status_id) in rmod.CLOSED)
+            return prompts.evidence_edges_block(task_id, r.mesh.dependencies(task_id),
+                                                closed=lambda status_id: selection_mod.known_category(status_id) in selection_mod.CLOSED)
         except Exception as exc:                            # noqa: BLE001 - a hint must not break the turn
             log.warning("%s: #%s evidence edges unreadable, block omitted: %s", r.agent.name, task8,
                         str(exc)[:200])
@@ -5336,9 +5306,8 @@ class AttemptLifecycle:
 
     def new_comment_since(self, task_id: str, at: dt.datetime) -> bool:
         r = self.runner
-        rmod = _runner_mod()
         try:
-            return rmod.foreign_comment(r.mesh.comments(task_id), r.agent_id, at) is not None
+            return wake_mod.foreign_comment(r.mesh.comments(task_id), r.agent_id, at) is not None
         except MeshError:
             return False
 
@@ -5346,19 +5315,18 @@ class AttemptLifecycle:
         """Someone else's comment, or this agent's own ``continue_next`` with a note recorded in Mesh
         after the hold, repairs a same-identity coordinator hold; routine notes and text lines cannot."""
         r = self.runner
-        rmod = _runner_mod()
         try:
             comments = r.mesh.comments(task_id)
         except MeshError:
             return False
-        if rmod.foreign_comment(comments, r.agent_id, failed_at):
+        if wake_mod.foreign_comment(comments, r.agent_id, failed_at):
             return True
         try:
             rows = r.mesh.turn_outcomes(task_id)
         except (MeshError, OSError):
             return False
         for row in rows:                                 # newest first
-            at = rmod.parse_time(row.get("created_at"))
+            at = selection_mod.parse_time(row.get("created_at"))
             if at is None or at <= failed_at:
                 return False
             if row.get("agent_id") == r.agent_id:
@@ -5369,25 +5337,22 @@ class AttemptLifecycle:
         """A failed task is not retried until someone else writes on it or the
         cooldown passes: retrying at once only repeats the same failure."""
         r = self.runner
-        rmod = _runner_mod()
-        if rmod.now() - failed_at >= dt.timedelta(hours=r.cfg.failed_cooldown_hours):
+        if store_mod.now() - failed_at >= dt.timedelta(hours=r.cfg.failed_cooldown_hours):
             return False
         try:
-            return rmod.foreign_comment(r.mesh.comments(task_id), r.agent_id, failed_at) is None
+            return wake_mod.foreign_comment(r.mesh.comments(task_id), r.agent_id, failed_at) is None
         except MeshError:
             return True
 
     def first_prompt(self, task: dict, mode: str, paths: list[str], changed: dict | None = None,
                       attempt_id: str = "") -> str:
         r = self.runner
-        rmod = _runner_mod()
-        return rmod.first_start.build_prompt(r, task, mode, paths, changed, attempt_id)
+        return first_start_mod.build_prompt(r, task, mode, paths, changed, attempt_id)
 
     def with_override_marks(self, adapter, argv: list[str], task_id: str, harness: str) -> list[str]:
         """The task's model/effort override marks applied to ``argv`` exactly as a launch applies them
         (shared by the launch builder and the early launch capture, so both describe one native argv)."""
         r = self.runner
-        rmod = _runner_mod()
         model = r.store.mark(r.agent.name, task_id, "model")
         scope = r.store.mark(r.agent.name, task_id, "override_harness")
         # Pre-upgrade Claude overrides can exist on a native Codex lane routed to Claude.
@@ -5399,12 +5364,12 @@ class AttemptLifecycle:
         effort = r.store.mark(r.agent.name, task_id, "effort")
         if effort and effort[0] and harness == override_harness:
             argv = adapter.with_effort(argv, effort[0])
-        elif harness == r.agent.harness and rmod.effort_policy.configured(r.agent.default_effort,
+        elif harness == r.agent.harness and effort_policy.configured(r.agent.default_effort,
                                                                         r.agent.escalate_effort):
             # the lane's two-step policy, decided once per launch in _spawn (no Mesh read here: the
             # launch capture shares this function); the lane's own harness only, an alt route keeps its args
-            mark = r.store.mark(r.agent.name, task_id, rmod.effort_policy.MARK)
-            chosen, _ = rmod.effort_policy.parse_mark(mark[0] if mark else "")
+            mark = r.store.mark(r.agent.name, task_id, effort_policy.MARK)
+            chosen, _ = effort_policy.parse_mark(mark[0] if mark else "")
             if chosen:
                 argv = adapter.with_effort(argv, chosen)
         return argv
@@ -5414,9 +5379,8 @@ class AttemptLifecycle:
         Written as a card mark the argv builders read. A fact that cannot be read counts as absent: the
         turn runs its base level, never held."""
         r = self.runner
-        rmod = _runner_mod()
         base, up = r.agent.default_effort, r.agent.escalate_effort
-        if not rmod.effort_policy.configured(base, up):
+        if not effort_policy.configured(base, up):
             return None
         fired = ""
         if up:
@@ -5425,25 +5389,24 @@ class AttemptLifecycle:
             except Exception as e:              # noqa: BLE001 - a fact we cannot read never blocks a launch
                 log.warning("%s: #%s effort trigger unreadable (%s); base level", r.agent.name, a.task8,
                             type(e).__name__)
-        choice = rmod.effort_policy.choose(base, up, fired)
-        r.store.mark(r.agent.name, a.task_id, rmod.effort_policy.MARK, choice.mark())
+        choice = effort_policy.choose(base, up, fired)
+        r.store.mark(r.agent.name, a.task_id, effort_policy.MARK, choice.mark())
         return choice
 
     def effort_trigger(self, a: Attempt, comments: list[dict]) -> str:
         r = self.runner
-        rmod = _runner_mod()
         verdict = self._call("_card_verdict", self._review_coord().card_verdict, comments)
         if verdict == "DO-NOT-SHIP":
-            return rmod.effort_policy.trigger(verdict=verdict)
+            return effort_policy.trigger(verdict=verdict)
         delivered = r.store.task_marks(r.agent.name, a.task_id, "ci_delivery:")
-        ci_failures = rmod.effort_policy.failed_pipelines(delivered.values())
+        ci_failures = effort_policy.failed_pipelines(delivered.values())
         failed = sum(1 for x in r.store.on_task(a.task_id)
                      if x.id != a.id and x.agent == r.agent.name and x.state == "failed" and x.turns >= 1
-                     and rmod.effort_policy.work_failure(x.note))
+                     and effort_policy.work_failure(x.note))
         labels = []
-        if not (ci_failures >= rmod.effort_policy.CI_FAILURES_TO_ESCALATE or failed):
+        if not (ci_failures >= effort_policy.CI_FAILURES_TO_ESCALATE or failed):
             labels = (r._task(a.task_id) or {}).get("labels") or []
-        return rmod.effort_policy.trigger(verdict=verdict, ci_failures=ci_failures, failed_attempts=failed,
+        return effort_policy.trigger(verdict=verdict, ci_failures=ci_failures, failed_attempts=failed,
                                      labels=labels)
 
     def effort_record(self, a: Attempt, choice: "effort_policy.Choice", log_path: Path,
@@ -5451,7 +5414,6 @@ class AttemptLifecycle:
         """One record per launched turn: the attempt's store event and a runner.log line naming the turn
         log, so the collector can join it. The level is read back from the turn's real command line."""
         r = self.runner
-        rmod = _runner_mod()
         try:
             from .execution_observations import launch_route
             launched = launch_route(a.harness, list(native_argv)).effort or ""
@@ -5460,7 +5422,7 @@ class AttemptLifecycle:
             m = re.search(r"\.turn(\d+)\.", log_path.name)
             detail = choice.detail(int(m.group(1)) if m else a.turns + 1, launched, args_effort,
                                    label[0] if label else "")
-            r.store.event(a.id, rmod.effort_policy.EVENT, detail)
+            r.store.event(a.id, effort_policy.EVENT, detail)
             log.info("%s: #%s effort %s log=%s", r.agent.name, a.task8, detail, log_path.name)
         except Exception as e:                  # noqa: BLE001 - telemetry never touches the attempt
             log.debug("%s: effort record skipped: %s", r.agent.name, type(e).__name__)
@@ -5468,15 +5430,14 @@ class AttemptLifecycle:
     def start_one(self, task: dict, *, overflow_retry: bool = False,
                    recovery_permission: dict | None = None) -> bool:
         r = self.runner
-        rmod = _runner_mod()
         ops = (recovery_permission or {}).get("ops")
         if ops:
             if overflow_retry or task.get("_mode") != "work":
                 return False
             try:
-                with rmod.config_ops_start.runner_phase(r, ops, task["id"], fresh_task=True):
+                with config_ops_start.runner_phase(r, ops, task["id"], fresh_task=True):
                     return self._call("_start_one_permitted", self.start_one_permitted, task, recovery_permission=recovery_permission)
-            except rmod.config_ops_start.InvalidPhase:
+            except config_ops_start.InvalidPhase:
                 return False
         return self._call("_start_one_permitted", self.start_one_permitted, task, overflow_retry=overflow_retry,
                                          recovery_permission=recovery_permission)
@@ -5484,19 +5445,18 @@ class AttemptLifecycle:
     def start_one_permitted(self, task: dict, *, overflow_retry: bool = False,
                              recovery_permission: dict | None = None) -> bool:
         r = self.runner
-        rmod = _runner_mod()
         recovery = (recovery_permission or {}).get("recovery")
         ops = (recovery_permission or {}).get("ops")
         scoped = recovery or ops
         if recovery and (overflow_retry or task.get("_mode") != "work"):
             return False
-        if task.get("_mode") == rmod.source_review.MODE:
-            if self._call("hold_reason", self._gate_coord().hold_reason, task, rmod.source_review.MODE):
+        if task.get("_mode") == source_review.MODE:
+            if self._call("hold_reason", self._gate_coord().hold_reason, task, source_review.MODE):
                 return False
-            return rmod.source_review.start(r, task)
+            return source_review.start(r, task)
         if not overflow_retry:
             r._overflow_feed, r._overflow_reason = None, ""
-        backoff = rmod.time.monotonic() + r.cfg.abort_backoff_minutes * 60
+        backoff = time.monotonic() + r.cfg.abort_backoff_minutes * 60
         mode = task.get("_mode", "work")
         queue_trace = task.pop("_queue_order", None)
         from . import cap_rearm
@@ -5512,8 +5472,8 @@ class AttemptLifecycle:
         if self._call("hold_reason", self._gate_coord().hold_reason, task, mode):
             return False
         try:
-            rmod.single_start.read(r.store, task["id"])
-        except rmod.single_start.Denied as exc:
+            single_start.read(r.store, task["id"])
+        except single_start.Denied as exc:
             self._call("_log_hold", self._gate_coord().log_hold, "start", task["id"][:8], str(exc))
             return False
         if not recovery and mode == "work" and self._call("_ship_merge_wait", self._merge_coord().ship_merge_wait, task, "work"):
@@ -5525,7 +5485,7 @@ class AttemptLifecycle:
         news = ""
         # review feeds have their own refeed rule (_review_hold); the cap is for work starts
         # a decision request is reopened per question of its requester: its starts are answers, not a loop
-        if cap and mode != "review" and rmod.DECISION_REQUEST_LABEL not in (task.get("labels") or []):
+        if cap and mode != "review" and effects_mod.DECISION_REQUEST_LABEL not in (task.get("labels") or []):
             starts = r.store.starts_today(r.agent.name, task["id"])
             if starts >= cap and self._call("_cap_wait", self._gate_coord().cap_wait, task["id"]):
                 # a capped task that got past hold_reason has new input, and that input is the news: one
@@ -5545,9 +5505,9 @@ class AttemptLifecycle:
                         self._call("_start_cap", self._gate_coord().start_cap, task, cap, fp)
                         return False
         if recovery:
-            pending = r.store.mark(r.agent.name, task["id"], rmod.CHECKOUT_PENDING)
-            if (rmod.metadata_only(task, mode) or (pending and pending[0])
-                    or not rmod.checkout_scope.recovery_scope(r, task["id"], recovery["repository"])):
+            pending = r.store.mark(r.agent.name, task["id"], runner_env.CHECKOUT_PENDING)
+            if (workspace_scope.metadata_only(task, mode) or (pending and pending[0])
+                    or not checkout_scope.recovery_scope(r, task["id"], recovery["repository"])):
                 return False
             try:
                 self._call("_fresh_env", self._gate_coord().fresh_env, task["id"])
@@ -5555,21 +5515,21 @@ class AttemptLifecycle:
                 self._call("_log_hold", self._gate_coord().log_hold, "start", task["id"][:8], str(exc))
                 return False
             if (not r._still_ours(r._task(task["id"]), "work")
-                    or not rmod.single_start.pause_matches(r, recovery)
+                    or not single_start.pause_matches(r, recovery)
                     or self._call("_outage_paused", self._gate_coord().outage_paused)):
                 return False
         # Claim before reserve: a denial or a process crash is a spent permission,
         # including a denial before there is an attempt row to count.
         try:
-            single_start_ticket = rmod.single_start.claim(
+            single_start_ticket = single_start.claim(
                 r.store, r.agent.name, task["id"],
                 recovery_id=recovery_permission["id"] if scoped else None)
-        except rmod.single_start.Denied as exc:
+        except single_start.Denied as exc:
             self._call("_log_hold", self._gate_coord().log_hold, "start", task["id"][:8], str(exc))
             return False
         r._gate_task_only = False
         r._gate_asked = True
-        began = rmod.time.monotonic()
+        began = time.monotonic()
         reason, gate = self._call("_gate", self._gate_coord().gate, "reserve", task["id"], mode)
         if reason:
             self._call("_turn_end", self._gate_coord().turn_end, task["id"], mode, None, gate, "held")
@@ -5598,8 +5558,8 @@ class AttemptLifecycle:
             r._overflow_attempt = a.id
         self._call("_remember_gate", self._gate_coord().remember_gate, a, gate)
         try:
-            rmod.single_start.bind(r.store, a, single_start_ticket)
-        except rmod.single_start.Denied as exc:
+            single_start.bind(r.store, a, single_start_ticket)
+        except single_start.Denied as exc:
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, str(exc), ("starting",))
             return False
         if recovery:
@@ -5607,15 +5567,15 @@ class AttemptLifecycle:
         if ops:
             r.store.event(a.id, "config_ops_start", recovery_permission["id"])
         if mode == "work":
-            r.store.mark(r.agent.name, task["id"], rmod.HANDBACK_WAIT, "")   # this start supersedes it
+            r.store.mark(r.agent.name, task["id"], runner_env.HANDBACK_WAIT, "")   # this start supersedes it
         if news:
             r.store.event(a.id, "informed_start", news)       # not a start of the daily_start_cap
         woken = self._call("_cap_wait", self._gate_coord().cap_wait, task["id"])
         if woken:
-            r.store.mark(r.agent.name, task["id"], rmod.CAP_WAIT, "")      # the new input is being worked
+            r.store.mark(r.agent.name, task["id"], runner_env.CAP_WAIT, "")      # the new input is being worked
             log.info("%s: #%s woke after %s: %s", r.agent.name, task["id"][:8], woken.get("kind") or "cap",
                      r._cap_wake_reasons.pop(task["id"], "") or "new input")
-        r._start_marks = [("", began), ("reserve", rmod.time.monotonic())]
+        r._start_marks = [("", began), ("reserve", time.monotonic())]
         try:
             started = self._call("_start_attempt", self.start_attempt, task, mode, a, backoff, recovery=recovery, ops=ops)
         except BaseException:
@@ -5629,7 +5589,7 @@ class AttemptLifecycle:
         generation, projection = r._prep_pending.pop(task["id"], None) or ("", None)
         if started and generation:
             # recorded only now that the attempt really started: a refused start is retried
-            rmod.next_action.record(r.store, r.agent.name, task["id"], generation, a.id, projection)
+            next_action.record(r.store, r.agent.name, task["id"], generation, a.id, projection)
             r.store.event(a.id, "next_action_prep", generation)
             log.info("%s: #%s prep started on next-action generation %s", r.agent.name, task["id"][:8], generation)
         if not started:
@@ -5646,16 +5606,14 @@ class AttemptLifecycle:
         steps. One start of a lane with twelve repositories took 4 to 14 minutes, and the slow-tick line named
         only the phase ``start``."""
         r = self.runner
-        rmod = _runner_mod()
         marks = getattr(r, "_start_marks", None)
         if marks is not None:
-            marks.append((name, rmod.time.monotonic()))
+            marks.append((name, time.monotonic()))
 
     def log_slow_start(self, a: Attempt) -> None:
         r = self.runner
-        rmod = _runner_mod()
         marks, r._start_marks = getattr(r, "_start_marks", None) or [], None
-        if len(marks) < 2 or marks[-1][1] - marks[0][1] < rmod.SLOW_START_SECONDS:
+        if len(marks) < 2 or marks[-1][1] - marks[0][1] < runner_env.SLOW_START_SECONDS:
             return
         steps = [(name, at - marks[i][1]) for i, (name, at) in enumerate(marks[1:])]
         log.warning("%s: #%s start took %.0fs (%s)", r.agent.name, a.task8, marks[-1][1] - marks[0][1],
@@ -5675,16 +5633,15 @@ class AttemptLifecycle:
 
         One event per attempt either way."""
         r = self.runner
-        rmod = _runner_mod()
         reason, r._overflow_reason, r._overflow_attempt = r._overflow_reason, "", None
         started = False
         try:
             started = self._call("_start_one", self.start_one, task, overflow_retry=True)
         finally:
             if started:
-                note = f"{rmod.OVERFLOW_SUPERSEDED}; started on its overflow route"
+                note = f"{runner_env.OVERFLOW_SUPERSEDED}; started on its overflow route"
             elif r._overflow_attempt:
-                note = f"{rmod.OVERFLOW_SUPERSEDED}; the overflow feed did not start it either"
+                note = f"{runner_env.OVERFLOW_SUPERSEDED}; the overflow feed did not start it either"
             else:
                 note = f"held: {reason}"
             r._overflow_attempt = None
@@ -5695,20 +5652,18 @@ class AttemptLifecycle:
         # The attempt now owns the transferred journal. Keep it open for resume,
         # including any restored edits, while releasing the card and turn reservation.
         r = self.runner
-        rmod = _runner_mod()
         self._call("_release_gate", self._gate_coord().release_gate, a, "workspace-admission-held")
         self._call("_release_checkout", self._ws_coord().release_checkout, a)
         r.life.to_ready(a, note="workspace admission held after scope refresh")
-        self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS, "workspace admission held")
+        self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "workspace admission held")
         return False
 
     def start_attempt(self, task: dict, mode: str, a: Attempt, backoff: float,
                        *, recovery: dict | None = None, ops: dict | None = None) -> bool:
         runner = self.runner
-        rmod = _runner_mod()
-        runner.store.mark(runner.agent.name, a.task_id, rmod.RECEIPT_KEY,
+        runner.store.mark(runner.agent.name, a.task_id, workspace_scope.RECEIPT_KEY,
                         json.dumps({"attempt": a.id, "scope":
-                                    "metadata-only" if rmod.metadata_only(task, mode) else "workspace"}))
+                                    "metadata-only" if workspace_scope.metadata_only(task, mode) else "workspace"}))
         try:
             env = self._call("_fresh_env", self._gate_coord().fresh_env, a.task_id)
             self._call("_start_mark", self.start_mark, "env")
@@ -5726,17 +5681,17 @@ class AttemptLifecycle:
                 return False
             text_only = self._call("_neurohub_text_scope", self._gate_coord().neurohub_text_scope, a, task, env)
             planned_bob = task.pop("_bob_checkout_pin", None)
-            if recovery and (text_only or not rmod.single_start.pause_matches(runner, recovery)):
+            if recovery and (text_only or not single_start.pause_matches(runner, recovery)):
                 self._call("_finish", self.finish, a, "aborted", "recovery author admission changed before checkout")
                 return False
-            if not (text_only or rmod.metadata_only(task, mode)):
+            if not (text_only or workspace_scope.metadata_only(task, mode)):
                 links = None
                 if runner.cfg.bob_checkout_scope is not None:
-                    scope = rmod.checkout_scope.read(runner, task, mode)
+                    scope = checkout_scope.read(runner, task, mode)
                     links = scope.links
                     if planned_bob and scope.pin != planned_bob:
                         runner.life.to_aborted(a, note="Bob checkout scope changed before checkout")
-                        runner._task_backoff[a.task_id] = rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS
+                        runner._task_backoff[a.task_id] = time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS
                         return False
                     planned_bob = scope.pin
                 if self._call("_repo_preflight_refused", self._ws_coord().repo_preflight_refused, a, task, backoff, links=links):
@@ -5767,7 +5722,7 @@ class AttemptLifecycle:
                 return False
             if self._call("_awaits_reviewer", self._review_coord().awaits_reviewer, task, mode):
                 runner._review_assignment_waits[a.task_id] = task
-                self._call("_finish", self.finish, a, "aborted", rmod.REVIEW_ASSIGNMENT_REASON)
+                self._call("_finish", self.finish, a, "aborted", effects_mod.REVIEW_ASSIGNMENT_REASON)
                 return False
             owner_turn = bool(task.get("human_gate") and (runner.agent.policy.human_gate or runner.agent.gate_owner_admission))
             if owner_turn and not self._call("_gate_decision_for", self._gate_coord().gate_decision_for, task, consume=True, attempt_id=a.id):
@@ -5780,22 +5735,22 @@ class AttemptLifecycle:
                 log.info("%s: #%s held: %s (start: checkout released, no turn)", runner.agent.name, a.task8, held)
                 self._call("_finish", self.finish, a, "aborted", f"held: {held}")
                 # a feed that still lags behind the date does not check the card out again every tick
-                runner._task_backoff[a.task_id] = rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS
+                runner._task_backoff[a.task_id] = time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS
                 return False
             text_only = self._call("_neurohub_text_scope", self._gate_coord().neurohub_text_scope, a, task, env)
-            no_workspace = text_only or rmod.metadata_only(task, mode)
+            no_workspace = text_only or workspace_scope.metadata_only(task, mode)
             if recovery:
-                scope = rmod.checkout_scope.recovery_scope(runner, a.task_id, recovery["repository"])
-                if no_workspace or scope is None or not rmod.single_start.pause_matches(runner, recovery):
+                scope = checkout_scope.recovery_scope(runner, a.task_id, recovery["repository"])
+                if no_workspace or scope is None or not single_start.pause_matches(runner, recovery):
                     self._call("_finish", self.finish, a, "aborted", "recovery author admission changed after checkout")
                     return False
                 planned_bob = None
             else:
-                scope = (rmod.checkout_scope.Scope([]) if no_workspace else
-                         rmod.checkout_scope.read(runner, task, mode, fresh=True, expected=planned_bob))
+                scope = (checkout_scope.Scope([]) if no_workspace else
+                         checkout_scope.read(runner, task, mode, fresh=True, expected=planned_bob))
             if planned_bob != scope.pin:
                 self._call("_finish", self.finish, a, "aborted", "Bob checkout scope changed after checkout")
-                runner._task_backoff[a.task_id] = rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS
+                runner._task_backoff[a.task_id] = time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS
                 return False
             if not no_workspace and self._call("_repo_preflight_refused", self._ws_coord().repo_preflight_refused, a, task, backoff, links=scope.links, checked_out=True):
                 return False
@@ -5812,13 +5767,13 @@ class AttemptLifecycle:
                 journal = [] if no_workspace else self._call("_ownership_checkpoints", self._ws_coord().ownership_checkpoints, a, task)
             snapshots = {r["repo"] for r in journal}
             inventory = self._call("_attempt_repos", self._ws_coord().attempt_repos, a) if journal else lane
-            plan = rmod.repo_admission.workspace_plan(inventory, targets, snapshots | set(carried))
+            plan = repo_admission.workspace_plan(inventory, targets, snapshots | set(carried))
             if recovery and (targets is None or {repo.name for repo in plan} != targets):
                 self._call("_finish", self.finish, a, "aborted", "recovery workspace scope changed")
                 return False
             inheritable = {name: p for name, p in carried.items()
                            if name not in snapshots and runner.pool.inheritable(p, carried_from)}
-            runner.store.mark(runner.agent.name, a.task_id, rmod.RECEIPT_KEY,
+            runner.store.mark(runner.agent.name, a.task_id, workspace_scope.RECEIPT_KEY,
                             json.dumps({"attempt": a.id, "scope":
                                         "neurohub-text" if text_only else
                                         "metadata-only" if no_workspace else "workspace"}))
@@ -5826,20 +5781,20 @@ class AttemptLifecycle:
                 if journal:
                     return self._call("_hold_adopted_start", self.hold_adopted_start, a)
                 self._call("_finish", self.finish, a, "aborted", "workspace admission held after scope refresh")
-                runner._task_backoff[a.task_id] = rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS
+                runner._task_backoff[a.task_id] = time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS
                 return False
             had_workspaces = bool(runner.pool.leased_to(a.id))
             self._call("_start_mark", self.start_mark, "task")           # auth, the card read again, its checkpoints and carried slots
             previous = {} if no_workspace else {**self._call("_previous_workspaces", self._ws_coord().previous_workspaces, a), **carried}
             if scope.pin:
-                rmod.bob_checkout_scope.record(runner, a, scope.pin)
+                bob_checkout_scope.record(runner, a, scope.pin)
             paths = []
             restored_paths: list[str] = []
             if journal:
                 # Adoption durably recorded the source inventory before the first restore.
                 try:
                     restored_paths, _ = runner.pool.restore(a.id, expected_repos=snapshots,
-                                                          pins=rmod.local_canon.handback_pins(runner, a))
+                                                          pins=local_canon.handback_pins(runner, a))
                 except RestoreRefused as e:
                     self._call("_restore_refused", self._ws_coord().restore_refused, a, e)
                     raise
@@ -5847,11 +5802,11 @@ class AttemptLifecycle:
                     if str(e).startswith("no free worktree") or runner.pool.disk_hold():
                         return self._call("_hold_adopted_start", self.hold_adopted_start, a)
                     raise
-                marks = rmod.local_canon.restored_marks(runner, a, restored_paths)
+                marks = local_canon.restored_marks(runner, a, restored_paths)
                 if not runner.pool.activate_restore(a, restored_paths, marks, expect='starting'):
                     raise InventoryError('ownership checkpoint: new attempt changed before restore completed')
                 additions = None if targets is None else targets | set(carried)
-                rmod.repo_admission.resume_repositories(runner, a, additions, previous=previous, inherit_from=carried_from)
+                repo_admission.resume_repositories(runner, a, additions, previous=previous, inherit_from=carried_from)
                 paths = a.workspaces
                 if runner.pool.disk_hold() or (additions is not None and len(paths) != len(plan)):
                     return self._call("_hold_adopted_start", self.hold_adopted_start, a)
@@ -5867,16 +5822,16 @@ class AttemptLifecycle:
                                                                      "inherited": inherited}))
                 log.info("%s: #%s turn-cap continuation goes on in its own held worktree(s): %s",
                          runner.agent.name, a.task8, ", ".join(inherited))
-        except rmod.single_start.Denied as exc:
+        except single_start.Denied as exc:
             self._call("_finish", self.finish, a, "aborted", str(exc))
             return False
         except MeshError:
             self._call("_finish", self.finish, a, "aborted", "task unreadable after checkout; no turn started")
             runner._task_backoff[a.task_id] = backoff
             return False
-        except rmod.local_canon.HandbackConfigDrift as exc:
+        except local_canon.HandbackConfigDrift as exc:
             self._call("_finish", self.finish, a, "aborted", f"workspace: {exc}")
-            runner._task_backoff[a.task_id] = rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS
+            runner._task_backoff[a.task_id] = time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS
             log.warning("%s: #%s start held: %s", runner.agent.name, a.task8, exc)
             return False
         except WorkspaceError as e:
@@ -5928,7 +5883,7 @@ class AttemptLifecycle:
         except TaskEnvHeld as exc:
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, str(exc), ("starting",))
             return False
-        except (RuntimeError, OSError, rmod.subprocess.SubprocessError) as e:   # env command refused/missing/hung
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:   # env command refused/missing/hung
             self._call("_finish", self.finish, a, "aborted", str(e)[:300])
             runner._starts_paused_until = backoff
             runner._start_error = str(e)[:240]
@@ -5950,12 +5905,12 @@ class AttemptLifecycle:
                     str(gate.get("RES_PRECHANGE_HARNESS") or ""),
                     mode,
                 )
-        if reason and not (recovery or ops) and rmod.overflow_requested(gate) and runner._overflow_feed is None:
+        if reason and not (recovery or ops) and runner_env.overflow_requested(gate) and runner._overflow_feed is None:
             runner._overflow_feed = task["id"]          # _start_one feeds it again at once
             runner._overflow_reason = reason
             self._call("_log_hold", self._gate_coord().log_hold, "start at admit", a.task8, reason)
             # superseded, not held: its event waits for the overflow feed's answer (_overflow_refeed)
-            self._call("_finish", self.finish, a, "aborted", rmod.OVERFLOW_SUPERSEDED, emit=False)
+            self._call("_finish", self.finish, a, "aborted", runner_env.OVERFLOW_SUPERSEDED, emit=False)
             return False
         if reason:
             self._call("_record_gate_hold", self._gate_coord().record_gate_hold, task, reason, gate)
@@ -5967,11 +5922,11 @@ class AttemptLifecycle:
                 self._call("_review_gate_refused", self._review_coord().review_gate_refused, task, reason)
             return False
         self._call("_clear_hold_log", self._gate_coord().clear_hold_log, a.task8)                 # started: every hold episode of this task is over
-        if (recovery or ops) and not rmod.single_start.pause_matches(runner, recovery or ops):
+        if (recovery or ops) and not single_start.pause_matches(runner, recovery or ops):
             self._call("_finish", self.finish, a, "aborted", ("recovery author" if recovery else "config ops")
                          + " admission changed before launch")
             return False
-        prompt, before_spawn, observed = rmod.first_start.prepare(runner, a, task)
+        prompt, before_spawn, observed = first_start_mod.prepare(runner, a, task)
         keep, why, loss = ("", "", {}) if recovery or ops else self._call("_ownership_return_verdict", self._ws_coord().ownership_return_verdict, a, task)
         if why:
             runner.store.event(a.id, "ownership_return", json.dumps({
@@ -6009,8 +5964,8 @@ class AttemptLifecycle:
                            **({"before_spawn": before_spawn} if before_spawn else {})):
             # Routing may reload the Attempt inside _spawn; the Store owns state.
             a = runner.store.get(a.id) or a
-            if a.state == "ready" and (a.note.startswith(("launch readiness ", rmod.NEUROHUB_ENV_HOLD))
-                                       or a.note.endswith(rmod.PAUSE_DENIAL)):
+            if a.state == "ready" and (a.note.startswith(("launch readiness ", neurohub_work_mod.NEUROHUB_ENV_HOLD))
+                                       or a.note.endswith(runner_env.PAUSE_DENIAL)):
                 # Only this cold start's fresh leases may be returned. Resume
                 # holds retain progress; unsafe fresh slots are held by release().
                 # The attempt keeps its restored and inherited working copies.
@@ -6026,11 +5981,11 @@ class AttemptLifecycle:
             # A sibling could have established the hold after our preflight.
             # Nothing ran, so return these fresh leases instead of filling the pool.
             self._call("_finish", self.finish, a, "aborted", a.note)
-            runner._task_backoff[task["id"]] = rmod.time.monotonic() + rmod.GATE_HOLD_SECONDS
+            runner._task_backoff[task["id"]] = time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS
             return False
         if why:
             runner.store.mark(runner.agent.name, a.task_id, self._const("OWNERSHIP_LOSS"), "")   # the verdict is spent by a real launch
         if carried_from:
             runner.store.mark(runner.agent.name, a.task_id, self._const("TURN_CAP_CARRY"), "")   # so is the turn-cap carry
-        rmod.first_start.record_success(runner, a, task, observed)
+        first_start_mod.record_success(runner, a, task, observed)
         return True

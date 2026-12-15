@@ -9,7 +9,7 @@ import datetime as dt
 import unittest
 from unittest import mock
 
-from fakes import (AGENT_ID, FUTURE_AT, FakeMesh, ask_agent, calls, mesh_turn, task, wait_card, wait_time,
+from fakes import (FUTURE_AT, FakeMesh, ask_agent, calls, mesh_turn, task, wait_card, wait_time,
                    write_replies)
 from test_runner import Bench
 from test_requeue_on_cap import CapBench
@@ -174,7 +174,7 @@ class TimeGuard(Bench):
         self.assertTrue(r.store.by_state(self.agent.name, ('failed',))[0].note.startswith('wait correction required:'))
         count = len(calls(self.calls))
         self.cfg.failed_cooldown_hours = 0
-        with mock.patch('mesh_runner.runner.now', return_value=dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=2)):
+        with mock.patch('mesh_runner.store.now', return_value=dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=2)):
             r.tick()
             self.settle_all(r)
         self.assertEqual(len(calls(self.calls)), count)

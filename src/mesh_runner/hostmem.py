@@ -25,64 +25,23 @@ from __future__ import annotations
 
 import logging
 import os
-import re
-import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
 
+from .platform_boundary import (
+    PlatformBoundary,
+    default_platform,
+    parse_meminfo as parse_meminfo,
+    parse_swapusage as parse_swapusage,
+)
+
 log = logging.getLogger("mesh_runner")
 
-_SWAP_FIELD = re.compile(r"(total|used|free)\s*=\s*([0-9]+(?:[.,][0-9]+)?)\s*([KMGT]?)", re.I)
-_UNIT_MB = {"": 1.0 / (1024 * 1024), "K": 1.0 / 1024, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024}
 
-
-def parse_swapusage(text: str) -> float | None:
-    """`sysctl -n vm.swapusage` -> free swap MB, or None. macOS grows swap on
-    demand and reports total=0 while none is used: that is 'no constraint'."""
-    vals = {}
-    for k, num, unit in _SWAP_FIELD.findall(text or ""):
-        vals[k.lower()] = float(num.replace(",", ".")) * _UNIT_MB[unit.upper()]
-    if vals.get("total", 0) <= 0 or "used" not in vals:
-        return None
-    return max(0.0, vals["total"] - vals["used"])
-
-
-def parse_meminfo(text: str) -> tuple[float | None, float | None]:
-    """/proc/meminfo -> (free %, free swap MB)."""
-    kb = {}
-    for line in (text or "").splitlines():
-        m = re.match(r"(\w+):\s+(\d+)", line)
-        if m:
-            kb[m.group(1)] = int(m.group(2))
-    free = None
-    if kb.get("MemTotal"):
-        free = 100.0 * kb.get("MemAvailable", kb.get("MemFree", 0)) / kb["MemTotal"]
-    swap = kb["SwapFree"] / 1024 if kb.get("SwapTotal") else None
-    return free, swap
-
-
-def _run(argv: list[str]) -> str:
-    return subprocess.run(argv, capture_output=True, text=True, timeout=5, check=True).stdout
-
-
-def read_host() -> tuple[float | None, float | None]:
-    try:
-        with open("/proc/meminfo") as fh:
-            return parse_meminfo(fh.read())
-    except OSError:
-        pass
-    free = swap = None
-    try:
-        v = float(_run(["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"]).strip())
-        free = v if 0 <= v <= 100 else None
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    try:
-        swap = parse_swapusage(_run(["/usr/sbin/sysctl", "-n", "vm.swapusage"]))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return free, swap
+def read_host(*, platform: PlatformBoundary | None = None) -> tuple[float | None, float | None]:
+    return (platform or default_platform(sys.platform)).host_memory()
 
 
 @dataclass

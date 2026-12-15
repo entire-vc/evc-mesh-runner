@@ -1,8 +1,7 @@
 """Build the Darwin write filter for the supervisor's private filesystem paths."""
 from __future__ import annotations
 
-import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -13,7 +12,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
+
+if TYPE_CHECKING:
+    from .platform_boundary import ConfinementBackend
 
 
 VERIFIED_PROFILE = "lane_write_boundary_sha256"
@@ -47,7 +49,8 @@ class BoundarySettings:
         }
 
     def bind(self, release: Path, config: Path, state: Path, pool_root: Path, *,
-             pool_owners: Iterable[str] = (), lane: str | None = None) -> LaneWritePolicy:
+             pool_owners: Iterable[str] = (), lane: str | None = None,
+             confinement: ConfinementBackend | None = None) -> LaneWritePolicy:
         if not release.is_dir() or not config.is_file() or not state.is_dir():
             raise ValueError("lane write boundary requires release, configuration and state")
         sockets = (self.tmux_socket, self.provenance_socket)
@@ -97,7 +100,7 @@ class BoundarySettings:
         rules = profile(protected, control_sockets=controls, directory_anchors=anchors,
                         system_dns=self.system_dns, unix_sockets=routes.get(lane, ()),
                         runner_ingress=self.runner_ingress)
-        return LaneWritePolicy(rules, config)
+        return LaneWritePolicy(rules, config, confinement=confinement)
 
     def _workspace_alias_anchors(self, root: Path, protected: tuple[Path, ...],
                                  owners: Iterable[str]) -> tuple[Path, ...]:
@@ -271,20 +274,46 @@ def spawn_driver(argv: list[str], cwd: Path, env: dict[str, str], *, stdout, std
                                 start_new_session=True, pass_fds=(fd,))
 
 
+def _platform_boundary():
+    if __package__:
+        from . import platform_boundary
+        return platform_boundary
+    import importlib.util
+    name = "_mesh_runner_platform_boundary"
+    mod = sys.modules.get(name)
+    if mod is not None:
+        return mod
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("platform_boundary.py"))
+    if spec is None or spec.loader is None:
+        raise ImportError("platform_boundary module not found")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _default_confinement() -> ConfinementBackend:
+    return _platform_boundary().default_platform(sys.platform).confinement_backend()
+
+
 @dataclass(frozen=True)
 class LaneWritePolicy:
     """A trusted launcher's write policy and kernel witness for its child."""
 
     profile: str
     witness: Path
+    confinement: ConfinementBackend | None = field(default=None, repr=False, compare=False)
 
     @property
     def digest(self) -> str:
         return hashlib.sha256(self.profile.encode()).hexdigest()
 
+    def _backend(self) -> ConfinementBackend:
+        return self.confinement if self.confinement is not None else _default_confinement()
+
     def command(self, argv: list[str], *, event_file: Path | None = None) -> list[str]:
         policy = self if event_file is None else self.with_event_file(event_file)
-        return ["/usr/bin/sandbox-exec", "-p", policy.profile, *argv]
+        return self._backend().wrap_command(policy.profile, argv)
 
     def with_event_file(self, event_file: Path) -> LaneWritePolicy:
         event_file = _physical(event_file)
@@ -293,13 +322,17 @@ class LaneWritePolicy:
                 or info.st_uid != os.geteuid() or info.st_mode & 0o077):
             raise ValueError("lane policy requires a private event file")
         rules = self.profile + f"(allow file-write-data {_literal('literal', event_file)})\n"
-        return LaneWritePolicy(rules, self.witness)
+        return LaneWritePolicy(rules, self.witness, confinement=self.confinement)
 
     def confirms(self, pid: int) -> bool:
-        return _kernel_write_check(os.getpid(), self.witness) == 0 and _kernel_write_check(pid, self.witness) == 1
+        return (_kernel_write_check(os.getpid(), self.witness, confinement=self.confinement) == 0
+                and _kernel_write_check(pid, self.witness, confinement=self.confinement) == 1)
 
     def pane_identity(self, listing: subprocess.CompletedProcess) -> list[str] | None:
-        from .adapters.base import precise_stamp
+        if __package__:
+            from .proc_stamp import precise_stamp
+        else:
+            from proc_stamp import precise_stamp
 
         fields = listing.stdout.split()
         if listing.returncode != 0 or len(fields) != 3 or fields[0] != '0' or not fields[2].isdigit():
@@ -313,7 +346,7 @@ class LaneWritePolicy:
     def spawn(self, argv: list[str], env: dict[str, str], *, stdin, stdout=None, stderr=None,
               start_new_session: bool = False, timeout: float = 10, text: bool = False,
               errors: str | None = None, cwd: Path | None = None, bufsize: int = -1) -> subprocess.Popen:
-        if timeout <= 0 or _kernel_write_check(os.getpid(), self.witness) != 0:
+        if timeout <= 0 or _kernel_write_check(os.getpid(), self.witness, confinement=self.confinement) != 0:
             raise PolicyNotApplied
         deadline = time.monotonic() + timeout
         reader, writer = socket.socketpair()
@@ -352,18 +385,9 @@ class PolicyNotApplied(Exception):
     """No confined native exec was confirmed."""
 
 
-def _kernel_write_check(pid: int, witness: Path) -> int:
-    if sys.platform != "darwin" or pid <= 0:
-        return -1
-    try:
-        path = os.fsencode(_physical(witness))
-        check = ctypes.CDLL("/usr/lib/libsandbox.1.dylib").sandbox_check
-        check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
-        check.restype = ctypes.c_int
-        # SANDBOX_FILTER_PATH. An error (-1) is neither an allow nor a deny.
-        return check(pid, b"file-write-data", 1, path)
-    except (OSError, ValueError, AttributeError):
-        return -1
+def _kernel_write_check(pid: int, witness: Path, *, confinement: ConfinementBackend | None = None) -> int:
+    backend = confinement if confinement is not None else _default_confinement()
+    return backend.kernel_write_check(pid, witness, resolve_physical=_physical)
 
 
 def _exec_confined(report: int, child_env: int, witness: Path, argv: list[str]) -> int:

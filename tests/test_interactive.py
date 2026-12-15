@@ -23,7 +23,7 @@ from mesh_runner.adapters.base import Adapter, Launch
 from mesh_runner.adapters.claude import ClaudeAdapter
 from mesh_runner.adapters.codex import CodexAdapter
 from mesh_runner.config import ConfigError, load
-from mesh_runner.store import ACTIVE, OPEN, Store
+from mesh_runner.store import ACTIVE, OPEN
 from mesh_runner.tui_driver import Driver
 from tmux_support import TMUX, needs_tmux
 
@@ -852,7 +852,7 @@ class DriverTurns(unittest.TestCase):
         self.assertFalse(self.events(out)[-1]["is_error"])
 
     def test_this_accounts_own_limit_after_a_resumed_history_still_ends_the_turn_as_a_limit(self):
-        from mesh_runner.runner import QUOTA_HINT
+        from mesh_runner.runner_messages import QUOTA_HINT
         d, out = self.driver("claude", sid="s-1", mode="resume", FAKE_HISTORY=self.CARRIED, FAKE_FAIL="1")
         started = time.time()
         self.assertEqual(d.run("hello"), 1)

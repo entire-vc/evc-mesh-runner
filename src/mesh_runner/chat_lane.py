@@ -50,7 +50,7 @@ class ChatLane:
 
     def route_env(self, raw: dict, *, for_chat: bool = False) -> tuple[dict, str, object]:
         """Resolve the route; API Chat rejects unknown harnesses."""
-        from .runner import HARNESS_VAR
+        from .runner_env import HARNESS_VAR
 
         env, harness, profile = self.owner._route_env(raw)
         requested = raw.get(HARNESS_VAR)
@@ -73,13 +73,3 @@ class ChatLane:
 def lane_of(obj) -> ChatLane:
     """``obj`` as a ChatLane: a lane is returned as it is, anything else (an ``AgentRunner``) is wrapped."""
     return obj if isinstance(obj, ChatLane) else ChatLane(obj)
-
-
-def chat_lanes(cfg) -> list:
-    """The lanes of the configured chat agents for a chat process: ``AgentRunner`` objects that nothing
-    ticks, each with its own connection to the shared store. Building one starts no session, runs no git
-    and calls nothing remote; ``serve_chat`` asks Mesh who each agent is."""
-    from .runner import AgentRunner
-    from .store import Store
-    wanted = set(cfg.chat_agents)
-    return [AgentRunner(cfg, a, Store(cfg.state_dir / "runner.sqlite")) for a in cfg.agents if a.name in wanted]

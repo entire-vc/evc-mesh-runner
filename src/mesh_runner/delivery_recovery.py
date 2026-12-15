@@ -17,7 +17,7 @@ from pathlib import Path
 from .interactive import (Tmux, delivery_path, read_delivery, read_meta, read_progress,
                           pid_alive, session_name, meta_path, progress_path)
 from .adapters.base import group_alive, precise_stamp
-from .iterm_transport import process_argv
+from .platform_boundary import PlatformBoundary, default_platform
 from .qa_assignment import native_session_in_argv
 from .tui_driver import Driver, DriverError, _exact
 
@@ -120,19 +120,9 @@ def proven_legacy_unsent(directory: Path, key: str, intent: dict) -> bool:
         return False
 
 
-def _process_argv(pid: int) -> list[str]:
+def _process_argv(pid: int, *, platform: PlatformBoundary | None = None) -> list[str]:
     """Structured OS argv boundary on the supported local platforms; no environment."""
-    if sys.platform == 'darwin':
-        return process_argv(pid)
-    if sys.platform.startswith('linux'):
-        try:
-            with open(f'/proc/{pid}/cmdline', 'rb') as stream:
-                raw = stream.read((1 << 22) + 1)
-            return [x.decode('utf-8', 'replace') for x in raw.rstrip(b'\0').split(b'\0')] \
-                if raw.endswith(b'\0') and len(raw) <= 1 << 22 else []
-        except OSError:
-            pass
-    return []
+    return (platform or default_platform(sys.platform)).process_argv(pid)
 
 
 def _zombie_now(pid: int) -> bool:

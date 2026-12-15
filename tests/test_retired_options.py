@@ -274,9 +274,12 @@ class RunnerOptions(Base):
         self.assertEqual(len(retired), 60)
         self.assertEqual(retired & (RUNNER_OPTIONS | PROTOCOL_KEYS), set())
         fields = {f.name for f in dataclasses.fields(config_mod.RunnerConfig)}
-        # Most retired keys keep fixed fields; removed observers have no runtime fields.
-        self.assertEqual(retired - fields, {"basic_auth_env", "ops_review_wait_registry",
-                                          "ops_review_wait_notifier_id", "receipt_wait_v1"})
+        # Most retired keys keep fixed fields; removed observers and zero-ref options have no runtime fields.
+        self.assertEqual(retired - fields, {
+            "basic_auth_env", "decision_default_proceeds", "decision_live_task_card_wait",
+            "merge_max_runs", "ops_review_wait_registry", "ops_review_wait_notifier_id",
+            "receipt_wait_v1",
+        })
 
 
 class RetiredRunnerOptions(Base):
@@ -309,6 +312,17 @@ class RetiredRunnerOptions(Base):
         plain = self.load()
         for value in ('true', 'false', '7', '"relative"', '[]', '{}'):
             for key in ('ops_review_wait_registry', 'ops_review_wait_notifier_id'):
+                with self.subTest(key=key, value=value), self.assertLogs("mesh_runner", "WARNING") as logs:
+                    cfg = self.load(f"{key} = {value}\n")
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(f"{key} is no longer an option and is ignored", logs.output[0])
+                self.assertFalse(hasattr(cfg, key))
+                self.assertEqual(dataclasses.replace(cfg, config_path=plain.config_path), plain)
+
+    def test_pruned_retired_fields_warn_and_ignore_arbitrary_values(self):
+        plain = self.load()
+        for value in ('true', 'false', '7', '"relative"', '[]', '{}'):
+            for key in ('decision_default_proceeds', 'decision_live_task_card_wait', 'merge_max_runs'):
                 with self.subTest(key=key, value=value), self.assertLogs("mesh_runner", "WARNING") as logs:
                     cfg = self.load(f"{key} = {value}\n")
                 self.assertEqual(len(logs.output), 1)

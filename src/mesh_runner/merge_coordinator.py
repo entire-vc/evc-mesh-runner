@@ -7,6 +7,8 @@ import logging
 import re
 import sqlite3
 import urllib.error
+import threading
+import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import checkout_scope, merge_job, merge_order, prechange_verdict, reviewer_merge, ship_handoff
@@ -17,16 +19,19 @@ from .outcome import from_typed
 from .selection import parse_time
 from .store import Attempt, OPEN
 from .wake import PIPELINE_DONE, foreign_comments, wakes_on_comment
+from . import __version__
+from . import merge_command as merge_command_mod
+from . import progress
+from . import runner_env
+from . import runner_messages
+from . import store as store_mod
+
 
 if TYPE_CHECKING:
     from .runner import AgentRunner
 
 log = logging.getLogger("mesh_runner")
 
-
-def _runner_mod():
-    from . import runner as runner_mod
-    return runner_mod
 
 
 class MergeCoordinator:
@@ -88,10 +93,9 @@ class MergeCoordinator:
         (``⏳ WAIT pipeline:<project>#<id>`` as its last line) keeps the agent asleep until that
         pipeline or the merge request's head pipeline settles, or ``merge_rerun_minutes`` pass."""
         r = self.runner
-        rmod = _runner_mod()
         m = wait.setdefault("merge", {})
         target = str(wait.get("target") or "")
-        since = parse_time(wait.get("since")) or rmod.now()
+        since = parse_time(wait.get("since")) or store_mod.now()
         comments = r.mesh.comments(a.task_id)
         foreign = foreign_comments(comments, r.agent_id, since)
         if foreign and r.cfg.comment_wake == "addressed":
@@ -139,11 +143,11 @@ class MergeCoordinator:
         head = str(mr.get("sha") or "")
         if not (m.get("job_trigger") or m.get("external_ship")) and head != m["sha"] \
                 and re.fullmatch(r"[0-9a-f]{40,64}", head) \
-                and int(m.get("follows", 0) or 0) < rmod.MERGE_FOLLOWS:
+                and int(m.get("follows", 0) or 0) < runner_env.MERGE_FOLLOWS:
             # A server rebase moved the head. Not a verdict: the gate re-reads the review evidence
             # and carries the SHIP over only when the MR's own diff is unchanged, else it refuses
             # and that refusal wakes the author. Bounded, so a head that keeps moving still wakes.
-            m["history"] = (list(m.get("history") or []) + [f"{rmod.iso()} head {m['sha'][:12]} -> {head[:12]}"])[-rmod.MERGE_HISTORY:]
+            m["history"] = (list(m.get("history") or []) + [f"{store_mod.iso()} head {m['sha'][:12]} -> {head[:12]}"])[-runner_env.MERGE_HISTORY:]
             m.update(sha=head, runs=0, follows=int(m.get("follows", 0) or 0) + 1)
             for k in ("obs", "pipeline", "first_run", "last_run", "delegate", "delegate_errors"):
                 m.pop(k, None)             # a lead's merge-only card names the old head: its gate refuses it
@@ -175,7 +179,6 @@ class MergeCoordinator:
         return obs
 
     def merge_result(self, a: Attempt, wait: dict, m: dict, mr: dict, result: tuple[int, str]) -> str:
-        rmod = _runner_mod()
         rc, tail = result
         if m.get("job_trigger"):
             # One source event buys one gate invocation, never a delayed CI retry, a
@@ -184,7 +187,7 @@ class MergeCoordinator:
                     + self._call("_merge_tail", self.merge_tail, result))
         lines = [ln for ln in tail.splitlines() if ln.strip()]
         last = lines[-1] if lines else ""
-        m["history"] = (list(m.get("history") or []) + [f"{rmod.iso()} exit {rc}: {last.strip()[:160]}"])[-rmod.MERGE_HISTORY:]
+        m["history"] = (list(m.get("history") or []) + [f"{store_mod.iso()} exit {rc}: {last.strip()[:160]}"])[-runner_env.MERGE_HISTORY:]
         queued = MERGE_QUEUED.match(last)
         if queued:
             pipeline = queued["target"]
@@ -214,12 +217,11 @@ class MergeCoordinator:
         owner). On a merge-only card the runner also leaves a note there, so the author's side quotes
         the cause if that card is closed anyway."""
         r = self.runner
-        rmod = _runner_mod()
         target = wait["target"]
         project = target.rsplit("!", 1)[0]
         user = r.agent.gitlab_username
         who = f"{r.agent.name}'s GitLab identity" + (f" (`{user}`)" if user else "")
-        m["history"] = (list(m.get("history") or []) + [f"{rmod.iso()} {rmod.MERGER_NO_ACCESS}"])[-rmod.MERGE_HISTORY:]
+        m["history"] = (list(m.get("history") or []) + [f"{store_mod.iso()} {runner_env.MERGER_NO_ACCESS}"])[-runner_env.MERGE_HISTORY:]
         try:
             task = r.mesh.task(a.task_id)
             task = task.get("task", task) if isinstance(task, dict) else {}
@@ -228,12 +230,12 @@ class MergeCoordinator:
             labels = []
         merge_only = reviewer_merge.LABEL in labels
         if merge_only:
-            r._comment(a.task_id, f"{rmod.NO_ACCESS_NOTE} {target} @{m['sha']}: {who} gets 404 for this merge "
+            r._comment(a.task_id, f"{runner_env.NO_ACCESS_NOTE} {target} @{m['sha']}: {who} gets 404 for this merge "
                        f"request, which the runner reads as open: no access to {project} "
-                       f"({rmod.MERGER_NO_ACCESS}).", key=f"merge-no-access|{a.id}|{m['sha']}")
+                       f"({runner_env.MERGER_NO_ACCESS}).", key=f"merge-no-access|{a.id}|{m['sha']}")
         keep = "Do not close this merge-only card: reuse" if merge_only else "Reuse"
         tail = self._call("_merge_tail", self.merge_tail, result)
-        return (f"{rmod.MERGER_NO_ACCESS}: the merge gate for MR {target} got 404 under {who}, while the runner "
+        return (f"{runner_env.MERGER_NO_ACCESS}: the merge gate for MR {target} got 404 under {who}, while the runner "
                 f"reads the merge request as open: this identity cannot see {project}. It is not a missing MR. "
                 f"{keep} or file a `kind:ops` access card for the access owner to give "
                 f"{user or 'this identity'} access to {project}, `wait_for on=card` on it, then declare "
@@ -245,7 +247,6 @@ class MergeCoordinator:
         (the lead closing it says why), else its last comment, bounded; comments that cannot be read
         leave the cause unnamed rather than hold the wake."""
         r = self.runner
-        rmod = _runner_mod()
         if t is None:
             t = r.mesh.task(card)
             t = t.get("task", t) if isinstance(t, dict) else None
@@ -263,10 +264,10 @@ class MergeCoordinator:
         said = [c for c in own if not str(c.get("body") or "").lstrip().startswith("[runner]")]
         pick = (said or own or notes)[-1:]          # the lead's own words beat a runner note after them
         cause = " ".join(str(pick[0].get("body") or "").split()) if pick else ""
-        if len(cause) > rmod.MERGE_ONLY_REASON_CHARS:
-            cause = cause[:rmod.MERGE_ONLY_REASON_CHARS - 1] + "…"
-        if any(rmod.NO_ACCESS_NOTE in str(c.get("body") or "") and target in str(c.get("body") or "") for c in notes):
-            cause = f"({rmod.MERGER_NO_ACCESS}) " + cause
+        if len(cause) > runner_env.MERGE_ONLY_REASON_CHARS:
+            cause = cause[:runner_env.MERGE_ONLY_REASON_CHARS - 1] + "…"
+        if any(runner_env.NO_ACCESS_NOTE in str(c.get("body") or "") and target in str(c.get("body") or "") for c in notes):
+            cause = f"({runner_env.MERGER_NO_ACCESS}) " + cause
         return cat, cause or "no comment says why"
 
     def merge_to_lead(self, a: Attempt, wait: dict, m: dict, result: tuple[int, str]) -> str:
@@ -280,7 +281,6 @@ class MergeCoordinator:
 
         '' = handed over, or a transient failure retried with the next gate run; else the wake text."""
         r = self.runner
-        rmod = _runner_mod()
         target = wait["target"]
         project, iid = target.rsplit("!", 1)
 
@@ -292,7 +292,7 @@ class MergeCoordinator:
 
         def retry(why: str) -> str:
             m["delegate_errors"] = int(m.get("delegate_errors", 0) or 0) + 1
-            return tell(why) if m["delegate_errors"] >= rmod.MERGE_ENV_RETRIES else ""
+            return tell(why) if m["delegate_errors"] >= runner_env.MERGE_ENV_RETRIES else ""
 
         try:
             task = r.mesh.task(a.task_id)
@@ -346,7 +346,7 @@ class MergeCoordinator:
             cat, cause = closed
             m.pop("delegate_errors", None)
             m["history"] = (list(m.get("history") or [])
-                            + [f"{rmod.iso()} merge-only #{card[:8]} already {cat}"])[-rmod.MERGE_HISTORY:]
+                            + [f"{store_mod.iso()} merge-only #{card[:8]} already {cat}"])[-runner_env.MERGE_HISTORY:]
             r._comment(a.task_id, f"merge gate: MR {target} @{m['sha'][:12]}: the merge-only card #{card[:8]} "
                        f"({ours.name}) for this head is already {cat} without the merge; it is not handed on "
                        f"again. Cause: {cause}",
@@ -359,9 +359,9 @@ class MergeCoordinator:
                     f"`wait_for on=card` on it); then move #{card[:8]} back to todo and declare `wait_for on=merge` "
                     "again, and the lead's gate runs anew.")
         m.pop("delegate_errors", None)
-        m["delegate"] = {"card": card, "lane": ours.name, "lead_id": str(lead["id"]), "at": rmod.iso()}
+        m["delegate"] = {"card": card, "lane": ours.name, "lead_id": str(lead["id"]), "at": store_mod.iso()}
         m["history"] = (list(m.get("history") or [])
-                        + [f"{rmod.iso()} handed to {ours.name}: #{card[:8]}"])[-rmod.MERGE_HISTORY:]
+                        + [f"{store_mod.iso()} handed to {ours.name}: #{card[:8]}"])[-runner_env.MERGE_HISTORY:]
         r._comment(a.task_id, f"merge gate: MR {target} @{m['sha'][:12]} passed every check, but this lane's "
                    f"GitLab identity may not merge into its target. The merge goes to {ours.name}: merge-only "
                    f"card #{card[:8]}, run under {ours.name}'s identity. This card keeps waiting on the merge "
@@ -404,7 +404,6 @@ class MergeCoordinator:
         lead's own gate said MERGE RIGHTS for this head (the lead's runner note on that card, written
         by the lead): nobody in the chain can merge, the author is told as well as the lead."""
         r = self.runner
-        rmod = _runner_mod()
         d = m["delegate"]
         card, lane = str(d.get("card") or ""), str(d.get("lane") or "the lead")
         target = wait["target"]
@@ -417,7 +416,7 @@ class MergeCoordinator:
             notes = [] if cat else r.mesh.comments(card)
         except Exception as e:                 # noqa: BLE001
             m["delegate_errors"] = int(m.get("delegate_errors", 0) or 0) + 1
-            if m["delegate_errors"] >= rmod.MERGE_DELEGATE_READS:
+            if m["delegate_errors"] >= runner_env.MERGE_DELEGATE_READS:
                 return (f"cannot read the merge-only card #{card[:8]} ({lane}) for MR {target} "
                         f"({type(e).__name__}); check it and the merge request yourself")
             return ""
@@ -433,7 +432,7 @@ class MergeCoordinator:
         handed = parse_time(d.get("at"))
         floor = handed - dt.timedelta(minutes=1) if handed else None
         for c in notes if lead_id else ():
-            hit = rmod.LEAD_RIGHTS_NOTE.match(str(c.get("body") or ""))
+            hit = runner_env.LEAD_RIGHTS_NOTE.match(str(c.get("body") or ""))
             author = str(c.get("author_id") or (c.get("author") or {}).get("id") or "")
             made = parse_time(c.get("created_at"))
             if floor and made and made < floor:
@@ -447,17 +446,16 @@ class MergeCoordinator:
     def merge_start(self, a: Attempt, wait: dict, m: dict, mr: dict) -> str:
         """Start the next gate run when one is due ('' = not now, or a wake text)."""
         r = self.runner
-        rmod = _runner_mod()
         if r.paused() or (m.get("external_ship") and r.pool.disk_hold()):
             return ""                          # observe the MR while starts are held
         runs = int(m.get("runs", 0) or 0)
         last = parse_time(m.get("last_run"))
         if runs:
             obs = self._call("_merge_obs", self.merge_obs, mr, m.get("pipeline"), m.get("obs"))
-            if obs == m.get("obs") and last and rmod.now() - last < dt.timedelta(minutes=r.cfg.merge_rerun_minutes):
+            if obs == m.get("obs") and last and store_mod.now() - last < dt.timedelta(minutes=r.cfg.merge_rerun_minutes):
                 return ""
             started = parse_time(m.get("first_run"))
-            if started and rmod.now() - started >= dt.timedelta(hours=r.cfg.merge_queue_hours):
+            if started and store_mod.now() - started >= dt.timedelta(hours=r.cfg.merge_queue_hours):
                 history = "\n".join(m.get("history") or [])
                 return (f"the merge gate ran {runs} times for MR {wait['target']} and it is still queued after "
                         f"{r.cfg.merge_queue_hours:g} h. Re-arm with `wait_for on=merge` (not on=mr, which never runs "
@@ -471,7 +469,7 @@ class MergeCoordinator:
             env = r._fresh_env(reason="merge-gate")
         except Exception as e:                 # noqa: BLE001 - the lane's identity could not be built
             m["env_errors"] = int(m.get("env_errors", 0)) + 1
-            if m["env_errors"] >= rmod.MERGE_ENV_RETRIES:
+            if m["env_errors"] >= runner_env.MERGE_ENV_RETRIES:
                 return f"cannot run the merge gate for MR {wait['target']}: {str(e)[:200]}"
             return ""
         m.pop("env_errors", None)
@@ -487,7 +485,7 @@ class MergeCoordinator:
             source = m["job_trigger"]
             try:
                 observed = merge_job.read(r.gitlab, source)
-                state, why = merge_job.condition(observed, wait.get("since", ""), rmod.now())
+                state, why = merge_job.condition(observed, wait.get("since", ""), store_mod.now())
             except ValueError as e:
                 return f"merge-on-job refused: {e}; no gate run, overlap=false"
             except urllib.error.HTTPError as e:
@@ -498,17 +496,17 @@ class MergeCoordinator:
                 return ""
             if state != "running":
                 return f"merge-on-job refused: {why}; no gate run, overlap=false"
-            receipt = {"phase": "claimed", "runner_version": rmod.__version__,
+            receipt = {"phase": "claimed", "runner_version": __version__,
                        "source": merge_job.reference(source),
                        "target": wait["target"], "target_sha": m["sha"],
                        "registered_at": wait.get("since"), "source_started_at": observed["started_at"],
-                       "observed_at": rmod.iso(), "overlap": False}
+                       "observed_at": store_mod.iso(), "overlap": False}
             # Persist intent BEFORE creating any subprocess. Ambiguous crash outcomes
             # fail closed instead of replaying the source event.
             if not r.store.add_mark(merge_job.CLAIM_OWNER, a.task_id, merge_job.key(wait), json.dumps(receipt)):
                 return self._call("_merge_job_finished", self.merge_job_finished, a, wait, mr, None)
             m["job_receipt"] = receipt
-        m["runs"], m["last_run"] = runs + 1, rmod.iso()
+        m["runs"], m["last_run"] = runs + 1, store_mod.iso()
         m.setdefault("first_run", m["last_run"])
         m["obs"] = self._call("_merge_obs", self.merge_obs, mr, m.get("pipeline"), m.get("obs"))
         argv = render_argv(r.cfg.merge_command, wait["target"], m["sha"])
@@ -523,9 +521,9 @@ class MergeCoordinator:
                 # This thread has its own connection; never interleave a lane's
                 # transaction with the durable completion of an external effect.
                 try:
-                    store = rmod.Store(r.store.path)
+                    store = store_mod.Store(r.store.path)
                     try:
-                        done = dict(receipt, phase="finished", rc=result[0], completed_at=rmod.iso())
+                        done = dict(receipt, phase="finished", rc=result[0], completed_at=store_mod.iso())
                         store.mark(merge_job.CLAIM_OWNER, a.task_id, merge_job.key(wait), json.dumps(done))
                     finally:
                         store.close()
@@ -533,7 +531,7 @@ class MergeCoordinator:
                     result = (-1, "merge-job completion could not be persisted; inspect the merge request")
             job["result"] = result              # publish only after durable completion
 
-        job["thread"] = rmod.threading.Thread(target=work, name=f"merge-{a.task8}", daemon=True)
+        job["thread"] = threading.Thread(target=work, name=f"merge-{a.task8}", daemon=True)
         r._merge_jobs[a.id] = job
         job["thread"].start()
         log.info("%s: #%s merge gate run %s for %s", r.agent.name, a.task8, m["runs"], wait["target"])
@@ -572,7 +570,6 @@ class MergeCoordinator:
         stays unreadable. Read fresh every time: a ``merge-after:`` line added or removed while the wait
         stands counts at the next run."""
         r = self.runner
-        rmod = _runner_mod()
         try:
             task = r.mesh.task(a.task_id)
             task = task.get("task", task) if isinstance(task, dict) else None
@@ -581,7 +578,7 @@ class MergeCoordinator:
             text = merge_order.description(task)
         except Exception as e:                 # noqa: BLE001 - unreadable: never assumed without an order
             m["order_errors"] = int(m.get("order_errors", 0) or 0) + 1
-            if m["order_errors"] >= rmod.MERGE_ENV_RETRIES:
+            if m["order_errors"] >= runner_env.MERGE_ENV_RETRIES:
                 return (f"cannot read the card to check its merge order ({type(e).__name__}); the merge gate "
                         "did not run. Declare `wait_for on=merge` again once the card reads.")
             return None
@@ -596,7 +593,7 @@ class MergeCoordinator:
             return ""
         if state == merge_order.MISSING:
             m["order_missing"] = int(m.get("order_missing", 0) or 0) + 1
-            if m["order_missing"] >= rmod.MERGE_ENV_RETRIES:
+            if m["order_missing"] >= runner_env.MERGE_ENV_RETRIES:
                 state = merge_order.BROKEN
         if state == merge_order.BROKEN:
             m.pop("order", None)
@@ -614,7 +611,6 @@ class MergeCoordinator:
         gets, before anything is merged. '' = not such a card, or all matches; None = the card
         could not be read yet (retry)."""
         r = self.runner
-        rmod = _runner_mod()
         try:
             task = r.mesh.task(a.task_id)
             task = task.get("task", task) if isinstance(task, dict) else None
@@ -626,12 +622,12 @@ class MergeCoordinator:
             # deferred (the card might be merge-only, and then its identity is checked first);
             # a read that keeps failing wakes the agent like an unbuildable env does.
             m["task_errors"] = int(m.get("task_errors", 0)) + 1
-            if m["task_errors"] >= rmod.MERGE_ENV_RETRIES:
+            if m["task_errors"] >= runner_env.MERGE_ENV_RETRIES:
                 return f"cannot read the card to check the merge request ({type(e).__name__}); not merging"
             return None
         m.pop("task_errors", None)
         if m.get("external_ship"):
-            if (task.get("assignee_id") != r.agent_id or r.cats.category(task) not in rmod.WORKING
+            if (task.get("assignee_id") != r.agent_id or r.cats.category(task) not in runner_env.WORKING
                     or task.get("human_gate") or not ship_handoff.repo_allowed(
                         r.mesh, r.gitlab.base_url, r.lane_repos, r.access.current, a.task_id, wait["target"])):
                 return "external SHIP: the author or repository no longer admits this merge"
@@ -663,23 +659,21 @@ class MergeCoordinator:
 
     def run_merge_command(self, argv: list[str], env: dict) -> tuple[int, str]:
         r = self.runner
-        rmod = _runner_mod()
-        return rmod.run_merge_command(argv, env, cwd=r.cfg.merge_command_cwd,
+        return merge_command_mod.run(argv, env, cwd=r.cfg.merge_command_cwd,
                                       timeout_minutes=r.cfg.merge_timeout_minutes,
                                       write_policy=r._lane_write_policy)
 
     def ship_since(self, task: dict, comments: list[dict], since: dt.datetime) -> bool:
         """A SHIP verdict on the current head was posted after ``since``."""
         r = self.runner
-        from .review_coordinator import ReviewCoordinator
         verdict = self._call(
             "_verdict_event",
-            lambda *a, **kw: ReviewCoordinator.for_runner(r).verdict_event(*a, **kw),
+            lambda *a, **kw: r._coord("review").verdict_event(*a, **kw),
             comments,
             since,
             lambda: self._call(
                 "_task_heads",
-                lambda tid: ReviewCoordinator.for_runner(r).task_heads(tid),
+                lambda tid: r._coord("review").task_heads(tid),
                 task["id"],
             ),
             task=task,
@@ -693,13 +687,10 @@ class MergeCoordinator:
         without a commit does not count; the agent's own comment counts only as a plain verdict line
         (``review_own_verdict_pattern``), as in ``_verdict_event``."""
         r = self.runner
-        rmod = _runner_mod()
-        from .review_coordinator import ReviewCoordinator
-        from .wake_dispatcher import WakeDispatcher
         sha = str(row.get("sha") or "").lower()
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
             return False
-        rev_coord = ReviewCoordinator.for_runner(r)
+        rev_coord = r._coord("review")
         theirs = self._call("_verdict_re", lambda: rev_coord.verdict_re())
         mine = self._call("_verdict_re", lambda own=True: rev_coord.verdict_re(own=own), own=True)
         home = prechange_verdict.resolve_home(getattr(r, "cfg", None))
@@ -707,12 +698,12 @@ class MergeCoordinator:
         newest: tuple[dt.datetime, str] | None = None
         elsewhere = self._call(
             "_mr_cards_elsewhere",
-            lambda att, mr_row, tgt: WakeDispatcher.for_runner(r).mr_cards_elsewhere(att, mr_row, tgt),
+            lambda att, mr_row, tgt: r._coord("wake").mr_cards_elsewhere(att, mr_row, tgt),
             a, row, target,
         )
         for tid in [a.task_id] + elsewhere:
             route = prechange_verdict.lookup_route(tid, home, r.mesh)
-            if route.error or (not route.inactive and (route.known or r._has_durable_prechange_mark(tid))):
+            if route.error or (not route.inactive and (route.known or self._call("_has_durable_prechange_mark", r._coord("gate").has_durable_prechange_mark, tid))):
                 return False
             card_comments = r.mesh.comments(tid, limit=100)
             if route.inactive and (route.closed_at is not None or opened_at is not None):
@@ -732,9 +723,9 @@ class MergeCoordinator:
                     continue
                 verdicts = []
                 for m in pattern.finditer(body):
-                    line = rmod.verdict_line(body, m)[0]
+                    line = runner_messages.verdict_line(body, m)[0]
                     named = (m.groupdict().get("sha") or "").lower()
-                    if named and sha.startswith(named) and not rmod.ENUMERATED_VERDICTS.search(line):
+                    if named and sha.startswith(named) and not runner_env.ENUMERATED_VERDICTS.search(line):
                         verdicts.append(m.groupdict().get("verdict") or "")
                 if verdicts:
                     at = parse_time(c.get("created_at"))
@@ -764,23 +755,20 @@ class MergeCoordinator:
         the author's own verdict, a gated card, a paused lane, a verdict someone else spoke after (the
         author reads that in a session), or a second time for the same verdict."""
         r = self.runner
-        rmod = _runner_mod()
-        from .review_coordinator import ReviewCoordinator
-        from .wake_dispatcher import WakeDispatcher
         tid = task["id"]
         if not r.merge_enabled or task.get("human_gate") or r.paused():
             return False
         external = None
         if mode == "review":
             fed = str((r._review_why.get(tid) or {}).get("event") or "")
-            if not fed.startswith(rmod.SHIP_PREFIX):
+            if not fed.startswith(runner_env.SHIP_PREFIX):
                 return False
             since = parse_time((r._review_why.get(tid) or {}).get("since"))
             comments = r._comments(tid)
         elif mode == "work":
             fed = ""
             if r.store.previous_work(r.agent.name, tid, "") is None:
-                if task.get("assignee_id") != r.agent_id or r.cats.category(task) not in rmod.WORKING:
+                if task.get("assignee_id") != r.agent_id or r.cats.category(task) not in runner_env.WORKING:
                     return False
                 review = r.store.latest_review(tid)
                 if not review or not review.turns or review.state != "completed" or review.agent == r.agent.name:
@@ -788,7 +776,7 @@ class MergeCoordinator:
                 reviewer = next((ar.agent_id for ar in r.lanes if ar.agent.name == review.agent), "")
                 if not reviewer or reviewer == r.agent_id:
                     return False
-                external = ship_handoff.latest(r.mesh, tid, review, reviewer, rmod.CLOCK_SLACK)
+                external = ship_handoff.latest(r.mesh, tid, review, reviewer, runner_env.CLOCK_SLACK)
                 if external is None:
                     return False
                 since = external[1]
@@ -797,7 +785,7 @@ class MergeCoordinator:
                 comments = r._comments(tid)
                 own = self._call(
                     "_own_work",
-                    lambda t_id, cmts: ReviewCoordinator.for_runner(r).own_work(t_id, cmts),
+                    lambda t_id, cmts: r._coord("review").own_work(t_id, cmts),
                     tid, comments,
                 )
                 since = own[1] if own else None
@@ -806,7 +794,7 @@ class MergeCoordinator:
         if since is None:
             return False
         hit: list = []
-        rev_coord = ReviewCoordinator.for_runner(r)
+        rev_coord = r._coord("review")
         # For an external handoff a newer stale verdict still supersedes an older one. Check the
         # current head only after selecting the newest verdict.
         event = self._call(
@@ -818,15 +806,15 @@ class MergeCoordinator:
             hit,
             task=task,
         )
-        if not event.startswith(rmod.SHIP_PREFIX) or not hit or (fed and event != fed):
+        if not event.startswith(runner_env.SHIP_PREFIX) or not hit or (fed and event != fed):
             return False
         verdict = hit[0]
         signature = f"{verdict.get('id') or verdict.get('created_at') or ''}|{event}"[:400]
-        seen = r.store.mark(r.agent.name, tid, rmod.SHIP_MERGE_MARK)
+        seen = r.store.mark(r.agent.name, tid, runner_env.SHIP_MERGE_MARK)
         if seen and seen[0] == signature:
             return False                       # once per verdict: declared or refused already
         by = verdict.get("author_id") or (verdict.get("author") or {}).get("id")
-        who, _, line = event[len(rmod.SHIP_PREFIX):].partition(": ")
+        who, _, line = event[len(runner_env.SHIP_PREFIX):].partition(": ")
         if by == r.agent_id or who.strip().casefold() in {h.casefold() for h in (*r.own_handles,
                                                                                       r.agent_id) if h}:
             return False                       # the author's own verdict passes no merge gate
@@ -835,7 +823,7 @@ class MergeCoordinator:
             author = c.get("author_id") or (c.get("author") or {}).get("id")
             if author not in (by, r.agent_id) and not (c.get("body") or "").startswith("[runner"):
                 return False                   # someone else spoke after the verdict: the author reads it
-        named = rmod.SHIP_SHA.search(line)
+        named = runner_env.SHIP_SHA.search(line)
         if not named:
             return False
         try:
@@ -875,7 +863,7 @@ class MergeCoordinator:
             return False
         note = merge_order.verdict_note(r.mesh, r.gitlab, r.cats, task, after, head)
         outcome = from_typed({"kind": "wait"}, {"kind": "merge", "project_path": project, "mr_iid": iid,
-                                                "after_sha": head, "note": note}, rmod.now(), task["id"][:8], merge=True)
+                                                "after_sha": head, "note": note}, store_mod.now(), task["id"][:8], merge=True)
         if outcome.kind != "merge":
             return False
         if after:
@@ -899,12 +887,12 @@ class MergeCoordinator:
         except (MeshError, OSError) as e:
             log.info("%s: #%s runner merge wait refused (%s); the author is fed", r.agent.name, task["id"][:8], e)
             # once per verdict: the ordinary path takes over
-            r.store.mark(r.agent.name, tid, rmod.SHIP_MERGE_MARK, signature)
+            r.store.mark(r.agent.name, tid, runner_env.SHIP_MERGE_MARK, signature)
             r._finish(r.store.get(a.id) or a, "aborted", f"runner merge wait refused: {e}"[:300])
             return False
         r.store.update(a, checkout={})        # Mesh released it with the declaration
         row = (res or {}).get("wait") or {}
-        started = rmod.iso()
+        started = store_mod.iso()
         wait = {"kind": "merge", "target": outcome.target, "handle": "", "line": outcome.line[:400], "until": "",
                 "since": str(row.get("created_at") or started), "started": started, "note": outcome.note,
                 "merge": {**outcome.extra["merge"], "runs": 0}, "runner_declared": "ship",
@@ -914,7 +902,7 @@ class MergeCoordinator:
         # never started: the start is set aside (starting -> ready) and parked without a turn (ready -> waiting)
         r.life.to_ready(a, note="merge wait declared by the runner on SHIP")
         r.life.to_waiting(a, wait=wait)
-        r.store.mark(r.agent.name, tid, rmod.SHIP_MERGE_MARK, signature)
+        r.store.mark(r.agent.name, tid, runner_env.SHIP_MERGE_MARK, signature)
         if mode == "review":
             r.store.mark(r.agent.name, tid, "review_fed", a.id)
             r._review_why.pop(tid, None)
@@ -930,8 +918,8 @@ class MergeCoordinator:
         # its thread; the next regular check comes after wake_poll_seconds, as for any waiting attempt.
         current = r.store.get(a.id)
         if current and current.state == "waiting":
-            r._last_wake_check[a.id] = rmod.time.monotonic()
-            wake_fn = getattr(r, "_wake_budgeted", None) or WakeDispatcher.for_runner(r).wake_budgeted
+            r._last_wake_check[a.id] = time.monotonic()
+            wake_fn = getattr(r, "_wake_budgeted", None) or r._coord("wake").wake_budgeted
             r._guard(current, "wake", wake_fn)
         return True
 
@@ -942,15 +930,14 @@ class MergeCoordinator:
         hand-back waited for the start phase of the next tick, which on a busy lane came minutes later.
         Nothing to do costs one lock; a card the reviewer's turn still holds is looked at again shortly."""
         r = self.runner
-        rmod = _runner_mod()
         if r._ship_pass:
             return
         due = r.ship_due.take(r.agent.name)
         if not due:
             return
         r._ship_pass = True
-        step = rmod.progress.current_step()
-        rmod.progress.step("ship")
+        step = progress.current_step()
+        progress.step("ship")
         try:
             for tid in due:
                 try:
@@ -963,12 +950,11 @@ class MergeCoordinator:
         finally:
             r._ship_pass = False
             if step:
-                rmod.progress.step(step)
+                progress.step(step)
 
     def ship_due_one(self, tid: str, task: dict | None = None) -> bool:
         """One handed-back card; True = look again shortly while the review settles."""
         r = self.runner
-        rmod = _runner_mod()
         if r.store.open_for_task(r.agent.name, tid):
             return False                       # an attempt holds the card: its own paths read the verdict
         if r._local_writer(tid):
@@ -983,7 +969,7 @@ class MergeCoordinator:
             category = r.cats.category(task)
         except (MeshError, OSError):
             return False                       # the start path reads it again
-        if task.get("assignee_id") != r.agent_id or category not in rmod.WORKING:
+        if task.get("assignee_id") != r.agent_id or category not in runner_env.WORKING:
             return False                       # not handed back to this lane (a review stays with the feed)
         if r.hold_reason(task, "work"):
             return False
@@ -995,7 +981,6 @@ class MergeCoordinator:
         """A review turn let its card go: the authors of the card on this runner look at it at their next
         step (a hand-back with SHIP gets its merge wait then) and a lane asleep between ticks wakes."""
         r = self.runner
-        rmod = _runner_mod()
         if a.mode != "review" or not r.lanes:
             return
         here = {ar.agent.name for ar in r.lanes}
@@ -1004,7 +989,7 @@ class MergeCoordinator:
             task = r._safe_task(a.task_id)
         except OSError:
             task = None
-        if task and r.cats.category(task) in rmod.WORKING:
+        if task and r.cats.category(task) in runner_env.WORKING:
             authors.extend(ar.agent.name for ar in r.lanes if ar.agent.name not in (*authors, r.agent.name)
                            and ar.agent_id and ar.agent_id == task.get("assignee_id"))
         r.ship_due.add(authors, a.task_id, poke=True)

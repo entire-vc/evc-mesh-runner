@@ -117,7 +117,6 @@ class Suppressed(Bench):
     def test_stale_state_or_generation_gets_no_receipt(self):
         r, a, t, gl = self.setup_wait(self.ci())
         live = r.store.get(a.id)
-        real = r.store.get
         r.store.update(a, state='ready')                         # moved on while we observed
         r._wake_one(live)
         self.assertEqual(self.receipts(r), [])
@@ -140,7 +139,7 @@ class Suppressed(Bench):
             out = real(*args, **kw)
             r.store.update(a, wait=fresh)                        # the agent re-declared mid-observation
             return out
-        with mock.patch('mesh_runner.runner.wake_check', observe_then_redeclare):
+        with mock.patch('mesh_runner.wake.check', observe_then_redeclare):
             r._wake_one(live)
         stored = r.store.get(a.id)
         self.assertEqual(stored.wait, fresh)                     # new started preserved

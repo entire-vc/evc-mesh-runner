@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 
 from fakes import calls
-from mesh_runner import runner as runner_mod
+from mesh_runner import runner_env, runner_messages
 from mesh_runner.workspace import RepoSpec
 import test_headless_quota_unbound as quota
 from test_headless_quota_unbound import LIMIT, SERVER, VERSION
@@ -66,7 +66,7 @@ class UnsentScopeChanged(quota.HeadlessKimiQuota):
         self.r.settle_finished()                          # quiet clock starts
         self.r.settle_finished()
         self.assertEqual(self.r.store.get(a.id).state, "unknown")
-        self.age_quiet_clock(runner_mod.UNKNOWN_QUIET_MINUTES - 1)
+        self.age_quiet_clock(runner_messages.UNKNOWN_QUIET_MINUTES - 1)
         self.r.settle_finished()
         self.assertEqual(self.r.store.get(a.id).state, "unknown", "not before N minutes")
         self.age_quiet_clock(2)
@@ -151,8 +151,8 @@ class WorkspaceOrder(quota.HeadlessKimiQuota):
 class SameWorkspaces(unittest.TestCase):
 
     def test_same_workspaces_is_a_set_of_paths(self):
-        self.assertTrue(runner_mod.same_workspaces(["/a", "/b"], ["/b", "/a"]))
-        self.assertFalse(runner_mod.same_workspaces(["/a"], ["/a", "/b"]))
-        self.assertFalse(runner_mod.same_workspaces(["/a", "/a"], ["/a", "/b"]))
-        self.assertFalse(runner_mod.same_workspaces(None, []))
-        self.assertTrue(runner_mod.same_workspaces([], []))
+        self.assertTrue(runner_env.same_workspaces(["/a", "/b"], ["/b", "/a"]))
+        self.assertFalse(runner_env.same_workspaces(["/a"], ["/a", "/b"]))
+        self.assertFalse(runner_env.same_workspaces(["/a", "/a"], ["/a", "/b"]))
+        self.assertFalse(runner_env.same_workspaces(None, []))
+        self.assertTrue(runner_env.same_workspaces([], []))

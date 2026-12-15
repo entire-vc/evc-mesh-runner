@@ -121,7 +121,7 @@ class HeldReady(Bench):
                     self.agent.workspace_wait_release_minutes = 0
                 if refusal == 'inventory':
                     os.mkfifo(source/'unsupported.fifo')
-                target = ('mesh_runner.runner.group_alive' if refusal == 'writer' else
+                target = ('mesh_runner.adapters.base.group_alive' if refusal == 'writer' else
                           'mesh_runner.checkpoint.shutil.disk_usage')
                 value = True if refusal == 'writer' else type('D', (), {'free': 0})()
                 with patch(target, return_value=value) if refusal in ('writer', 'disk') else nullcontext():

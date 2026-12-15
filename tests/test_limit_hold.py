@@ -171,7 +171,7 @@ class UnswitchedLimitHoldsTheResume(unittest.TestCase):
         self.bench(notice)
         clock, wall = [1000.0], [start]
         with mock.patch('mesh_runner.runner.time.monotonic', side_effect=lambda: clock[0]), \
-                mock.patch('mesh_runner.runner.now', side_effect=lambda: wall[0].astimezone(dt.timezone.utc)):
+                mock.patch('mesh_runner.store.now', side_effect=lambda: wall[0].astimezone(dt.timezone.utc)):
             self.limit_turn(1)
             if restart:                  # the runner restarts: a new process, a new monotonic clock, same store
                 self.runner = AgentRunner(self.cfg, self.agent, self.store)
@@ -208,7 +208,7 @@ class UnswitchedLimitHoldsTheResume(unittest.TestCase):
 
     def test_a_pool_change_before_the_restarted_runner_reads_the_hold_lifts_it(self):
         self.bench("⎿ You've hit your 5-hour limit · resets 4am (Europe/Moscow)")
-        with mock.patch('mesh_runner.runner.now', side_effect=lambda: at(2, 12).astimezone(dt.timezone.utc)):
+        with mock.patch('mesh_runner.store.now', side_effect=lambda: at(2, 12).astimezone(dt.timezone.utc)):
             self.limit_turn(1)
             a = self.store.get(self.attempt_id)
             restarted = AgentRunner(self.cfg, self.agent, self.store)
@@ -220,7 +220,7 @@ class UnswitchedLimitHoldsTheResume(unittest.TestCase):
 
     def test_a_confirmed_pool_change_lifts_the_hold_for_good(self):
         self.bench("⎿ You've hit your 5-hour limit · resets 4am (Europe/Moscow)")
-        with mock.patch('mesh_runner.runner.now', side_effect=lambda: at(2, 12).astimezone(dt.timezone.utc)):
+        with mock.patch('mesh_runner.store.now', side_effect=lambda: at(2, 12).astimezone(dt.timezone.utc)):
             self.limit_turn(1)
             a = self.store.get(self.attempt_id)
             self.assertGreater(self.runner._resume_hold_until(a), time.monotonic() + 3600)

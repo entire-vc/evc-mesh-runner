@@ -9,7 +9,8 @@ from unittest import mock
 from fakes import AGENT_ID, FakeMesh, calls, next_turn, task, write_replies
 from test_requeue_on_cap import CapBench
 
-from mesh_runner.runner import GAVE_UP_REFED, GAVE_UP_REFED_NOTE
+from mesh_runner.first_start import GAVE_UP_REFED_NOTE
+from mesh_runner.runner import GAVE_UP_REFED
 
 
 class GaveUpAtTheEndOfTheChain(CapBench):
@@ -83,8 +84,7 @@ class GaveUpAtTheEndOfTheChain(CapBench):
         self.assertIn("waits for a comment", r.hold_reason(got, "work"))
         self.assertIn("until tomorrow (UTC) or until someone writes here", self.bodies(mesh, t)[-1])
         tomorrow = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
-        with mock.patch("mesh_runner.runner.now", return_value=tomorrow), \
-                mock.patch("mesh_runner.store.now", return_value=tomorrow):
+        with mock.patch("mesh_runner.store.now", return_value=tomorrow):
             self.assertEqual(r.hold_reason(got, "work"), "")                 # the next UTC day starts it
         self.assertEqual(r.store.mark(self.agent.name, t["id"], GAVE_UP_REFED)[0],
                          dt.datetime.now(dt.timezone.utc).date().isoformat())

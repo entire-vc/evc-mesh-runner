@@ -161,7 +161,8 @@ class Config(MergeBench):
                       'merge_timeout_minutes = -1\nmerge_queue_hours = 0\nmerge_max_runs = 1.5'):
             with self.subTest(extra=extra), self.assertLogs("mesh_runner", "WARNING") as logs:
                 c = self.load(extra)
-            self.assertEqual((c.merge_timeout_minutes, c.merge_queue_hours, c.merge_max_runs), (15.0, 24.0, 30))
+            self.assertEqual((c.merge_timeout_minutes, c.merge_queue_hours), (15.0, 24.0))
+            self.assertFalse(hasattr(c, "merge_max_runs"))
             self.assertEqual(len([m for m in logs.output if "is no longer an option" in m]), 3)
 
 

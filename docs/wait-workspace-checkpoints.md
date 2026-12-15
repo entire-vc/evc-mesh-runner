@@ -34,6 +34,17 @@ path can resume work. Disabled policy, uncertain ownership, live writers or an
 unverifiable checkpoint retain the source leases. The addressed emergency CLI
 remains restricted to `waiting` attempts.
 
+When changing the clone behind an existing pool name, drain the old leases
+before switching bases. To carry retained leases across a switch, keep their
+old clone admitted as an explicit `pool_alias_of` the configured primary.
+The owner may checkpoint the stopped lease from that alias only if both
+clones still identify the same configured project and the old Git admin and
+worktree links agree in both directions. After verifying the checkpoint it
+retires the old checkout, so normal restore can create a checkout of the new
+clone at the original path. New leases use the current primary throughout.
+Keep the old clone and its checkpoint refs available until the snapshots that
+use its object store have been retired.
+
 Checkpoints live beside the pool in `checkpoints/<owner>/<random-id>` inside a
 0700 directory. The manifest, index and bundle are 0600. Snapshot contents are
 never printed. All tracked, staged, unstaged, untracked and ignored filesystem

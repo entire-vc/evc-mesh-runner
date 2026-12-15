@@ -3,7 +3,9 @@ import unittest
 from unittest.mock import patch
 from fakes import AGENT_ID, FakeMesh, task
 from test_runner import Bench
-from mesh_runner.runner import gate_hold_reason, GATE_HOLD_SECONDS, TASK_HOLD_SECONDS, HOLD_WAKE_GUARD_SECONDS
+from mesh_runner.runner import HOLD_WAKE_GUARD_SECONDS
+from mesh_runner.runner_messages import gate_hold_reason
+from mesh_runner.start_gate import GATE_HOLD_SECONDS, TASK_HOLD_SECONDS
 
 
 class PublicReason(unittest.TestCase):

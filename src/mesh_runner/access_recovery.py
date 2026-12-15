@@ -117,7 +117,7 @@ def consume(runner, payload):
         store.db.close()
 
 
-def command(argv):
+def command(argv, *, runner_cls=None):
     """Owned explicit recheck entrypoint, intended for a credential/permission event handler.
 
     No timer, no alternate account, no CLI-provided proof or arbitrary destination.
@@ -127,9 +127,10 @@ def command(argv):
     import urllib.error
     import urllib.request
     from .config import load
-    from .runner import Runner
     from .mesh import MeshError
     from .extension_service import SecretStore, sign
+    if runner_cls is None:
+        raise RuntimeError("runner_cls is required")
     p = argparse.ArgumentParser(prog="mesh-runner recheck-access")
     p.add_argument("--config", required=True)
     p.add_argument("--agent", required=True)
@@ -150,7 +151,7 @@ def command(argv):
     if not rec or rec.get("workspace_id") != cfg.extension_workspace_id:
         print('{"status":"held","reason":"recovery-install-unavailable"}')
         return 2
-    runner = Runner(cfg, lock=False)
+    runner = runner_cls(cfg, lock=False)
     ar = next((a for a in runner.agents if a.agent.name == args.agent), None)
     raw = held(runner.store, args.agent, args.task)
     if ar and raw:
@@ -186,7 +187,7 @@ def command(argv):
     return 0 if released else 1
 
 
-def notify_command(argv):
+def notify_command(argv, *, runner_cls=None):
     """Owner-host grant ACK trigger. Select existing exact holds; never grant access."""
     import contextlib
     import io
@@ -225,7 +226,7 @@ def notify_command(argv):
         # Reuse the real explicit producer + signed ingress + running consumer.
         # Suppress per-task output; only bounded delivery facts leave this CLI.
         with contextlib.redirect_stdout(io.StringIO()):
-            rc = command(["--config", args.config, "--agent", lane, "--task", task])
+            rc = command(["--config", args.config, "--agent", lane, "--task", task], runner_cls=runner_cls)
         released += rc == 0
     complete = released == len(selected)
     print(packed(dict(status="rechecked" if complete else "notification_pending",

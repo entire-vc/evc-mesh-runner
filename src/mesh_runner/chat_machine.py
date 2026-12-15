@@ -64,7 +64,7 @@ def delete_chat(tmux: Tmux, state_dir: Path, agent: str, thread_id: str, env: di
         if sid and re.fullmatch(r"[0-9a-fA-F-]{8,64}", sid):   # the account may have changed since: side data sits next to the transcript
             side_dirs.append(os.path.join(os.path.dirname(str(meta["transcript"])), sid))
     if not sid:                                         # meta lost: the id is deterministic per chat
-        from .chat_host import session_id_for
+        from .chat_delivery import session_id_for
         sid = session_id_for(thread_id)
     if sid and re.fullmatch(r"[0-9a-fA-F-]{8,64}", sid):
         home = env.get("HOME") or os.path.expanduser("~")

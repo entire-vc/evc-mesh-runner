@@ -30,7 +30,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def environment(ar):
     # Pure routing: do not replace a concurrently running agent's cached env.
     env, harness, _ = ar._route_env(ar._read_env())
-    from .runner import session_env
+    from .runner_env import session_env
     return session_env(env) if harness == "claude" else None
 
 
@@ -227,15 +227,16 @@ def acknowledge(runner, ar, before):
             store.compare_mark(auth.OWNER, task, OUTBOX, value, "")
 
 
-def notify_command(argv):
+def notify_command(argv, *, runner_cls=None):
     """Explicit owner repair-completion notifier; exact route, no credential mutation."""
     from .config import load
-    from .runner import Runner
+    if runner_cls is None:
+        raise RuntimeError("runner_cls is required")
     p = argparse.ArgumentParser(prog="mesh-runner notify-auth-change")
     p.add_argument("--config", required=True)
     p.add_argument("--agent", required=True)
     args = p.parse_args(argv)
-    runner = Runner(load(args.config), lock=False)
+    runner = runner_cls(load(args.config), lock=False)
     try:
         ar = next((ar for ar in runner.agents if ar.agent.name == args.agent), None)
         env = environment(ar) if ar else None
@@ -249,16 +250,17 @@ def notify_command(argv):
         runner.store.db.close()
     # Producer supplies an event, never proof: the signed consumer checks the
     # configured own actor and the current generation, then performs fresh HTTPS.
-    return command(["--config", args.config, "--agent", args.agent, "--profile", profile])
+    return command(["--config", args.config, "--agent", args.agent, "--profile", profile], runner_cls=runner_cls)
 
 
-def command(argv):
+def command(argv, *, runner_cls=None):
     """Owned explicit auth-change notification; consumer supplies all proof."""
     import ipaddress
     from .config import load
-    from .runner import Runner
     from .mesh import MeshError
     from .extension_service import SecretStore, sign
+    if runner_cls is None:
+        raise RuntimeError("runner_cls is required")
     p = argparse.ArgumentParser(prog="mesh-runner recheck-auth")
     p.add_argument("--config", required=True)
     p.add_argument("--agent", required=True)
@@ -276,7 +278,7 @@ def command(argv):
     if not available or not record or record.get("workspace_id") != cfg.extension_workspace_id:
         print('{"status":"held","reason":"recovery-endpoint-unavailable"}')
         return 2
-    runner = Runner(cfg, lock=False)
+    runner = runner_cls(cfg, lock=False)
     try:
         ar = next((ar for ar in runner.agents if ar.agent.name == args.agent), None)
         row = runner.store.mark(auth.OWNER, auth.PREFIX + args.profile, auth.KEY)

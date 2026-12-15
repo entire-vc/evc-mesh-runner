@@ -3,7 +3,6 @@ import copy
 import datetime as dt
 import json
 import os
-import pathlib
 import threading
 from unittest import mock
 from uuid import UUID
@@ -944,8 +943,8 @@ class FirstMove(QueueWait):
 
         write_replies(self.replies, {t['id'][:8]: wait_time(why="approved external window", event_ref="published-window")})
         r.store.update(a, state='ready')                  # the wake: a waiting attempt is spawned from ready
-        with mock.patch('mesh_runner.runner.iso', side_effect=clock), \
-                mock.patch('mesh_runner.runner.now', side_effect=lambda: at or dt.datetime.now(dt.timezone.utc)):
+        with mock.patch('mesh_runner.store.iso', side_effect=clock), \
+                mock.patch('mesh_runner.store.now', side_effect=lambda: at or dt.datetime.now(dt.timezone.utc)):
             if spawn_error:
                 self.refused_spawn(r, a, ('ready',))
                 return r, r.store.get(a.id)

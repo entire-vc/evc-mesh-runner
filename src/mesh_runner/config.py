@@ -79,7 +79,12 @@ from .limit_router_activation import VerifiedAdapter
 from . import acp_bridge
 from . import api_mode as _api_mode
 from . import pricing as _pricing
-from .adapters.neurohub import HARNESSES as NEUROHUB_HARNESSES
+from .adapters import registry as adapters_registry
+from .adapters.registry import (
+    AGY_CONTEXT_CEILING as AGY_CONTEXT_CEILING,
+    HARNESSES as HARNESSES,
+    NEUROHUB_HARNESSES as NEUROHUB_HARNESSES,
+)
 from .selection import Policy
 from .workspace import RepoSpec
 
@@ -108,10 +113,6 @@ def _idle_hours(value, name: str = "ignored_cleanup_idle_hours") -> float:
 
 class ConfigError(Exception):
     pass
-
-
-# agy (Gemini) context control: a session is rotated before one call's context reaches this ceiling
-AGY_CONTEXT_CEILING = 250_000
 
 
 def _agy_context_rotate_tokens(value) -> int:
@@ -589,21 +590,11 @@ class RunnerConfig:
     # reopened) instead of filing another; a verbatim repeat of a question the agent already
     # answered is sent back. 0 = every new question files a new request.
     decision_reuse_hours: float = 24.0
-    # A decision wait whose question names exactly one other task (#<8hex> or its uuid) that the
-    # addressee itself holds and is working on (todo, in_progress or review) files no request: the
-    # addressee could only answer "not ready yet". It becomes a card wait on that task, woken when
-    # the task closes or ships, or when the addressee comments on it. False: a request is filed.
-    decision_live_task_card_wait: bool = True
     # The same question (case, whitespace, trailing punctuation and trailing references to the
     # asking task ignored) from the same asker and source to the same agent is attached to the
     # request it already has: no new card, no reopen, no repeat comment. A changed question is
     # asked on that request as before. False: only a byte-identical question is attached.
     decision_identical_no_reopen: bool = True
-    # A decision wait to an agent whose question states the asker's own proposed default
-    # ("default:", "proposed:", "if no objection", ...) and no hard rule (asks.py) matches files no
-    # request: the question is posted on the asking task for the addressee to object, and the asker
-    # continues with its default at once. False: a request is filed.
-    decision_default_proceeds: bool = True
     time_wait_ignore_names: list[str] = field(default_factory=list)
     # The deploy inventory (JSON, see deploy_inventory.py): a card wait `until=deployed` on a card whose
     # merge requests are in a repository it lists without a live-commit source (`type: none`) is told
@@ -784,7 +775,6 @@ class RunnerConfig:
     reviewer_select_command: tuple = ()      # router adapter for `reviewer-merge`: JSON {lane, reason, username}
     merge_timeout_minutes: float = 15.0
     merge_rerun_minutes: float = 5.0
-    merge_max_runs: int = 30
     merge_queue_hours: float = 24.0
     source: Path | None = field(default=None, compare=False, repr=False)   # file this was loaded from
     runtime_identity: runtime_identity.RuntimeIdentity | None = None
@@ -807,7 +797,6 @@ class RunnerConfig:
 
 
 LAUNCH_MODES = ("interactive", "headless")
-HARNESSES = ("claude", "codex", "kimi", "zcode", "agy", "acp", *NEUROHUB_HARNESSES)
 
 
 def _probe_version(value, name: str) -> int:
@@ -853,10 +842,10 @@ def _argv_list(value, key: str, name: str) -> list[list[str]]:
 
 def _mcp_allow(value, key: str, name) -> list[str]:
     """Exact MCP server names of the lane's ``.mcp.json`` (no pattern): letters, digits, ``_.-``."""
-    if not isinstance(value, list) or any(
-            not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", v) for v in value):
-        raise ConfigError(f"agent {name}: {key} must be a list of exact MCP server names")
-    return sorted(set(value))
+    try:
+        return adapters_registry.validate_mcp_allow(value, key, name)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
 
 
 def _qo_argv(value, name: str, key: str = "queue_order_command") -> list[str]:
@@ -1261,18 +1250,11 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         if harness not in HARNESSES:
             raise ConfigError(f"agent {a.get('name')}: harness must be one of {', '.join(HARNESSES)}")
         acp = None
-        if harness == "acp" or "acp" in a:
-            if harness != "acp" or not isinstance(a.get("acp"), dict):
-                raise ConfigError("ACP requires harness = 'acp' with an explicit [agents.acp] table")
+        if adapters_registry.is_container(harness) or "acp" in a:
             try:
-                acp = acp_bridge.lane_config(a["acp"], Path(path).absolute().parent)
-                if acp.mesh_checkout_fence and r.get("checkout_fence", True) is not True:
-                    raise ValueError("ACP mesh_checkout_fence requires [runner] checkout_fence")
-                acp_bridge.mesh_mcp_url(r["mesh_url"])
-                acp_bridge.require_lane(acp, a.get("binary"), a.get("launch_mode"), a.get("args"),
-                                        a.get("chat"), a.get("alt"), a.get("api_optin"))
-            except TypeError as exc:
-                raise ConfigError("ACP container configuration has missing or unknown fields") from exc
+                acp = adapters_registry.validate_harness_config(
+                    harness, a, runner_raw=r, config_dir=Path(path).absolute().parent
+                ).get("acp")
             except ValueError as exc:
                 raise ConfigError(str(exc)) from exc
         for name in ("args", "env_command"):
@@ -1283,17 +1265,26 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
             _agent_argv(spec.get("args", []), f"alt.{alt}.args", a["name"])
             if alt not in HARNESSES:
                 raise ConfigError(f"agent {a.get('name')}: alt harness must be one of {', '.join(HARNESSES)}")
-            if alt == "acp":
-                raise ConfigError("ACP requires a dedicated headless lane")
+            if not adapters_registry.allows_alt(alt):
+                try:
+                    adapters_registry.validate_alt_config(alt, spec, agent_raw=a)
+                except ValueError as exc:
+                    raise ConfigError(str(exc)) from exc
             if isinstance(spec, dict) and "admission_commands" in spec:
                 _argv_list(spec["admission_commands"], f"alt.{alt}.admission_commands", a.get("name"))
-            if isinstance(spec, dict) and "mcp_allow" in spec:
-                if alt != "agy":
-                    raise ConfigError(f"agent {a.get('name')}: alt.{alt}.mcp_allow is read by harness agy only")
-                spec["mcp_allow"] = _mcp_allow(spec["mcp_allow"], "alt.agy.mcp_allow", a.get("name"))
-        if "mcp_allow" in a and harness != "agy":
-            raise ConfigError(f"agent {a.get('name')}: mcp_allow is read by harness agy only "
-                              "(an agy route takes it under [agents.alt.agy])")
+            try:
+                adapters_registry.validate_alt_config(alt, spec, agent_raw=a)
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
+        try:
+            harness_fields = (
+                adapters_registry.validate_harness_config(
+                    harness, a, runner_raw=r, config_dir=Path(path).absolute().parent
+                )
+                if not adapters_registry.is_container(harness) else {}
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
         repos = [_repo_spec(x, f"agent {a['name']} repos") for x in a.get("repos") or []]
         if len({repo.name for repo in repos}) != len(repos):
             raise ConfigError(f"agent {a['name']}: repository names must be unique")
@@ -1341,7 +1332,7 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
             launch_probe_command=list(a.get("launch_probe_command") or []),
             launch_probe_version=_probe_version(a.get("launch_probe_version", 1), a["name"]),
             admission_commands=_argv_list(a.get("admission_commands", []), "admission_commands", a["name"]),
-            mcp_allow=_mcp_allow(a.get("mcp_allow", []), "mcp_allow", a["name"]),
+            mcp_allow=harness_fields.get("mcp_allow", []),
             queue_order_command=_qo_argv(a.get("queue_order_command"), a["name"]),
             source_review_command=_qo_argv(a.get("source_review_command"), a["name"], "source_review_command"),
             source_review_timeout_seconds=_qo_seconds(a.get("source_review_timeout_seconds", 60), "source_review_timeout_seconds", a["name"]),

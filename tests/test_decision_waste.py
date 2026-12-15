@@ -232,13 +232,19 @@ class Switches(unittest.TestCase):
             return load(p)
 
     def test_on_by_default_and_a_file_cannot_switch_them_off(self):
-        # no longer [runner] options (always on); the off paths are exercised by setting the field above
-        names = ("decision_live_task_card_wait", "decision_identical_no_reopen", "decision_default_proceeds")
+        # no longer [runner] options (always on); the off path for decision_identical_no_reopen is
+        # exercised above, while the pruned zero-ref options keep no runtime fields.
         cfg = self.read()
-        self.assertEqual([getattr(cfg, n) for n in names], [True, True, True])
-        for name in names:
+        self.assertTrue(cfg.decision_identical_no_reopen)
+        for name in ("decision_live_task_card_wait", "decision_default_proceeds"):
+            self.assertFalse(hasattr(cfg, name))
+        with self.assertLogs("mesh_runner", "WARNING") as logs:
+            self.assertTrue(self.read("decision_identical_no_reopen = false").decision_identical_no_reopen)
+        self.assertIn("decision_identical_no_reopen is no longer an option", "\n".join(logs.output))
+        for name in ("decision_live_task_card_wait", "decision_default_proceeds"):
             with self.subTest(name), self.assertLogs("mesh_runner", "WARNING") as logs:
-                self.assertTrue(getattr(self.read(f"{name} = false"), name))
+                reloaded = self.read(f"{name} = false")
+                self.assertFalse(hasattr(reloaded, name))
             self.assertIn(f"{name} is no longer an option", "\n".join(logs.output))
 
 

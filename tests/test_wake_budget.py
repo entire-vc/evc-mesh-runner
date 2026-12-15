@@ -252,7 +252,7 @@ class WakeBudget(Bench):
         r, (a,), target = self.flow(budget_s=3)
         self.srv.modes[target['id'][:8]] = 'reset'
         clock = {'t': dt.datetime(2026, 11, 1, tzinfo=dt.timezone.utc)}
-        with mock.patch('mesh_runner.runner.now', lambda: clock['t']):
+        with mock.patch('mesh_runner.store.now', lambda: clock['t']):
             for _ in range(5):                          # many failures, but within minutes: no wake
                 r.check_wakes()
                 clock['t'] += dt.timedelta(minutes=10)
@@ -271,7 +271,7 @@ class WakeBudget(Bench):
     def test_a_successful_check_resets_the_failure_count(self):
         r, (a,), target = self.flow(budget_s=3)
         clock = {'t': dt.datetime(2026, 11, 1, tzinfo=dt.timezone.utc)}
-        with mock.patch('mesh_runner.runner.now', lambda: clock['t']):
+        with mock.patch('mesh_runner.store.now', lambda: clock['t']):
             for step in ('reset', 'reset', 'ok', 'reset', 'reset'):
                 if step == 'ok':
                     self.srv.modes.clear()
@@ -288,7 +288,7 @@ class WakeBudget(Bench):
         r, (a,), target = self.flow(budget_s=3)
         self.srv.modes[target['id'][:8]] = 'reset'
         clock = {'t': dt.datetime(2026, 11, 1, tzinfo=dt.timezone.utc)}
-        with mock.patch('mesh_runner.runner.now', lambda: clock['t']):
+        with mock.patch('mesh_runner.store.now', lambda: clock['t']):
             r.check_wakes(); clock['t'] += dt.timedelta(hours=4)
             r.check_wakes(); clock['t'] += dt.timedelta(hours=4)
             r._read_failures.clear()                   # a new runner process: memory gone, the mark stays

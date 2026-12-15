@@ -116,7 +116,7 @@ def handle(ar, r):
     desk = getattr(ar.effects, 'desk', None)
     if desk is not None and desk.state(ar.agent.name, 'mention:' + r['comment_id']):
         return result('rejected_already_at_desk')
-    from .runner import addressed, mention_request
+    from .runner_messages import addressed, mention_request
     body = source['body']
     if not addressed(body, ar.agent.name) or not mention_request(body, ar.agent.name):
         return result('rejected_not_request')

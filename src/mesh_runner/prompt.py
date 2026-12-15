@@ -6,6 +6,11 @@ import json
 import re
 from pathlib import Path
 
+from .adapters import metadata as adapters_metadata
+from .adapters.metadata import (
+    AGY_LARGE_FILE_RULE as AGY_LARGE_FILE_RULE,
+    KIMI_TURN_RULE as KIMI_TURN_RULE,
+)
 from .outcome import DECISION_WAIT_GUIDANCE, contract
 
 
@@ -160,35 +165,16 @@ def evidence_edges_block(task_id: str, rows, closed=None) -> str:
     return "\n".join(rows_out) + "\n"
 
 
-# agy only: Gemini sessions paged through monoliths and type declarations with 10-14 reads in a
-# row, and every read stays in the context each later call resends (peaks of 300k-500k per call).
-AGY_LARGE_FILE_RULE = """
-[runner] Reading large files: never page through a `.d.ts` file or any file over 1000 lines with consecutive
-read_file calls. Check the size with `wc -l` when unsure, find
-the place with a targeted `rg -n '<pattern>' <file>` or `grep -n`, then read only that range
-(`sed -n '<from>,<to>p' <file>`, at most 80 lines). Everything you read stays in this session's context and
-is sent again with every later call.
-"""
-
-
-KIMI_TURN_RULE = (
-    "\n[runner] End every turn by calling exactly one Mesh turn command for this card: "
-    "`finish_task`, `wait_for`, `hand_off`, `ask_agent`, `ask_human` or `continue_next`. "
-    "Text, `add_comment` and `move_task` do not end the turn.\n"
-)
-
-
 def harness_rules(harness: str) -> str:
     """Rules for one harness's sessions; '' for a harness that needs none (its prompt is unchanged)."""
-    if harness == "kimi":
-        return KIMI_TURN_RULE
-    return AGY_LARGE_FILE_RULE if harness == "agy" else ""
+    return adapters_metadata.prompt_rules(harness)
 
 
 def ensure_turn_rule(text: str, harness: str) -> str:
     """Cover stored wakes and corrections without repeating the rule on a replay."""
-    if harness == "kimi" and KIMI_TURN_RULE.strip() not in text:
-        return text + KIMI_TURN_RULE
+    rule = adapters_metadata.turn_rule(harness)
+    if rule and rule.strip() not in text:
+        return text + rule
     return text
 
 
@@ -311,7 +297,7 @@ def wake_prompt(task: dict, event: str, detail: str = "", *, harness: str = "") 
     does not fetch the merge request, the pipeline or the failed job's log again."""
     result = (f"\nThe runner already read the result:\n{detail}\n"
               if detail else "")
-    reminder = KIMI_TURN_RULE if harness == "kimi" else ""
+    reminder = adapters_metadata.turn_rule(harness)
     return f"""[runner] Resumed on task #{task['id'][:8]} — {task.get('title', '')}
 What changed: {event}
 {result}

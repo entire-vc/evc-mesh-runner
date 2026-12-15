@@ -63,7 +63,7 @@ class PidReuse(Bench):
 
     def test_kill_with_reused_pid_sends_no_signal(self):
         r, a, _ = self.waiting(904, "Thu Jan  1 00:00:00 2015")
-        with patch("mesh_runner.runner.interrupt_group") as intr, patch("os.killpg") as killpg:
+        with patch("mesh_runner.adapters.base.interrupt_group") as intr, patch("os.killpg") as killpg:
             r._kill(a)
         intr.assert_not_called()
         killpg.assert_not_called()
@@ -79,8 +79,8 @@ class PidReuse(Bench):
 
     def test_kill_with_empty_stamp_still_signals(self):
         r, a, _ = self.waiting(906, "")
-        with patch("mesh_runner.runner.interrupt_group") as intr, \
-                patch("mesh_runner.runner.group_alive", return_value=False):
+        with patch("mesh_runner.adapters.base.interrupt_group") as intr, \
+                patch("mesh_runner.adapters.base.group_alive", return_value=False):
             r._kill(a)
         intr.assert_called_once_with(a.pid, signal.SIGTERM)
 
@@ -96,7 +96,7 @@ class PidReuse(Bench):
         gone = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
         gone.wait()                                            # ours exited and was reaped
         r.procs[a.id] = gone                                   # the stale Popen object remains
-        with patch("mesh_runner.runner.interrupt_group") as intr, patch("os.killpg") as killpg:
+        with patch("mesh_runner.adapters.base.interrupt_group") as intr, patch("os.killpg") as killpg:
             r._kill(a)
         intr.assert_not_called()
         killpg.assert_not_called()
@@ -156,7 +156,7 @@ class PreciseStamp(unittest.TestCase):
         self.assertFalse(group_alive(self.child.pid, "Thu Jan  1 00:00:00 2015"))
 
     def test_precise_read_failure_falls_back_to_legacy(self):
-        with patch("mesh_runner.adapters.base.precise_stamp", return_value=""):
+        with patch("mesh_runner.proc_stamp.precise_stamp", return_value=""):
             self.assertEqual(proc_stamp(self.child.pid), legacy_stamp(self.child.pid))
 
     def test_v2_stamp_is_conservative_when_precise_read_fails_now(self):

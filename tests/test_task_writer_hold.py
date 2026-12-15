@@ -9,7 +9,8 @@ from unittest.mock import patch
 from fakes import FakeMesh, task
 from test_runner import Bench
 from mesh_runner import runner as rmod
-from mesh_runner.runner import gate_hold_reason, GATE_RELEASE_PENDING
+from mesh_runner.runner import GATE_RELEASE_PENDING
+from mesh_runner.runner_messages import gate_hold_reason
 
 WRITER = ("capacity: runtime.capacity: server admit hold acquire_refused:task_writer_active "
           "[holder=Steward state=consumed until release]")

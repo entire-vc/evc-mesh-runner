@@ -4,7 +4,7 @@ from unittest.mock import patch
 from fakes import FakeMesh, task
 from test_runner import Bench
 
-from mesh_runner import runner as R
+from mesh_runner import runner as R, runner_env, start_gate
 
 
 class HoldLogOnce(Bench):
@@ -35,7 +35,7 @@ class HoldLogOnce(Bench):
         now = [1000.0]
         with patch.object(R.time, "monotonic", lambda: now[0]), self.assertLogs("mesh_runner", "INFO") as cm:
             r._log_hold("start", "abc12345", "x")
-            now[0] += R.HOLD_RELOG_SECONDS + 1
+            now[0] += runner_env.HOLD_RELOG_SECONDS + 1
             r._log_hold("start", "abc12345", "x")
         self.assertEqual(len(self.lines(cm)), 2)
 
@@ -83,7 +83,7 @@ class HoldLogOnce(Bench):
         r = self.runner(FakeMesh([t]))
         self.agent.start_gate_command = ["operator-gate"]
         prefix = t["id"][:8]
-        refuse = (R.GATE_HOLD_TASK, "HOLD_REASON_CODE=capacity", "")
+        refuse = (start_gate.GATE_HOLD_TASK, "HOLD_REASON_CODE=capacity", "")
         with self.assertLogs("mesh_runner", "INFO") as cm:
             with patch.object(r, "_run_hook", return_value=refuse):
                 r._start_one(dict(t))

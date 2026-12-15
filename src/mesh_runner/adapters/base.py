@@ -12,7 +12,6 @@ occupied instead of racing the next writer.
 from __future__ import annotations
 
 import errno
-import functools
 import json
 import os
 import re
@@ -31,6 +30,13 @@ if TYPE_CHECKING:
     from mesh_runner.lane_write_policy import LaneWritePolicy
 
 from mesh_runner.headless_enrollment import WRAPPER_HANDOFF
+from mesh_runner.platform_boundary import (
+    SZOMB as SZOMB,
+    PlatformBoundary,
+    darwin_proc_group_states,
+    default_platform,
+    linux_proc_state,
+)
 
 
 @dataclass
@@ -497,85 +503,15 @@ def read_events(log_path: Path, *, decoder=json.loads,
     return events
 
 
-STAMP_V2 = "v2:"
-
-
-def legacy_stamp(pid: int) -> str:
-    """Start time as `ps` prints it (one-second precision); the pre-v2 stamp format."""
-    if pid <= 0:
-        return ""
-    res = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
-    return res.stdout.strip()
-
-
-def _format_v2(seconds: int, micros: int) -> str:
-    return f"{STAMP_V2}{seconds}.{micros:06d}"
-
-
-def _darwin_start(pid: int) -> str:
-    """kinfo_proc.kp_proc.p_starttime via sysctl kern.proc.pid.
-
-    Layout (<sys/sysctl.h>, <sys/proc.h>): `struct kinfo_proc` starts with `struct extern_proc
-    kp_proc`, whose first member is `union p_un { struct { proc *__p_forw, *__p_back } p_st1;
-    struct timeval __p_starttime; }` (p_starttime is `#define`d to p_un.__p_starttime). So the
-    start time is the timeval at offset 0: int64 tv_sec, then int32 tv_usec (suseconds_t) on
-    64-bit Darwin. tests/test_pid_reuse.py checks it against the moment a child was spawned."""
-    import ctypes
-    import ctypes.util
-    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.dylib", use_errno=True)
-    mib = (ctypes.c_int * 4)(1, 14, 1, pid)          # CTL_KERN, KERN_PROC, KERN_PROC_PID, pid
-    size = ctypes.c_size_t(0)
-    if libc.sysctl(mib, 4, None, ctypes.byref(size), None, 0) != 0 or size.value < 16:
-        return ""
-    buf = ctypes.create_string_buffer(size.value)
-    if libc.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) != 0 or size.value < 16:
-        return ""
-    seconds = int.from_bytes(buf.raw[0:8], "little", signed=True)
-    micros = int.from_bytes(buf.raw[8:12], "little", signed=True)
-    if seconds <= 0 or not 0 <= micros < 1_000_000:
-        return ""
-    return _format_v2(seconds, micros)
-
-
-def _linux_start(pid: int, proc_root: str = "/proc") -> str:
-    """starttime (clock ticks since boot, field 22 of stat) plus the boot time."""
-    with open(f"{proc_root}/{pid}/stat") as fh:
-        rest = fh.read().rsplit(")", 1)[1].split()
-    ticks = int(rest[19])                            # fields after the command start at field 3
-    boot = 0
-    with open(f"{proc_root}/stat") as fh:
-        for line in fh:
-            if line.startswith("btime "):
-                boot = int(line.split()[1])
-                break
-    if boot <= 0:
-        return ""
-    hz = os.sysconf("SC_CLK_TCK")
-    total_micros = boot * 1_000_000 + ticks * 1_000_000 // hz
-    return _format_v2(total_micros // 1_000_000, total_micros % 1_000_000)
-
-
-def precise_stamp(pid: int) -> str:
-    """Sub-second start time as `v2:<seconds>.<microseconds>`, or "" when it cannot be read."""
-    if pid <= 0:
-        return ""
-    try:
-        if sys.platform == "darwin":
-            return _darwin_start(pid)
-        if sys.platform.startswith("linux"):
-            return _linux_start(pid)
-    except (OSError, ValueError, IndexError, AttributeError):
-        pass
-    return ""
-
-
-def proc_stamp(pid: int) -> str:
-    """Start time of a process, to tell our process from a reused pid. Sub-second when the
-    platform allows it (a pid reused within the same second still differs); otherwise the
-    legacy `ps` string."""
-    if pid <= 0:
-        return ""
-    return precise_stamp(pid) or legacy_stamp(pid)
+from mesh_runner.proc_stamp import (
+    STAMP_V2 as STAMP_V2,
+    _darwin_start as _darwin_start,
+    _format_v2 as _format_v2,
+    _linux_start as _linux_start,
+    legacy_stamp as legacy_stamp,
+    precise_stamp as precise_stamp,
+    proc_stamp as proc_stamp,
+)
 
 
 def stamp_differs(pid: int, stamp: str) -> bool:
@@ -623,71 +559,24 @@ def group_alive(pgid: int, stamp: str = "") -> bool:
     return not only_zombies(pgid)
 
 
-SZOMB = 5                       # <sys/proc.h>: p_stat of a zombie
-_KINFO_PROC_SIZE = 648          # sizeof(struct kinfo_proc) on 64-bit Darwin
-_P_STAT = 36                    # extern_proc: p_un (16), p_vmspace (8), p_sigacts (8), p_flag (4), p_stat
-_P_PID = 40                     # ... then 3 bytes of padding and p_pid
-
-
-@functools.lru_cache(maxsize=1)
-def _libc():
-    import ctypes
-    import ctypes.util
-    return ctypes.CDLL(ctypes.util.find_library("c") or "libc.dylib", use_errno=True)
-
-
 def _darwin_procs(mib3: int, arg: int) -> list[tuple[int, int]] | None:
-    """(pid, p_stat) of every kinfo_proc that sysctl kern.proc.<mib3>.<arg> returns; None when
-    the read fails or its size is not a whole number of records."""
-    import ctypes
-    libc = _libc()
-    mib = (ctypes.c_int * 4)(1, 14, mib3, arg)       # CTL_KERN, KERN_PROC, KERN_PROC_PID|PGRP, arg
-    size = ctypes.c_size_t(0)
-    if libc.sysctl(mib, 4, None, ctypes.byref(size), None, 0) != 0:
-        return None
-    size = ctypes.c_size_t(size.value + 8 * _KINFO_PROC_SIZE)   # room for members that join meanwhile
-    buf = ctypes.create_string_buffer(size.value)
-    if libc.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) != 0 or size.value % _KINFO_PROC_SIZE:
-        return None
-    raw = buf.raw[:size.value]
-    return [(int.from_bytes(raw[i + _P_PID:i + _P_PID + 4], "little", signed=True), raw[i + _P_STAT])
-            for i in range(0, len(raw), _KINFO_PROC_SIZE)]
+    return darwin_proc_group_states(mib3, arg)
 
 
 def _linux_state(pid: str, proc_root: str) -> tuple[str, int] | None:
-    """(state, pgrp) from /proc/<pid>/stat; None when the process is gone or the line unreadable."""
-    try:
-        with open(f"{proc_root}/{pid}/stat") as fh:
-            rest = fh.read().rsplit(")", 1)[1].split()
-        return rest[0], int(rest[2])
-    except (OSError, IndexError, ValueError):
-        return None
+    return linux_proc_state(pid, proc_root)
 
 
-def only_zombies(pgid: int, proc_root: str = "/proc") -> bool:
+def only_zombies(pgid: int, proc_root: str = "/proc", *,
+                 platform: PlatformBoundary | None = None) -> bool:
     """True only when the kernel lists the group's leader and every other member as a zombie.
     The leader is read first, without listing the group, so a running turn costs one read."""
-    try:
-        if sys.platform == "darwin":
-            leader = _darwin_procs(1, pgid)                   # KERN_PROC_PID
-            if not leader or leader[0] != (pgid, SZOMB):
-                return False
-            members = _darwin_procs(2, pgid)                  # KERN_PROC_PGRP
-            return bool(members) and all(state == SZOMB for _, state in members)
-        if sys.platform.startswith("linux"):
-            leader = _linux_state(str(pgid), proc_root)
-            if leader is None or leader != ("Z", pgid):
-                return False
-            for name in os.listdir(proc_root):
-                if not name.isdigit():
-                    continue
-                row = _linux_state(name, proc_root)
-                if row is not None and row[1] == pgid and row[0] != "Z":
-                    return False
-            return True
-    except (OSError, ValueError, AttributeError):
-        pass
-    return False
+    return (platform or default_platform(sys.platform)).only_zombies(
+        pgid,
+        proc_root=proc_root,
+        darwin_procs=_darwin_procs,
+        linux_state=_linux_state,
+    )
 
 
 def interrupt_group(pgid: int, sig: int = signal.SIGINT) -> None:

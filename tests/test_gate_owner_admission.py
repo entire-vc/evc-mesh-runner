@@ -103,7 +103,7 @@ class QuotaWaitResumeAdmitted(Admission):
     def _reason(self, r, t, a):
         # mirrors the quota_wait_rejected branch of _resume_one
         from mesh_runner.selection import static_skip_reason
-        from mesh_runner.runner import now
+        from mesh_runner.store import now
         plain = dict(t)
         did = r._gate_decision_for(plain, consume=True, attempt_id=a.id)
         if did:
@@ -175,7 +175,7 @@ class ScheduledOwnerTurn(Admission):
 
     def _reason(self, r, t, consume=False):
         from mesh_runner.selection import static_skip_reason
-        from mesh_runner.runner import now
+        from mesh_runner.store import now
         plain = dict(t)
         a = r.store.create(r.agent.name, t["id"], "claude") if consume else None
         did = r._gate_decision_for(plain, consume=consume, attempt_id=a.id if a else "")
@@ -203,7 +203,7 @@ class ScheduledOwnerTurn(Admission):
 
     def test_ordinary_scheduled_work_keeps_its_hold(self):
         from mesh_runner.selection import static_skip_reason
-        from mesh_runner.runner import now
+        from mesh_runner.store import now
         r, t = self.runner_for(start_after=self.FUTURE)
         t = dict(t, human_gate=False)
         self.assertTrue(static_skip_reason(t, r.agent.policy, now()).startswith("start_after "))

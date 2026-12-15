@@ -18,7 +18,7 @@ from .config import read_env_file
 from . import hostmem
 from .ops_prechange import (Refused, actor, available, canonical, check, client, digest,
                             reserve_refusal_settled, result_body, uuid)
-from .runner import ENV_PASSTHROUGH, make_adapter, make_alt_adapter
+from .runner_env import ENV_PASSTHROUGH, make_adapter, make_alt_adapter
 
 MAX_SECONDS = 1800
 HEARTBEAT_SECONDS = 30
