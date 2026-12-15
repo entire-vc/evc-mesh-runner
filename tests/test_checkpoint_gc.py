@@ -253,8 +253,8 @@ class CheckpointGC(unittest.TestCase):
         from mesh_runner.runner import Runner
         cp = self.suspend(state='completed', ended_hours_ago=8)
         runner = Runner.__new__(Runner)
-        runner.cfg = type('C', (), {'ignored_cleanup': False,
-                                    'checkpoint_gc_grace_hours': 6, 'ignored_cleanup_interval_minutes': 1,
+        runner.cfg = type('C', (), {'checkpoint_gc_grace_hours': 6,
+                                    'ignored_cleanup_interval_minutes': 1,
                                     # the pass ends with _measure_checkpoints(): without these the worker
                                     # thread died with AttributeError after the test body had passed
                                     'pool_root': self.root / 'pool', 'checkpoint_budget_gb': 0})()

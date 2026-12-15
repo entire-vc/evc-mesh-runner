@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_agy_adapter import CID, DENIED, RESUMED, TOOL, UNKNOWN_MODEL
 from mesh_runner.chat_delivery import DriverDelivery, translate, window_key
 
 CLAUDE = [{"type": "system", "subtype": "init", "session_id": "s1"},
@@ -28,6 +29,55 @@ class Translate(unittest.TestCase):
         self.assertEqual(list(translate(ok, "codex"))[-1]["type"], "final")
         bad = list(translate([{"type": "turn.failed", "error": {"message": "limit"}}], "codex"))
         self.assertEqual(bad[-1]["code"], "harness_error")
+
+    def test_agy_resumed_turn_uses_step_totals_and_streams_text_once(self):
+        self.assertEqual(list(translate(RESUMED, "agy")), [
+            {"type": "session", "session_id": CID, "harness": "agy"},
+            {"type": "text_delta", "text": "OK"},
+            {"type": "text_delta", "text": "\n"},
+            {"type": "usage", "tokens_in": 9715, "tokens_out": 1},
+            {"type": "final", "stop_reason": "end_turn"},
+        ])
+
+    def test_agy_tools_and_result_text_without_init(self):
+        self.assertEqual(list(translate(TOOL[1:], "agy")), [
+            {"type": "session", "session_id": CID, "harness": "agy"},
+            {"type": "tool_status", "tool_call_id": "4", "label": "Using call_mcp_tool", "status": "started"},
+            {"type": "tool_status", "tool_call_id": "4", "label": "Using call_mcp_tool", "status": "finished"},
+            {"type": "text_delta", "text": "in_progress\n"},
+            {"type": "usage", "tokens_in": 0, "tokens_out": 0},
+            {"type": "final", "stop_reason": "end_turn"},
+        ])
+
+    def test_agy_result_only_can_supply_session_text_and_usage(self):
+        result = {"event": "result", "result": {"conversation_id": CID, "status": "SUCCESS", "response": "Hi",
+                                                "num_turns": 1, "usage": {"input_tokens": 9, "output_tokens": 2}}}
+        self.assertEqual(list(translate([result], "agy")), [
+            {"type": "session", "session_id": CID, "harness": "agy"},
+            {"type": "text_delta", "text": "Hi"},
+            {"type": "usage", "tokens_in": 9, "tokens_out": 2},
+            {"type": "final", "stop_reason": "end_turn"},
+        ])
+
+    def test_agy_resumed_result_without_steps_does_not_repeat_conversation_totals(self):
+        self.assertEqual(list(translate(RESUMED[-1:], "agy"))[-2],
+                         {"type": "usage", "tokens_in": 0, "tokens_out": 0})
+
+    def test_agy_terminal_error(self):
+        self.assertEqual(list(translate(UNKNOWN_MODEL, "agy")), [
+            {"type": "usage", "tokens_in": 0, "tokens_out": 0},
+            {"type": "error", "code": "harness_error", "retryable": False,
+             "message": UNKNOWN_MODEL[0]["result"]["error"]},
+        ])
+
+    def test_agy_successful_result_without_text_is_final(self):
+        evs = list(translate(DENIED, "agy"))
+        self.assertEqual([ev["type"] for ev in evs], ["session", "usage", "final"])
+
+    def test_agy_unfinished_stream_is_no_result(self):
+        evs = list(translate(RESUMED[:-1], "agy"))
+        self.assertEqual([ev["type"] for ev in evs], ["session", "text_delta", "text_delta", "error"])
+        self.assertEqual(evs[-1]["code"], "no_result")
 
     def test_no_result_is_an_error(self):
         self.assertEqual(list(translate([], "claude"))[-1]["code"], "no_result")

@@ -83,19 +83,19 @@ log = logging.getLogger("mesh_runner")
 OUTAGE_PAUSE_UNTIL = marks.MarkKey(
     runner_env.OUTAGE_PAUSE_KEY, scope=marks.RUNTIME_OUTAGE_SCOPE, codec=marks.ISO, default=None
 )
-OUTAGE_SINCE = marks.MarkKey("outage_since", scope=marks.TASK_SCOPE, codec=marks.ISO, default=None)
+OUTAGE_SINCE = runner_env.OUTAGE_SINCE_MARK
 OUTAGE_N = marks.MarkKey("outage_n", scope=marks.TASK_SCOPE, codec=marks.INT, default=0)
 AUTH_HOLD = marks.MarkKey(auth.KEY, scope=marks.GlobalMark(auth.OWNER, task_prefix=auth.PREFIX), codec=marks.STR, default="")
 AUTH_UNKNOWN = marks.MarkKey("auth_unknown", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
-AUTH_LAUNCH = marks.MarkKey("auth_launch", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+AUTH_LAUNCH = runner_env.AUTH_LAUNCH_MARK
 AUTH_ROUTE_ATTEMPT = marks.MarkKey(
     "auth_route_attempt", scope=marks.AgentMark(task_prefix=auth.PREFIX), codec=marks.JSON_DICT, default=None
 )
 LIMIT_HOLD_N = marks.MarkKey("limit_hold_n", scope=marks.TASK_SCOPE, codec=marks.INT, default=0)
 LIMIT_HOLD_UNTIL = marks.MarkKey("limit_hold_until", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
-START_PAUSE = marks.MarkKey(runner_env.START_PAUSE, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
-API_SPEND = marks.MarkKey("api_spend", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
-TURN_LAUNCH = marks.MarkKey("turn_launch", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+START_PAUSE = runner_env.START_PAUSE_MARK
+API_SPEND = runner_env.API_SPEND_MARK
+TURN_LAUNCH = runner_env.TURN_LAUNCH_MARK
 PROVIDER_REFUSAL_ROUTE = marks.MarkKey(
     runner_env.PROVIDER_REFUSAL_ROUTE, scope=marks.TASK_SCOPE, codec=marks.STR, default=""
 )
@@ -106,21 +106,21 @@ PRECHANGE_TASK = marks.MarkKey(runner_env.PRECHANGE_TASK_MARK, scope=marks.TASK_
 PRECHANGE_TASK_WIDE = marks.MarkKey(
     runner_env.PRECHANGE_TASK_MARK, scope=marks.TASK_WIDE_SCOPE, codec=marks.STR, default=""
 )
-GATE = marks.MarkKey("gate", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+GATE = runner_env.GATE_MARK
 GATE_RELEASE_PENDING = marks.MarkKey(
     runner_env.GATE_RELEASE_PENDING, scope=marks.TASK_SCOPE, codec=marks.JSON_LIST, default=None
 )
-CAP_WAIT = marks.MarkKey(runner_env.CAP_WAIT, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
-CAP_OBSERVATION = marks.MarkKey("cap_observation", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
-CAP_REASSIGNED = marks.MarkKey(runner_env.CAP_REASSIGNED, scope=marks.TASK_SCOPE, codec=marks.STR, default="")
-HANDBACK_WAIT = marks.MarkKey(runner_env.HANDBACK_WAIT, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
-GAVE_UP_REFED = marks.MarkKey(runner_env.GAVE_UP_REFED, scope=marks.TASK_SCOPE, codec=marks.STR, default="")
-QUOTA_ADMISSION_REQUIRED = marks.MarkKey("quota_admission_required", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+CAP_WAIT = runner_env.CAP_WAIT_MARK
+CAP_OBSERVATION = runner_env.CAP_OBSERVATION_MARK
+CAP_REASSIGNED = runner_env.CAP_REASSIGNED_MARK
+HANDBACK_WAIT = runner_env.HANDBACK_WAIT_MARK
+GAVE_UP_REFED = runner_env.GAVE_UP_REFED_MARK
+QUOTA_ADMISSION_REQUIRED = runner_env.QUOTA_ADMISSION_REQUIRED_MARK
 ASSIGNMENT_PREFLIGHT = marks.MarkKey("assignment_preflight", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
-CHILDREN = marks.MarkKey("children", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
-LAUNCH_READINESS_HOLD = marks.MarkKey("launch_readiness_hold", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
-NEUROHUB_TEXT_RULE = marks.MarkKey("neurohub_text_rule", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
-NEUROHUB_WORK_RULE = marks.MarkKey("neurohub_work_rule", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+CHILDREN = runner_env.CHILDREN_MARK
+LAUNCH_READINESS_HOLD = runner_env.LAUNCH_READINESS_HOLD_MARK
+NEUROHUB_TEXT_RULE = runner_env.NEUROHUB_TEXT_RULE_MARK
+NEUROHUB_WORK_RULE = runner_env.NEUROHUB_WORK_RULE_MARK
 
 
 class GateCoordinator:
@@ -2363,8 +2363,9 @@ class GateCoordinator:
                 r.emit("cap", a, cap="turn cap", continued=True, progress=progress, window=len(recent))
                 # before the release: the next start of the card leases these paths again, a slot held
                 # for uncommitted changes included (``_turn_cap_carry``)
-                r.store.mark(r.agent.name, a.task_id, self._const("TURN_CAP_CARRY"), json.dumps(
-                    {"attempt": a.id, "workspaces": list(a.workspaces), "source": "turn_cap"}))
+                self._marks().set(runner_env.TURN_CAP_CARRY_MARK,
+                                {"attempt": a.id, "workspaces": list(a.workspaces), "source": "turn_cap"},
+                                a.task_id)
                 self._call("_finish", self._life_coord().finish, a, "completed", note)
                 return
             why += f"; not continued: {verdict}"
@@ -2506,7 +2507,7 @@ class GateCoordinator:
         r = self.runner
         if a is None:
             return False
-        scope = r.store.mark(r.agent.name, a.task_id, workspace_scope.RECEIPT_KEY)
+        scope = self._marks().get_raw(runner_env.WORKSPACE_SCOPE_MARK, a.task_id)
         if (a.workspaces or not workspace_scope.metadata_receipt(scope[0] if scope else None, a.id)
                 or r.pool.leased_to(a.id)):
             return False

@@ -1,17 +1,16 @@
 """Side services the runner process hosts next to the task lifecycle.
 
-Agent Chat, the session-metadata receiver, the Mesh extension endpoint (with the editor-job bridge and
-native-result adoption), artifact peer admission, isolated operations, the controller announcement and extension token
-rotation run as threads of the runner process because they share its agents, its host capacity and its
+Agent Chat, the session-metadata receiver, the Mesh extension endpoint (with native-result adoption),
+artifact peer admission, isolated operations, the controller announcement and extension token rotation
+run as threads of the runner process because they share its agents, its host capacity and its
 state directory, but none of them is a step in the life of a task: nothing in `AgentRunner` starts them and
 the task loop does not wait for them. `Runner.run_forever` starts each through the function here.
 
 Each function takes the `Runner` and the stop event; every one is off unless its own config enables it.
 
-Chat, the editor-job routes and the Gmail observer can instead run as processes of their own
-(top-level `service_processes`, see `service_process.py`): then the runner does not start them here,
-its supervisor starts `mesh-runner service <name>`, and that process calls the same `serve_chat` /
-`attach_editor` below.
+Chat and the Gmail observer can instead run as processes of their own (top-level `service_processes`, see
+`service_process.py`): then the runner does not start them here, its supervisor starts
+`mesh-runner service <name>`, and that process calls `serve_chat` below.
 """
 from __future__ import annotations
 
@@ -19,7 +18,6 @@ import dataclasses
 import logging
 import socket
 import threading
-from pathlib import Path
 
 from . import native_result_config, native_result_wait
 from .mesh import MeshError
@@ -218,34 +216,6 @@ def native_config_receiver(runner, policy):
         raise native_result_config.Refused("receiver_not_current")
 
 
-def attach_editor(service, cfg) -> None:
-    """The tgpeek editor-job routes (`[tgpeek_editor]`) and their signed operator lifecycle
-    (`[tgpeek_editor_control]`) on an extension listener: the runner's, or the editor process's own."""
-    from .host_admission import HostAdmission
-    from .interactive import Tmux, state_root
-
-    def admission():
-        # one host cap with the card and chat windows: the same lock and count the tui driver uses (a flock and
-        # tmux, so it holds across processes)
-        return HostAdmission(state_root(cfg.state_dir), cfg.interactive_max_sessions, Tmux(cfg.tmux_binary))
-    bridge = None
-    if cfg.tgpeek_editor is not None:
-        from .editor_job import build_bridge
-        bridge = service.editor = build_bridge(cfg.tgpeek_editor, admission=admission())
-        log.info("tgpeek editor-job routes on (executor %s)", "configured" if cfg.tgpeek_editor.argv else "unprovisioned")
-    if cfg.tgpeek_editor_control_secret_file and cfg.config_path:
-        import tomllib
-        from .editor_control import EditorController
-        path = cfg.config_path
-
-        def section() -> dict:
-            return tomllib.loads(Path(path).read_text()).get("tgpeek_editor") or {}
-        service.controller = EditorController(service, cfg.state_dir, cfg.tgpeek_editor_control_secret_file, section,
-                                              admission=admission, source=path)
-        service.controller.adopt(bridge, cfg.tgpeek_editor)
-        log.info("operator editor lifecycle on (loopback, signed)")
-
-
 def start_extension(runner, stop: threading.Event):
     """The Mesh extension endpoint and the extension token's runner-rotation (`[extension]`)."""
     cfg = runner.cfg
@@ -256,8 +226,6 @@ def start_extension(runner, stop: threading.Event):
                                    expected_secret=cfg.extension_secret,
                                    trust_first_install=cfg.extension_trust_first_install, allow_rekey=cfg.extension_allow_rekey,
                                    tolerance=cfg.extension_tolerance_seconds)
-        if "editor" not in getattr(cfg, "service_processes", ()):
-            attach_editor(service, cfg)
         if cfg.native_result_adoption:
             service.native_config = native_result_config.Adoption(runner)
         service.serve(cfg.extension_host, cfg.extension_port)

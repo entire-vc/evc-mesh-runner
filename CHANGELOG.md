@@ -1,3 +1,8 @@
+## 0.2.236 — 2026-12-15
+
+- Chat delivery recognizes Antigravity's streaming replies, tool status, usage and turn results. Successful Answer Desk turns can finish after a tool call without reporting a missing result.
+- Fix post-merge wakeups when a task has both an MR binding and a reference to the same URL.
+
 ## 0.2.235 — 2026-12-15
 
 - **Recover a retained lease after switching pool clones.** The owner can

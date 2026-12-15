@@ -20,6 +20,7 @@ from . import (
     deploy_inventory,
     gmail_watch,
     lifecycle_wait,
+    marks,
     merge_job,
     named_result_wait,
     native_result_config,
@@ -35,7 +36,7 @@ from . import (
     task_env_hold,
     waiting_worktrees,
 )
-from .effects import EDGE_REMOVED_MARK, own_schedule
+from .effects import own_schedule
 from .gitlab_reads import GitLabReads
 from .mesh import MeshError
 from .outcome import (
@@ -85,6 +86,24 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("mesh_runner")
 
+READ_FAILURES_KEY = marks.MarkKey(
+    runner_env.READ_FAILURES, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default_factory=dict
+)
+WAIT_RESOLVE_KEY = marks.MarkKey(
+    runner_env.WAIT_RESOLVE, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None
+)
+WAIT_RESOLVED_KEY = marks.MarkKey(
+    runner_env.WAIT_RESOLVED, scope=marks.TASK_SCOPE, codec=marks.STR, default=""
+)
+CYCLE_TOLD_KEY = marks.MarkKey(
+    runner_env.CYCLE_TOLD, scope=marks.TASK_WIDE_SCOPE, codec=marks.JSON_LIST, default=None
+)
+DEAD_PIPELINE_REWAIT_KEY = marks.MarkKey(
+    "dead_pipeline_rewait", scope=marks.TASK_SCOPE, codec=marks.STR, default=""
+)
+IDLE_CARD_TOLD_KEY = marks.MarkKey("idle_card_told", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+DEPLOYED_WAIT_TOLD_KEY = marks.MarkKey("deployed_wait_told", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+
 
 
 class WakeDispatcher:
@@ -106,6 +125,10 @@ class WakeDispatcher:
 
     def _const(self, name: str) -> Any:
         return getattr(self.runner, name, getattr(runner_env, name))
+
+    def _marks(self) -> marks.MarkStore:
+        r = self.runner
+        return marks.MarkStore(r.store, agent=getattr(getattr(r, "agent", None), "name", None))
 
     def check_wakes(self) -> None:
         r = self.runner
@@ -219,7 +242,7 @@ class WakeDispatcher:
                 return False
             gmail_watch.ack(r.store.db, key)
             return True
-        if r.life.to_ready(a, marks={"gmail_delivered": key, "met_wake": a.id}, expect="waiting",
+        if r.life.to_ready(a, marks={"gmail_delivered": key, **runner_env.MET_WAKE_MARK.as_mark(a.id)}, expect="waiting",
                            expect_wait=a.wait, validate=ack_if_pending,
                            wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="gmail delivered")
@@ -329,7 +352,7 @@ class WakeDispatcher:
                     and cur["owner_id"] == r.agent_id
                     and recovery_wait.pending(r.store, a.agent, a.task_id, reg_id) is not None)
         event = recovery_wait.event_text(evidence)
-        if r.life.to_ready(a, marks={recovery_wait.DELIVERED_KEY: reg_id, "met_wake": a.id},
+        if r.life.to_ready(a, marks={recovery_wait.DELIVERED_KEY: reg_id, **runner_env.MET_WAKE_MARK.as_mark(a.id)},
                            expect="waiting", expect_wait=a.wait, validate=still,
                            wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="recovery delivered")
@@ -341,7 +364,7 @@ class WakeDispatcher:
 
         def still() -> bool:
             return recovery_wait.superseded(r.store, a.agent, a.task_id, reg_id) is not None
-        if r.life.to_ready(a, marks={recovery_wait.DELIVERED_KEY: reg_id, "met_wake": a.id},
+        if r.life.to_ready(a, marks={recovery_wait.DELIVERED_KEY: reg_id, **runner_env.MET_WAKE_MARK.as_mark(a.id)},
                            expect="waiting", expect_wait=a.wait, validate=still,
                            wake_text=prompts.wake_prompt(task, recovery_wait.supersede_text(sup))):
             r.emit("wake", a, event="recovery gate superseded")
@@ -424,7 +447,7 @@ class WakeDispatcher:
                     and cur["owner_id"] == r.agent_id
                     and stall_wait.pending(r.store, a.agent, a.task_id, reg_id) is not None)
         event = stall_wait.event_text(evidence)
-        if r.life.to_ready(a, marks={stall_wait.DELIVERED_KEY: reg_id, "met_wake": a.id},
+        if r.life.to_ready(a, marks={stall_wait.DELIVERED_KEY: reg_id, **runner_env.MET_WAKE_MARK.as_mark(a.id)},
                            expect="waiting", expect_wait=a.wait, validate=still,
                            wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="stall delivered")
@@ -482,7 +505,7 @@ class WakeDispatcher:
                     and cur["owner_id"] == r.agent_id
                     and lifecycle_wait.pending(r.store, a.agent, a.task_id, reg_id) is not None)
         event = lifecycle_wait.event_text(evidence)
-        if r.life.to_ready(a, marks={lifecycle_wait.DELIVERED_KEY: reg_id, "met_wake": a.id},
+        if r.life.to_ready(a, marks={lifecycle_wait.DELIVERED_KEY: reg_id, **runner_env.MET_WAKE_MARK.as_mark(a.id)},
                            expect="waiting", expect_wait=a.wait, validate=still,
                            wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="lifecycle delivered")
@@ -580,7 +603,8 @@ class WakeDispatcher:
             return checked >= finished and queue_wait.available(
                 receipt, req, checked, queue_wait.published_manifest(r.store))
         residual = queue_wait.residual_mark(r.agent_id, req, receipt)
-        if r.life.to_ready(a, marks={queue_wait.key(req): json.dumps(pending), "met_wake": a.id,
+        if r.life.to_ready(a, marks={queue_wait.key(req): json.dumps(pending),
+                                     **runner_env.MET_WAKE_MARK.as_mark(a.id),
                     **residual,
                     queue_wait.consumed_key(r.agent_id, req["contract"]): "fulfilled",
                     queue_wait.delivered_key(r.agent_id, req["contract"]): "fulfilled",
@@ -666,7 +690,7 @@ class WakeDispatcher:
                 return False
         removed_mark = {}
         if wait.get("target"):
-            removed_mark[f"{EDGE_REMOVED_MARK}:{wait['target']}"] = edge_id
+            removed_mark.update(runner_env.EDGE_REMOVED_PREFIX.subkey(f":{wait['target']}").as_mark(edge_id))
         if r.life.to_ready(a, marks={key: edge_id, **removed_mark}, expect="waiting", expect_wait=expected,
                            validate=still_removed,
                            wait=wait, wake_text=prompts.wake_prompt(task, event)):
@@ -755,7 +779,7 @@ class WakeDispatcher:
         ``_wake_*`` observers it dispatches to), so this is where a Mesh wait it observed is resolved."""
         r = self.runner
         mesh_wait = str((a.wait or {}).get("mesh_wait_id") or "")
-        met_before = r.store.mark(r.agent.name, a.task_id, "met_wake") if mesh_wait else None
+        met_before = self._marks().get_raw(runner_env.MET_WAKE_MARK, a.task_id) if mesh_wait else None
         try:
             self._call("_wake_observed", self.wake_observed, a)
         finally:
@@ -788,12 +812,8 @@ class WakeDispatcher:
         r = self.runner
         state = r._read_failures.get(a.id)
         if state is None:
-            got = r.store.mark(r.agent.name, a.task_id, self._const("READ_FAILURES"))
-            try:
-                state = json.loads(got[0]) if got and got[0] else {}
-            except ValueError:
-                state = {}
-            if not isinstance(state, dict) or state.get("attempt") != a.id:
+            state = self._marks().get(READ_FAILURES_KEY, a.task_id)
+            if state.get("attempt") != a.id:
                 state = {}
             r._read_failures[a.id] = state
         return state
@@ -802,14 +822,13 @@ class WakeDispatcher:
         r = self.runner
         if self._call("_read_failure_state", self.read_failure_state, a):
             r._read_failures[a.id] = {}
-            r.store.mark(r.agent.name, a.task_id, self._const("READ_FAILURES"), "")
+            self._marks().clear(READ_FAILURES_KEY, a.task_id)
 
     def count_read_failure(self, a: Attempt, cause: str) -> None:
         """One more failed check of the wait in a row. At ``WAKE_READ_FAILURES`` spanning at least
         ``WAKE_READ_FAILURE_SPAN`` the owner is woken with the cause, once per wait: the target is
         UNKNOWN, not done, so the owner checks it and declares the next step."""
         r = self.runner
-        read_failures_key = self._const("READ_FAILURES")
         stored = r.store.get(a.id)
         if stored is None or stored.state != "waiting":
             return
@@ -822,7 +841,8 @@ class WakeDispatcher:
             state = {"attempt": stored.id, "generation": generation, "n": 0, "first": store_mod.now().isoformat()}
         state["n"] = int(state.get("n", 0) or 0) + 1
         r._read_failures[stored.id] = state
-        r.store.mark(r.agent.name, stored.task_id, read_failures_key, json.dumps(state))
+        mark_store = self._marks()
+        mark_store.set(READ_FAILURES_KEY, state, stored.task_id)
         first = parse_time(state.get("first")) or store_mod.now()
         span = store_mod.now() - first
         if state["n"] < self._const("WAKE_READ_FAILURES") or span < self._const("WAKE_READ_FAILURE_SPAN"):
@@ -840,7 +860,7 @@ class WakeDispatcher:
         if r.life.to_ready(stored, marks={}, expect="waiting", expect_wait=stored.wait, wait=wait,
                            wake_text=prompts.wake_prompt(stub, event)):
             r._read_failures[stored.id] = {}
-            r.store.mark(r.agent.name, stored.task_id, read_failures_key, "")
+            mark_store.clear(READ_FAILURES_KEY, stored.task_id)
             r.store.event(stored.id, "wake_read_failures_woke", str(state["n"]))
             r.emit("wake", stored, event=event[:200])
             log.info("%s: #%s woke: %s", r.agent.name, stored.task8, event[:200])
@@ -860,7 +880,7 @@ class WakeDispatcher:
         if current is None or (current.state == "waiting"
                                and str((current.wait or {}).get("mesh_wait_id") or "") == wait_id):
             return                                # still observed (or a read failed): nothing ended
-        met_after = r.store.mark(r.agent.name, current.task_id, "met_wake")
+        met_after = self._marks().get_raw(runner_env.MET_WAKE_MARK, current.task_id)
         met = (current.state == "ready" and met_after is not None and met_after[0] == attempt_id
                and met_after != met_before and not (current.wait or {}).get("superseded"))
         cause = (prompts.wake_event(current.wake_text) if current.state == "ready" else current.note) or (
@@ -870,13 +890,12 @@ class WakeDispatcher:
 
     def queue_wait_resolve(self, a: Attempt, wait_id: str, resolution: str, cause: str) -> None:
         """Record the resolve durably, then send it. Best effort: it never blocks the wake it follows."""
-        r = self.runner
-        done = r.store.mark(r.agent.name, a.task_id, self._const("WAIT_RESOLVED"))
-        if done and done[0] == wait_id:
+        mark_store = self._marks()
+        if mark_store.get(WAIT_RESOLVED_KEY, a.task_id) == wait_id:
             return
         pending = {"attempt": a.id, "wait": wait_id, "resolution": resolution,
                    "cause": " ".join(cause.split())[:200], "tries": 0}
-        r.store.mark(r.agent.name, a.task_id, self._const("WAIT_RESOLVE"), json.dumps(pending))
+        mark_store.set(WAIT_RESOLVE_KEY, pending, a.task_id)
         self._call("_send_wait_resolve", self.send_wait_resolve, a.task_id, pending)
 
     @staticmethod
@@ -903,12 +922,12 @@ class WakeDispatcher:
     def retry_wait_resolves(self) -> None:
         """Resend resolves a transient failure left pending (``WAIT_RESOLVE_TRIES`` sends in all). A
         malformed record is dropped; a server-observed wait's resume rebuilds its own."""
-        r = self.runner
-        wait_resolve_key = self._const("WAIT_RESOLVE")
-        for task_id, raw in r.store.marked(r.agent.name, wait_resolve_key).items():
-            pending = self._call("_wait_resolve_record", self.wait_resolve_record, raw)
+        mark_store = self._marks()
+        for task_id in mark_store.marked_tasks(WAIT_RESOLVE_KEY):
+            raw = mark_store.get_raw(WAIT_RESOLVE_KEY, task_id)
+            pending = self._call("_wait_resolve_record", self.wait_resolve_record, raw[0] if raw else None)
             if pending is None:
-                r.store.mark(r.agent.name, task_id, wait_resolve_key, "")
+                mark_store.clear(WAIT_RESOLVE_KEY, task_id)
                 continue
             self._call("_send_wait_resolve", self.send_wait_resolve, task_id, pending)
 
@@ -920,24 +939,20 @@ class WakeDispatcher:
         (``_wait_resolve_record``) or another wait's is rebuilt for this wait as ``cancelled`` (a held
         server-observed wake is never met), so the budget always runs out and the edge is never held
         for good."""
-        r = self.runner
         if not wait_id:
             return True
-        wait_resolved_key = self._const("WAIT_RESOLVED")
-        wait_resolve_key = self._const("WAIT_RESOLVE")
-        done = r.store.mark(r.agent.name, a.task_id, wait_resolved_key)
-        if done and done[0] == wait_id:
+        mark_store = self._marks()
+        if mark_store.get(WAIT_RESOLVED_KEY, a.task_id) == wait_id:
             return True
-        raw = r.store.mark(r.agent.name, a.task_id, wait_resolve_key)
+        raw = mark_store.get_raw(WAIT_RESOLVE_KEY, a.task_id)
         pending = self._call("_wait_resolve_record", self.wait_resolve_record, raw[0] if raw else None)
         if pending is None or pending["wait"] != wait_id:
             cause = prompts.wake_event(a.wake_text) or "the runner stopped observing it"
             pending = {"attempt": a.id, "wait": wait_id, "resolution": "cancelled",
                        "cause": " ".join(cause.split())[:200], "tries": 0}
-            r.store.mark(r.agent.name, a.task_id, wait_resolve_key, json.dumps(pending))
+            mark_store.set(WAIT_RESOLVE_KEY, pending, a.task_id)
         self._call("_send_wait_resolve", self.send_wait_resolve, a.task_id, pending)
-        done = r.store.mark(r.agent.name, a.task_id, wait_resolved_key)
-        return bool(done and done[0] == wait_id)
+        return mark_store.get(WAIT_RESOLVED_KEY, a.task_id) == wait_id
 
     def send_wait_resolve(self, task_id: str, pending: dict) -> None:
         """One ``POST /tasks/:id/waits/:wait_id/resolve``. Success, 404 (no such wait) and 409 (the wait
@@ -945,8 +960,7 @@ class WakeDispatcher:
         one try and stays pending until the tries are spent, so a pending resolve always ends. A
         failure is logged and recorded as an ``mesh_wait_resolve_failed`` event once per wait."""
         r = self.runner
-        wait_resolve_key = self._const("WAIT_RESOLVE")
-        wait_resolved_key = self._const("WAIT_RESOLVED")
+        mark_store = self._marks()
         wait_id, attempt_id = str(pending["wait"]), str(pending.get("attempt") or "")
         sent = pending.get("tries")
         tries = (sent if isinstance(sent, int) and not isinstance(sent, bool) and sent > 0 else 0) + 1
@@ -967,10 +981,10 @@ class WakeDispatcher:
             log.warning("%s: #%s resolving Mesh wait %s failed: %s%s", r.agent.name, task_id[:8], wait_id,
                         error, "" if final else "; retried on the next ticks")
         if not final:
-            r.store.mark(r.agent.name, task_id, wait_resolve_key, json.dumps({**pending, "tries": tries}))
+            mark_store.set(WAIT_RESOLVE_KEY, {**pending, "tries": tries}, task_id)
             return
-        r.store.mark(r.agent.name, task_id, wait_resolve_key, "")
-        r.store.mark(r.agent.name, task_id, wait_resolved_key, wait_id)
+        mark_store.clear(WAIT_RESOLVE_KEY, task_id)
+        mark_store.set(WAIT_RESOLVED_KEY, wait_id, task_id)
         if error is None:
             if attempt_id:
                 r.store.event(attempt_id, "mesh_wait_resolved", f"{wait_id}:{pending.get('resolution')}")
@@ -1241,10 +1255,10 @@ class WakeDispatcher:
                 agent_name=r.own_handles, always_from=r.cfg.comment_wake_always_from),
                 wait.get("cycle_told") if cycle else None)
             return
-        marks = {"met_wake": a.id} if met else {}
-        if r.life.to_ready(a, marks=marks, expect="waiting", expect_wait=expected,
+        marks_out = runner_env.MET_WAKE_MARK.as_mark(a.id) if met else {}
+        if r.life.to_ready(a, marks=marks_out, expect="waiting", expect_wait=expected,
                            wait=copy.deepcopy(expected), wake_text=prompts.wake_prompt(task, event)):
-            r.store.mark(r.agent.name, a.task_id, self._const("WAIT_RESOLVED"), expected["mesh_wait_id"])
+            self._marks().set(WAIT_RESOLVED_KEY, expected["mesh_wait_id"], a.task_id)
             r.emit("wake", a, event=event)
 
     def wake_one(self, a: Attempt) -> None:
@@ -1403,12 +1417,12 @@ class WakeDispatcher:
         if met and not card_delivery:
             # the awaited thing happened: whatever the agent declares next is the next step of
             # the work, not churn (counted by daily_step_budget, not daily_wait_budget)
-            r.store.mark(r.agent.name, a.task_id, "met_wake", a.id)   # bound to this attempt
+            self._marks().set(runner_env.MET_WAKE_MARK, a.id, a.task_id)   # bound to this attempt
         if wait.pop("recheck_due", False):
             # the agent re-declares the same wait after a re-check: that is not churn, it does
             # not count against the daily wait budget, and later re-checks come less often
-            r.store.mark(r.agent.name, a.task_id, "recheck_wake",
-                         f"{a.id}:{int(wait.get('rechecks', 0) or 0) + 1}")   # bound to this attempt
+            self._marks().set(runner_env.RECHECK_WAKE_MARK,
+                              f"{a.id}:{int(wait.get('rechecks', 0) or 0) + 1}", a.task_id)   # bound to this attempt
         if event:
             if not card_delivery:
                 r.effects.on_end(a, wait, f"woken: {event[:120]}", close_request=met)
@@ -1416,11 +1430,11 @@ class WakeDispatcher:
             # until READY's existing pending_cleanup path runs on resume; an
             # early delete would itself become a false removed-edge wake.
             delivery = wait.pop("ci_observation", {})
-            marks = {delivery["key"]: delivery["value"]} if met and delivery else {}
+            marks_out = {delivery["key"]: delivery["value"]} if met and delivery else {}
             if met and delivery:
-                marks.update(delivery.get("terminal_marks", {}))
+                marks_out.update(delivery.get("terminal_marks", {}))
             if met and card_delivery:
-                marks["met_wake"] = a.id
+                marks_out.update(runner_env.MET_WAKE_MARK.as_mark(a.id))
             action = wait.pop("ci_action_observation", {})
             if action:
                 # READY + wake text is the pending outbox. A gate/cap refusal
@@ -1446,7 +1460,7 @@ class WakeDispatcher:
             detail = (ci_result_detail(r.gitlab, str(wait.get("kind") or ""), str(wait.get("target") or ""),
                                        (delivery or action).get('result'))
                       if (met or action) and not card_delivery and not cycle else "")
-            if r.life.to_ready(a, marks=marks, expect="waiting", expect_wait=expected_wait,
+            if r.life.to_ready(a, marks=marks_out, expect="waiting", expect_wait=expected_wait,
                                validate=claim if cycle_sig or card_delivery else None,
                                wait=wait,
                                wake_text=prompts.wake_prompt(task, event, detail)):
@@ -1604,15 +1618,12 @@ class WakeDispatcher:
 
     def told_cycles(self, task_id: str) -> tuple[str | None, list]:
         """The task-wide ``CYCLE_TOLD`` mark: its raw value (None when absent) and the told signatures."""
-        r = self.runner
-        got = r.store.mark(runner_env.TASK_WIDE, task_id, runner_env.CYCLE_TOLD)
+        got = self._marks().get_raw(CYCLE_TOLD_KEY, task_id)
         if got is None:
             return None, []
         try:
-            told = json.loads(got[0])
-        except ValueError:
-            told = None
-        if not isinstance(told, list):
+            told = CYCLE_TOLD_KEY.decode(got[0])
+        except (ValueError, TypeError):
             told = [got[0]] if got[0] else []
         return got[0], told
 
@@ -1622,16 +1633,17 @@ class WakeDispatcher:
         mark is task-wide: a card reassigned to another agent keeps what it was already told.
         Called inside the wake's transaction, so it is kept only together with the wake."""
         r = self.runner
+        mark_store = self._marks()
         for _ in range(3):
             raw, told = self._call("_told_cycles", self.told_cycles, a.task_id)
             if raw is None:
-                if r.store.add_mark(runner_env.TASK_WIDE, a.task_id, runner_env.CYCLE_TOLD, json.dumps([sig])):
+                if mark_store.add(CYCLE_TOLD_KEY, [sig], a.task_id):
                     return True
                 continue
             if sig in told:
                 return False
-            if r.store.compare_mark(runner_env.TASK_WIDE, a.task_id, runner_env.CYCLE_TOLD, raw,
-                                    json.dumps([*told, sig][-runner_env.CYCLE_TOLD_KEEP:])):
+            if r.store.compare_mark(runner_env.TASK_WIDE, a.task_id, CYCLE_TOLD_KEY.name, raw,
+                                    CYCLE_TOLD_KEY.encode([*told, sig][-runner_env.CYCLE_TOLD_KEEP:])):
                 return True
         return None
 
@@ -1813,7 +1825,7 @@ class WakeDispatcher:
             key = f"{target}:{status}"
             # one durable mark per (task, target, status), never truncated; claim() is atomic
             if not r.store.claim(r.agent.name, a.task_id, f"canceled_bounce:{key}", "1"):
-                r.store.mark(r.agent.name, a.task_id, "dead_pipeline_rewait", key)
+                self._marks().set(DEAD_PIPELINE_REWAIT_KEY, key, a.task_id)
                 log.info("%s: #%s declared the dead wait on %s again after a bounce; kept as a wait",
                          r.agent.name, a.task8, target)
                 return "", True
@@ -2246,7 +2258,7 @@ class WakeDispatcher:
             if mine & {"release-batch", "kind:release", "kind:review"}:
                 return ""
             told = f"{outcome.target}:" + ";".join(sorted(state))
-            if not r.store.claim(r.agent.name, a.task_id, "idle_card_told", told):
+            if not self._marks().claim(IDLE_CARD_TOLD_KEY, told, a.task_id):
                 log.info("%s: #%s card wait on #%s accepted: already told, #%s has not changed",
                          r.agent.name, a.task8, outcome.target, outcome.target)
                 return ""
@@ -2264,8 +2276,8 @@ class WakeDispatcher:
         if not wait_id:
             return
         try:
-            pending = self._call("_wait_resolve_record", self.wait_resolve_record,
-                                 r.store.mark(r.agent.name, a.task_id, self._const("WAIT_RESOLVE")))
+            raw = self._marks().get_raw(WAIT_RESOLVE_KEY, a.task_id)
+            pending = self._call("_wait_resolve_record", self.wait_resolve_record, raw[0] if raw else None)
             if pending is None or pending["wait"] == wait_id:
                 self._call("_queue_wait_resolve", self.queue_wait_resolve, a, wait_id, "cancelled", why)
             wait = {"kind": "card", "target": outcome.target, "mesh_wait_id": wait_id,
@@ -2308,7 +2320,7 @@ class WakeDispatcher:
             if not gaps:
                 return ""
             told = f"{outcome.target}:deployed:" + ",".join(sorted(mrs))
-            if not r.store.claim(r.agent.name, a.task_id, "deployed_wait_told", told):
+            if not self._marks().claim(DEPLOYED_WAIT_TOLD_KEY, told, a.task_id):
                 log.info("%s: #%s until=deployed wait on #%s accepted: already told", r.agent.name,
                          a.task8, outcome.target)
                 return ""

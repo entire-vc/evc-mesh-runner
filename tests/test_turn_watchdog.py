@@ -82,16 +82,16 @@ class Config(unittest.TestCase):
 
     def test_defaults_leave_the_watchdog_off(self):
         cfg = self.load()
-        self.assertEqual((cfg.turn_first_output_minutes, cfg.turn_idle_minutes, cfg.turn_external_wait_minutes),
-                         (0.0, 0.0, 0.0))
+        self.assertEqual((cfg.turn_first_output_minutes, cfg.turn_idle_minutes), (0.0, 0.0))
+        self.assertFalse(hasattr(cfg, "turn_external_wait_minutes"))
 
     def test_limits_are_read_and_validated(self):
         cfg = self.load("turn_first_output_minutes = 20\nturn_idle_minutes = 45\n")
         self.assertEqual((cfg.turn_first_output_minutes, cfg.turn_idle_minutes), (20.0, 45.0))
-        # turn_external_wait_minutes is no longer a [runner] option: it stays 0 (off) whatever a file says
+        # turn_external_wait_minutes is no longer a [runner] option or config field: ignored with warning
         with self.assertLogs("mesh_runner", "WARNING") as logs:
             cfg = self.load("turn_external_wait_minutes = 90.5\n")
-        self.assertEqual(cfg.turn_external_wait_minutes, 0.0)
+        self.assertFalse(hasattr(cfg, "turn_external_wait_minutes"))
         self.assertIn("turn_external_wait_minutes is no longer an option", "\n".join(logs.output))
         for bad in ("turn_idle_minutes = -1\n", 'turn_idle_minutes = "45"\n', "turn_idle_minutes = true\n"):
             with self.assertRaises(ConfigError):
@@ -241,17 +241,13 @@ class InteractiveTurns(Watched):
         self.assertFalse(interactive.progress_path(d, key).exists())
         self.assertIn(t["id"], mesh.checkouts)
 
-    def test_a_running_tool_is_waited_on_until_its_own_limit(self):
+    def test_a_running_tool_is_waited_on_without_triggering_idle(self):
         r, _, _, a = self.start_silent_turn(turn_idle_minutes=0.02)
         time.sleep(1.5)
         self.watch(r, a, progress_at=time.time() - 600, external_wait=True)
         r.tick()
-        self.assertEqual(self.kinds(r, a), [])                           # only the idle limit is set
+        self.assertEqual(self.kinds(r, a), [])
         self.assertEqual(self.tmux.killed, [])
-        r.cfg.turn_external_wait_minutes = 0.02
-        r.tick()
-        self.assertEqual([k for k, _ in self.kinds(r, a)], ["watchdog", "kill"])
-        self.assertIn("running a tool", self.kinds(r, a)[0][1])
 
     def test_a_prompt_held_for_background_agents_is_judged_for_first_output_only_after_the_hold(self):
         r, _, _, a = self.start_silent_turn(turn_first_output_minutes=0.01)

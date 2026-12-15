@@ -1,17 +1,15 @@
-"""Side services as processes of their own: ``mesh-runner service <chat|editor|gmail> --config runner.toml``.
+"""Side services as processes of their own: ``mesh-runner service <chat|gmail> --config runner.toml``.
 
-Chat answers people and the editor answers CI jobs on a deadline; the Gmail observer may wait a minute on its
-reader. None of them is a step in the life of a task, and none may stop working because the task loop is busy,
-restarting or crashed, nor slow a lane's tick down. Listed in the top-level ``service_processes``, a service
-leaves the runner process: the runner starts nothing of it in-process and its ``Supervisor`` runs
-``mesh-runner service <name>`` instead. Unlisted (the default), everything stays as it was.
+Chat answers people and the Gmail observer may wait a minute on its reader. None of them is a step in the
+life of a task, and none may stop working because the task loop is busy, restarting or crashed, nor slow a
+lane's tick down. Listed in the top-level ``service_processes``, a service leaves the runner process: the
+runner starts nothing of it in-process and its ``Supervisor`` runs ``mesh-runner service <name>`` instead.
+Unlisted (the default), everything stays as it was.
 
 A service process works on the runner's state directory as the runner does:
 
 - chat: the claim loops and turn workers of ``services.serve_chat`` over lanes built for the chat agents only
   (``runner.chat_lanes``); tmux windows, the host cap and the chat files are shared through the filesystem;
-- editor: the editor-job routes and their operator control (``services.attach_editor``) on a listener of its
-  own, ``[extension] port + 1`` (``config.editor_port``); its ledger (``editor-jobs.sqlite``) is its own;
 - gmail: ``gmail_watch.scan`` for every lane on its own schedule, writing the ``gmail_*`` rows and the outbox of
   the shared store; the lanes only read the wake rows.
 
@@ -108,24 +106,6 @@ def _event(cfg, agent: str, kind: str, **detail) -> None:
         log.warning("event log: %s", e)
 
 
-def run_editor(cfg, stop: threading.Event) -> int:
-    """The editor-job routes and the operator editor control on ``[extension] host`` : ``editor_port``. The
-    Mesh routes are off on this listener; on stop the editor drains first, then the listener closes."""
-    from . import services
-    from .extension_service import ExtensionService
-    service = ExtensionService(cfg.state_dir, lambda kind, payload: [], cfg.extension_workspace_id,
-                               tolerance=cfg.extension_tolerance_seconds, mesh_routes=False)
-    services.attach_editor(service, cfg)
-    port = config_mod.editor_port(cfg)
-    service.serve(cfg.extension_host, port)
-    log.info("editor service on %s:%s", cfg.extension_host, port)
-    try:
-        stop.wait()
-    finally:
-        service.shutdown()
-    return EXIT_OK
-
-
 def run_chat(cfg, stop: threading.Event) -> int:
     """Agent Chat over lanes built for the chat agents. A chat window left by a previous chat process is
     stopped on start (its session resumes on the next message), as a runner restart does today."""
@@ -140,7 +120,7 @@ def run_chat(cfg, stop: threading.Event) -> int:
     return EXIT_OK
 
 
-RUN = {"chat": run_chat, "editor": run_editor, "gmail": run_gmail}
+RUN = {"chat": run_chat, "gmail": run_gmail}
 
 
 def command(argv: list[str]) -> int:

@@ -141,13 +141,6 @@ class AgentAddressee(AskBench):
         self.assertEqual(self.route(), "")
         self.assertEqual(self.wait["handle"], "lead")        # no other lead to go to: stays as asked
 
-    def test_a_test_user_never_answers(self):
-        self.setup_route("owner")
-        self.cfg.unanswerable_users = ("owner",)
-        self.assertEqual(self.route(), "")
-        self.assertEqual(self.wait["handle"], "lead")
-        self.assertEqual(self.blocking_comments(), [])
-
     def test_a_roster_row_marked_as_test_never_answers(self):
         self.setup_route("owner")
         self.mesh.recipients = [{"id": "owner", "kind": "user", "slug": "owner", "display_name": "owner",
@@ -434,7 +427,7 @@ class ConfigFlags(unittest.TestCase):
         self.assertTrue(cfg.unanswerable_ask_to_lead)
         self.assertEqual(cfg.hard_ask_labels, asks.DEFAULT_HARD_LABELS)
         self.assertEqual(cfg.hard_ask_patterns, asks.DEFAULT_HARD_PATTERNS)
-        self.assertEqual(cfg.unanswerable_users, ())
+        self.assertFalse(hasattr(cfg, "unanswerable_users"))
         self.assertEqual(cfg.agents[0].pool, "")
 
     def test_default_state_dir_keeps_a_legacy_home_directory(self):
@@ -448,8 +441,9 @@ class ConfigFlags(unittest.TestCase):
         with self.assertLogs("mesh_runner", "WARNING") as logs:
             cfg, _ = self.load('hard_ask_patterns = ["codename"]\nhard_ask_labels = ["x"]\n'
                                'unanswerable_users = ["Example"]\n')
-        self.assertEqual((cfg.hard_ask_patterns, cfg.hard_ask_labels, cfg.unanswerable_users),
-                         (asks.DEFAULT_HARD_PATTERNS, asks.DEFAULT_HARD_LABELS, ()))
+        self.assertEqual((cfg.hard_ask_patterns, cfg.hard_ask_labels),
+                         (asks.DEFAULT_HARD_PATTERNS, asks.DEFAULT_HARD_LABELS))
+        self.assertFalse(hasattr(cfg, "unanswerable_users"))
         self.assertEqual(len([m for m in logs.output if "is no longer an option" in m]), 3)
 
     def test_a_bad_value_of_a_retired_list_no_longer_fails_the_load(self):

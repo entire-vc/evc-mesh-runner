@@ -292,7 +292,6 @@ class InteractiveSpawnGate(Bench):
             # every limit armed and already exceeded: the watchdog would end an ordinary quiet turn now
             self.cfg.turn_idle_minutes = 0.0001
             self.cfg.turn_first_output_minutes = 0.0001
-            self.cfg.turn_external_wait_minutes = 0.0001
             recovered = self.recovered_runner(t)
             time.sleep(0.5)
             recovered.tick()                     # adopts the orphan and moves it to UNKNOWN

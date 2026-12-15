@@ -56,11 +56,10 @@ class ConfigKey(unittest.TestCase):
     def test_default_is_empty_and_inert(self):
         cfg = self.load()
         self.assertEqual(cfg.service_processes, ())
-        self.assertEqual(config_mod.editor_port(cfg), cfg.extension_port)
 
     def test_a_listed_service_must_be_known_unique_and_top_level(self):
         for top in ('service_processes = ["chat", "chat"]', 'service_processes = ["announce"]',
-                    'service_processes = "gmail"'):
+                    'service_processes = ["editor"]', 'service_processes = "gmail"'):
             with self.assertRaisesRegex(config_mod.ConfigError, "distinct names"):
                 self.load(top=top)
         with self.assertRaisesRegex(config_mod.ConfigError, "top-level key"):
@@ -71,8 +70,6 @@ class ConfigKey(unittest.TestCase):
             self.load(top='service_processes = ["chat"]')
         with self.assertRaisesRegex(config_mod.ConfigError, "gmail_watch_v1"):
             self.load(top='service_processes = ["gmail"]')
-        with self.assertRaisesRegex(config_mod.ConfigError, r"\[extension\] enabled"):
-            self.load(top='service_processes = ["editor"]')
 
     def test_a_write_chat_is_refused_as_a_process(self):
         sections = CHAT.format(k=self.tmp / "k") + 'chat_workspace = "write"\n'
@@ -85,11 +82,6 @@ class ConfigKey(unittest.TestCase):
         cfg = self.load(top='service_processes = ["chat", "gmail"]', sections=CHAT.format(k=self.tmp / "k"),
                         runner_extra='gmail_watch_v1 = true\ngmail_watch_reader = ["/bin/true"]')
         self.assertEqual(cfg.service_processes, ("chat", "gmail"))
-
-    def test_the_editor_port_is_the_next_one_only_as_a_process(self):
-        cfg = NS(extension_port=8787, service_processes=("editor",))
-        self.assertEqual(config_mod.editor_port(cfg), 8788)
-        self.assertEqual(config_mod.editor_port(NS(extension_port=8787, service_processes=())), 8787)
 
 
 class EntryPoint(unittest.TestCase):
@@ -376,75 +368,6 @@ class GmailSplit(unittest.TestCase):
         self.assertIn(("b", "id-b"), seen)
 
 
-class EditorSplit(unittest.TestCase):
-    def test_the_runner_listener_keeps_mesh_routes_and_drops_the_editor_as_a_process(self):
-        from mesh_runner import services
-        cfg = NS(extension_enabled=True, state_dir=Path(tempfile.mkdtemp()), extension_workspace_id="w",
-                 extension_secret="", extension_trust_first_install=True, extension_allow_rekey=False,
-                 extension_tolerance_seconds=300, native_result_adoption=None, extension_host="127.0.0.1",
-                 extension_port=0, extension_token=None, extension_rotate_days=0, service_processes=("editor",))
-        runner = NS(cfg=cfg, wake_event=lambda *a: [], agents=[])
-        with mock.patch.object(services, "attach_editor") as attach:
-            service = services.start_extension(runner, threading.Event())
-        try:
-            attach.assert_not_called()
-            self.assertTrue(service.mesh_routes)
-        finally:
-            service.shutdown()
-        cfg.service_processes = ()
-        with mock.patch.object(services, "attach_editor") as attach:
-            service = services.start_extension(runner, threading.Event())
-        service.shutdown()
-        attach.assert_called_once()
-
-    def test_the_editor_listener_refuses_mesh_routes(self):
-        import urllib.error
-        import urllib.request
-        from mesh_runner.extension_service import ExtensionService
-        svc = ExtensionService(Path(tempfile.mkdtemp()), lambda *a: [], "w", trust_first_install=True,
-                               mesh_routes=False)
-        server = svc.serve("127.0.0.1", 0)
-        port = server.server_address[1]
-        try:
-            for path in ("/mesh/install", "/mesh/events"):
-                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=b"{}", method="POST")
-                with self.assertRaises(urllib.error.HTTPError) as cm:
-                    urllib.request.urlopen(req, timeout=5)
-                self.assertEqual(cm.exception.code, 404)
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as resp:
-                self.assertEqual(resp.status, 200)
-        finally:
-            svc.shutdown()
-
-    def test_run_editor_serves_on_the_editor_port_and_drains_on_stop(self):
-        cfg = NS(state_dir=Path(tempfile.mkdtemp()), extension_workspace_id="w", extension_tolerance_seconds=300,
-                 extension_host="127.0.0.1", extension_port=0, service_processes=("editor",))
-        stop = threading.Event()
-        calls = []
-        real = __import__("mesh_runner.extension_service", fromlist=["ExtensionService"]).ExtensionService
-
-        class Spy(real):
-            def serve(self, host, port):
-                calls.append(("serve", host, port, self.mesh_routes))
-                return super().serve(host, 0)
-
-            def shutdown(self):
-                calls.append(("shutdown",))
-                super().shutdown()
-        with mock.patch("mesh_runner.extension_service.ExtensionService", Spy), \
-                mock.patch("mesh_runner.services.attach_editor") as attach:
-            t = threading.Thread(target=sp.run_editor, args=(cfg, stop))
-            t.start()
-            for _ in range(100):
-                if calls:
-                    break
-                time.sleep(0.02)
-            stop.set()
-            t.join(timeout=10)
-        self.assertEqual(calls, [("serve", "127.0.0.1", 1, False), ("shutdown",)])
-        attach.assert_called_once()
-
-
 class ChatSplit(unittest.TestCase):
     def test_the_runner_does_not_start_chat_when_it_is_a_process(self):
         from mesh_runner import services
@@ -496,7 +419,7 @@ class RunnerStatus(unittest.TestCase):
         from mesh_runner.runner import Runner
         state = Path(tempfile.mkdtemp())
         r = Runner.__new__(Runner)
-        r.cfg = NS(state_dir=state, pool_root=state / "pool", metrics_file=None, checkpoint_budget_gb=1.0)
+        r.cfg = NS(state_dir=state, pool_root=state / "pool", checkpoint_budget_gb=1.0)
         r.store = NS()
         with mock.patch("mesh_runner.queue_wait.publish"), mock.patch("mesh_runner.pool_ops.summary", return_value={}), \
                 mock.patch("mesh_runner.config_receipt.build", return_value={}):

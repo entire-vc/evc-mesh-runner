@@ -7,7 +7,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mesh_runner import marks
+from mesh_runner import (
+    attempt_lifecycle,
+    effects,
+    effort_policy,
+    marks,
+    runner,
+    runner_env,
+    wake_dispatcher,
+    workspace_coordinator,
+    workspace_scope,
+)
 from mesh_runner.store import Store
 
 
@@ -63,6 +73,8 @@ class CodecTests(unittest.TestCase):
         self.assertIsNone(marks.JSON.decode(marks.JSON.encode(None)))
 
         self.assertEqual(marks.JSON_DICT.decode(marks.JSON_DICT.encode({"k": 1})), {"k": 1})
+        self.assertEqual(marks.JSON_DICT_ORDERED.encode({"z": 1, "a": 2}), '{"z": 1, "a": 2}')
+        self.assertEqual(marks.JSON_DICT_ORDERED.decode('{"z": 1, "a": 2}'), {"z": 1, "a": 2})
         self.assertEqual(marks.JSON_LIST.decode(marks.JSON_LIST.encode([1, "x"])), [1, "x"])
         with self.assertRaises(TypeError):
             marks.JSON_DICT.encode([1, 2])  # type: ignore[arg-type]
@@ -316,6 +328,176 @@ class MarkStoreParityTests(unittest.TestCase):
         self.assertIsNone(fake_entry.at)
         fake_marks.clear(gate, "t1")
         self.assertIsNone(fake_marks.get(gate, "t1"))
+
+
+class MigratedMarkKeysParityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "runner.sqlite")
+        self.addCleanup(self.store.close)
+        self.marks = marks.MarkStore(self.store, agent="builder")
+
+    def test_every_migrated_static_mark_key_round_trips_with_sqlite_parity(self) -> None:
+        when = dt.datetime(2026, 12, 15, 1, 2, 3, 456000, tzinfo=dt.timezone.utc)
+        note_seq_key = runner.NOTE_SEQ_PREFIX.subkey("repo-preflight")
+        edge_denied_key = effects.EDGE_DENIED_PREFIX.subkey("del:e-1")
+        edge_removed_key = runner_env.EDGE_REMOVED_PREFIX.subkey(":12345678")
+        retained_key = workspace_coordinator.LEASE_RETAINED_NOTICE_PREFIX.subkey("att-1")
+        admission_key = workspace_coordinator.REPO_ADMISSION_PREFIX.subkey("att-1:bob")
+
+        # (label, descriptor_or_subkey, task_arg, sample_value, expected_raw_check_agent, expected_raw_task, expected_default, bad_raw)
+        cases = [
+            # runner_env shared descriptors (excluding pre-existing GATE_SEEN_MARK tested separately)
+            ("runner_env.OUTAGE_SINCE_MARK", runner_env.OUTAGE_SINCE_MARK, "t1", when, "builder", "t1", None, "not-iso"),
+            ("runner_env.AUTH_LAUNCH_MARK", runner_env.AUTH_LAUNCH_MARK, "t1", {"attempt": "a1", "turn": 1}, "builder", "t1", None, "{bad"),
+            ("runner_env.START_PAUSE_MARK", runner_env.START_PAUSE_MARK, "t1", {"attempt": "a1", "until": "x"}, "builder", "t1", None, "{bad"),
+            ("runner_env.START_REFUSED_MARK", runner_env.START_REFUSED_MARK, "t1", {"attempt": "a1", "count": 2}, "builder", "t1", {}, "[]"),
+            ("runner_env.API_SPEND_MARK", runner_env.API_SPEND_MARK, "t1", {"attempt": "a1", "profile": "p"}, "builder", "t1", None, "{bad"),
+            ("runner_env.TURN_LAUNCH_MARK", runner_env.TURN_LAUNCH_MARK, "t1", {"attempt": "a1", "turn": 2}, "builder", "t1", None, "{bad"),
+            ("runner_env.GATE_MARK", runner_env.GATE_MARK, "t1", {"RES_ID": "r1"}, "builder", "t1", None, "{bad"),
+            ("runner_env.CAP_WAIT_MARK", runner_env.CAP_WAIT_MARK, "t1", {"kind": "cap"}, "builder", "t1", None, "{bad"),
+            ("runner_env.CAP_OBSERVATION_MARK", runner_env.CAP_OBSERVATION_MARK, "t1", "att-1", "builder", "t1", "", None),
+            ("runner_env.CAP_REASSIGNED_MARK", runner_env.CAP_REASSIGNED_MARK, "t1", "2026-12-15", "builder", "t1", "", None),
+            ("runner_env.HANDBACK_WAIT_MARK", runner_env.HANDBACK_WAIT_MARK, "t1", {"attempt": "a1", "wait": {"kind": "merge"}}, "builder", "t1", None, "{bad"),
+            ("runner_env.GAVE_UP_REFED_MARK", runner_env.GAVE_UP_REFED_MARK, "t1", "2026-12-15", "builder", "t1", "", None),
+            ("runner_env.QUOTA_ADMISSION_REQUIRED_MARK", runner_env.QUOTA_ADMISSION_REQUIRED_MARK, "t1", "att-1", "builder", "t1", "", None),
+            ("runner_env.CHILDREN_MARK", runner_env.CHILDREN_MARK, "t1", "c1:todo", "builder", "t1", "", None),
+            ("runner_env.LAUNCH_READINESS_HOLD_MARK", runner_env.LAUNCH_READINESS_HOLD_MARK, "t1", {"kind": "exec-denied"}, "builder", "t1", None, "{bad"),
+            ("runner_env.NEUROHUB_TEXT_RULE_MARK", runner_env.NEUROHUB_TEXT_RULE_MARK, "t1", "att-1", "builder", "t1", "", None),
+            ("runner_env.NEUROHUB_WORK_RULE_MARK", runner_env.NEUROHUB_WORK_RULE_MARK, "t1", "att-1", "builder", "t1", "", None),
+            ("runner_env.WORKSPACE_SCOPE_MARK", runner_env.WORKSPACE_SCOPE_MARK, "t1", {"attempt": "a1", "scope": "workspace"}, "builder", "t1", None, "{bad"),
+            ("runner_env.ADMISSION_NOTICE_MARK", runner_env.ADMISSION_NOTICE_MARK, "t1", {"attempt": "a1", "repo": "bob"}, "builder", "t1", None, "{bad"),
+            ("runner_env.OWNERSHIP_LOSS_MARK", runner_env.OWNERSHIP_LOSS_MARK, "t1", {"attempt": "a1", "checkpointed": True}, "builder", "t1", None, "{bad"),
+            ("runner_env.TURN_CAP_CARRY_MARK", runner_env.TURN_CAP_CARRY_MARK, "t1", {"attempt": "a1", "workspaces": []}, "builder", "t1", None, "{bad"),
+            ("runner_env.MOVED_NOTICE_MARK", runner_env.MOVED_NOTICE_MARK, "t1", {"session_id": "s1", "attempt": "a1", "moves": {}}, "builder", "t1", None, "{bad"),
+            ("runner_env.WORKSPACE_READY_HOLD_MARK", runner_env.WORKSPACE_READY_HOLD_MARK, "t1", {"attempt": "a1", "since": "x"}, "builder", "t1", None, "{bad"),
+            ("runner_env.MET_WAKE_MARK", runner_env.MET_WAKE_MARK, "t1", "att-1", "builder", "t1", "", None),
+            ("runner_env.RECHECK_WAKE_MARK", runner_env.RECHECK_WAKE_MARK, "t1", "att-1:2", "builder", "t1", "", None),
+            ("runner_env.TURN_WORK_MARK", runner_env.TURN_WORK_MARK, "t1", "deadbeef", "builder", "t1", "", None),
+            ("runner_env.NO_OUTCOME_WINDOW_MARK", runner_env.NO_OUTCOME_WINDOW_MARK, "t1", {"attempt": "a1", "turn": 1, "since": "x"}, "builder", "t1", None, "{bad"),
+            ("runner_env.CONTEXT_ROTATE_KEY", runner_env.CONTEXT_ROTATE_KEY, "t1", {"session": "s1", "peak": 100}, "builder", "t1", None, "{bad"),
+            ("runner_env.EDGE_REMOVED_PREFIX", edge_removed_key, "t1", "edge-1", "builder", "t1", "", None),
+            ("runner_env.CHECKOUT_PENDING_MARK", runner_env.CHECKOUT_PENDING_MARK, "t1", {"session_id": "s1", "request_id": "r1"}, "builder", "t1", None, "{bad"),
+            ("runner_env.REVIEW_GATE_HOLD_MARK", runner_env.REVIEW_GATE_HOLD_MARK, "t1", when, "builder", "t1", None, "not-iso"),
+            # effects
+            ("effects.DECISION_KEY", effects.DECISION_KEY, "t1", {"state": "open", "lane": "builder"}, "_decision", "t1", {}, "{bad"),
+            ("effects.DECISION_RECENT_KEY", effects.DECISION_RECENT_KEY, "t1", {"rec-1": {"request": {"id": "req-1"}}}, "_decision", "t1", {}, "[]"),
+            ("effects.CLOSE_BLOCKED_KEY", effects.CLOSE_BLOCKED_KEY, "req-1", {"at": "2026-12-15T00:00:00Z", "gate": "human_gate"}, "_decision", "req-1", {}, "{bad"),
+            ("effects.SKIP_KEY", effects.SKIP_KEY, "t1", {"kind": "waiting", "ref": "time"}, "builder", "t1", None, "{bad"),
+            ("effects.SKIP_SEEDED_KEY", effects.SKIP_SEEDED_KEY, None, "2026-12-15T00:00:00+00:00", "builder", "_effects", "", None),
+            ("effects.UNSCHEDULE_KEY", effects.UNSCHEDULE_KEY, "t1", {"scheduled": ["2026-12-16T00:00:00Z"], "receipts": {}}, "builder", "t1", None, "{bad"),
+            ("effects.EDGE_DENIED_PREFIX", edge_denied_key, "t1", "403", "builder", "t1", "", None),
+            # runner
+            ("runner.NOTE_SEQ_PREFIX", note_seq_key, "t1", 3, "builder", "t1", 0, "abc"),
+            ("runner.MENTIONS_FLOOR", runner.MENTIONS_FLOOR, None, "2026-12-15T00:00:00.000+00:00", "builder", "_mentions", "", None),
+            ("runner.MENTION_STATE", runner.MENTION_STATE, "c-1", "handled", "builder", "_mention:c-1", "", None),
+            ("runner.MENTION_REPLAY_TASK", runner.MENTION_REPLAY_TASK, "c-1", "task-created", "builder", "_mention:c-1", "", None),
+            # workspace_coordinator
+            ("workspace_coordinator.RESTORE_REFUSALS_KEY", workspace_coordinator.RESTORE_REFUSALS_KEY, "t1", {"count": 1, "last": "2026-12-15T00:00:00+00:00"}, "builder", "t1", {}, "{bad"),
+            ("workspace_coordinator.SUSPEND_REFUSALS_KEY", workspace_coordinator.SUSPEND_REFUSALS_KEY, "t1", {"count": 2, "attempt": "a1"}, "builder", "t1", {}, "{bad"),
+            ("workspace_coordinator.LEASE_RETAINED_NOTICE_PREFIX", retained_key, "t1", "checkpoint", "builder", "t1", "", None),
+            ("workspace_coordinator.RELEASE_PENDING_KEY", workspace_coordinator.RELEASE_PENDING_KEY, "t1", {"token": "tok-1", "tries": 1}, "builder", "t1", None, "{bad"),
+            ("workspace_coordinator.REPO_ADMISSION_PREFIX", admission_key, "t1", {"phase": "done", "attempt": "a1", "repo": "bob"}, "builder", "t1", None, "{bad"),
+            ("workspace_coordinator.WORKSPACE_MOVES_KEY", workspace_coordinator.WORKSPACE_MOVES_KEY, "t1", {"session_id": "s1", "moves": {}}, "builder", "t1", None, "{bad"),
+            ("workspace_coordinator.REPO_PREFLIGHT_KEY", workspace_coordinator.REPO_PREFLIGHT_KEY, "t1", "fp@ops", "builder", "t1", "", None),
+            # wake_dispatcher
+            ("wake_dispatcher.READ_FAILURES_KEY", wake_dispatcher.READ_FAILURES_KEY, "t1", {"attempt": "a1", "n": 2}, "builder", "t1", {}, "{bad"),
+            ("wake_dispatcher.WAIT_RESOLVE_KEY", wake_dispatcher.WAIT_RESOLVE_KEY, "t1", {"attempt": "a1", "wait": "w1", "resolution": "met", "cause": "ok", "tries": 0}, "builder", "t1", None, "{bad"),
+            ("wake_dispatcher.WAIT_RESOLVED_KEY", wake_dispatcher.WAIT_RESOLVED_KEY, "t1", "w-1", "builder", "t1", "", None),
+            ("wake_dispatcher.CYCLE_TOLD_KEY", wake_dispatcher.CYCLE_TOLD_KEY, "t1", ["sig-1", "sig-2"], "*", "t1", None, "{bad"),
+            ("wake_dispatcher.DEAD_PIPELINE_REWAIT_KEY", wake_dispatcher.DEAD_PIPELINE_REWAIT_KEY, "t1", "proj#1:canceled", "builder", "t1", "", None),
+            ("wake_dispatcher.IDLE_CARD_TOLD_KEY", wake_dispatcher.IDLE_CARD_TOLD_KEY, "t1", "abcd1234:waiting", "builder", "t1", "", None),
+            ("wake_dispatcher.DEPLOYED_WAIT_TOLD_KEY", wake_dispatcher.DEPLOYED_WAIT_TOLD_KEY, "t1", "abcd1234:deployed:g/p!1", "builder", "t1", "", None),
+            # attempt_lifecycle
+            ("attempt_lifecycle.SPEND_MARK", attempt_lifecycle.SPEND_MARK, "t1", "a1:1", "builder", "t1", "", None),
+            ("attempt_lifecycle.SPEND_TURN_MARK", attempt_lifecycle.SPEND_TURN_MARK, "t1", {"turn": "a1:1", "fields": {}}, "builder", "t1", {}, "{bad"),
+            ("attempt_lifecycle.RUNTIME_RENDEZVOUS_UNAVAILABLE_MARK", attempt_lifecycle.RUNTIME_RENDEZVOUS_UNAVAILABLE_MARK, "t1", "att-1", "builder", "t1", "", None),
+            ("attempt_lifecycle.SESSION_RESTART_MARK", attempt_lifecycle.SESSION_RESTART_MARK, "t1", "att-1", "builder", "t1", "", None),
+            ("attempt_lifecycle.OUTCOME_READ_DEFERRED_MARK", attempt_lifecycle.OUTCOME_READ_DEFERRED_MARK, "t1", "att-1:1", "builder", "t1", "", None),
+            ("attempt_lifecycle.OUTCOME_SOURCE_MARK", attempt_lifecycle.OUTCOME_SOURCE_MARK, "t1", "att-1:1", "builder", "t1", "", None),
+            ("attempt_lifecycle.COMPACTIONS_MARK", attempt_lifecycle.COMPACTIONS_MARK, "t1", "att-1:2", "builder", "t1", "", None),
+            ("attempt_lifecycle.ASK_POSTED_MARK", attempt_lifecycle.ASK_POSTED_MARK, "t1", "h1,h2", "builder", "t1", "", None),
+            ("attempt_lifecycle.ASK_NOT_RAISED_MARK", attempt_lifecycle.ASK_NOT_RAISED_MARK, "t1", "no-marker:decision", "builder", "t1", "", None),
+            ("attempt_lifecycle.LOGIN_ASK_REFUSED_MARK", attempt_lifecycle.LOGIN_ASK_REFUSED_MARK, "t1", "hash-1", "builder", "t1", "", None),
+            ("attempt_lifecycle.ASK_REDIRECTED_MARK", attempt_lifecycle.ASK_REDIRECTED_MARK, "t1", "redir-1", "builder", "t1", "", None),
+            ("attempt_lifecycle.ASK_INVALID_MARK", attempt_lifecycle.ASK_INVALID_MARK, "t1", "att-1", "builder", "t1", "", None),
+            ("attempt_lifecycle.HANDED_UP_MARK", attempt_lifecycle.HANDED_UP_MARK, "t1", "2026-12-15", "builder", "t1", "", None),
+            ("attempt_lifecycle.LOOP_STREAK_MARK", attempt_lifecycle.LOOP_STREAK_MARK, "t1", {"log": [], "sig": "s"}, "builder", "t1", {}, "{bad"),
+            ("attempt_lifecycle.OPERATOR_ALERT_MARK", attempt_lifecycle.OPERATOR_ALERT_MARK, "unknown:a1:t1", when, "_runtime", "_operator_alert_unknown:a1:t1", None, "not-iso"),
+            ("attempt_lifecycle.MODEL_OVERRIDE_MARK", attempt_lifecycle.MODEL_OVERRIDE_MARK, "t1", "opus", "builder", "t1", "", None),
+            ("attempt_lifecycle.OVERRIDE_HARNESS_MARK", attempt_lifecycle.OVERRIDE_HARNESS_MARK, "t1", "claude", "builder", "t1", "", None),
+            ("attempt_lifecycle.EFFORT_OVERRIDE_MARK", attempt_lifecycle.EFFORT_OVERRIDE_MARK, "t1", "high", "builder", "t1", "", None),
+            ("attempt_lifecycle.EFFORT_POLICY_MARK", attempt_lifecycle.EFFORT_POLICY_MARK, "t1", "medium", "builder", "t1", "", None),
+            ("attempt_lifecycle.WORKSPACE_FAULT_MARK", attempt_lifecycle.WORKSPACE_FAULT_MARK, "t1", "WorkspaceError: bad", "builder", "t1", "", None),
+        ]
+
+        # Exhaustiveness check: every MarkKey defined on these modules is covered.
+        prefix_bases = {
+            runner.NOTE_SEQ_PREFIX,
+            effects.EDGE_DENIED_PREFIX,
+            runner_env.EDGE_REMOVED_PREFIX,
+            workspace_coordinator.LEASE_RETAINED_NOTICE_PREFIX,
+            workspace_coordinator.REPO_ADMISSION_PREFIX,
+        }
+        tested = {c[1] for c in cases} | prefix_bases | {runner_env.GATE_SEEN_MARK}
+        for mod_name, mod in (
+            ("runner_env", runner_env),
+            ("effects", effects),
+            ("runner", runner),
+            ("workspace_coordinator", workspace_coordinator),
+            ("wake_dispatcher", wake_dispatcher),
+            ("attempt_lifecycle", attempt_lifecycle),
+        ):
+            for attr, obj in vars(mod).items():
+                if isinstance(obj, marks.MarkKey):
+                    self.assertIn(obj, tested, f"{mod_name}.{attr} missing from parity test matrix")
+
+        for label, key, task_arg, value, raw_agent, raw_task, expected_default, bad_raw in cases:
+            with self.subTest(key=label):
+                self.marks.clear(key, task_arg)
+                self.assertFalse(self.marks.is_set(key, task_arg))
+                self.assertEqual(self.marks.get(key, task_arg), expected_default)
+
+                self.marks.set(key, value, task_arg)
+                self.assertTrue(self.marks.is_set(key, task_arg))
+                self.assertEqual(self.marks.get(key, task_arg), value)
+                raw = self.store.mark(raw_agent, raw_task, key.name)
+                self.assertIsNotNone(raw)
+                assert raw is not None
+                self.assertEqual(key.decode(raw[0]), value)
+
+                self.store.db.execute(
+                    "UPDATE marks SET at='2026-12-01T00:00:00.000+00:00' WHERE agent=? AND task_id=? AND key=?",
+                    (raw_agent, raw_task, key.name),
+                )
+                self.assertTrue(self.marks.touch(key, task_arg))
+                touched = self.store.mark(raw_agent, raw_task, key.name)
+                self.assertIsNotNone(touched)
+                self.assertEqual(touched[0], raw[0])
+                self.assertNotEqual(touched[1], "2026-12-01T00:00:00.000+00:00")
+
+                if bad_raw is not None:
+                    self.store.mark(raw_agent, raw_task, key.name, bad_raw)
+                    self.assertTrue(self.marks.is_set(key, task_arg))
+                    self.assertIsNone(self.marks.get_entry(key, task_arg))
+                    self.assertEqual(self.marks.get(key, task_arg), expected_default)
+
+                self.marks.clear(key, task_arg)
+                self.assertFalse(self.marks.is_set(key, task_arg))
+                self.assertEqual(self.marks.get(key, task_arg), expected_default)
+                cleared_row = self.store.mark(raw_agent, raw_task, key.name)
+                self.assertEqual(cleared_row[0], "" if cleared_row else "")
+
+        # Verify shared constants stay aligned with their canonical string definitions.
+        self.assertEqual(runner_env.WORKSPACE_SCOPE_MARK.name, workspace_scope.RECEIPT_KEY)
+        self.assertEqual(runner_env.EDGE_REMOVED_PREFIX.name, effects.EDGE_REMOVED_MARK)
+        self.assertEqual(attempt_lifecycle.EFFORT_POLICY_MARK.name, effort_policy.MARK)
+        self.assertEqual(effects.SKIP_KEY.decode("null"), None)
+        self.marks.set(effects.SKIP_KEY, None, "t-null")
+        self.assertTrue(self.marks.is_set(effects.SKIP_KEY, "t-null"))
+        self.assertEqual(self.store.mark("builder", "t-null", effects.SKIP_MARK)[0], "null")
+        self.assertEqual(self.marks.marked_tasks(effects.SKIP_KEY), ["t-null"])
 
 
 if __name__ == "__main__":

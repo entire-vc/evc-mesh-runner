@@ -1,4 +1,5 @@
 """The standing chat routes by its own command's harness and never writes the card routing."""
+import json
 import sys
 import time
 import unittest
@@ -132,14 +133,12 @@ class ChatRouting(Bench):
         self.assertGreater(st["chat_hold_since"], 0)
         from mesh_runner.runner import Runner as R
         from mesh_runner.store import Store
-        self.cfg.metrics_file = self.root / "runner.prom"
         wrapper = R.__new__(R)
         wrapper.cfg, wrapper.store, wrapper._lock = self.cfg, Store(self.root / "state" / "r.sqlite"), None
         wrapper.agents = [r]
         wrapper.write_status([st])
-        line = next(x for x in self.cfg.metrics_file.read_text().splitlines()
-                    if x.startswith('mesh_runner_chat_hold_seconds{agent="builder"}'))
-        self.assertGreaterEqual(int(line.split()[-1]), 120)
+        status = json.loads((self.cfg.state_dir / "status.json").read_text())
+        self.assertGreater(status["agents"][0]["chat_hold_since"], 0)
 
     def test_a_live_home_session_switches_to_the_routed_harness_command_when_idle(self):
         r = self.live_runner(["claude"], commands={"codex": ["codex", "--profile", "steward"]})

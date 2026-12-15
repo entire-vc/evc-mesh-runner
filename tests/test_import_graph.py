@@ -40,6 +40,7 @@ BROKEN_RT_SCC4 = frozenset({
 })
 
 EXTRACTED_LEAF_MODULES = frozenset({
+    "mesh_runner.adapters.interactive_dialect",
     "mesh_runner.adapters.metadata",
     "mesh_runner.adapters.registry",
     "mesh_runner.marks",

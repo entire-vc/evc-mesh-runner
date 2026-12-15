@@ -50,6 +50,7 @@ from . import (
     lifecycle,
     local_canon,
     maintenance,
+    marks,
     mention_replay,
     merge_job,
     native_result_config,
@@ -173,6 +174,12 @@ from .workspace_coordinator import WorkspaceCoordinator
 
 log = logging.getLogger("mesh_runner")
 _EVENTS_LOCK = threading.Lock()
+NOTE_SEQ_PREFIX = marks.MarkKey("note_seq:", scope=marks.TASK_SCOPE, codec=marks.INT, default=0)
+MENTIONS_FLOOR = marks.MarkKey("floor", scope=marks.MENTIONS_SCOPE, codec=marks.STR, default="")
+MENTION_STATE = marks.MarkKey("state", scope=marks.AgentMark(task_prefix="_mention:"), codec=marks.STR, default="")
+MENTION_REPLAY_TASK = marks.MarkKey(
+    "replay_task", scope=marks.AgentMark(task_prefix="_mention:"), codec=marks.STR, default=""
+)
 _COORDINATORS = {
     "life": ("_attempt_lifecycle", AttemptLifecycle),
     "gate": ("_gate_coordinator", GateCoordinator),
@@ -604,20 +611,23 @@ class AgentRunner:
             log.warning("%s: comment on #%s failed: %s", self.agent.name, task_id[:8], e)
             return False
 
+    def _marks(self) -> marks.MarkStore:
+        return marks.MarkStore(self.store, agent=self.agent.name)
+
     def _note_key(self, task_id: str, kind: str) -> str:
         """Key of the next note of ``kind`` on the task that has no attempt and turn to name it:
         the kind and how many such notes were delivered before. Never the note's facts: a diagnosis
         rebuilt with other facts after a restart between send and answer keeps the key of its first
         send, so Mesh replays it instead of posting a second one."""
-        seen = self.store.mark(self.agent.name, task_id, "note_seq:" + kind)
-        n = int(seen[0]) if seen and seen[0].isdigit() else 0
+        n = max(0, self._marks().get(NOTE_SEQ_PREFIX.subkey(kind), task_id))
         return f"{kind}|{task_id}|{n}"
 
     def _note_delivered(self, task_id: str, kind: str) -> None:
         """Count a delivered note of ``kind``: the next one gets the next key."""
-        seen = self.store.mark(self.agent.name, task_id, "note_seq:" + kind)
-        n = int(seen[0]) if seen and seen[0].isdigit() else 0
-        self.store.mark(self.agent.name, task_id, "note_seq:" + kind, str(n + 1))
+        key = NOTE_SEQ_PREFIX.subkey(kind)
+        mark_store = self._marks()
+        n = max(0, mark_store.get(key, task_id))
+        mark_store.set(key, n + 1, task_id)
 
     def _task(self, task_id: str) -> dict | None:
         try:
@@ -1179,10 +1189,11 @@ class AgentRunner:
         ws = (self.me or {}).get("workspace_id") or ""
         if not ws:
             return
-        floor = self.store.mark(self.agent.name, "_mentions", "floor")
-        if not floor or not floor[0]:
-            self.store.mark(self.agent.name, "_mentions", "floor", store_mod.iso(store_mod.now() - MENTION_LOOKBACK))
-            floor = self.store.mark(self.agent.name, "_mentions", "floor")
+        mark_store = self._marks()
+        floor = mark_store.get(MENTIONS_FLOOR)
+        if not floor:
+            floor = store_mod.iso(store_mod.now() - MENTION_LOOKBACK)
+            mark_store.set(MENTIONS_FLOOR, floor)
         try:
             rows = self.mesh.mentions(ws)
         except MeshError as e:
@@ -1193,15 +1204,13 @@ class AgentRunner:
             cid = str(m.get("comment_id") or "")
             if not cid:
                 continue
-            key = f"_mention:{cid}"
             try:
-                done = self.store.mark(self.agent.name, key, "state")
-                if not (done and done[0]) and str(m.get("extracted_at") or "") >= floor[0]:
+                if not mark_store.is_set(MENTION_STATE, cid) and str(m.get("extracted_at") or "") >= floor:
                     if made >= MENTION_CARDS_PER_POLL:
                         break                  # the rest next poll; the server keeps them unseen
                     if self._mention(m):
                         made += 1
-                    self.store.mark(self.agent.name, key, "state", "handled")
+                    mark_store.set(MENTION_STATE, "handled", cid)
                 self.mesh.mention_seen(cid)
             except Exception as e:             # one bad row never blocks the others
                 fails = self._mention_fails.get(cid, 0) + 1
@@ -1209,7 +1218,7 @@ class AgentRunner:
                 log.warning("%s: mention %s on #%s (%s/%s): %s", self.agent.name, cid[:8],
                             str(m.get("task_id"))[:8], fails, MENTION_MAX_FAILS, e)
                 if fails >= MENTION_MAX_FAILS:
-                    self.store.mark(self.agent.name, key, "state", "gave-up")
+                    mark_store.set(MENTION_STATE, "gave-up", cid)
 
     def _mention(self, m: dict, desk_fallback: bool = False, *, replay: bool = False) -> bool:
         """Deliver a substantive address through the desk, retaining a card fallback for real work."""
@@ -1296,7 +1305,7 @@ class AgentRunner:
             fields["status_id"] = todo
         created = self.mesh.create_task(task["project_id"], fields)
         if replay:
-            self.store.mark(self.agent.name, "_mention:" + m["comment_id"], "replay_task", created["id"])
+            self._marks().set(MENTION_REPLAY_TASK, created["id"], str(m["comment_id"]))
         log.info("%s: mention by %s on #%s → request #%s", self.agent.name, who, tid[:8],
                  str(created.get("id", ""))[:8])
         return True
@@ -1906,7 +1915,7 @@ class AgentRunner:
         the asking card) and tasks that wait for new input after a cap last (they hold no slot and
         must not stand in front of ready work)."""
         ordered = order(work)
-        waiting = set(self.store.marked(self.agent.name, CAP_WAIT))
+        waiting = set(self._marks().marked_tasks(runner_env.CAP_WAIT_MARK))
 
         def rank(t: dict) -> int:
             if t.get("id") in waiting:
@@ -2023,7 +2032,7 @@ class AgentRunner:
         roots = [t for t in both if self._root_weight(t) > 0]
         if not roots:
             return both                                  # no radar or no root: nothing read, nothing moved
-        waiting = set(self.store.marked(self.agent.name, CAP_WAIT))
+        waiting = set(self._marks().marked_tasks(runner_env.CAP_WAIT_MARK))
         roots = [t for t in roots if t.get("id") not in waiting]
         if not roots:
             return both
@@ -2094,8 +2103,11 @@ class AgentRunner:
     def _remember_children(self, task: dict) -> None:
         try:
             kids = [k for k in self.mesh.subtasks(task["id"]) if self.cats.category(k) in OPEN_CHILD]
-            self.store.mark(self.agent.name, task["id"], "children",
-                            ",".join(sorted(f"{k['id'][:8]}:{k.get('status_id')}" for k in kids)))
+            self._marks().set(
+                runner_env.CHILDREN_MARK,
+                ",".join(sorted(f"{k['id'][:8]}:{k.get('status_id')}" for k in kids)),
+                task["id"],
+            )
         except MeshError:
             pass
 
@@ -2577,7 +2589,6 @@ class Runner:
         self._tick_done: dict[str, float] = {}       # per agent: when its last tick returned
         self._tick_failed: dict[str, str] = {}       # per agent: the error of its last tick, if it raised
         self._ignored_next = 0.0
-        self.ignored_freed_bytes = 0
         self.checkpoint_gc_freed_bytes = 0
         self.checkpoint_bytes: int | None = None     # None until the first measurement
         self._started = time.time()
@@ -2671,58 +2682,8 @@ class Runner:
         return total
 
     def write_status(self, out: list[dict]) -> None:
-        """status.json for operators; optional Prometheus textfile for alerting."""
-        stamp = time.time()
-        runner_status.publish(self, out, stamp)
-        if not self.cfg.metrics_file:
-            return
-        oldest = min((float(r.get("tick_at", stamp)) for r in out), default=stamp)   # the slowest agent's last tick
-        lines = ["# TYPE mesh_runner_last_tick_seconds gauge", f"mesh_runner_last_tick_seconds {oldest:.0f}",
-                 "# TYPE mesh_runner_pool_ignored_freed_bytes_estimate_total counter",
-                 f"mesh_runner_pool_ignored_freed_bytes_estimate_total {getattr(self, 'ignored_freed_bytes', 0)}",
-                 "# TYPE mesh_runner_checkpoint_gc_freed_bytes_estimate_total counter",
-                 f"mesh_runner_checkpoint_gc_freed_bytes_estimate_total {getattr(self, 'checkpoint_gc_freed_bytes', 0)}",
-                 "# TYPE mesh_runner_attempts gauge", "# TYPE mesh_runner_agent_error gauge",
-                 "# TYPE mesh_runner_agent_paused gauge", "# TYPE mesh_runner_agent_pause_tokens gauge",
-                 "# TYPE mesh_runner_agent_pause_tokens_expired gauge",
-                 "# TYPE mesh_runner_chat_hold_seconds gauge"]
-        if getattr(self, "checkpoint_bytes", None) is not None:
-            lines += ["# TYPE mesh_runner_checkpoint_bytes gauge", f"mesh_runner_checkpoint_bytes {self.checkpoint_bytes}"]
-        for st in out:
-            name = st.get("agent", "?")
-            lines.append(f'mesh_runner_agent_error{{agent="{name}"}} {1 if "error" in st else 0}')
-            lines.append(f'mesh_runner_agent_paused{{agent="{name}"}} {1 if st.get("paused") else 0}')
-            lines.append(f'mesh_runner_agent_pause_tokens{{agent="{name}"}} {len(st.get("pause_tokens", []))}')
-            expired = sum(1 for d in st.get("pause_token_details", []) if isinstance(d, dict) and d.get("expired"))
-            lines.append(f'mesh_runner_agent_pause_tokens_expired{{agent="{name}"}} {expired}')
-            if "chat_hold_since" in st:        # how long the agent's standing chat has not been (re)started
-                held = st["chat_hold_since"]
-                lines.append(f'mesh_runner_chat_hold_seconds{{agent="{name}"}} {max(0, int(stamp - held)) if held else 0}')
-            counts: dict[str, int] = {}
-            for a in st.get("attempts", []):
-                counts[a["state"]] = counts.get(a["state"], 0) + 1
-            for state in ("running", "starting", "waiting", "ready", "unknown"):
-                lines.append(f'mesh_runner_attempts{{agent="{name}",state="{state}"}} {counts.get(state, 0)}')
-        try:                                    # chats and cards share interactive_max_sessions
-            boundary = getattr(self.cfg, 'lane_write_boundary', None)
-            tmux = (interactive.Tmux(self.cfg.tmux_binary, socket_path=boundary.tmux_socket)
-                    if boundary else interactive.Tmux(self.cfg.tmux_binary))
-            listed = tmux.all_windows()
-            chats = sum(1 for _, w in listed if w.startswith(interactive.CHAT_PREFIX))
-            lines += ["# TYPE mesh_runner_interactive_windows gauge",
-                      f'mesh_runner_interactive_windows{{kind="card"}} {len(listed) - chats}',
-                      f'mesh_runner_interactive_windows{{kind="chat"}} {chats}',
-                      "# TYPE mesh_runner_interactive_max_sessions gauge",
-                      f"mesh_runner_interactive_max_sessions {self.cfg.interactive_max_sessions}"]
-        except Exception as e:
-            log.warning("interactive window gauge: %s", type(e).__name__)
-        try:
-            tmp = Path(str(self.cfg.metrics_file) + ".tmp")
-            tmp.write_text("\n".join(lines) + "\n")
-            os.chmod(tmp, 0o644)
-            tmp.replace(self.cfg.metrics_file)
-        except OSError as e:
-            log.warning("metrics file: %s", e)
+        """status.json for operators."""
+        runner_status.publish(self, out, time.time())
 
     def _prune_ignored_if_due(self) -> None:
         """Start the periodic regenerable-dir cleanup off the main loop (it must never delay
@@ -2771,15 +2732,6 @@ class Runner:
                 self.checkpoint_gc_freed_bytes = getattr(self, "checkpoint_gc_freed_bytes", 0) + res["freed_bytes"]
             except Exception as e:
                 log.warning("%s: checkpoint gc failed: %s", ar.agent.name, e)
-        for ar in self.agents if cfg.ignored_cleanup else ():
-            if time.monotonic() >= deadline:
-                break
-            try:
-                res = pool_ops.prune_ignored(pool_of(ar), idle_hours=cfg.ignored_cleanup_idle_hours, apply=True,
-                                             deadline=deadline)
-                self.ignored_freed_bytes = getattr(self, "ignored_freed_bytes", 0) + res["freed_bytes"]
-            except Exception as e:
-                log.warning("%s: ignored cleanup failed: %s", ar.agent.name, e)
         # Old-format waiting snapshots shed their caches in the live runner (the CLI cannot: the runner
         # owns the state directory). One snapshot at a time, its own budget, after prune and cleanup, so a long
         # snapshot never delays them; no new snapshot is started once the budget is spent.

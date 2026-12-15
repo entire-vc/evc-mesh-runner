@@ -48,6 +48,7 @@ from . import launch_probe
 from . import launch_readiness
 from . import lifecycle_wait
 from . import local_canon
+from . import marks
 from . import mesh as mesh_mod
 from . import named_result_wait
 from . import native_result_config
@@ -105,6 +106,35 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("mesh_runner")
 
+SPEND_MARK = marks.MarkKey("spend", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+SPEND_TURN_MARK = marks.MarkKey("spend_turn", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT_ORDERED, default_factory=dict)
+RUNTIME_RENDEZVOUS_UNAVAILABLE_MARK = marks.MarkKey(
+    "runtime_rendezvous_confinement_unavailable", scope=marks.TASK_SCOPE, codec=marks.STR, default=""
+)
+SESSION_RESTART_MARK = marks.MarkKey("session_restart", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+OUTCOME_READ_DEFERRED_MARK = marks.MarkKey(
+    "outcome_read_deferred", scope=marks.TASK_SCOPE, codec=marks.STR, default=""
+)
+OUTCOME_SOURCE_MARK = marks.MarkKey("outcome_source", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+COMPACTIONS_MARK = marks.MarkKey("compactions", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+ASK_POSTED_MARK = marks.MarkKey("ask_posted", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+ASK_NOT_RAISED_MARK = marks.MarkKey("ask_not_raised", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+LOGIN_ASK_REFUSED_MARK = marks.MarkKey("login_ask_refused", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+ASK_REDIRECTED_MARK = marks.MarkKey("ask_redirected", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+ASK_INVALID_MARK = marks.MarkKey("ask_invalid", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+HANDED_UP_MARK = marks.MarkKey("handed_up", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+LOOP_STREAK_MARK = marks.MarkKey(
+    runner_env.LOOP_STREAK, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default_factory=dict
+)
+OPERATOR_ALERT_MARK = marks.MarkKey(
+    "sent", scope=marks.GlobalMark("_runtime", task_prefix="_operator_alert_"), codec=marks.ISO, default=None
+)
+MODEL_OVERRIDE_MARK = marks.MarkKey("model", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+OVERRIDE_HARNESS_MARK = marks.MarkKey("override_harness", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+EFFORT_OVERRIDE_MARK = marks.MarkKey("effort", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+EFFORT_POLICY_MARK = marks.MarkKey(effort_policy.MARK, scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+WORKSPACE_FAULT_MARK = marks.MarkKey("workspace_fault", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+
 
 
 class AttemptLifecycle:
@@ -141,6 +171,11 @@ class AttemptLifecycle:
 
     def _wake_coord(self):
         return self.runner._coord("wake")
+
+    def _marks(self, agent: str | None = None) -> marks.MarkStore:
+        r = self.runner
+        resolved_agent = agent if agent is not None else getattr(getattr(r, "agent", None), "name", None)
+        return marks.MarkStore(r.store, agent=resolved_agent)
 
     def turns_of(self, attempt_id: str) -> int:
         r = self.runner
@@ -237,18 +272,16 @@ class AttemptLifecycle:
     def no_outcome_window(self, a: Attempt) -> dt.datetime | None:
         """Start of the turn this attempt's pending correction is for, while no settle has read the
         turn outcomes since that turn was settled as "no outcome"; None otherwise."""
-        r = self.runner
         if a.no_outcome <= 0:
             return None
-        row = r.store.mark(r.agent.name, a.task_id, runner_env.NO_OUTCOME_WINDOW)
+        row = self._marks().get_raw(runner_env.NO_OUTCOME_WINDOW_MARK, a.task_id)
         held = self._call("_window_mark", self.window_mark, row[0] if row else "", a.id)
         return selection_mod.parse_time(held["since"]) if held else None
 
     def close_no_outcome_window(self, a: Attempt) -> None:
-        r = self.runner
-        row = r.store.mark(r.agent.name, a.task_id, runner_env.NO_OUTCOME_WINDOW)
-        if row and row[0]:
-            r.store.mark(r.agent.name, a.task_id, runner_env.NO_OUTCOME_WINDOW, "")
+        mark_store = self._marks()
+        if mark_store.is_set(runner_env.NO_OUTCOME_WINDOW_MARK, a.task_id):
+            mark_store.clear(runner_env.NO_OUTCOME_WINDOW_MARK, a.task_id)
 
     def late_outcome(self, a: Attempt, task: dict) -> bool:
         """Before the correction of a turn settled as "no outcome" is issued: a turn command the session
@@ -485,13 +518,13 @@ class AttemptLifecycle:
                                              r.session_id or a.session_id, turn, r.cost_usd, r.model_usage, r.usage)
         if not runner.cfg.session_reports:
             return base
-        done = runner.store.mark(runner.agent.name, a.task_id, "spend")
-        if done and done[0] == turn:
+        mark_store = self._marks()
+        if mark_store.get(SPEND_MARK, a.task_id) == turn:
             return base                         # settle ran again for this turn (retry, restart)
         keyed = runner.cfg.idempotency_keys
         if not keyed:
             # no key: marked BEFORE the post, a lost report is better than a double count
-            runner.store.mark(runner.agent.name, a.task_id, "spend", turn)
+            mark_store.set(SPEND_MARK, turn, a.task_id)
         # Claude's cache buckets are additional input; Codex's cached_input_tokens
         # is already included in input_tokens. Missing primary counters stay unknown.
         inputs = [u.get("input_tokens"), u.get("cache_read_input_tokens", 0),
@@ -515,7 +548,7 @@ class AttemptLifecycle:
         if keyed:
             # keyed: marked AFTER Mesh answered, so a restart before the answer resends the same key
             # and Mesh counts it once
-            runner.store.mark(runner.agent.name, a.task_id, "spend", turn)
+            mark_store.set(SPEND_MARK, turn, a.task_id)
         return base
 
     def turn_fields(self, a: Attempt, r: TurnResult, turn: str, usage: dict) -> dict | None:
@@ -525,26 +558,19 @@ class AttemptLifecycle:
         binds to the body) carries the same fields. Never fails the report."""
         runner = self.runner
         try:
-            kept = runner.store.mark(runner.agent.name, a.task_id, "spend_turn")
-            try:
-                kept = json.loads(kept[0]) if kept and kept[0] else {}
-            except ValueError:
-                kept = {}
-            if isinstance(kept, dict) and kept.get("turn") == turn and isinstance(kept.get("fields"), dict):
+            mark_store = self._marks()
+            kept = mark_store.get(SPEND_TURN_MARK, a.task_id)
+            if kept.get("turn") == turn and isinstance(kept.get("fields"), dict):
                 return kept["fields"]
-            got = runner.store.mark(runner.agent.name, a.task_id, "turn_launch")
-            try:
-                launch = json.loads(got[0]) if got and got[0] else {}
-            except ValueError:
-                launch = {}
-            if not isinstance(launch, dict) or launch.get("attempt") != a.id or launch.get("turn") != a.turns:
+            launch = mark_store.get(runner_env.TURN_LAUNCH_MARK, a.task_id) or {}
+            if launch.get("attempt") != a.id or launch.get("turn") != a.turns:
                 launch = {}
             try:
                 ended = Path(a.log_path).stat().st_mtime if a.log_path else None
             except OSError:
                 ended = None
             fields = turn_usage.turn_fields(turn, usage, r.model, a.harness, launch, ended)
-            runner.store.mark(runner.agent.name, a.task_id, "spend_turn", json.dumps({"turn": turn, "fields": fields}))
+            mark_store.set(SPEND_TURN_MARK, {"turn": turn, "fields": fields}, a.task_id)
             return fields
         except Exception as e:                      # the tokens and cost still go
             log.warning("%s: #%s turn fields skipped: %s", runner.agent.name, a.task8, type(e).__name__)
@@ -801,7 +827,7 @@ class AttemptLifecycle:
                      r.agent.name, a.task8, a.session_id[:8], over.get("peak"), over.get("limit"))
             r.store.event(a.id, "context_rotation", json.dumps(over))
             r.store.event(a.id, "session_restart", "context_rotation")
-            r.store.mark(r.agent.name, a.task_id, self._const("CONTEXT_ROTATE_MARK"), "")
+            self._marks().clear(runner_env.CONTEXT_ROTATE_KEY, a.task_id)
             r.store.update(a, session_id="")
             a = r.store.get(a.id) or a
             resume, prompt_text = False, (first_prompt() + "\n\n[runner] The event that resumed this card, "
@@ -889,7 +915,7 @@ class AttemptLifecycle:
         prompt_text = '\n'.join(line for line in prompt_text.split('\n') if not line.startswith(alias_prefix))
         prompt_text += self._call("_pool_alias_notice", self._ws_coord().pool_alias_notice, a, issued, alias_prefix)
         metadata_suffix = ""
-        scope = r.store.mark(r.agent.name, a.task_id, workspace_scope.RECEIPT_KEY)
+        scope = self._marks().get_raw(runner_env.WORKSPACE_SCOPE_MARK, a.task_id)
         if (not workspaces and workspace_scope.metadata_receipt(scope[0] if scope else None, a.id)
                 and not r.pool.leased_to(a.id)):
             if reason := r.pool.disk_hold():
@@ -955,13 +981,17 @@ class AttemptLifecycle:
             return False
         if metadata and interactive_driver:
             return False
+        mark_store = self._marks()
         if profile:
             # Record the actual launch environment, not the lane's later route. A turn
             # can finish after another task has changed the lane's active profile.
-            r.store.mark(r.agent.name, a.task_id, "auth_launch",
-                            json.dumps({"attempt": a.id, "turn": a.turns + 1, "profile": profile,
-                                        "account": neurohub.account_ref(routed, auth_env) or
-                                                   auth.account_label(routed, auth_env, r.agent.profile_dir)}))
+            mark_store.set(
+                runner_env.AUTH_LAUNCH_MARK,
+                {"attempt": a.id, "turn": a.turns + 1, "profile": profile,
+                 "account": neurohub.account_ref(routed, auth_env)
+                 or auth.account_label(routed, auth_env, r.agent.profile_dir)},
+                a.task_id,
+            )
         # The spend report's launch facts of this turn (turn_usage.py): when it started and the account
         # and billing mode of the environment it actually runs with. Recorded for every harness.
         started_at = store_mod.iso()
@@ -971,9 +1001,8 @@ class AttemptLifecycle:
         except Exception as e:                      # a label never costs the turn its launch
             log.warning("%s: #%s turn launch facts skipped: %s", r.agent.name, a.task8, type(e).__name__)
             facts = {}
-        r.store.mark(r.agent.name, a.task_id, "turn_launch", json.dumps(
-            {"attempt": a.id, "turn": a.turns + 1, "started_at": started_at, **facts}))
-        r.store.mark(r.agent.name, a.task_id, "turn_work", self._call("_work_digest", self.work_digest, a))
+        mark_store.set(runner_env.TURN_LAUNCH_MARK, {"attempt": a.id, "turn": a.turns + 1, "started_at": started_at, **facts}, a.task_id)
+        mark_store.set(runner_env.TURN_WORK_MARK, self._call("_work_digest", self.work_digest, a), a.task_id)
         native_grant = None
         if (a.wait or {}).get("native_packet"):
             try:
@@ -1102,8 +1131,7 @@ class AttemptLifecycle:
             try:
                 argv = adapter.metadata_rendezvous_argv(argv, launch_env, rendezvous_spec)
             except (NotImplementedError, OSError, ValueError):
-                r.store.mark(r.agent.name, a.task_id,
-                                'runtime_rendezvous_confinement_unavailable', a.id)
+                self._marks().set(RUNTIME_RENDEZVOUS_UNAVAILABLE_MARK, a.id, a.task_id)
                 return False
         if intent:
             launch_env["_MESH_RUNNER_PROMPT_INTENT"] = intent["token"]
@@ -1196,8 +1224,11 @@ class AttemptLifecycle:
         reserved = False
         try:                                # from the reservation on, any failure before a child returns it
             if api_attempt:
-                r.store.mark(r.agent.name, a.task_id, "api_spend", json.dumps(
-                    {"attempt": a.id, "key": api_attempt, "profile": api_route.profile, "pools": list(api_route.pools)}))
+                self._marks().set(
+                    runner_env.API_SPEND_MARK,
+                    {"attempt": a.id, "key": api_attempt, "profile": api_route.profile, "pools": list(api_route.pools)},
+                    a.task_id,
+                )
                 r.store.event(a.id, "api_admitted", json.dumps(
                     {"profile": api_route.profile, "role": api_route.role, "pools": list(api_route.pools),
                      "turn": intent["turn"]}))
@@ -1276,12 +1307,12 @@ class AttemptLifecycle:
             if a.id not in r.procs:      # no child was registered: the budget reservation goes back
                 self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
             raise
-        previous = r.store.mark(r.agent.name, a.task_id, "launch_readiness_hold")
-        if previous and previous[0]:
-            r.store.mark(r.agent.name, a.task_id, "launch_readiness_hold", "")
+        mark_store = self._marks()
+        if mark_store.is_set(runner_env.LAUNCH_READINESS_HOLD_MARK, a.task_id):
+            mark_store.clear(runner_env.LAUNCH_READINESS_HOLD_MARK, a.task_id)
             r.store.event(a.id, "launch_readiness_restored", "intended-exec-succeeded")
         if self._call("_quota_admission_required", self._gate_coord().quota_admission_required, a):
-            r.store.mark(r.agent.name, a.task_id, "quota_admission_required", "")
+            mark_store.clear(runner_env.QUOTA_ADMISSION_REQUIRED_MARK, a.task_id)
         r._last_beat[a.id] = time.monotonic()
         reason = self._call("_record_launch", self.record_launch, a, resume, intent["token"])
         # ``delivery`` pairs this start with an unsent end of the same launch (prompt_unsent_reconciled)
@@ -1511,14 +1542,13 @@ class AttemptLifecycle:
         or hand the task on."""
         r = self.runner
         cfg = r.cfg
-        if not (cfg.turn_first_output_minutes > 0 or cfg.turn_idle_minutes > 0 or cfg.turn_external_wait_minutes > 0):
+        if not (cfg.turn_first_output_minutes > 0 or cfg.turn_idle_minutes > 0):
             return
         if (a.id, a.turns) in r._watchdog_fired or self._call("_watchdog_recorded", self.watchdog_recorded, a):
             return
         reason = watchdog.judge(self._call("_progress_signal", self.progress_signal, a, started), started=started, now=time.time(),
                                 first_output_minutes=cfg.turn_first_output_minutes,
-                                idle_minutes=cfg.turn_idle_minutes,
-                                external_wait_minutes=cfg.turn_external_wait_minutes)
+                                idle_minutes=cfg.turn_idle_minutes)
         if not reason:
             return
         r._watchdog_fired.add((a.id, a.turns))
@@ -1752,19 +1782,20 @@ class AttemptLifecycle:
         no_session = runner_messages.NO_SESSION_HINT.search(f"{stderr} {result.error_details or result.error}")
         unsupported = a.turns > 1 and runner_env.UNSUPPORTED_RESUME_HINT.search(
             f"{stderr} {result.error_details or result.error}") and (not result.finished or result.is_error)
-        restarted = r.store.mark(r.agent.name, a.task_id, "session_restart")
-        if unsupported and restarted and restarted[0] == a.id:
+        mark_store = self._marks()
+        restarted = mark_store.get(SESSION_RESTART_MARK, a.task_id)
+        if unsupported and restarted == a.id:
             # the fresh session was refused the same way: no more unchanged resumes, checkpoint and lease stay
             self._call("_give_up", self.give_up, a, task, "the harness cannot resume this thread (child of another session); "
                                    "restarting it once did not help")
             return
         no_session = no_session or unsupported
         if (a.turns > 1 and no_session and (not result.finished or result.is_error)
-                and not (restarted and restarted[0] == a.id)):
+                and restarted != a.id):
             # resumed a session the harness does not know (it may report that as an error
             # result, not only on stderr): start the task over, same worktrees; once per
             # attempt, so an error text that merely looks like this cannot loop
-            r.store.mark(r.agent.name, a.task_id, "session_restart", a.id)
+            mark_store.set(SESSION_RESTART_MARK, a.id, a.task_id)
             r.store.event(a.id, "session_restart", "resume_unsupported" if unsupported else "session_missing")
             r.life.to_ready(a, session_id="", wake_text="")
             return
@@ -1773,8 +1804,8 @@ class AttemptLifecycle:
             # the harness died before its stream began (bad flag, untrusted dir, missing
             # binary): a harness error with its own words, not a silent "no outcome"
             result.is_error, result.error = True, stderr.strip()[-300:]
-        if not result.is_error and (r.store.mark(r.agent.name, a.task_id, "outage_since") or ("",))[0]:
-            r.store.mark(r.agent.name, a.task_id, "outage_since", "")   # the provider answered: the outage is over
+        if not result.is_error and mark_store.is_set(runner_env.OUTAGE_SINCE_MARK, a.task_id):
+            mark_store.clear(runner_env.OUTAGE_SINCE_MARK, a.task_id)   # the provider answered: the outage is over
         if not result.is_error:
             self._call("_end_limit_streak", self._gate_coord().end_limit_streak, a)                  # the provider answered: the limit streak ends
         if result.is_error and result.upgrade_required:
@@ -1804,15 +1835,15 @@ class AttemptLifecycle:
             if runner_env.PROVIDER_OUTAGE_HINT.search(text):
                 self._call("_provider_outage", self._gate_coord().provider_outage, a, task, public_error)
                 return
-            if r.store.mark(r.agent.name, a.task_id, "outage_since"):
-                r.store.mark(r.agent.name, a.task_id, "outage_since", "")
+            if mark_store.is_set(runner_env.OUTAGE_SINCE_MARK, a.task_id):
+                mark_store.clear(runner_env.OUTAGE_SINCE_MARK, a.task_id)
             if result.quota_limited or runner_messages.QUOTA_HINT.search(text) or result.rate_limit_rejected:
                 # The terminal error requires fresh account admission, not a card
                 # schedule or a pause of unrelated work on this lane. The gate
                 # checks the existing catalog policy, including allowed reserves.
                 # A headless turn carries the provider's typed verdict (rate_limit_event
                 # "rejected"): the account limit is read from it, not from the wording.
-                r.store.mark(r.agent.name, a.task_id, "quota_admission_required", a.id)
+                mark_store.set(runner_env.QUOTA_ADMISSION_REQUIRED_MARK, a.id, a.task_id)
                 limit = result.rate_limit if result.rate_limit_rejected else None
                 # the limit's own words only: the model's final text and stderr may name any time
                 switched = self._call("_route_limit", self._gate_coord().route_limit, a, limit, lambda: result.error_details or result.error)
@@ -1869,11 +1900,12 @@ class AttemptLifecycle:
                 runner.store.event(a.id, "open_mr_time_wait_refused", refusal.splitlines()[1][:200])
                 outcome = dataclasses.replace(outcome, kind="unparsed", until=None, extra={}, note=refusal)
         self._call("_count_outcome", self.count_outcome, a, read, outcome)
-        rules = [runner.store.mark(runner.agent.name, a.task_id, key)
-                 for key in ("neurohub_text_rule", "neurohub_work_rule")]
+        mark_store = self._marks()
+        rules = [mark_store.get(key, a.task_id)
+                 for key in (runner_env.NEUROHUB_TEXT_RULE_MARK, runner_env.NEUROHUB_WORK_RULE_MARK)]
         if ((outcome is None or outcome.kind == "unparsed")
                 and adapters_registry.is_neurohub_work(a.harness)
-                and any(rule and rule[0] == a.id for rule in rules)
+                and a.id in rules
                 and result.finished and not result.is_error and result.final_text):
             # The CLI has delivered a billable answer. A missing Mesh command is
             # an operator acceptance step, never another model request.
@@ -2131,18 +2163,19 @@ class AttemptLifecycle:
         self._call("_forget_spent_ci_delivery", self._wake_coord().forget_spent_ci_delivery, a, outcome)
         if self._call("_loop_guard", self.loop_guard, a, task, outcome, comments, end_digest):
             return
-        recheck = runner.store.mark(runner.agent.name, a.task_id, "recheck_wake")
-        owner, _, count = str(recheck[0] if recheck else "").rpartition(":")
+        mark_store = self._marks()
+        recheck = mark_store.get(runner_env.RECHECK_WAKE_MARK, a.task_id)
+        owner, _, count = recheck.rpartition(":")
         # a mark left by another attempt (one that ended without an outcome) is not this turn's
         rechecks = int(count) if owner == a.id and count.isdigit() else 0
-        if recheck and recheck[0]:
-            runner.store.mark(runner.agent.name, a.task_id, "recheck_wake", "")
+        if recheck:
+            mark_store.clear(runner_env.RECHECK_WAKE_MARK, a.task_id)
         # a wait (or a Blocking ask) declared again after a re-check is recorded as "recheck":
         # the budget does not count it
         # ...and so is the very same wait declared again after any wake (a comment that
         # changed nothing): re-declaring a standing condition is not new work
-        met = runner.store.mark(runner.agent.name, a.task_id, "met_wake")
-        progressed = bool(met and met[0] == a.id)
+        met = mark_store.get(runner_env.MET_WAKE_MARK, a.task_id)
+        progressed = met == a.id
         # ...and a wait declared after the previous one was met (a pipeline finished, a card
         # closed, an answer came) is a step of the work, recorded as "step": the wait budget
         # is for a session that keeps waking and waiting with nothing moving
@@ -2155,16 +2188,16 @@ class AttemptLifecycle:
         runner.store.outcome(a, "next" if outcome.kind == "next"
                            else "recheck" if rechecks or same else "step" if progressed else "wait",
                            prev_wait.get("ci_progress", "") if progressed else "")
-        if met and met[0]:
-            runner.store.mark(runner.agent.name, a.task_id, "met_wake", "")
+        if met:
+            mark_store.clear(runner_env.MET_WAKE_MARK, a.task_id)
         if outcome.kind == "next":
             self._call("_stall_consumed_by_next", self._wake_coord().stall_consumed_by_next, a)
-            before = runner.store.mark(runner.agent.name, a.task_id, "turn_work")
+            before = mark_store.get(runner_env.TURN_WORK_MARK, a.task_id)
             after = end_digest if end_digest is not None else self._call("_work_digest", self.work_digest, a)
-            if before and before[0] and after and before[0] != after:      # unknown is never free
+            if before and after and before != after:      # unknown is never free
                 runner.store.event(a.id, "next_work")     # the turn changed HEAD or the diff
             # NEXT has no event to observe after a cap.
-            runner.store.mark(runner.agent.name, a.task_id, "cap_observation", "")
+            mark_store.clear(runner_env.CAP_OBSERVATION_MARK, a.task_id)
             if self._call("_over_budget", self._gate_coord().over_budget, a, task):
                 return
             runner.life.to_ready(a, no_outcome=0,
@@ -2275,7 +2308,9 @@ class AttemptLifecycle:
         observable = wait["kind"] in ("pipeline", "mr", "card", "merge")
         if observable:
             runner.store.update(a, wait=wait)
-        runner.store.mark(runner.agent.name, a.task_id, "cap_observation", a.id if observable else "")
+            mark_store.set(runner_env.CAP_OBSERVATION_MARK, a.id, a.task_id)
+        else:
+            mark_store.clear(runner_env.CAP_OBSERVATION_MARK, a.task_id)
         if outcome.kind == "decision" and outcome.handle and self._call("_budget_spent", self._gate_coord().budget_spent, a):
             # A cap requeues the task to wait for new input; the question to an agent must already
             # be filed by then, or nobody is asked and no input can ever arrive. An ``ask_agent``
@@ -2304,9 +2339,9 @@ class AttemptLifecycle:
         if self._call("_over_budget", self._gate_coord().over_budget, a, task, idle_exempt=outcome.kind == "merge"):
             ended = runner.store.get(a.id)
             if not ended or ended.state != "failed":
-                runner.store.mark(runner.agent.name, a.task_id, "cap_observation", "")
+                mark_store.clear(runner_env.CAP_OBSERVATION_MARK, a.task_id)
             return
-        runner.store.mark(runner.agent.name, a.task_id, "cap_observation", "")
+        mark_store.clear(runner_env.CAP_OBSERVATION_MARK, a.task_id)
         if outcome.kind in ("blocking", "decision") and outcome.handle and not mesh_ask:
             told = self._call("_route_ask", self.route_ask, a, task, outcome, wait, at)
             if (runner.store.get(a.id) or a).state in ("failed", "completed", "aborted"):
@@ -2363,7 +2398,7 @@ class AttemptLifecycle:
         overrides; the attempt is left as it is and ``settle`` runs again on the next tick, as it does
         when the queue source cannot be read. One ``outcome_read_deferred`` event per attempt turn."""
         r = self.runner
-        if r.store.claim(r.agent.name, a.task_id, "outcome_read_deferred", f"{a.id}:{a.turns}"):
+        if self._marks().claim(OUTCOME_READ_DEFERRED_MARK, f"{a.id}:{a.turns}", a.task_id):
             r.store.event(a.id, "outcome_read_deferred", f"turn {a.turns}")
             r.emit("outcome_read_deferred", a)
             log.info("%s: #%s turn outcome unreadable on Mesh; settling again on the next tick",
@@ -2375,7 +2410,7 @@ class AttemptLifecycle:
         (source, harness) that ``status.json`` shows. They measure the move from marker lines to the
         typed turn commands; the only sources are ``typed`` and ``none``."""
         r = self.runner
-        if not r.store.claim(r.agent.name, a.task_id, "outcome_source", f"{a.id}:{a.turns}"):
+        if not self._marks().claim(OUTCOME_SOURCE_MARK, f"{a.id}:{a.turns}", a.task_id):
             return
         source = read.source if outcome is not None else "none"
         detail = {"source": source, "kind": outcome.kind if outcome is not None else "none",
@@ -2430,8 +2465,8 @@ class AttemptLifecycle:
         so the row already counted here is never read again as the late one."""
         r = self.runner
         line = outcome.line if outcome else ""
-        got = r.store.mark(r.agent.name, a.task_id, "compactions")
-        compacted = bool(got and got[0].startswith(a.id + ":") and got[0].split(":")[1] not in ("", "0"))
+        got = self._marks().get(COMPACTIONS_MARK, a.task_id)
+        compacted = bool(got.startswith(a.id + ":") and got.split(":")[1] not in ("", "0"))
         # a review session's first prompt carries the review protocol, not the outcome contract: the
         # pointer to "the contract in this session's first prompt" would point at nothing there
         prompt = prompts.no_outcome_prompt(task, line, outcome.note if outcome else "", merge=r.merge_enabled,
@@ -2439,8 +2474,8 @@ class AttemptLifecycle:
                                            **shared_result_resume.prompt_capabilities(r))
         if late:
             r.store.event(a.id, "late_outcome_refused", line.strip()[:200])
-            r.life.to_ready(a, marks={runner_env.NO_OUTCOME_WINDOW: json.dumps(
-                {"attempt": a.id, "turn": a.turns, "since": late})}, wake_text=prompt)
+            r.life.to_ready(a, marks=runner_env.NO_OUTCOME_WINDOW_MARK.as_mark(
+                {"attempt": a.id, "turn": a.turns, "since": late}), wake_text=prompt)
             return
         r.store.event(a.id, "no_outcome", line.strip()[:200])
         misses = r.store.events_since_readable(a.task_id, "no_outcome")
@@ -2596,7 +2631,8 @@ class AttemptLifecycle:
             # question; Mesh still decides (answered already, gate) and a refusal is
             # told to the agent below.
             asked = hashlib.sha1(f"{outcome.handle.casefold()}\n{outcome.note.strip()}".encode()).hexdigest()[:12]
-            posted = ((r.store.mark(r.agent.name, a.task_id, "ask_posted") or ("",))[0] or "").split(",")
+            mark_store = self._marks()
+            posted = mark_store.get(ASK_POSTED_MARK, a.task_id).split(",")
             if asked not in posted:
                 try:
                     r.mesh.add_comment(
@@ -2605,7 +2641,7 @@ class AttemptLifecycle:
                         key=f"ask|{a.task_id}|{len([p for p in posted if p])}")
                     # remembered only once delivered: a refused or failed POST is retried
                     # on the next turn, and every question and addressee is kept, not the last
-                    r.store.mark(r.agent.name, a.task_id, "ask_posted", ",".join([*posted, asked]).strip(","))
+                    mark_store.set(ASK_POSTED_MARK, ",".join([*posted, asked]).strip(","), a.task_id)
                     fresh = r._task(a.task_id) or fresh
                 except MeshError as e:
                     log.warning("%s: ask #%s: post: %s", r.agent.name, a.task8, e)
@@ -2622,8 +2658,8 @@ class AttemptLifecycle:
         params = (refusal or {}).get("system_params") or {}
         reason = (f"refused:{params.get('answered_at') or (refusal.get('body') or '')[:300]}" if refusal
                   else f"no-marker:{outcome.kind}")
-        prev = r.store.mark(r.agent.name, a.task_id, "ask_not_raised")
-        if prev and prev[0] == reason:
+        mark_store = self._marks()
+        if mark_store.get(ASK_NOT_RAISED_MARK, a.task_id) == reason:
             # Mesh refused the gate: no person event exists. Surface the routing failure and
             # stop this attempt without a guessed 6h schedule or another automatic prompt loop.
             wait.pop("person_ask", None)
@@ -2631,7 +2667,7 @@ class AttemptLifecycle:
                                   "repair the recipient/gate route or act on the existing answer. "
                                   "No retry timer was created")
             return ""
-        r.store.mark(r.agent.name, a.task_id, "ask_not_raised", reason)
+        mark_store.set(ASK_NOT_RAISED_MARK, reason, a.task_id)
         return prompts.ask_not_raised_prompt(task, outcome.handle, (refusal or {}).get("body") or "")
 
     def login_ask_refusal(self, a: Attempt, task: dict, outcome: Outcome) -> str:
@@ -2645,8 +2681,8 @@ class AttemptLifecycle:
         if not argv or outcome.kind != "decision" or not note:
             return ""
         asked = hashlib.sha1(note.encode()).hexdigest()[:12]
-        prev = r.store.mark(r.agent.name, a.task_id, "login_ask_refused")
-        if prev and prev[0] == asked:
+        mark_store = self._marks()
+        if mark_store.get(LOGIN_ASK_REFUSED_MARK, a.task_id) == asked:
             return ""
         try:
             res = subprocess.run([*argv, "--task", a.task8], input=note, capture_output=True, text=True,
@@ -2656,7 +2692,7 @@ class AttemptLifecycle:
             return ""
         if res.returncode != 10 or not res.stdout.strip():
             return ""
-        r.store.mark(r.agent.name, a.task_id, "login_ask_refused", asked)
+        mark_store.set(LOGIN_ASK_REFUSED_MARK, asked, a.task_id)
         log.info("%s: #%s login ask to @%s answered by the registry; told the agent", r.agent.name,
                  a.task8, outcome.handle)
         return prompts.login_ask_refused_prompt(task, outcome.handle, res.stdout)
@@ -2666,9 +2702,8 @@ class AttemptLifecycle:
         raising a human gate; None when the person is asked. A configured test or service user is
         never asked. A soft question (no hard rule of asks.py) goes to the lead."""
         r = self.runner
-        slug = str(recipient.get("slug") or "").casefold()
         flagged = any(recipient.get(k) is True for k in ("is_test", "is_service", "is_bot", "test_user"))
-        if r.cfg.unanswerable_ask_to_lead and (flagged or slug in r.cfg.unanswerable_users):
+        if r.cfg.unanswerable_ask_to_lead and flagged:
             return f"@{outcome.handle} is a test or service account that does not answer", False
         verdict = asks.classify(outcome.note, task.get("labels"), r.cfg.hard_ask_patterns,
                                 r.cfg.hard_ask_labels)
@@ -2701,9 +2736,9 @@ class AttemptLifecycle:
         wait.pop("person_ask", None)
         key = hashlib.sha1(f"{outcome.handle.casefold()}\n{(outcome.note or '').strip()}\n{lead['name']}"
                            .encode()).hexdigest()[:12]
-        told = (r.store.mark(r.agent.name, a.task_id, "ask_redirected") or ("",))[0]
-        if told != key:
-            r.store.mark(r.agent.name, a.task_id, "ask_redirected", key)
+        mark_store = self._marks()
+        if mark_store.get(ASK_REDIRECTED_MARK, a.task_id) != key:
+            mark_store.set(ASK_REDIRECTED_MARK, key, a.task_id)
             r._comment(a.task_id,
                           f"Question to @{outcome.handle} goes to the project lead @{lead['name']}: {why}."
                           + (" Decided by lead, owner may override by commenting here." if soft else
@@ -2745,9 +2780,9 @@ class AttemptLifecycle:
             text = (f"Task #{a.task8}: cannot route recipient @{handle}: {reason}. No human ask was posted. "
                     "Use an exact workspace agent name or user slug, choose a real card/event to wait on, "
                     "or make the decision and continue. Local helper types are not workspace recipients.")
-        previous = r.store.mark(r.agent.name, a.task_id, "ask_invalid")
-        if not previous or previous[0] != a.id:
-            r.store.mark(r.agent.name, a.task_id, "ask_invalid", a.id)
+        mark_store = self._marks()
+        if mark_store.get(ASK_INVALID_MARK, a.task_id) != a.id:
+            mark_store.set(ASK_INVALID_MARK, a.id, a.task_id)
             return "[runner] " + text
         # Keep the diagnostic visible without transferring ownership to an
         # arbitrary person/agent. The normal failure cooldown applies.
@@ -2793,8 +2828,7 @@ class AttemptLifecycle:
         started the task ``daily_start_cap`` times today is skipped for the next one up."""
         r = self.runner
         today = store_mod.now().date().isoformat()
-        handed = r.store.mark(r.agent.name, task["id"], "handed_up")
-        came_back = bool(handed and handed[0] == today)
+        came_back = self._marks().get(HANDED_UP_MARK, task["id"]) == today
         leads, notes = self._call("_lead_chain", self.lead_chain, task)
         cap = r.cfg.daily_start_cap
         for lead in leads:
@@ -2828,8 +2862,7 @@ class AttemptLifecycle:
         return r.store.active_count(ours.name) < slots
 
     def handed(self, task_id: str) -> None:
-        r = self.runner
-        r.store.mark(r.agent.name, task_id, "handed_up", store_mod.now().date().isoformat())
+        self._marks().set(HANDED_UP_MARK, store_mod.now().date().isoformat(), task_id)
 
     def keep_handback_wait(self, a: Attempt, result: TurnResult) -> None:
         """A review session that moved the task back into the work statuses, still assigned to this
@@ -2853,20 +2886,13 @@ class AttemptLifecycle:
                 wait[key] = outcome.extra[key]
         if outcome.kind == "merge":
             wait["merge"] = {**outcome.extra["merge"], "runs": 0}
-        r.store.mark(r.agent.name, a.task_id, runner_env.HANDBACK_WAIT, json.dumps({"attempt": a.id, "wait": wait}))
+        self._marks().set(runner_env.HANDBACK_WAIT_MARK, {"attempt": a.id, "wait": wait}, a.task_id)
         log.info("%s: #%s review handed the task back with %s %s; kept for its next start",
                  r.agent.name, a.task8, outcome.kind, outcome.target)
 
     def handback_wait(self, task_id: str) -> dict | None:
-        r = self.runner
-        mark = r.store.mark(r.agent.name, task_id, runner_env.HANDBACK_WAIT)
-        if not mark or not mark[0]:
-            return None
-        try:
-            rec = json.loads(mark[0])
-        except ValueError:
-            return None
-        wait = rec.get("wait") if isinstance(rec, dict) else None
+        rec = self._marks().get(runner_env.HANDBACK_WAIT_MARK, task_id) or {}
+        wait = rec.get("wait")
         return wait if isinstance(wait, dict) and wait.get("kind") in runner_env.VCS_CAP_WAITS and wait.get("target") else None
 
     def same_pool(self, other: AgentConfig) -> bool:
@@ -2938,8 +2964,7 @@ class AttemptLifecycle:
         on again, or it circles."""
         r = self.runner
         today = store_mod.now().date().isoformat()
-        moved = r.store.mark(r.agent.name, task["id"], runner_env.CAP_REASSIGNED)
-        if moved and moved[0] == today:
+        if self._marks().get(runner_env.CAP_REASSIGNED_MARK, task["id"]) == today:
             return None
         cap = r.cfg.daily_start_cap
         plain = dict(task, start_after=None, checked_out_by=None, checkout_expires=None, checkout_expires_at=None)
@@ -3048,13 +3073,8 @@ class AttemptLifecycle:
         if limit <= 0:
             return False
         agent, tid = r.agent.name, a.task_id
-        got = r.store.mark(agent, tid, runner_env.LOOP_STREAK)
-        try:
-            state = json.loads(got[0]) if got and got[0] else {}
-        except ValueError:
-            state = {}
-        if not isinstance(state, dict):
-            state = {}
+        mark_store = self._marks()
+        state = mark_store.get(LOOP_STREAK_MARK, tid)
         gists = [self._call("_comment_gist", self.comment_gist, t) for t in self._call("_own_turn_comments", self.own_turn_comments, a, comments)]
         seen_gists = list(state.get("cmts") or [])
         news = False
@@ -3064,14 +3084,14 @@ class AttemptLifecycle:
                 news = True
             if g:
                 seen_gists.append(hashed)
-        before = (r.store.mark(agent, tid, "turn_work") or ("",))[0]
+        before = mark_store.get(runner_env.TURN_WORK_MARK, tid)
         if not a.workspaces:
             moved = False                       # no worktree: this signal does not exist
         else:
             moved = not before or not end_digest or before != end_digest    # unreadable: cannot show it idle
         status = str((task or {}).get("status_id") or "")
-        met = r.store.mark(agent, tid, "met_wake")
-        met_at = met[1] if met and met[0] == a.id else ""
+        met = mark_store.get_entry(runner_env.MET_WAKE_MARK, tid)
+        met_at = met.raw_at if met and met.value == a.id else ""
         previous = state.get("sig", "")
         signature = previous if outcome.kind == "next" else self._call("_loop_signature", self.loop_signature, outcome)
         own_next = state.get("last") == "next"          # this turn began with the agent's own NEXT
@@ -3112,12 +3132,12 @@ class AttemptLifecycle:
                "st": status or state.get("st", ""), "met": met_at or state.get("met", ""),
                "last": "next" if outcome.kind == "next" else "wait"}
         if len(streak) < limit:
-            r.store.mark(agent, tid, runner_env.LOOP_STREAK, json.dumps(new))
+            mark_store.set(LOOP_STREAK_MARK, new, tid)
             return False
         why = (f"{len(streak)} turns in a row without progress (nothing changed in the worktree, no new "
                f"comment from {agent}, no new wait): " +
                "; ".join(f"{i}. {line}" for i, line in enumerate(streak[-limit:], 1)))
-        r.store.mark(agent, tid, runner_env.LOOP_STREAK, "")        # a fresh start begins a fresh streak
+        mark_store.clear(LOOP_STREAK_MARK, tid)        # a fresh start begins a fresh streak
         r.store.event(a.id, "loop", why)
         log.info("%s: #%s loop: %s", agent, a.task8, why)
         self._call("_hand_up", self.hand_up, a, task, "🔁 LOOP", why, "loop")
@@ -3138,29 +3158,25 @@ class AttemptLifecycle:
         log.info("%s: #%s turn %s: one call carried %s tokens of context (limit %s); session %s rotates",
                  r.agent.name, a.task8, a.turns, result.peak_context, limit, result.session_id[:8])
         r.store.event(a.id, "context_overheat", json.dumps(over))
-        r.store.mark(r.agent.name, a.task_id, self._const("CONTEXT_ROTATE_MARK"), json.dumps(over))
+        self._marks().set(runner_env.CONTEXT_ROTATE_KEY, over, a.task_id)
 
     def context_overheated(self, a: Attempt) -> dict:
         """The overheat note of the session this launch is about to resume; {} when there is none, the
         mark names another session, or the control is off (0 turns a pending rotation off too)."""
-        r = self.runner
         if not self._call("_context_rotate_limit", self.context_rotate_limit, a.harness) or not a.session_id:
             return {}
-        got = r.store.mark(r.agent.name, a.task_id, self._const("CONTEXT_ROTATE_MARK"))
-        try:
-            over = json.loads(got[0]) if got and got[0] else {}
-        except ValueError:
-            return {}
-        return over if isinstance(over, dict) and over.get("session") == a.session_id else {}
+        over = self._marks().get(runner_env.CONTEXT_ROTATE_KEY, a.task_id) or {}
+        return over if over.get("session") == a.session_id else {}
 
     def over_compaction_cap(self, a: Attempt, task: dict | None, new: int) -> bool:
         """Count the attempt's context compactions; past the cap the task goes up: a
         session compacted that often has lost its own thread of work."""
         r = self.runner
-        got = r.store.mark(r.agent.name, a.task_id, "compactions")
-        prev = int(got[0].split(":")[1]) if got and got[0].startswith(a.id + ":") else 0
+        mark_store = self._marks()
+        got = mark_store.get(COMPACTIONS_MARK, a.task_id)
+        prev = int(got.split(":")[1]) if got.startswith(a.id + ":") else 0
         total = prev + new
-        r.store.mark(r.agent.name, a.task_id, "compactions", f"{a.id}:{total}")
+        mark_store.set(COMPACTIONS_MARK, f"{a.id}:{total}", a.task_id)
         if not r.cfg.max_compactions or total < r.cfg.max_compactions:
             return False
         self._call("_hand_up", self.hand_up, a, task, "🗜 COMPACTION CAP", f"{total} context compactions in one session on this task",
@@ -3243,14 +3259,14 @@ class AttemptLifecycle:
         today or the card could not be moved to todo."""
         r = self.runner
         today = store_mod.now().date().isoformat()
-        done = r.store.mark(r.agent.name, a.task_id, runner_env.GAVE_UP_REFED)
-        if done and done[0] == today:
+        mark_store = self._marks()
+        if mark_store.get(runner_env.GAVE_UP_REFED_MARK, a.task_id) == today:
             return False
         if not self._call("_back_to_todo", self._gate_coord().back_to_todo, task):
             log.warning("%s: #%s gave up: could not move it to todo; not started again", r.agent.name, a.task8)
             return False
-        r.store.mark(r.agent.name, a.task_id, runner_env.GAVE_UP_REFED, today)
-        r.store.mark(r.agent.name, a.task_id, runner_env.CAP_WAIT, "")
+        mark_store.set(runner_env.GAVE_UP_REFED_MARK, today, a.task_id)
+        mark_store.clear(runner_env.CAP_WAIT_MARK, a.task_id)
         r._task_backoff.pop(a.task_id, None)
         r._budget_backoff.pop(a.task_id, None)
         r.store.event(a.id, "gave_up_refed", why[:200])
@@ -3530,8 +3546,9 @@ class AttemptLifecycle:
                 start_hold.set_route(r.store, r.agent.name, a.harness, raw,
                                      {**record, "state": start_hold.RETURNED, "cause": "probe_refused",
                                       "probe": False, "at": store_mod.iso()})
-            if (r.store.mark(r.agent.name, a.task_id, runner_env.START_REFUSED) or ("",))[0]:
-                r.store.mark(r.agent.name, a.task_id, runner_env.START_REFUSED, "")
+            mark_store = self._marks()
+            if mark_store.is_set(runner_env.START_REFUSED_MARK, a.task_id):
+                mark_store.clear(runner_env.START_REFUSED_MARK, a.task_id)
             r.store.event(a.id, "start_hold", json.dumps({"harness": a.harness, "since": held.get("since")}))
             log.warning("%s: #%s turn %s: the %s CLI exited before it opened a conversation; host start hold "
                         "since %s: %s", r.agent.name, a.task8, intent.get("turn"), a.harness,
@@ -3540,19 +3557,19 @@ class AttemptLifecycle:
             self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_hold.PAUSE_SECONDS,
                                   f"{a.harness} CLI refuses to start on this host; held")
             return False
-        got = r.store.mark(r.agent.name, a.task_id, runner_env.START_REFUSED)
-        try:
-            run = json.loads(got[0]) if got and got[0] else {}
-        except ValueError:
-            run = {}
-        same = isinstance(run, dict) and run.get("attempt") == a.id and run.get("harness") == a.harness
+        mark_store = self._marks()
+        run = mark_store.get(runner_env.START_REFUSED_MARK, a.task_id)
+        same = run.get("attempt") == a.id and run.get("harness") == a.harness
         token = str(intent.get("token") or "")
         if same and token and run.get("token") == token:
             count = int(run.get("count") or 0)          # this launch was counted already
         else:
             count = (int(run.get("count") or 0) if same else 0) + 1
-            r.store.mark(r.agent.name, a.task_id, runner_env.START_REFUSED,
-                            json.dumps({"attempt": a.id, "harness": a.harness, "count": count, "token": token}))
+            mark_store.set(
+                runner_env.START_REFUSED_MARK,
+                {"attempt": a.id, "harness": a.harness, "count": count, "token": token},
+                a.task_id,
+            )
             r.store.event(a.id, "headless_start_refused", json.dumps({"harness": a.harness, "count": count}))
             log.warning("%s: #%s turn %s: the %s CLI exited before it opened a conversation (%d in a row): %s",
                         r.agent.name, a.task8, intent.get("turn"), a.harness, count, excerpt)
@@ -3561,8 +3578,11 @@ class AttemptLifecycle:
             self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_hold.PAUSE_SECONDS,
                                   f"{a.harness} CLI refused to start; retry after a pause")
             r._start_pause_read.add(a.id)
-            r.store.mark(r.agent.name, a.task_id, runner_env.START_PAUSE, json.dumps(
-                {"attempt": a.id, "until": store_mod.iso(store_mod.now() + dt.timedelta(seconds=start_hold.PAUSE_SECONDS))}))
+            mark_store.set(
+                runner_env.START_PAUSE_MARK,
+                {"attempt": a.id, "until": store_mod.iso(store_mod.now() + dt.timedelta(seconds=start_hold.PAUSE_SECONDS))},
+                a.task_id,
+            )
             return False
         try:
             task = r._task(a.task_id)
@@ -3572,7 +3592,7 @@ class AttemptLifecycle:
             return False                    # the card left: the ordinary paths end the attempt
         wait = {k: v for k, v in a.wait.items() if k != "interactive_prompt_intent"}
         record = json.dumps({"intent": intent, "reason": "headless start refused", "at": store_mod.iso()})
-        if not r.store.update_with_marks(a, {"start_refused_intent:" + a.id: record, runner_env.START_REFUSED: ""},
+        if not r.store.update_with_marks(a, {"start_refused_intent:" + a.id: record, runner_env.START_REFUSED_MARK.name: ""},
                                             expect=a.state, expect_wait=a.wait, wait=wait):
             return False
         a = r.store.get(a.id)
@@ -3759,8 +3779,8 @@ class AttemptLifecycle:
                 marks.update(delivery.get("terminal_marks", {}))
                 if key == "queue_delivery":
                     marks[queue_wait.FLOOR_KEY] = delivery["floor"]
-        if (r.store.mark(r.agent.name, a.task_id, runner_env.START_REFUSED) or ("",))[0]:
-            marks[runner_env.START_REFUSED] = ""       # a delivered prompt ends a run of refused starts
+        if self._marks().is_set(runner_env.START_REFUSED_MARK, a.task_id):
+            marks[runner_env.START_REFUSED_MARK.name] = ""       # a delivered prompt ends a run of refused starts
         harness, fp = str(intent.get("harness") or a.harness), str(intent.get("start_fp") or "")
         if native_ack and fp and start_hold.succeeded(r.store, harness, fp):
             # the probe (or a launch of the same configuration) got a conversation: the host's start
@@ -3840,7 +3860,7 @@ class AttemptLifecycle:
                     # Use the same quota policy as a failed accepted turn, but do
                     # not consume this undelivered prompt or its pending marks.
                     # The operator reads the failed log before prior is restored.
-                    r.store.mark(r.agent.name, a.task_id, "quota_admission_required", a.id)
+                    self._marks().set(runner_env.QUOTA_ADMISSION_REQUIRED_MARK, a.id, a.task_id)
                     self._call("_release_gate", self._gate_coord().release_gate, a, "pre-send-quota")
                     self._call("_route_limit", self._gate_coord().route_limit, a, None, lambda: self._call("_limit_text", self._gate_coord().limit_text, intent.get("log_path")))
                 else:
@@ -4203,7 +4223,7 @@ class AttemptLifecycle:
         the driver's journal shows the session took this prompt."""
         r = self.runner
         key = "unknown:" + a.id + ":" + str(intent.get("token") or "")
-        if not r.store.add_mark("_runtime", "_operator_alert_" + key, "sent", store_mod.iso()):
+        if not self._marks().add(OPERATOR_ALERT_MARK, store_mod.now(), key):
             return
         what = ("the session took the prompt, worked and then failed"
                 if resolution == delivery_recovery.TAKEN_THEN_FAILED else
@@ -4541,18 +4561,18 @@ class AttemptLifecycle:
     def release_legacy_gate(self, a: Attempt) -> bool:
         # The old native writer is proven absent first. Keep an uncertain release
         # durable: a timeout must not erase the only pointer to its reservation.
-        r = self.runner
-        before = r.store.mark(r.agent.name, a.task_id, "gate")
-        if not before or not before[0]:
+        mark_store = self._marks()
+        before = mark_store.get_raw(runner_env.GATE_MARK, a.task_id)
+        if before is None:
             return True
         gate = self._call("_gate_of", self._gate_coord().gate_of, a)
         if not isinstance(gate, dict) or not gate:
             return False
         if not self._call("_turn_end", self._gate_coord().turn_end, a.task_id, a.mode, a, gate, "legacy-unsent-handoff", require_confirmation=True):
             return False
-        if r.store.mark(r.agent.name, a.task_id, "gate") != before:
+        if mark_store.get_raw(runner_env.GATE_MARK, a.task_id) != before:
             return False
-        r.store.mark(r.agent.name, a.task_id, "gate", "")
+        mark_store.clear(runner_env.GATE_MARK, a.task_id)
         return True
 
     def resume_one(self, a: Attempt) -> None:
@@ -4648,7 +4668,7 @@ class AttemptLifecycle:
                 self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, reason)
                 self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, reason)
                 return
-        scope = runner.store.mark(runner.agent.name, a.task_id, workspace_scope.RECEIPT_KEY)
+        scope = self._marks().get_raw(runner_env.WORKSPACE_SCOPE_MARK, a.task_id)
         prior_scope = workspace_scope.recorded_scope(scope[0] if scope else None, a.id)
         was_metadata = prior_scope == "metadata-only"
         if prior_scope and gate_held(task):
@@ -4796,7 +4816,7 @@ class AttemptLifecycle:
                 self._call("_review_gate_refused", self._review_coord().review_gate_refused, task, reason)      # counted like a refused feed: one notice, then left alone
             return
         if a.mode == "review":
-            runner.store.mark(runner.agent.name, a.task_id, "review_gate_hold", "")
+            self._marks().clear(runner_env.REVIEW_GATE_HOLD_MARK, a.task_id)
         self._call("_clear_hold_log", self._gate_coord().clear_hold_log, a.task8, "resume")
         runner._resume_hold_reason.pop(a.id, None)
         runner._resume_gate_hold.pop(a.id, None)
@@ -4829,8 +4849,7 @@ class AttemptLifecycle:
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, str(exc), ("ready",), profile=checked_profile)
             return
         if text_only:
-            runner.store.mark(runner.agent.name, a.task_id, workspace_scope.RECEIPT_KEY,
-                            json.dumps({"attempt": a.id, "scope": "neurohub-text"}))
+            self._marks().set(runner_env.WORKSPACE_SCOPE_MARK, {"attempt": a.id, "scope": "neurohub-text"}, a.task_id)
         restored = []
         fresh_paths: list[str] = []
         admission_recorded = False
@@ -5014,8 +5033,7 @@ class AttemptLifecycle:
                 if not (text_only or (was_metadata and workspace_scope.metadata_only(task, a.mode) and not owned)):
                     # Fence the code transition before the first lease. A crash or
                     # label toggle cannot turn partially leased work back into metadata.
-                    runner.store.mark(runner.agent.name, a.task_id, workspace_scope.RECEIPT_KEY,
-                                    json.dumps({"attempt": a.id, "scope": "workspace"}))
+                    self._marks().set(runner_env.WORKSPACE_SCOPE_MARK, {"attempt": a.id, "scope": "workspace"}, a.task_id)
                     held_paths = {r["path"] for r in owned if r["state"] == "held"}
                     leased = [r for r in owned if r["state"] == "leased"]
                     by_repo = {r["pool"].split("/", 1)[1]: r for r in leased}
@@ -5270,12 +5288,13 @@ class AttemptLifecycle:
                     first_start_mod.record_success(runner, a, task, observed)
                 # A passing start gate alone does not end the hold: fresh human,
                 # auth and workspace admission can still refuse the same attempt.
-                runner.store.mark(a.agent, a.task_id, "workspace_ready_hold", "")
-                runner.store.mark(a.agent, a.task_id, self._const("ADMISSION_NOTICE"), "")
+                mark_store = self._marks(agent=a.agent)
+                mark_store.clear(runner_env.WORKSPACE_READY_HOLD_MARK, a.task_id)
+                mark_store.clear(runner_env.ADMISSION_NOTICE_MARK, a.task_id)
                 if released:
                     runner.store.mark(a.agent, a.task_id, waiting_worktrees.key(a), "")
                 if moved:                          # told once: later turns already have it in history
-                    runner.store.mark(a.agent, a.task_id, self._const("MOVED_NOTICE"), "")
+                    mark_store.clear(runner_env.MOVED_NOTICE_MARK, a.task_id)
         except BaseException:
             cur = runner.store.get(a.id)
             if not (cur and cur.pid):              # the turn did not start: nothing will settle it
@@ -5353,23 +5372,23 @@ class AttemptLifecycle:
         """The task's model/effort override marks applied to ``argv`` exactly as a launch applies them
         (shared by the launch builder and the early launch capture, so both describe one native argv)."""
         r = self.runner
-        model = r.store.mark(r.agent.name, task_id, "model")
-        scope = r.store.mark(r.agent.name, task_id, "override_harness")
+        mark_store = self._marks()
+        model = mark_store.get(MODEL_OVERRIDE_MARK, task_id)
+        scope = mark_store.get(OVERRIDE_HARNESS_MARK, task_id)
         # Pre-upgrade Claude overrides can exist on a native Codex lane routed to Claude.
-        legacy_claude = bool(model and (model[0] in ("opus", "sonnet", "haiku")
-                                       or model[0].startswith("claude-")))
-        override_harness = scope[0] if scope and scope[0] else ("claude" if legacy_claude else r.agent.harness)
-        if model and model[0] and harness == override_harness:
-            argv = adapter.with_model(argv, model[0])
-        effort = r.store.mark(r.agent.name, task_id, "effort")
-        if effort and effort[0] and harness == override_harness:
-            argv = adapter.with_effort(argv, effort[0])
+        legacy_claude = bool(model and (model in ("opus", "sonnet", "haiku")
+                                        or model.startswith("claude-")))
+        override_harness = scope or ("claude" if legacy_claude else r.agent.harness)
+        if model and harness == override_harness:
+            argv = adapter.with_model(argv, model)
+        effort = mark_store.get(EFFORT_OVERRIDE_MARK, task_id)
+        if effort and harness == override_harness:
+            argv = adapter.with_effort(argv, effort)
         elif harness == r.agent.harness and effort_policy.configured(r.agent.default_effort,
                                                                         r.agent.escalate_effort):
             # the lane's two-step policy, decided once per launch in _spawn (no Mesh read here: the
             # launch capture shares this function); the lane's own harness only, an alt route keeps its args
-            mark = r.store.mark(r.agent.name, task_id, effort_policy.MARK)
-            chosen, _ = effort_policy.parse_mark(mark[0] if mark else "")
+            chosen, _ = effort_policy.parse_mark(mark_store.get(EFFORT_POLICY_MARK, task_id))
             if chosen:
                 argv = adapter.with_effort(argv, chosen)
         return argv
@@ -5390,7 +5409,7 @@ class AttemptLifecycle:
                 log.warning("%s: #%s effort trigger unreadable (%s); base level", r.agent.name, a.task8,
                             type(e).__name__)
         choice = effort_policy.choose(base, up, fired)
-        r.store.mark(r.agent.name, a.task_id, effort_policy.MARK, choice.mark())
+        self._marks().set(EFFORT_POLICY_MARK, choice.mark(), a.task_id)
         return choice
 
     def effort_trigger(self, a: Attempt, comments: list[dict]) -> str:
@@ -5418,10 +5437,9 @@ class AttemptLifecycle:
             from .execution_observations import launch_route
             launched = launch_route(a.harness, list(native_argv)).effort or ""
             args_effort = launch_route(r.agent.harness, list(r.agent.args)).effort or ""
-            label = r.store.mark(r.agent.name, a.task_id, "effort")
+            label = self._marks().get(EFFORT_OVERRIDE_MARK, a.task_id)
             m = re.search(r"\.turn(\d+)\.", log_path.name)
-            detail = choice.detail(int(m.group(1)) if m else a.turns + 1, launched, args_effort,
-                                   label[0] if label else "")
+            detail = choice.detail(int(m.group(1)) if m else a.turns + 1, launched, args_effort, label)
             r.store.event(a.id, effort_policy.EVENT, detail)
             log.info("%s: #%s effort %s log=%s", r.agent.name, a.task8, detail, log_path.name)
         except Exception as e:                  # noqa: BLE001 - telemetry never touches the attempt
@@ -5505,8 +5523,8 @@ class AttemptLifecycle:
                         self._call("_start_cap", self._gate_coord().start_cap, task, cap, fp)
                         return False
         if recovery:
-            pending = r.store.mark(r.agent.name, task["id"], runner_env.CHECKOUT_PENDING)
-            if (workspace_scope.metadata_only(task, mode) or (pending and pending[0])
+            pending_co = self._marks().is_set(runner_env.CHECKOUT_PENDING_MARK, task["id"])
+            if (workspace_scope.metadata_only(task, mode) or pending_co
                     or not checkout_scope.recovery_scope(r, task["id"], recovery["repository"])):
                 return False
             try:
@@ -5566,13 +5584,14 @@ class AttemptLifecycle:
             r.store.event(a.id, "recovery_author_start", recovery_permission["id"])
         if ops:
             r.store.event(a.id, "config_ops_start", recovery_permission["id"])
+        mark_store = self._marks()
         if mode == "work":
-            r.store.mark(r.agent.name, task["id"], runner_env.HANDBACK_WAIT, "")   # this start supersedes it
+            mark_store.clear(runner_env.HANDBACK_WAIT_MARK, task["id"])   # this start supersedes it
         if news:
             r.store.event(a.id, "informed_start", news)       # not a start of the daily_start_cap
         woken = self._call("_cap_wait", self._gate_coord().cap_wait, task["id"])
         if woken:
-            r.store.mark(r.agent.name, task["id"], runner_env.CAP_WAIT, "")      # the new input is being worked
+            mark_store.clear(runner_env.CAP_WAIT_MARK, task["id"])      # the new input is being worked
             log.info("%s: #%s woke after %s: %s", r.agent.name, task["id"][:8], woken.get("kind") or "cap",
                      r._cap_wake_reasons.pop(task["id"], "") or "new input")
         r._start_marks = [("", began), ("reserve", time.monotonic())]
@@ -5661,9 +5680,11 @@ class AttemptLifecycle:
     def start_attempt(self, task: dict, mode: str, a: Attempt, backoff: float,
                        *, recovery: dict | None = None, ops: dict | None = None) -> bool:
         runner = self.runner
-        runner.store.mark(runner.agent.name, a.task_id, workspace_scope.RECEIPT_KEY,
-                        json.dumps({"attempt": a.id, "scope":
-                                    "metadata-only" if workspace_scope.metadata_only(task, mode) else "workspace"}))
+        self._marks().set(
+            runner_env.WORKSPACE_SCOPE_MARK,
+            {"attempt": a.id, "scope": "metadata-only" if workspace_scope.metadata_only(task, mode) else "workspace"},
+            a.task_id,
+        )
         try:
             env = self._call("_fresh_env", self._gate_coord().fresh_env, a.task_id)
             self._call("_start_mark", self.start_mark, "env")
@@ -5773,10 +5794,12 @@ class AttemptLifecycle:
                 return False
             inheritable = {name: p for name, p in carried.items()
                            if name not in snapshots and runner.pool.inheritable(p, carried_from)}
-            runner.store.mark(runner.agent.name, a.task_id, workspace_scope.RECEIPT_KEY,
-                            json.dumps({"attempt": a.id, "scope":
-                                        "neurohub-text" if text_only else
-                                        "metadata-only" if no_workspace else "workspace"}))
+            self._marks().set(
+                runner_env.WORKSPACE_SCOPE_MARK,
+                {"attempt": a.id,
+                 "scope": "neurohub-text" if text_only else "metadata-only" if no_workspace else "workspace"},
+                a.task_id,
+            )
             if runner.pool.disk_hold() or any(runner.pool.full(r.name) and r.name not in inheritable for r in plan):
                 if journal:
                     return self._call("_hold_adopted_start", self.hold_adopted_start, a)
@@ -5860,7 +5883,7 @@ class AttemptLifecycle:
                                 runner.cfg.abort_backoff_minutes, e)
                 # one note per distinct fault of the card, not per attempt or day: the card retries
                 # after its backoff, and the same fault on every retry says nothing new
-                if runner.store.claim(runner.agent.name, task["id"], "workspace_fault", f"{type(e).__name__}: {e}"):
+                if self._marks().claim(WORKSPACE_FAULT_MARK, f"{type(e).__name__}: {e}", task["id"]):
                     runner._comment(task["id"], f"cannot start this card: {e}. The lane's other cards go on; an "
                                               "operator must inspect it (`mesh-runner slots`).",
                                   key=f"workspace-task|{a.id}")
@@ -5896,7 +5919,7 @@ class AttemptLifecycle:
         reason, gate = self._call("_gate", self._gate_coord().gate, "admit", a.task_id, mode, a, self._call("_gate_of", self._gate_coord().gate_of, a))
         self._call("_start_mark", self.start_mark, "admit")
         if gate:
-            runner.store.mark(runner.agent.name, a.task_id, "gate", json.dumps(gate))
+            self._marks().set(runner_env.GATE_MARK, gate, a.task_id)
             if self._call("_is_prechange_gate", self._gate_coord().is_prechange_gate, gate):
                 self._call("_remember_prechange_task", self._gate_coord().remember_prechange_task,
                     a.task_id,
@@ -5983,9 +6006,10 @@ class AttemptLifecycle:
             self._call("_finish", self.finish, a, "aborted", a.note)
             runner._task_backoff[task["id"]] = time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS
             return False
+        mark_store = self._marks()
         if why:
-            runner.store.mark(runner.agent.name, a.task_id, self._const("OWNERSHIP_LOSS"), "")   # the verdict is spent by a real launch
+            mark_store.clear(runner_env.OWNERSHIP_LOSS_MARK, a.task_id)   # the verdict is spent by a real launch
         if carried_from:
-            runner.store.mark(runner.agent.name, a.task_id, self._const("TURN_CAP_CARRY"), "")   # so is the turn-cap carry
+            mark_store.clear(runner_env.TURN_CAP_CARRY_MARK, a.task_id)   # so is the turn-cap carry
         first_start_mod.record_success(runner, a, task, observed)
         return True

@@ -24,6 +24,7 @@ from . import delivery_resolution
 from . import effects as effects_mod
 from . import interactive
 from . import local_canon
+from . import marks
 from . import mesh as mesh_mod
 from . import named_result_wait
 from . import path_guard
@@ -54,6 +55,26 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("mesh_runner")
 
+RESTORE_REFUSALS_KEY = marks.MarkKey(
+    runner_env.RESTORE_REFUSALS, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default_factory=dict
+)
+SUSPEND_REFUSALS_KEY = marks.MarkKey(
+    runner_env.SUSPEND_REFUSALS, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default_factory=dict
+)
+LEASE_RETAINED_NOTICE_PREFIX = marks.MarkKey(
+    "lease_retained_notice:", scope=marks.TASK_SCOPE, codec=marks.STR, default=""
+)
+RELEASE_PENDING_KEY = marks.MarkKey(
+    runner_env.RELEASE_PENDING, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None
+)
+REPO_ADMISSION_PREFIX = marks.MarkKey(
+    "repo_admission:", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None
+)
+WORKSPACE_MOVES_KEY = marks.MarkKey(
+    runner_env.WORKSPACE_MOVES, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None
+)
+REPO_PREFLIGHT_KEY = marks.MarkKey(runner_env.REPO_PREFLIGHT, scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+
 
 
 class WorkspaceCoordinator:
@@ -82,21 +103,24 @@ class WorkspaceCoordinator:
     def _life_coord(self):
         return self.runner._coord("life")
 
+    def _marks(self, store: Any = None, agent: str | None = None) -> marks.MarkStore:
+        r = self.runner
+        raw_store = store if store is not None else r.store
+        resolved_agent = agent if agent is not None else getattr(getattr(r, "agent", None), "name", None)
+        return marks.MarkStore(raw_store, agent=resolved_agent)
+
     def restore_refused(self, a: Attempt, e: Exception) -> None:
         """Count one refused restore of this card's working copies. A store mark, so a runner
         restart does not reset the streak; status.json carries it (``restore_refusals``) and the
         fleet alerts on it, where a quiet retry with a growing pause used to hide it for hours."""
         r = self.runner
         try:
-            held = r.store.mark(r.agent.name, a.task_id, runner_env.RESTORE_REFUSALS)
-            try:
-                prev = json.loads(held[0]) if held and held[0] else {}
-            except ValueError:
-                prev = {}
+            mark_store = self._marks()
+            prev = mark_store.get(RESTORE_REFUSALS_KEY, a.task_id)
             at = store_mod.iso()
             streak = {"count": int(prev.get("count", 0)) + 1, "first": prev.get("first") or at, "last": at,
                       "target": getattr(e, "target", "") or prev.get("target", ""), "error": str(e)[:300]}
-            r.store.mark(r.agent.name, a.task_id, runner_env.RESTORE_REFUSALS, json.dumps(streak))
+            mark_store.set(RESTORE_REFUSALS_KEY, streak, a.task_id)
         except sqlite3.Error as err:
             log.warning("%s: #%s restore refusal not counted: %s", r.agent.name, a.task8, err)
             return
@@ -107,24 +131,22 @@ class WorkspaceCoordinator:
         """This card got its working copies (restored, or a fresh start): its refusal streak ends."""
         r = self.runner
         try:
-            held = r.store.mark(r.agent.name, a.task_id, runner_env.RESTORE_REFUSALS)
-            if held and held[0]:
-                r.store.mark(r.agent.name, a.task_id, runner_env.RESTORE_REFUSALS, "")
+            mark_store = self._marks()
+            if mark_store.is_set(RESTORE_REFUSALS_KEY, a.task_id):
+                mark_store.clear(RESTORE_REFUSALS_KEY, a.task_id)
         except sqlite3.Error as err:
             log.warning("%s: #%s restore refusal streak not cleared: %s", r.agent.name, a.task8, err)
 
     def restore_refusal_rows(self) -> list[dict]:
         """The cards whose restore was refused lately, for status.json (the alert reads ``count``)."""
-        r = self.runner
         cutoff = store_mod.now() - dt.timedelta(seconds=runner_env.RESTORE_REFUSALS_REPORT_SECONDS)
         try:
-            marked = r.store.marked(r.agent.name, runner_env.RESTORE_REFUSALS)
+            marked = self._marks().marked(RESTORE_REFUSALS_KEY)
         except sqlite3.Error:
             return []
         rows = []
-        for task_id, value in sorted(marked.items()):
+        for task_id, streak in sorted(marked.items()):
             try:
-                streak = json.loads(value)
                 if dt.datetime.fromisoformat(streak["last"]) < cutoff:
                     continue
                 rows.append({"task": task_id[:8], "task_id": task_id, "count": int(streak["count"]),
@@ -160,16 +182,16 @@ class WorkspaceCoordinator:
         (``suspend_refusals``) and the fleet alerts on it. A new attempt starts a new streak."""
         r = self.runner
         try:
-            held = r.store.mark(r.agent.name, a.task_id, runner_env.SUSPEND_REFUSALS)
+            mark_store = self._marks()
+            prev = mark_store.get(SUSPEND_REFUSALS_KEY, a.task_id)
             try:
-                prev = json.loads(held[0]) if held and held[0] else {}
                 count = int(prev.get("count", 0)) if prev.get("attempt") == a.id else 0
             except (ValueError, TypeError, AttributeError):
                 prev, count = {}, 0
             at = store_mod.iso()
             streak = {"count": count + 1, "first": (prev.get("first") if count else None) or at, "last": at,
                       "attempt": a.id, "site": site, "error": str(e)[:300]}
-            r.store.mark(r.agent.name, a.task_id, runner_env.SUSPEND_REFUSALS, json.dumps(streak))
+            mark_store.set(SUSPEND_REFUSALS_KEY, streak, a.task_id)
         except sqlite3.Error as err:
             log.warning("%s: #%s suspend refusal not counted: %s", r.agent.name, a.task8, err)
             return
@@ -180,9 +202,9 @@ class WorkspaceCoordinator:
         """The card's working copies were captured and their leases returned: its refusal streak ends."""
         r = self.runner
         try:
-            held = r.store.mark(r.agent.name, a.task_id, runner_env.SUSPEND_REFUSALS)
-            if held and held[0]:
-                r.store.mark(r.agent.name, a.task_id, runner_env.SUSPEND_REFUSALS, "")
+            mark_store = self._marks()
+            if mark_store.is_set(SUSPEND_REFUSALS_KEY, a.task_id):
+                mark_store.clear(SUSPEND_REFUSALS_KEY, a.task_id)
         except sqlite3.Error as err:
             log.warning("%s: #%s suspend refusal streak not cleared: %s", r.agent.name, a.task8, err)
 
@@ -194,13 +216,12 @@ class WorkspaceCoordinator:
         r = self.runner
         cutoff = store_mod.now() - dt.timedelta(seconds=runner_env.RESTORE_REFUSALS_REPORT_SECONDS)
         try:
-            marked = r.store.marked(r.agent.name, runner_env.SUSPEND_REFUSALS)
+            marked = self._marks().marked(SUSPEND_REFUSALS_KEY)
         except sqlite3.Error:
             return []
         rows = []
-        for task_id, value in sorted(marked.items()):
+        for task_id, streak in sorted(marked.items()):
             try:
-                streak = json.loads(value)
                 if dt.datetime.fromisoformat(streak["last"]) < cutoff:
                     continue
                 held = sorted(r.pool.leased_to(str(streak["attempt"])))
@@ -229,9 +250,9 @@ class WorkspaceCoordinator:
         refused = re.match(r"checkpoint: ([a-z][a-z -]* unsupported(?: \([a-z .]+\))?)", text)
         cause = (f"{found.group(1)}/{found.group(2)}" if found else
                  refused.group(1) if refused else "checkpoint")
-        key = f"lease_retained_notice:{a.id}"
-        said = r.store.mark(a.agent, a.task_id, key)
-        if said and said[0] or not r.store.claim(a.agent, a.task_id, key, cause):
+        notice_key = LEASE_RETAINED_NOTICE_PREFIX.subkey(a.id)
+        mark_store = self._marks(agent=a.agent)
+        if mark_store.is_set(notice_key, a.task_id) or not mark_store.claim(notice_key, cause, a.task_id):
             return
         try:
             r.mesh.add_comment(a.task_id, f"[runner] Workspace snapshot keeps failing ({what}: {cause}); the "
@@ -240,7 +261,7 @@ class WorkspaceCoordinator:
                                   key=f"lease-retained|{a.id}")
         except MeshError as err:
             # Not said: release the claim so the next failing pass says it, instead of staying silent.
-            r.store.compare_mark(a.agent, a.task_id, key, cause, "")
+            mark_store.compare_and_clear(notice_key, cause, a.task_id)
             log.warning("%s: retained-lease notice on #%s failed: %s", r.agent.name, a.task_id[:8], err)
 
     def note_ownership_loss(self, a: Attempt, task: dict | None) -> None:
@@ -280,7 +301,7 @@ class WorkspaceCoordinator:
                         else local_canon.review_handback_pins(r, a))
                 if pins:
                     note["local_canon_review"] = pins
-        r.store.mark(r.agent.name, a.task_id, self._const("OWNERSHIP_LOSS"), json.dumps(note))
+        self._marks().set(runner_env.OWNERSHIP_LOSS_MARK, note, a.task_id)
         r.store.event(a.id, self._const("OWNERSHIP_LOSS"), json.dumps({k: v for k, v in note.items() if k != "session_id"}))
 
     def previous_workspaces(self, a: Attempt) -> dict[str, str]:
@@ -291,26 +312,23 @@ class WorkspaceCoordinator:
         paths, and with them the session. Only a preference among this pool's free slots: a slot that is
         leased, held or gone is not taken, and the start then is a fresh one as before."""
         runner = self.runner
-        raw = runner.store.mark(runner.agent.name, a.task_id, self._const("OWNERSHIP_LOSS"))
-        try:
-            note = json.loads(raw[0]) if raw and raw[0] else {}
-        except ValueError:
-            return {}
-        if not isinstance(note, dict) or not note.get("attempt") or note.get("attempt") == a.id:
+        note = self._marks().get(runner_env.OWNERSHIP_LOSS_MARK, a.task_id) or {}
+        if not note.get("attempt") or note.get("attempt") == a.id:
             return {}
         repos = {r.name for r in runner.lane_repos}
         return {Path(p).parent.name: p for p in note.get("session_workspaces", note.get("workspaces")) or []
                 if isinstance(p, str) and Path(p).parent.name in repos}
 
     def ownership_checkpoint_note(self, task_id: str, task: dict, attempt_id: str = "") -> tuple:
-        r = self.runner
-        raw = r.store.mark(r.agent.name, task_id, self._const("OWNERSHIP_LOSS"))
-        try:
-            note = json.loads(raw[0]) if raw and raw[0] else {}
-        except ValueError:
+        mark_store = self._marks()
+        raw = mark_store.get_raw(runner_env.OWNERSHIP_LOSS_MARK, task_id)
+        if raw is None:
             return None, {}
-        if (not isinstance(note, dict) or not note.get("checkpointed")
-                or not note.get("attempt") or note["attempt"] == attempt_id):
+        try:
+            note = runner_env.OWNERSHIP_LOSS_MARK.decode(raw[0])
+        except (ValueError, TypeError):
+            return None, {}
+        if not note.get("checkpointed") or not note.get("attempt") or note["attempt"] == attempt_id:
             return None, {}
         reopened = (note.get("observed_status") == "done"
                     and effects_mod.DECISION_REQUEST_LABEL in (task.get("labels") or []))
@@ -339,7 +357,7 @@ class WorkspaceCoordinator:
             # Nothing whole is left to adopt (an older checkpoint pass removed all or some of the
             # snapshots): refusing would refuse forever. Start from the preferred paths as a legacy note does, say it on the card.
             note["checkpointed"], note["checkpoint_lost"] = False, a.id
-            runner.store.mark(runner.agent.name, a.task_id, self._const("OWNERSHIP_LOSS"), json.dumps(note))
+            self._marks().set(runner_env.OWNERSHIP_LOSS_MARK, note, a.task_id)
             log.warning("%s: #%s ownership snapshots of %s are gone; starting on its previous paths",
                         runner.agent.name, a.task8, note["attempt"])
             runner._comment(a.task_id, "The working-copy snapshots of this card's previous run are gone; it "
@@ -363,12 +381,8 @@ class WorkspaceCoordinator:
         slots are inherited too. A card closed in between is not started, and the dead-slot pass
         archives the slot as before (``_dead_slot_reason``); a slot it freed is only a preferred path."""
         runner = self.runner
-        raw = runner.store.mark(runner.agent.name, task_id, self._const("TURN_CAP_CARRY"))
-        try:
-            note = json.loads(raw[0]) if raw and raw[0] else {}
-        except ValueError:
-            return frozenset(), {}
-        if not isinstance(note, dict) or not note.get("attempt") or note["attempt"] == attempt_id:
+        note = self._marks().get(runner_env.TURN_CAP_CARRY_MARK, task_id) or {}
+        if not note.get("attempt") or note["attempt"] == attempt_id:
             return frozenset(), {}
         lane = [b for b in runner.store.on_task(task_id) if b.agent == runner.agent.name and b.id != attempt_id]
         ids = [b.id for b in lane]
@@ -407,12 +421,8 @@ class WorkspaceCoordinator:
         addressee who answers a series of questions on one card needs what it already read, not a cold
         start per question. Every refusal carries its own reason."""
         r = self.runner
-        raw = r.store.mark(r.agent.name, a.task_id, self._const("OWNERSHIP_LOSS"))
-        try:
-            note = json.loads(raw[0]) if raw and raw[0] else {}
-        except ValueError:
-            note = {}
-        if not isinstance(note, dict) or not note.get("attempt") or note.get("attempt") == a.id:
+        note = self._marks().get(runner_env.OWNERSHIP_LOSS_MARK, a.task_id) or {}
+        if not note.get("attempt") or note["attempt"] == a.id:
             return "", "", {}
         prev = r.store.get(note["attempt"])
         if prev is None or prev.state != "completed" or prev.task_id != a.task_id or prev.agent != a.agent:
@@ -716,17 +726,15 @@ class WorkspaceCoordinator:
                                    lease.get("session_id", ""), lease.get("request_id", "")))
 
     def read_pending(self, task_id: str) -> dict | None:
-        r = self.runner
-        row = r.store.mark(r.agent.name, task_id, runner_env.RELEASE_PENDING)
-        try:
-            data = json.loads(row[0]) if row and row[0] else None
-        except ValueError:
-            data = None
+        data = self._marks().get(RELEASE_PENDING_KEY, task_id)
         return data if isinstance(data, dict) and data.get("token") else None
 
     def write_pending(self, task_id: str, data: dict | None) -> None:
-        r = self.runner
-        r.store.mark(r.agent.name, task_id, runner_env.RELEASE_PENDING, json.dumps(data) if data else "")
+        mark_store = self._marks()
+        if data:
+            mark_store.set(RELEASE_PENDING_KEY, data, task_id)
+        else:
+            mark_store.clear(RELEASE_PENDING_KEY, task_id)
 
     def retry_release(self, task_id: str, pend: dict, forced: bool = False) -> bool:
         """One more try of a pending release, at most once per backoff step unless ``forced``.
@@ -758,7 +766,7 @@ class WorkspaceCoordinator:
     def retry_releases(self) -> None:
         """Each tick: resend the releases that failed on the wire, on their own backoff."""
         r = self.runner
-        for task_id in list(r.store.marked(r.agent.name, runner_env.RELEASE_PENDING)):
+        for task_id in list(self._marks().marked_tasks(RELEASE_PENDING_KEY)):
             pend = self._call("_read_pending", self.read_pending, task_id)
             if pend is None:
                 self._call("_write_pending", self.write_pending, task_id, None)       # unreadable record: nothing to retry with
@@ -770,13 +778,8 @@ class WorkspaceCoordinator:
 
     def pending_checkout(self, a: Attempt) -> tuple[str, str] | None:
         """(session_id, request_id) of an acquire whose answer was lost, if one is remembered for this task."""
-        r = self.runner
-        row = r.store.mark(r.agent.name, a.task_id, runner_env.CHECKOUT_PENDING)
-        try:
-            data = json.loads(row[0]) if row and row[0] else {}
-        except ValueError:
-            data = {}
-        if isinstance(data, dict) and data.get("session_id") and data.get("request_id"):
+        data = self._marks().get(runner_env.CHECKOUT_PENDING_MARK, a.task_id) or {}
+        if data.get("session_id") and data.get("request_id"):
             return str(data["session_id"]), str(data["request_id"])
         return None
 
@@ -798,8 +801,8 @@ class WorkspaceCoordinator:
         for _ in range(1 if fresh_once else 3):
             replay = pending is not None
             session_id, request_id = pending or (a.id, str(uuid.uuid4()))
-            r.store.mark(r.agent.name, a.task_id, runner_env.CHECKOUT_PENDING,
-                            json.dumps({"session_id": session_id, "request_id": request_id}))
+            mark_store = self._marks()
+            mark_store.set(runner_env.CHECKOUT_PENDING_MARK, {"session_id": session_id, "request_id": request_id}, a.task_id)
             try:
                 co = r.mesh.checkout(a.task_id, session_id, request_id, r.cfg.checkout_ttl_minutes)
             except MeshError as e:
@@ -816,7 +819,7 @@ class WorkspaceCoordinator:
                     flushed = True
                     if self._call("_retry_release", self.retry_release, a.task_id, held, forced=True):
                         continue
-                r.store.mark(r.agent.name, a.task_id, runner_env.CHECKOUT_PENDING, "")
+                mark_store.clear(runner_env.CHECKOUT_PENDING_MARK, a.task_id)
                 if replay and e.status == 409:
                     pending = None                # the old lease is gone, or never was ours: start over
                     continue
@@ -831,7 +834,7 @@ class WorkspaceCoordinator:
                 checkout["expires_at"] = co.expires_at
             r.store.update_with_marks(a, {named_result_wait.CHECKOUT_INCARNATION: incarnation},
                                          checkout=checkout)
-            r.store.mark(r.agent.name, a.task_id, runner_env.CHECKOUT_PENDING, "")
+            mark_store.clear(runner_env.CHECKOUT_PENDING_MARK, a.task_id)
             if self._call("_read_pending", self.read_pending, a.task_id) is not None:
                 self._call("_write_pending", self.write_pending, a.task_id, None)      # a new lease: the old token is dead for good
             return True
@@ -937,15 +940,11 @@ class WorkspaceCoordinator:
         if (threshold <= 0 or a.state != "ready" or not r.pool.leased_to(a.id)
                 or r._maintenance_held(a)):
             return
-        key = "workspace_ready_hold"
-        saved = r.store.mark(a.agent, a.task_id, key)
-        try:
-            value = json.loads(saved[0]) if saved else {}
-        except (ValueError, TypeError):
-            value = {}
-        started = selection_mod.parse_time(value.get("since")) if isinstance(value, dict) and value.get("attempt") == a.id else None
+        mark_store = self._marks(agent=a.agent)
+        value = mark_store.get(runner_env.WORKSPACE_READY_HOLD_MARK, a.task_id) or {}
+        started = selection_mod.parse_time(value.get("since")) if value.get("attempt") == a.id else None
         if started is None:
-            r.store.mark(a.agent, a.task_id, key, json.dumps({"attempt": a.id, "since": store_mod.iso()}))
+            mark_store.set(runner_env.WORKSPACE_READY_HOLD_MARK, {"attempt": a.id, "since": store_mod.iso()}, a.task_id)
             return
         if store_mod.now() - started < dt.timedelta(minutes=threshold):
             return
@@ -1014,11 +1013,12 @@ class WorkspaceCoordinator:
         if runner._maintenance_held(a):
             return 'rejected_maintenance_hold'
         repo = request['repo']
-        key = f'repo_admission:{a.id}:{repo}'      # per attempt+repo: a new request id adopts a crashed one's lease
+        # per attempt+repo: a new request id adopts a crashed one's lease
+        adm_key = REPO_ADMISSION_PREFIX.subkey(f"{a.id}:{repo}")
+        mark_store = self._marks(agent=a.agent)
         stage = 'validate'
         try:
-            saved = runner.store.mark(a.agent, a.task_id, key)
-            journal = json.loads(saved[0]) if saved and saved[0] else None
+            journal = mark_store.get(adm_key, a.task_id)
             finished = bool(journal and journal.get('phase') == 'done')
             if journal is None and request['expires'] <= int(time.time()):
                 return 'expired'
@@ -1065,7 +1065,7 @@ class WorkspaceCoordinator:
                     del runner.pool.repos[repo]
                     return 'rejected_pool_full'
             if journal is None:
-                runner.store.mark(a.agent, a.task_id, key, json.dumps({'phase': 'intent', 'attempt': a.id, 'repo': repo}))
+                mark_store.set(adm_key, {'phase': 'intent', 'attempt': a.id, 'repo': repo}, a.task_id)
             stage = 'lease'
             try:
                 path = str(target[0]['path']) if target else str(runner.pool.lease(a.id, repo))
@@ -1073,15 +1073,17 @@ class WorkspaceCoordinator:
                 if not any(r['attempt'] == a.id and r['pool'] == pool_name for r in runner.pool.rows()):
                     if registered:
                         runner.pool.repos.pop(repo, None)
-                    runner.store.mark(a.agent, a.task_id, key, '')
+                    mark_store.clear(adm_key, a.task_id)
                 raise
             stage = 'commit'
             if not any(r.name == repo for r in runner.agent.repos):
                 runner.agent.repos.append(spec)
-            notice = json.dumps({'attempt': a.id, 'repo': repo, 'path': path})
+            adm_marks = {
+                **adm_key.as_mark({'phase': 'done', 'attempt': a.id, 'repo': repo, 'path': path}),
+                **runner_env.ADMISSION_NOTICE_MARK.as_mark({'attempt': a.id, 'repo': repo, 'path': path}),
+            }
             if not runner.store.update_with_marks(
-                    a, {key: json.dumps({'phase': 'done', 'attempt': a.id, 'repo': repo, 'path': path}),
-                        self._const("ADMISSION_NOTICE"): notice},
+                    a, adm_marks,
                     expect='waiting', expect_wait=a.wait, workspaces=list(a.workspaces) + [path]):
                 return 'failed_preserved'
             runner.emit('workspace', a, event=f'repository {repo} admitted')
@@ -1104,12 +1106,7 @@ class WorkspaceCoordinator:
             return {'status': 'failed_preserved', 'at': int(time.time()), 'error': error}
 
     def admission_notice(self, a: Attempt, *, reissued: dict[str, str] | None = None) -> str:
-        r = self.runner
-        saved = r.store.mark(a.agent, a.task_id, self._const("ADMISSION_NOTICE"))
-        try:
-            n = json.loads(saved[0]) if saved and saved[0] else {}
-        except ValueError:
-            return ""
+        n = self._marks(agent=a.agent).get(runner_env.ADMISSION_NOTICE_MARK, a.task_id) or {}
         if n.get('attempt') != a.id:
             return ""
         added = n.get('added') or [{'repo': n.get('repo'), 'path': n.get('path')}]
@@ -1271,22 +1268,29 @@ class WorkspaceCoordinator:
             return {}
         return {r["source"]: r["target"] for r in rows if r["source"] != r["target"]}
 
-    def session_moves(self, a: Attempt, key: str) -> dict[str, str] | None:
+    def session_moves(self, a: Attempt, key: str | marks.MarkKey[dict[str, Any]]) -> dict[str, str] | None:
         """The moves a ``WORKSPACE_MOVES``/``MOVED_NOTICE`` mark holds for this attempt's native session:
         {} when none, None when the mark cannot be read (the caller fails closed)."""
-        r = self.runner
-        raw = r.store.mark(a.agent, a.task_id, key)
-        if not raw or not raw[0]:
+        if isinstance(key, marks.MarkKey):
+            mkey = key
+        elif key == runner_env.MOVED_NOTICE:
+            mkey = runner_env.MOVED_NOTICE_MARK
+        elif key == runner_env.WORKSPACE_MOVES:
+            mkey = WORKSPACE_MOVES_KEY
+        else:
+            mkey = marks.MarkKey(key, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+        raw = self._marks(agent=a.agent).get_raw(mkey, a.task_id)
+        if raw is None:
             return {}
         try:
-            data = json.loads(raw[0])
-        except ValueError:
+            data = mkey.decode(raw[0])
+        except (ValueError, TypeError):
             return None
-        if not isinstance(data, dict) or not isinstance(data.get("moves"), dict):
+        if not isinstance(data.get("moves"), dict):
             return None
         if not a.session_id or data.get("session_id") != a.session_id:
             return {}                    # another session's moves: this one never saw those paths
-        if key == self._const("MOVED_NOTICE") and data.get("attempt") != a.id:
+        if mkey.name == runner_env.MOVED_NOTICE and data.get("attempt") != a.id:
             return {}
         return data["moves"]
 
@@ -1299,11 +1303,11 @@ class WorkspaceCoordinator:
         fresh = {stale: told[new] for old, new in moves.items()
                  for stale in dict.fromkeys((old, os.path.realpath(old)))}
         current = set(paths) | set(told.values())
-        marks = {}
-        for key in (self._const("WORKSPACE_MOVES"), self._const("MOVED_NOTICE")):
-            chained = path_guard.chain(self._call("_session_moves", self.session_moves, a, key) or {}, fresh, current)
-            marks[key] = json.dumps({"session_id": a.session_id, "attempt": a.id, "moves": chained})
-        return marks, len(moves)
+        marks_out = {}
+        for mkey in (WORKSPACE_MOVES_KEY, runner_env.MOVED_NOTICE_MARK):
+            chained = path_guard.chain(self._call("_session_moves", self.session_moves, a, mkey.name) or {}, fresh, current)
+            marks_out.update(mkey.as_mark({"session_id": a.session_id, "attempt": a.id, "moves": chained}))
+        return marks_out, len(moves)
 
     def moved_notice(self, a: Attempt) -> str:
         """The block that opens the first resumed turn after a move ("" when there is nothing to tell)."""
@@ -1417,10 +1421,11 @@ class WorkspaceCoordinator:
             access=runner.access.current)
         if not verdict.durable:
             return False
-        seen = runner.store.mark(runner.agent.name, a.task_id, self._const("REPO_PREFLIGHT"))
+        mark_store = self._marks()
+        seen = mark_store.get(REPO_PREFLIGHT_KEY, a.task_id)
         key = self._call("_repo_preflight_key", self.repo_preflight_key, verdict)
-        if not (seen and seen[0] == key):
-            runner.store.mark(runner.agent.name, a.task_id, self._const("REPO_PREFLIGHT"), key)
+        if seen != key:
+            mark_store.set(REPO_PREFLIGHT_KEY, key, a.task_id)
             self._call("_repo_preflight_note", self.repo_preflight_note, a.task_id, verdict)
             runner.store.event(a.id, "repo_preflight_refused", json.dumps(verdict.as_dict()))
         if resume:
@@ -1488,8 +1493,9 @@ class WorkspaceCoordinator:
         if not r.gitlab or workspace_scope.metadata_only(task, mode):
             return ""
         tid = task["id"]
-        seen = r.store.mark(r.agent.name, tid, self._const("REPO_PREFLIGHT"))
-        if not (seen and seen[0]):
+        mark_store = self._marks()
+        seen = mark_store.get(REPO_PREFLIGHT_KEY, tid)
+        if not seen:
             return ""
         # the card's version, this lane's repositories and its access revision: any change asks again at once
         stamp = ((task.get("updated_at") or "") + "|" + ",".join(sorted(spec.name for spec in r.lane_repos))
@@ -1509,12 +1515,12 @@ class WorkspaceCoordinator:
         reason = ""
         if verdict.durable:
             key = self._call("_repo_preflight_key", self.repo_preflight_key, verdict)
-            if key != seen[0]:
+            if key != seen:
                 self._call("_repo_preflight_note", self.repo_preflight_note, tid, verdict)
-                r.store.mark(r.agent.name, tid, self._const("REPO_PREFLIGHT"), key)
+                mark_store.set(REPO_PREFLIGHT_KEY, key, tid)
             reason = f"repository preflight: {verdict.reason}; required={verdict.project or '-'}"
         else:
-            r.store.mark(r.agent.name, tid, self._const("REPO_PREFLIGHT"), "")
+            mark_store.clear(REPO_PREFLIGHT_KEY, tid)
         r._repo_hold_checked[tid] = (stamp, time.monotonic(), reason)
         return reason
 

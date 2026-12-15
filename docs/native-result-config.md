@@ -20,8 +20,8 @@ fills in a guessed receiver, emits a key or manufactures a loaded receipt.
 ## Independently admitted startup authority
 
 An operator provisions a **separate** ASCII HMAC key of at least 32 bytes and a
-reviewed policy. Neither Mesh install secrets, CI JOB-TOKEN nor editor lifecycle
-keys are native operator credentials. No key is minted by this command.
+reviewed policy. Neither Mesh install secrets nor CI JOB-TOKEN
+are native operator credentials. No key is minted by this command.
 
 The initially loaded config, admitted before this process starts, pins:
 

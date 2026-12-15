@@ -1286,10 +1286,9 @@ class Operations(Bench):
         self.settle_all(r)
         self.assertEqual([c["probe"] for c in calls(self.calls)], ["first", "second"])
 
-    def test_events_status_and_metrics_are_written(self):
+    def test_events_and_status_are_written(self):
         t = task(1)
         mesh = FakeMesh([t], max_concurrent=1)
-        self.cfg.metrics_file = self.root / "runner.prom"
         write_replies(self.replies, {t["id"][:8]: wait_time(why="soak window")})
         from mesh_runner.runner import Runner as R
         runner = R.__new__(R)
@@ -1302,8 +1301,8 @@ class Operations(Bench):
         kinds = [json.loads(l)["kind"] for l in (self.cfg.state_dir / "events.jsonl").read_text().splitlines()]
         # every settled turn records how it ended (outcome_source) before the outcome itself
         self.assertEqual(kinds[:4], ["start", "prompt_native_result_recovered", "outcome_source", "wait"])
-        self.assertIn('mesh_runner_attempts{agent="builder",state="waiting"} 1', self.cfg.metrics_file.read_text())
-        self.assertTrue((self.cfg.state_dir / "status.json").exists())
+        status = json.loads((self.cfg.state_dir / "status.json").read_text())
+        self.assertEqual(status["agents"][0]["attempts"][0]["state"], "waiting")
 
 
 class MeshEffects(Bench):

@@ -146,10 +146,7 @@ class Adoption:
         if len(key) < 32 or sha(key) != p["key_sha256"]:
             raise Refused("untrusted_key")
         # These credentials belong to different authority domains.
-        foreign = [self.cfg.extension_secret.encode()]
-        if self.cfg.tgpeek_editor_control_secret_file:
-            foreign.append(private(self.cfg.tgpeek_editor_control_secret_file).strip())
-        if any(v and hmac.compare_digest(v, key) for v in foreign):
+        if self.cfg.extension_secret and hmac.compare_digest(self.cfg.extension_secret.encode(), key):
             raise Refused("foreign_authority_key")
         # Reject unsigned loopback traffic before any durable control-state write.
         if not signature_ok(key.decode("ascii"), headers.get("X-Native-Timestamp", ""),

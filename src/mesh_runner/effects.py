@@ -46,7 +46,7 @@ import time
 import uuid
 from urllib.parse import unquote, urlsplit
 
-from . import answer_desk, card_wait_reconcile, outcome
+from . import answer_desk, card_wait_reconcile, marks, outcome, runner_env
 from .mesh import MeshClient, MeshError, automation_comment
 from .blocking_path import BlockingPath, Budget
 
@@ -67,10 +67,19 @@ ACCESS_REQUEST_LABEL = "access-request"
 ACCESS_LABELS = [ACCESS_REQUEST_LABEL, "pin-assignee", "owner-locked", "runner:workspace-required"]
 DECISION_OWNER = "_decision"          # source-task identity survives lane/attempt changes
 DECISION_MARK = "decision_request"
+DECISION_KEY = marks.MarkKey(DECISION_MARK, scope=marks.DECISION_SCOPE, codec=marks.JSON_DICT, default_factory=dict)
 DECISION_RECENT_MARK = "decision_recent"   # store mark: requests filed per source, by recipient, for reuse
+DECISION_RECENT_KEY = marks.MarkKey(
+    DECISION_RECENT_MARK, scope=marks.DECISION_SCOPE, codec=marks.JSON_DICT, default_factory=dict
+)
 CLOSE_BLOCKED_MARK = "close_blocked_human"  # store mark on a request: its close was refused by a human gate
+CLOSE_BLOCKED_KEY = marks.MarkKey(
+    CLOSE_BLOCKED_MARK, scope=marks.DECISION_SCOPE, codec=marks.JSON_DICT, default_factory=dict
+)
 CLOSE_BLOCKED_RETRY = dt.timedelta(hours=6)  # a gate-refused close is retried this often unless the card changes
 SKIP_MARK = "skip_state"                # store mark: the skip state this agent published on a task
+SKIP_KEY = marks.MarkKey(SKIP_MARK, scope=marks.TASK_SCOPE, codec=marks.JSON, default=None)
+SKIP_SEEDED_KEY = marks.MarkKey("skip_seeded", scope=marks.EFFECTS_SCOPE, codec=marks.STR, default="")
 REVIEW_ASSIGNMENT_REASON = "Ожидает назначения независимого ревьюера"
 SKIP_REVISION = "_task_updated_at"       # local deduplication metadata, never sent to Mesh
 SKIP_SEED_DAYS = 30                     # first run with a store: tasks of this age may carry stale states
@@ -81,7 +90,9 @@ BACKLOG_BLOCKER = "blocked by a card in backlog: "
 ACCESS_HELD = "capability held; waits for authenticated own-access recheck"   # access_recovery.REASON
 EDGE_REMOVED_MARK = "card_edge_user_removed"   # store mark: a user deleted this lane's WAIT edge to <short target ref>
 EDGE_DENIED_MARK = "edge_denied"        # store mark prefix: an edge this lane's key may not remove / add (HTTP 403)
+EDGE_DENIED_PREFIX = marks.MarkKey(EDGE_DENIED_MARK, scope=marks.TASK_SCOPE, codec=marks.STR, default="")
 UNSCHEDULE_MARK = "unschedule"          # store mark: a start_after this lane set and could not clear yet
+UNSCHEDULE_KEY = marks.MarkKey(UNSCHEDULE_MARK, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
 UNSCHEDULE_TRIES = 2                    # clears per attempt when Mesh answers 409: one re-read, one retry
 MIN_WHY = 10                            # Mesh: why must say what happens at the date
 _URL = re.compile(r"https://[^\s<>\"'`]+")
@@ -475,6 +486,9 @@ class Effects:
         self._orphan_checked: dict[str, dt.datetime] = {}
         self._edges_denied: set[tuple[str, str]] = set()     # memory of 403 edge operations when there is no store
 
+    def _marks(self) -> marks.MarkStore:
+        return marks.MarkStore(self.store, agent=self.lane)
+
     def _stamp(self, state: dict) -> dict:
         """A constraint with no observation time of its own is observed now (the runner
         re-reads it every pass); one with a time keeps it, so a heartbeat never freshens it."""
@@ -513,30 +527,29 @@ class Effects:
         if self._skipped_loaded:
             return
         self._skipped_loaded = True
-        for task_id, value in self.store.marked(self.lane, SKIP_MARK).items():
-            try:
-                self._skipped[task_id] = json.loads(value)
-            except ValueError:
-                self._skipped[task_id] = None
-        if not self.store.mark(self.lane, "_effects", "skip_seeded"):
+        mark_store = self._marks()
+        for task_id in mark_store.marked_tasks(SKIP_KEY):
+            entry = mark_store.get_entry(SKIP_KEY, task_id)
+            self._skipped[task_id] = entry.value if entry is not None else None
+        if not mark_store.is_set(SKIP_SEEDED_KEY):
             for task_id in self.store.tasks_seen(self.lane, now() - dt.timedelta(days=SKIP_SEED_DAYS)):
                 if task_id not in self._skipped:      # unknown: checked before clearing
                     self._skipped[task_id] = None
                     # kept like a published one, so a restart resumes the sweep where it stopped
-                    self.store.mark(self.lane, task_id, SKIP_MARK, "null")
-            self.store.mark(self.lane, "_effects", "skip_seeded", iso())
+                    mark_store.set(SKIP_KEY, None, task_id)
+            mark_store.set(SKIP_SEEDED_KEY, iso())
 
     def _remember(self, task_id: str, state: dict | None) -> None:
         if self._skipped.get(task_id, False) == state:
             return
         self._skipped[task_id] = state
         if self.store is not None and state is not None:
-            self.store.mark(self.lane, task_id, SKIP_MARK, json.dumps(state, sort_keys=True))
+            self._marks().set(SKIP_KEY, state, task_id)
 
     def _forget(self, task_id: str) -> None:
         self._clear_fails.pop(task_id, None)
         if self._skipped.pop(task_id, False) is not False and self.store is not None:
-            self.store.mark(self.lane, task_id, SKIP_MARK, "")
+            self._marks().clear(SKIP_KEY, task_id)
 
     def _clear_skip(self, task_id: str, published: dict | None) -> bool:
         """Clear a skip state this agent wrote on a task it no longer holds; True when
@@ -976,8 +989,8 @@ class Effects:
         if self.store is None or not task_id:
             return []
         found = [p for a in self.store.on_task(task_id) for p in wait_schedules(a.wait)]
-        mark = self.store.mark(self.lane, task_id, UNSCHEDULE_MARK)
-        return found + (_marked_schedules(mark[0]) if mark and mark[0] else [])
+        raw = self._marks().get_raw(UNSCHEDULE_KEY, task_id)
+        return found + (_marked_schedules(raw[0]) if raw else [])
 
     def runner_schedule_of(self, task_id: str, task: dict | None) -> tuple[str, str] | None:
         """The runner schedule (instant, receipt) the card's start_after is (``same_schedule``), or None:
@@ -988,16 +1001,19 @@ class Effects:
 
     def _remember_unschedule(self, task_id: str, scheduled: list) -> None:
         pairs = [(s, "") if isinstance(s, str) else (str(s[0]), str(s[1] or "")) for s in scheduled]
-        self.store.mark(self.lane, task_id, UNSCHEDULE_MARK,
-                        json.dumps({"scheduled": [v for v, _ in pairs],
-                                    "receipts": {v: r for v, r in pairs if r}, "since": iso()}))
+        self._marks().set(
+            UNSCHEDULE_KEY,
+            {"scheduled": [v for v, _ in pairs], "receipts": {v: r for v, r in pairs if r}, "since": iso()},
+            task_id,
+        )
         self._unschedule_due[task_id] = (now() + UNSCHEDULE_RETRY, UNSCHEDULE_RETRY)
 
     def _forget_unschedule(self, task_id: str) -> None:
         self._unschedule_due.pop(task_id, None)
-        mark = self.store.mark(self.lane, task_id, UNSCHEDULE_MARK) if self.store is not None else None
-        if mark and mark[0]:
-            self.store.mark(self.lane, task_id, UNSCHEDULE_MARK, "")
+        if self.store is not None:
+            mark_store = self._marks()
+            if mark_store.is_set(UNSCHEDULE_KEY, task_id):
+                mark_store.clear(UNSCHEDULE_KEY, task_id)
 
     def retry_unschedules(self) -> None:
         """Pending clears of schedules this lane set: retried with a growing pause until one
@@ -1005,14 +1021,16 @@ class Effects:
         if not self.enabled or self.store is None:
             return
         budget = UNSCHEDULE_PER_PASS
-        for task_id, value in sorted(self.store.marked(self.lane, UNSCHEDULE_MARK).items()):
+        mark_store = self._marks()
+        for task_id in sorted(mark_store.marked_tasks(UNSCHEDULE_KEY)):
             if budget <= 0:
                 break
             due = self._unschedule_due.get(task_id)
             if due and now() < due[0]:
                 continue
+            raw = mark_store.get_raw(UNSCHEDULE_KEY, task_id)
             # a schedule that has passed holds nothing any more: stop retrying it
-            scheduled = [p for p in _marked_schedules(value) if (parse_time(p[0]) or now()) > now()]
+            scheduled = [p for p in _marked_schedules(raw[0] if raw else "") if (parse_time(p[0]) or now()) > now()]
             if not scheduled:
                 self._forget_unschedule(task_id)
                 continue
@@ -1063,23 +1081,23 @@ class Effects:
         return False
 
     def _edge_denied(self, task_id: str, what: str) -> bool:
-        key = f"{EDGE_DENIED_MARK}:{what}"
-        if (task_id, key) in self._edges_denied:
+        denied_key = EDGE_DENIED_PREFIX.subkey(f":{what}")
+        if (task_id, denied_key.name) in self._edges_denied:
             return True
         if self.store is None:
             return False
-        if self.store.mark(self.lane, task_id, key):
-            self._edges_denied.add((task_id, key))
+        if self._marks().is_set(denied_key, task_id):
+            self._edges_denied.add((task_id, denied_key.name))
             return True
         return False
 
     def _deny_edge(self, task_id: str, what: str) -> None:
         """Remember that Mesh answered 403 for this edge operation: the same key is refused the
         same way on every later tick, so asking again only fills the log."""
-        key = f"{EDGE_DENIED_MARK}:{what}"
-        self._edges_denied.add((task_id, key))
+        denied_key = EDGE_DENIED_PREFIX.subkey(f":{what}")
+        self._edges_denied.add((task_id, denied_key.name))
         if self.store is not None:
-            self.store.mark(self.lane, task_id, key, "403")
+            self._marks().set(denied_key, "403", task_id)
 
     def _edge_still_ours(self, a: Attempt, wait: dict) -> bool:
         """True while the edge this WAIT created still has the shape it was created with
@@ -1202,7 +1220,9 @@ class Effects:
                 if len(blocking) == 1 and len(existing) == 1:
                     wait["observe_edge"] = blocking[0]["id"]
                 return
-            if self.store is not None and self.store.mark(self.lane, a.task_id, f"{EDGE_REMOVED_MARK}:{wait.get('target')}"):
+            if self.store is not None and self._marks().is_set(
+                runner_env.EDGE_REMOVED_PREFIX.subkey(f":{wait.get('target')}"), a.task_id
+            ):
                 log.info("%s: edge #%s → #%s was removed by a user; not restored", self.lane, a.task8, wait.get("target"))
                 return
             # a card wait with a typed target_condition names what it waits for; the plain form stays task_done
@@ -1294,14 +1314,16 @@ class Effects:
             log.warning("%s: retain decision #%s: HTTP %s", self.lane, a.task8, e.status)
 
     def _decision(self, task_id: str) -> dict:
-        mark = self.store.mark(DECISION_OWNER, task_id, DECISION_MARK) if self.store else None
-        return json.loads(mark[0]) if mark and mark[0] else {}
+        return self._marks().get(DECISION_KEY, task_id) if self.store else {}
 
     def _save_decision(self, task_id: str, record: dict) -> None:
         if self.store is not None:
-            value = json.dumps(record, sort_keys=True) if record and record.get("state") != "closed" else ""
-            self.store.mark(DECISION_OWNER, task_id, DECISION_MARK, value)
-            if not value:
+            active = bool(record and record.get("state") != "closed")
+            mark_store = self._marks()
+            if active:
+                mark_store.set(DECISION_KEY, record, task_id)
+            else:
+                mark_store.clear(DECISION_KEY, task_id)
                 self._decision_checked.pop(task_id, None)
             self._remember_request(task_id, record)
 
@@ -1348,12 +1370,7 @@ class Effects:
 
     def _recent(self, task_id: str) -> dict:
         """Requests filed for this source, by recipient id (kept after they close)."""
-        mark = self.store.mark(DECISION_OWNER, task_id, DECISION_RECENT_MARK) if self.store else None
-        try:
-            recent = json.loads(mark[0]) if mark and mark[0] else {}
-        except ValueError:
-            return {}
-        return recent if isinstance(recent, dict) else {}
+        return self._marks().get(DECISION_RECENT_KEY, task_id) if self.store else {}
 
     @staticmethod
     def _filed_at(record: dict, remembered: dict | None, default: str | None = None) -> str:
@@ -1387,16 +1404,22 @@ class Effects:
         # expired entries go, the current recipient's included: an expired request is never reused
         kept = {r: e for r, e in {**recent, recipient: entry}.items() if self._fresh(e)}
         if kept != recent:
-            self.store.mark(DECISION_OWNER, task_id, DECISION_RECENT_MARK,
-                            json.dumps(kept, sort_keys=True) if kept else "")
+            mark_store = self._marks()
+            if kept:
+                mark_store.set(DECISION_RECENT_KEY, kept, task_id)
+            else:
+                mark_store.clear(DECISION_RECENT_KEY, task_id)
 
     def _forget_request(self, task_id: str, recipient: str) -> bool:
         """Drop a remembered request that cannot be reused (gone or reassigned). False, so the
         caller files a new one."""
         recent = self._recent(task_id)
         if recent.pop(recipient, None) is not None:
-            self.store.mark(DECISION_OWNER, task_id, DECISION_RECENT_MARK,
-                            json.dumps(recent, sort_keys=True) if recent else "")
+            mark_store = self._marks()
+            if recent:
+                mark_store.set(DECISION_RECENT_KEY, recent, task_id)
+            else:
+                mark_store.clear(DECISION_RECENT_KEY, task_id)
         return False
 
     def _reusable(self, task_id: str, recipient: str, active: dict) -> dict | None:
@@ -1438,8 +1461,7 @@ class Effects:
         """
         if not self.enabled or self.store is None:
             return
-        records = {task_id: json.loads(value) for task_id, value in
-                   self.store.marked(DECISION_OWNER, DECISION_MARK).items()}
+        records = self._marks().marked(DECISION_KEY)
         keys = sorted(task_id for task_id, record in records.items()
                       if record.get("lane") == self.lane and record.get("state") in ("open", "closing", "creating"))
         start = next((i for i, key in enumerate(keys) if key > self._decision_cursor), 0)
@@ -2178,11 +2200,7 @@ class Effects:
         note = wait.get("note") or ""
         question = normalized_question(note, a.task_id)
         refs = self._card_refs(note, a.task_id)
-        for source, value in sorted(self.store.marked(DECISION_OWNER, DECISION_MARK).items()):
-            try:
-                record = json.loads(value)
-            except ValueError:
-                continue
+        for source, record in sorted(self._marks().marked(DECISION_KEY).items()):
             if (source == a.task_id or record.get("state") != "open" or record.get("recipient") != me.get("id")
                     or str(record.get("lane") or "").casefold() != str(addressee.get("name") or "").casefold()
                     or not (record.get("request") or {}).get("id")):
@@ -2484,11 +2502,7 @@ class Effects:
     def _close_blocked_get(self, request_id: str) -> dict:
         if self.store is None:
             return self._close_blocked.get(request_id) or {}
-        mark = self.store.mark(DECISION_OWNER, request_id, CLOSE_BLOCKED_MARK)
-        try:
-            return json.loads(mark[0]) if mark and mark[0] else {}
-        except ValueError:
-            return {}
+        return self._marks().get(CLOSE_BLOCKED_KEY, request_id)
 
     def _close_blocked_set(self, request_id: str, value: dict | None) -> None:
         if self.store is None:
@@ -2497,8 +2511,11 @@ class Effects:
             else:
                 self._close_blocked.pop(request_id, None)
             return
-        self.store.mark(DECISION_OWNER, request_id, CLOSE_BLOCKED_MARK,
-                        json.dumps(value, sort_keys=True) if value else "")
+        mark_store = self._marks()
+        if value:
+            mark_store.set(CLOSE_BLOCKED_KEY, value, request_id)
+        else:
+            mark_store.clear(CLOSE_BLOCKED_KEY, request_id)
 
     @staticmethod
     def _close_retry_due(blocked: dict, card: dict) -> bool:

@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import subprocess
@@ -239,14 +240,13 @@ class RunnerPause(Bench):
         self.assertEqual(st["pause_tokens"], ["_all/z", "builder/a"])
         from mesh_runner.runner import Runner as R
         from mesh_runner.store import Store
-        self.cfg.metrics_file = self.root / "runner.prom"
         wrapper = R.__new__(R)
         wrapper.cfg, wrapper.store, wrapper._lock = self.cfg, Store(self.root / "state" / "r.sqlite"), None
         wrapper.agents = [r]
         wrapper.write_status([st])
-        prom = self.cfg.metrics_file.read_text()
-        self.assertIn('mesh_runner_agent_paused{agent="builder"} 1', prom)
-        self.assertIn('mesh_runner_agent_pause_tokens{agent="builder"} 2', prom)
+        written = json.loads((self.cfg.state_dir / "status.json").read_text())["agents"][0]
+        self.assertTrue(written["paused"])
+        self.assertEqual(written["pause_tokens"], ["_all/z", "builder/a"])
 
     def test_status_and_metrics_show_token_metadata_and_expiry(self):
         ns = self.cfg.state_dir / op_pause.DIRNAME / "builder"
@@ -266,13 +266,12 @@ class RunnerPause(Bench):
         self.assertTrue((ns / "old").exists())
         from mesh_runner.runner import Runner as R
         from mesh_runner.store import Store
-        self.cfg.metrics_file = self.root / "runner.prom"
         wrapper = R.__new__(R)
         wrapper.cfg, wrapper.store, wrapper._lock = self.cfg, Store(self.root / "state" / "r.sqlite"), None
         wrapper.agents = [r]
         wrapper.write_status([st])
-        prom = self.cfg.metrics_file.read_text()
-        self.assertIn('mesh_runner_agent_pause_tokens_expired{agent="builder"} 1', prom)
+        written = json.loads((self.cfg.state_dir / "status.json").read_text())["agents"][0]
+        self.assertEqual(written["pause_token_details"], st["pause_token_details"])
 
     def test_unavailable_peer_check_sees_token(self):
         r = self._start(FakeMesh([], max_concurrent=1))
