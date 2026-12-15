@@ -1,3 +1,7 @@
+## 0.2.239 — 2026-12-15
+
+- **Agent Chat can route to native `agy` when scoped Mesh MCP is configured.** Set `[chat].mcp_command` to make `agy` eligible alongside configured interactive harnesses.
+
 ## 0.2.238 — 2026-12-15
 
 - Allow native PRE-CHANGE subjects up to 576 KiB in commit-show mode. Keep the 512 KiB per-file limit and the existing subject digests.

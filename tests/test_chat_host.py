@@ -397,7 +397,8 @@ class NativeAgentChat(unittest.TestCase):
         self.mesh = FakeChatMesh()
         self.client = ChatClient("https://mesh.test", "secret", opener=self.mesh)
 
-    def host(self, workspace="read", args=(), status="SUCCESS", conversation=CID, after_result=""):
+    def host(self, workspace="read", args=(), status="SUCCESS", conversation=CID, after_result="", *,
+             env_command=(), alt=None):
         from mesh_runner.runner import chat_lanes
 
         stream = [*FRESH[:-1], {**FRESH[-1], "result": {**FRESH[-1]["result"], "status": status,
@@ -426,7 +427,8 @@ for event in {stream!r}:
         profile.mkdir(exist_ok=True)
         agent = config.AgentConfig(
             name="chat-agent", key="fake-agent-key", harness="agy", profile_dir=profile,
-            repos=[], args=list(args), binary=str(self.cli), launch_mode="headless",
+            repos=[], args=list(args), binary=str(self.cli), launch_mode="interactive",
+            alt=alt or {}, env_command=list(env_command),
             inline_env={"HOME": str(self.home), "MESH_AGENT_KEY": "fixture secret"},
             admission_commands=[[sys.executable, "-c", "pass"]],
         )
@@ -441,7 +443,16 @@ for event in {stream!r}:
         return host, lanes[0]
 
     def test_scoped_agy_turn_launches_and_delivers_via_the_chat_service(self):
-        host, _ = self.host(args=("--model", "test-model", "--settings", '{"permissions":{"allow":["command(*)"]}}'))
+        route = """
+import os
+offered = os.environ.get("MESH_RUNNER_STANDING_CHAT_HARNESSES", "").split(",")
+assert "codex" in offered and "agy" in offered, offered
+print("MESH_RUNNER_HARNESS=agy")
+"""
+        host, _ = self.host(
+            args=("--model", "test-model", "--settings", '{"permissions":{"allow":["command(*)"]}}'),
+            env_command=(sys.executable, "-c", route), alt={"codex": {}},
+        )
         queued = self.mesh.queue_turn(text="the question")
         with self.assertLogs("mesh_runner", level="INFO") as logs:
             self.assertEqual(host.service.step(), 1)
