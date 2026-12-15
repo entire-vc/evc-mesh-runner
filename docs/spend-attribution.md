@@ -2,9 +2,11 @@
 
 The ordinary Gemini working bridge records dispatches in a private SQLite journal
 under the Runner state directory. Runner anchors each turn before spawning the
-bridge with its canonical lowercase lane, Mesh agent UUID, card UUID and, for review, the exact
-40-character MR HEAD selected by the start gate. The bridge claims that anchor
-once. The payment gate rechecks the HEAD before each POST. The bridge commits an
+bridge with its canonical lowercase lane, Mesh agent UUID, card UUID and the
+review subject selected by the start gate. An MR review uses the exact
+40-character HEAD. A post-merge operations review uses the exact Result comment
+UUID. The bridge claims that anchor once. The payment gate rechecks the subject
+before each POST. The bridge commits an
 operation UUID before the provider transport sends and closes the transport after
 the loopback server stops. Runner confirms settlement only after recovering the
 exact successful native terminal result and matching exit status. An interrupted
@@ -15,6 +17,63 @@ retries settlement after the lock clears, including after a Runner restart.
 Ordinary Gemini working turns require a gate that advertises
 `RES_SPEND_PROTOCOL=2` and a matching bridge that refuses the provider POST
 without a schema-2 writer. Install that gate and bridge before this Runner.
+
+## Operations review
+
+The read-only preflight uses an authorized lane's normal Mesh access and the local
+attempt journal. It accepts a waiting card and returns the exact Result and author
+attempt when it can corroborate an unedited `finish_task` review with a typed
+`ops` outcome. Its `session_id` and `turn_id` must identify a unique launch of
+the author on that card in the local journal.
+
+For a historical outcome with both fields null, the Runner operator can attest
+to the exact launch using the native tool response and the Runner turn journal.
+The response must carry the Result comment UUID and typed outcome UUID. Its
+tool call ID must occur in exactly one Runner turn for the source attempt.
+Confirm the launch family in that readback. Keep the readback as an audit
+artifact and install the following JSON on macOS at
+`/private/var/db/mesh-runner/ops-review-provenance/<outcome_id>.json`.
+
+```json
+{
+  "version": 1,
+  "task_id": "<source-card-uuid>",
+  "result_id": "<result-comment-uuid>",
+  "author_id": "<author-agent-uuid>",
+  "outcome_id": "<typed-outcome-uuid>",
+  "attempt_id": "<runner-attempt-uuid>",
+  "turn_id": "<runner-turn-number>",
+  "author_family": "<verified-launch-family>",
+  "evidence_artifact_id": "<readback-artifact-uuid>"
+}
+```
+
+Root owns the file (mode `0444`) and each parent directory. Use mode `0755`
+for the provenance directory. The reader rejects symlinks, ACLs and
+group- or world-writable ancestors. Publish the file with an atomic rename.
+Each preflight verifies the exact live Result, outcome, launch and launch
+family before accepting the binding. Removing the file revokes the historical
+binding. A partially populated Mesh outcome is refused.
+
+```sh
+mesh-runner ops-review-preflight --config "$runner_config" \
+  --agent "$reader_lane" --task "$source_task_id" \
+  --author "$author_id" --result "$result_comment_id"
+```
+
+A compatible start gate emits `RES_SPEND_HEAD=ops-result:<comment-uuid>` and
+`RES_OPS_REVIEW` as one line of JSON. The immutable fields are `task_id`,
+`result_id`, `author_id`, `author_attempt_id`, `author_family`, `reviewer_id`,
+`lane`, `profile` and `reviewer_family`. The receipt also carries UTC
+`checked_at` and `expires_at`. Reserve and admit each require a current receipt,
+with a later observation timestamp at admit and at most 30 minutes from
+observation to expiry. Runner checks that the Result and author still match the
+read-only sources. The reviewer must use the selected paid Gemini profile as a
+different family from the author.
+
+The associated board gate and bridge must support the Result reference and
+verify the same immutable binding with fresh authority before each paid POST.
+The tagged Result uses the journal's existing review-revision field and schema.
 
 ## Readback
 
@@ -36,7 +95,7 @@ The command opens SQLite in read-only mode. The snapshot reports:
 | `tracking_since` | Oldest anchor for this subject in the journal. Earlier activity is outside the visible history |
 | `observed_at` | Time of the local snapshot |
 | `coverage_since`, `journal_through` | Coverage interval for the latest recorded Runner process epoch. The end is the last confirmed transport close, and is null for unknown or incomplete journals |
-| `turns` | Work turns and all tracked QA HEADs for this subject, with dispatches, transport open and close times, Runner settlement time, coverage epoch and conflict flag |
+| `turns` | Work turns and all tracked MR HEADs and operations Results for this subject, with dispatches, transport open and close times, Runner settlement time, coverage epoch and conflict flag |
 | `operations[].status` within each turn | `pending` until the gateway ID, transport delivery and Runner settlement are confirmed, `correlated` when all three hold, or `conflict` when identities disagree |
 | `journal_status` | `unknown` for a missing journal or subject, `incomplete` for unsettled turns, pending operations or conflicts, and `enumerated` once all recorded turns settle and correlate |
 | `charge_reconciliation`, `reconciled_through` | `unknown` and `null` until the gateway-side accounting source establishes a fresh completeness boundary |

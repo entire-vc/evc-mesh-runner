@@ -1,11 +1,13 @@
 """Run the configured start gate and interpret its admission receipts."""
 
 import logging
+import sqlite3
 import time
 
-from . import access_recovery, delivery_resolution
+from . import access_recovery, delivery_resolution, ops_review
 from .adapters.neurohub import WORK_ELIGIBLE_VAR
 from .limit_routing import ReleasedAdmission
+from .mesh import MeshError
 from .runner_env import OVERFLOW_KEY as OVERFLOW_KEY
 from .runner_messages import gate_hold_reason, pool_hold_ref, writer_hold, _quota_only_gate_refusal
 from .store import Attempt
@@ -92,6 +94,20 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
             self._gate_implementations[task_id] = implementation
     if rc == 0:
         fresh = self._kv(out)
+        if phase in ("reserve", "admit"):
+            try:
+                ops_review.check_phase(self.mesh, self.store, phase, gate, fresh, task_id=task_id,
+                                       agent_id=self.agent_id, lane=self.agent.name, mode=mode)
+            except (ops_review.Refused, MeshError, OSError, sqlite3.Error, ValueError) as exc:
+                self._gate_task_only = True
+                if phase == "admit":
+                    # The reservation may already be consumed. Carry its release receipt.
+                    gate.update({key: fresh[key] for key in ("RES_ADMITTED", "RES_CONSUMED", "RES_GENERATION")
+                                 if key in fresh})
+                else:
+                    gate.update(fresh)
+                reason = str(exc) if isinstance(exc, ops_review.Refused) else "ops review authority unreadable"
+                return reason, gate
         gate.update(fresh)
         if quota_required and post_route_obs is not None and not post_route_obs.available:
             return self._launch_hold_reason(post_route_obs), gate

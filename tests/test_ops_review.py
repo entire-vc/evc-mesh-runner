@@ -1,0 +1,304 @@
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from mesh_runner import ops_review
+from mesh_runner.store import Store
+from fakes import FakeMesh
+from test_runner import Bench
+
+
+class OpsReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.task, self.result, self.author, self.attempt, self.reviewer = (
+            str(uuid4()) for _ in range(5)
+        )
+        self.now = datetime(2026, 8, 20, 9, tzinfo=timezone.utc)
+        self.binding = {
+            "task_id": self.task, "result_id": self.result,
+            "author_id": self.author, "author_attempt_id": self.attempt, "author_family": "codex",
+            "reviewer_id": self.reviewer, "lane": "test-lane",
+            "profile": "neurohub/gemini/api", "reviewer_family": "google",
+        }
+        self.receipt = {**self.binding, "checked_at": self.now.isoformat(),
+                        "expires_at": (self.now + timedelta(seconds=60)).isoformat()}
+        self.gate = {"RES_SPEND_HEAD": "ops-result:" + self.result,
+                     "RES_OPS_REVIEW": json.dumps(self.receipt),
+                     "RES_PROFILE": self.binding["profile"], "RES_TASK_ROUTE": self.binding["profile"]}
+        self.comment = {"id": self.result, "task_id": self.task, "author_id": self.author,
+                        "author_type": "agent", "created_at": self.now.isoformat(),
+                        "body": "**Result: review**\nLive receipt.",
+                        "metadata": {"command": "finish_task", "result_kind": "ops", "to": "review"}}
+
+    def test_preflight_selects_latest_typed_ops_result_while_card_waits(self):
+        task = {"id": self.task, "status_category": "in_progress", "runtime_state": {"kind": "waiting"}}
+        older = {**self.comment, "id": str(uuid4()),
+                 "created_at": (self.now - timedelta(seconds=1)).isoformat()}
+        copied = {**self.comment, "id": str(uuid4()), "metadata": {},
+                  "created_at": (self.now + timedelta(seconds=1)).isoformat()}
+        self.assertEqual(ops_review.select_result(task, [older, self.comment, copied], self.author),
+                         self.comment)
+        superseded = {**copied, "metadata": {**self.comment["metadata"], "result_kind": "change"}}
+        with self.assertRaises(ops_review.Refused):
+            ops_review.select_result(task, [self.comment, superseded], self.author)
+        for invalid in ({**self.comment, "task_id": str(uuid4())},
+                        {**self.comment, "author_type": "user"}, copied):
+            with self.subTest(invalid=invalid), self.assertRaises(ops_review.Refused):
+                ops_review.select_result(task, [invalid], self.author)
+
+    def validate(self, gate, **overrides):
+        context = dict(task_id=self.task, agent_id=self.reviewer, lane="test-lane",
+                       mode="review", now=self.now)
+        return ops_review.check_gate(gate, **{**context, **overrides})
+
+    def test_preflight_binds_result_to_its_exact_author_attempt_and_turn(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory())) / "runner.sqlite"
+        store = Store(state)
+        self.addCleanup(store.close)
+        mesh = FakeMesh([{"id": self.task, "status_category": "in_progress"}])
+        mesh.comment_log[self.task] = [self.comment]
+
+        def launch(attempt, turn, harness, seconds_before_result):
+            at = self.now - timedelta(seconds=seconds_before_result)
+            with patch("mesh_runner.store.iso", return_value=at.isoformat()):
+                store.event(attempt.id, "launch", json.dumps({
+                    "observed_assignee": self.author, "harness": harness, "turn": turn,
+                }))
+
+        author_attempt = store.create("author-lane", self.task, "codex")
+        launch(author_attempt, 1, "codex", 10)
+        launch(author_attempt, 2, "claude", 8)
+        store.update(author_attempt, state="completed", harness="claude")
+        later_attempt = store.create("author-lane", self.task, "claude")
+        launch(later_attempt, 1, "claude", 5)
+        comment = mesh.comment_log[self.task][0]
+        outcome = {
+            "id": str(uuid4()), "task_id": self.task, "agent_id": self.author,
+            "kind": "review", "result_kind": "ops", "note": "Live receipt.",
+            "created_at": (self.now - timedelta(milliseconds=10)).isoformat(),
+            "session_id": author_attempt.id, "turn_id": "1",
+        }
+        mesh.outcomes = {self.task: [outcome]}
+        reader = Store(state, initialize=False, readonly=True)
+        self.addCleanup(reader.close)
+        observed = ops_review.preflight(mesh, reader, task_id=self.task, author_id=self.author,
+                                        result_id=self.result)
+        self.assertEqual(observed, {"task_id": self.task, "result_id": self.result,
+                                    "author_id": self.author, "author_attempt_id": author_attempt.id,
+                                    "author_family": "codex"})
+        other_card = store.create("author-lane", str(uuid4()), "claude")
+        launch(other_card, 1, "claude", 3)
+        for drift in ({"session_id": ""}, {"session_id": other_card.id},
+                      {"turn_id": ""}, {"turn_id": "01"}, {"turn_id": "3"}):
+            with self.subTest(drift=drift), self.assertRaises(ops_review.Refused):
+                mesh.outcomes[self.task] = [{**outcome, **drift}]
+                ops_review.preflight(mesh, reader, task_id=self.task, author_id=self.author,
+                                     result_id=self.result)
+        mesh.outcomes[self.task] = [outcome]
+        with self.assertRaises(ops_review.Refused):
+            ops_review.preflight(mesh, reader, task_id=self.task, author_id=self.author,
+                                 result_id=str(uuid4()))
+        forged = {**comment, "id": str(uuid4()), "created_at": (
+            datetime.fromisoformat(comment["created_at"]) + timedelta(milliseconds=1)).isoformat()}
+        mesh.comment_log[self.task].append(forged)
+        with self.assertRaisesRegex(ops_review.Refused, "unique finish_task outcome"):
+            ops_review.preflight(mesh, reader, task_id=self.task, author_id=self.author,
+                                 result_id=forged["id"])
+        mesh.comment_log[self.task] = [comment]
+        launch(author_attempt, 1, "claude", 2)
+        with self.assertRaisesRegex(ops_review.Refused, "ambiguous ops review author launch"):
+            ops_review.preflight(mesh, reader, task_id=self.task, author_id=self.author,
+                                 result_id=self.result)
+
+    def test_legacy_outcome_requires_the_verified_result_and_launch(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store = Store(state / "runner.sqlite")
+        self.addCleanup(store.close)
+        mesh = FakeMesh([{"id": self.task, "status_category": "in_progress",
+                          "runtime_state": {"kind": "waiting"}}])
+        mesh.comment_log[self.task] = [self.comment]
+        attempt = store.create("author-lane", self.task, "codex")
+        store.update(attempt, state="completed")
+        later_attempt = store.create("author-lane", self.task, "claude")
+        for session, turn, harness, seconds in (
+            (attempt, 1, "claude", 20), (attempt, 4, "codex", 10),
+            (later_attempt, 1, "claude", 5),
+        ):
+            with patch("mesh_runner.store.iso", return_value=(self.now - timedelta(seconds=seconds)).isoformat()):
+                store.event(session.id, "launch", json.dumps({
+                    "observed_assignee": self.author, "harness": harness, "turn": turn,
+                }))
+        outcome = {
+            "id": str(uuid4()), "task_id": self.task, "agent_id": self.author,
+            "kind": "review", "result_kind": "ops", "note": "Live receipt.",
+            "created_at": self.now.isoformat(), "session_id": None, "turn_id": None,
+        }
+        mesh.outcomes = {self.task: [outcome]}
+
+        def preflight():
+            return ops_review.preflight(mesh, store, task_id=self.task, author_id=self.author,
+                                        result_id=self.result)
+
+        with self.assertRaises(ops_review.Refused):
+            preflight()
+        directory = state / "ops-review-provenance"
+        directory.mkdir(mode=0o700)
+        path = directory / (outcome["id"] + ".json")
+        receipt = {
+            "version": 1, "outcome_id": outcome["id"], "task_id": self.task,
+            "result_id": self.result, "author_id": self.author, "attempt_id": attempt.id,
+            "turn_id": "4", "evidence_artifact_id": str(uuid4()),
+        }
+        path.touch(mode=0o600)
+        path.write_text(json.dumps(receipt))
+        with self.assertRaises(ops_review.Refused):
+            preflight()
+        receipt["author_family"] = "codex"
+        path.write_text(json.dumps(receipt))
+        with self.assertRaises(ops_review.Refused):
+            preflight()
+        path.chmod(0o444)
+        directory.chmod(0o777)
+        with (
+            patch.object(ops_review, "_PROVENANCE_DIR", directory),
+            self.assertRaisesRegex(ops_review.Refused, "provenance is unreadable"),
+        ):
+            preflight()
+
+        reader = self.enterContext(patch.object(
+            ops_review.launch_guard, "read_root_projection", return_value=json.dumps(receipt).encode(),
+        ))
+        observed = preflight()
+        self.assertEqual(observed["author_attempt_id"], attempt.id)
+        self.assertEqual(observed["author_family"], "codex")
+        reader.assert_called_once_with(ops_review._PROVENANCE_DIR / path.name, max_size=4096)
+
+        at = (self.now - timedelta(seconds=10)).isoformat()
+        different_family = json.dumps({"observed_assignee": self.author, "harness": "claude", "turn": 4})
+        with (
+            patch.object(store, "events", return_value=[(at, "launch", different_family)]),
+            self.assertRaisesRegex(ops_review.Refused, "family differs from attested launch"),
+        ):
+            preflight()
+
+        for changes in ({"task_id": str(uuid4())}, {"result_id": str(uuid4())},
+                        {"author_id": str(uuid4())}, {"outcome_id": str(uuid4())},
+                        {"attempt_id": str(uuid4())}, {"turn_id": "3"},
+                        {"attempt_id": later_attempt.id}):
+            with self.subTest(changes=changes), self.assertRaises(ops_review.Refused):
+                reader.return_value = json.dumps({**receipt, **changes}).encode()
+                preflight()
+        reader.return_value = json.dumps(receipt).encode()
+        reader.reset_mock()
+        for partial in ({"session_id": attempt.id}, {"turn_id": "4"}):
+            with self.subTest(partial=partial), self.assertRaises(ops_review.Refused):
+                mesh.outcomes[self.task] = [{**outcome, **partial}]
+                preflight()
+        reader.assert_not_called()
+
+    def test_same_binding_survives_fresh_reserve_admit_and_recheck(self):
+        expected = self.validate(self.gate)
+        self.assertEqual(expected, self.receipt)
+        refreshed = {**self.gate, "RES_OPS_REVIEW": json.dumps(
+            {**self.receipt, "checked_at": (self.now + timedelta(seconds=1)).isoformat()})}
+        self.assertEqual(self.validate(refreshed, previous=expected, now=self.now + timedelta(seconds=1)),
+                         json.loads(refreshed["RES_OPS_REVIEW"]))
+        self.assertIsNone(self.validate({"RES_SPEND_HEAD": "a" * 40}))
+        self.assertIsNone(self.validate({"RES_SPEND_HEAD": "-"}, mode="work"))
+
+    def test_holds_on_missing_or_stale_receipt_or_binding_drift(self):
+        expected = self.validate(self.gate)
+        other_result = str(uuid4())
+        for gate, context in (
+            ({**self.gate, "RES_OPS_REVIEW": ""}, {}),
+            (self.gate, {"now": self.now + timedelta(seconds=61)}),
+            (self.gate, {"task_id": str(uuid4())}),
+            (self.gate, {"agent_id": str(uuid4())}),
+            (self.gate, {"lane": "other-lane"}),
+            ({**self.gate, "RES_TASK_ROUTE": "codex/native/subscription"}, {}),
+            ({**self.gate, "RES_OPS_REVIEW": json.dumps({**self.receipt, "author_family": "google"})}, {}),
+            ({**self.gate, "RES_SPEND_HEAD": "ops-result:" + other_result,
+              "RES_OPS_REVIEW": json.dumps({**self.receipt, "result_id": other_result})}, {}),
+            ({"RES_SPEND_HEAD": "a" * 40}, {}),
+        ):
+            with self.subTest(gate=gate, context=context), self.assertRaises(ops_review.Refused):
+                self.validate(gate, previous=expected, **context)
+
+
+class OpsReviewStartGateTest(Bench):
+    def test_admit_requires_a_new_board_receipt_and_keeps_release_generation(self):
+        task_id, result_id, author_id = (str(uuid4()) for _ in range(3))
+        mesh = FakeMesh([{"id": task_id, "status_category": "in_progress"}])
+        runner = self.runner(mesh)
+        runner.me = {**mesh.me(), "id": str(uuid4())}
+        self.agent.start_gate_command = ["board-gate"]
+        attempt = runner.store.create("author-lane", task_id, "codex")
+        runner.store.event(attempt.id, "launch", json.dumps({
+            "observed_assignee": author_id, "harness": "codex", "turn": 1,
+        }))
+        now = datetime.now(timezone.utc)
+        mesh.comment_log[task_id] = [{
+            "id": result_id, "task_id": task_id, "author_id": author_id, "author_type": "agent",
+            "created_at": now.isoformat(), "body": "**Result: review**\nLive receipt.",
+            "metadata": {"command": "finish_task", "result_kind": "ops", "to": "review"},
+        }]
+        mesh.outcomes = {task_id: [{
+            "id": str(uuid4()), "task_id": task_id, "agent_id": author_id, "kind": "review",
+            "result_kind": "ops", "note": "Live receipt.", "created_at": now.isoformat(),
+            "session_id": attempt.id, "turn_id": "1",
+        }]}
+        receipt = {
+            "task_id": task_id, "result_id": result_id,
+            "author_id": author_id, "author_attempt_id": attempt.id, "author_family": "codex",
+            "reviewer_id": runner.agent_id, "lane": self.agent.name,
+            "reviewer_family": "google", "profile": "neurohub/gemini/api",
+            "checked_at": (now - timedelta(seconds=2)).isoformat(),
+            "expires_at": (now + timedelta(seconds=60)).isoformat(),
+        }
+        reserve = {"RES_SPEND_HEAD": "ops-result:" + result_id,
+                   "RES_OPS_REVIEW": json.dumps(receipt), "RES_ID": "test-server-reservation",
+                   "RES_PROFILE": receipt["profile"], "RES_TASK_ROUTE": receipt["profile"]}
+        capacity = {"RES_ADMITTED": "1", "RES_CONSUMED": "1", "RES_GENERATION": "4"}
+        admitted = {**receipt, "checked_at": now.isoformat()}
+
+        def run(phase, response, prior=None):
+            with patch.object(runner, "_run_hook", return_value=(
+                0, "\n".join(f"{key}={value}" for key, value in response.items()), ""
+            )):
+                return runner._gate(phase, task_id, "review", gate=prior)
+
+        reason, gate = run("reserve", reserve)
+        self.assertEqual(reason, "")
+        reason, _ = run("admit", {**capacity, "RES_OPS_REVIEW": json.dumps(admitted)}, gate)
+        self.assertEqual(reason, "")
+
+        outcome = mesh.outcomes[task_id][0]
+        outcome.update(session_id=None, turn_id=None)
+        evidence = json.dumps({
+            "version": 1, "outcome_id": outcome["id"], "task_id": task_id,
+            "result_id": result_id, "author_id": author_id, "attempt_id": attempt.id,
+            "turn_id": "1", "author_family": "codex", "evidence_artifact_id": str(uuid4()),
+        }).encode()
+        fresh = {**capacity, "RES_OPS_REVIEW": json.dumps(admitted)}
+        with patch.object(ops_review.launch_guard, "read_root_projection", return_value=evidence):
+            reason, gate = run("reserve", reserve)
+            self.assertEqual(reason, "")
+            reason, _ = run("admit", fresh, gate)
+            self.assertEqual(reason, "")
+        for response, refused in (
+            (capacity, "ops review phase receipt missing or changed"),
+            ({**capacity, "RES_OPS_REVIEW": json.dumps(receipt)}, "ops review observation was not refreshed"),
+            ({**capacity, "RES_OPS_REVIEW": json.dumps({**admitted, "author_family": "google"})},
+             "ops review family differs or is shared"),
+            (fresh, "ops review outcome lacks an exact Runner attempt and turn"),
+        ):
+            with self.subTest(response=response):
+                reason, release = run("admit", response, gate)
+                self.assertEqual(reason, refused)
+                self.assertEqual(release["RES_ID"], reserve["RES_ID"])
+                self.assertEqual(release["RES_GENERATION"], capacity["RES_GENERATION"])
+                self.assertTrue(runner._gate_task_only)

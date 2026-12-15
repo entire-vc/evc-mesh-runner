@@ -109,6 +109,32 @@ class SpendAttributionTest(unittest.TestCase):
         self.assertEqual([(t["turn_id"], t["artifact_id"], t["artifact_revision"], t["status"])
                           for t in turns], [(turn, self.task, self.head, "incomplete")])
 
+    def test_paid_ops_review_anchors_exact_result_on_source_card(self):
+        turn = "1" * 32
+        result = "ops-result:" + str(uuid4())
+        spend.prepare_launch(self.path, turn, "test-lane", self.agent, self.task, "review", result)
+
+        for task, mode, revision in (
+            (str(uuid4()), "review", result),
+            (self.task, "review", "ops-result:" + str(uuid4())),
+            (self.task, "review", self.head),
+            (self.task, "work", result),
+            (self.task, "source-review", result),
+        ):
+            with self.subTest(task=task, mode=mode, revision=revision), self.assertRaises(spend.Refused):
+                spend.BridgeWriter(self.path, turn, "test-lane", self.agent, task, mode, revision)
+        for invalid in (result.removeprefix("ops-result:"), "ops-result:" + "0" * 36,
+                        "ops-result:" + self.head):
+            with self.subTest(invalid=invalid), self.assertRaises(spend.Refused):
+                spend.prepare_launch(self.path, "2" * 32, "test-lane", self.agent, self.task,
+                                     "review", invalid)
+
+        writer = spend.BridgeWriter(self.path, turn, "test-lane", self.agent, self.task, "review", result)
+        writer.close(0)
+        snapshot = spend.read(self.path, "test-lane", self.agent, self.task)
+        self.assertEqual([(t["artifact_id"], t["artifact_revision"], t["operations"])
+                          for t in snapshot["turns"]], [(self.task, result, [])])
+
     def test_bridge_claim_is_exact_and_dispatch_count_cannot_be_lost(self):
         turn = "1" * 32
         with spend.Journal(self.path) as journal:

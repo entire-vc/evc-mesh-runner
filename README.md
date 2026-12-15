@@ -840,6 +840,15 @@ Physical turn counts remain intact. Only auth-only turns with no assistant/tool
 work (except the CLI repeating the exact auth banner) are excluded from the
 per-attempt product turn cap; other budgets and real work remain counted.
 
+After repairing a harness startup failure, clear its host-wide start hold and
+recorded startup failures with the harness name shown in `status`.
+
+```sh
+mesh-runner clear-start-hold pi --config runner.toml
+```
+
+Add `--dry-run` to preview the operation. Normal admission checks still apply.
+
 Optional hooks per agent:
 
 - `env_file` must point to a regular file with no group or other permission

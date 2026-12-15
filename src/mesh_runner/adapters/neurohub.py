@@ -138,10 +138,13 @@ class NeuroHubAdapter(Adapter):
     def resume_argv(self, session_id: str, cwd: Path, add_dirs: list[Path]) -> list[str]:
         return self._argv("--resume", session_id, add_dirs)
 
+    def start_config_argv(self) -> list[str]:
+        return [self.binary, *self.extra_args]
+
     def _argv(self, flag: str, session_id: str, add_dirs: list[Path]) -> list[str]:
         if not _SESSION_ID.fullmatch(session_id):
             raise ValueError("expected a Runner session id")
-        return [self.binary, *self.extra_args, flag, session_id,
+        return [*self.start_config_argv(), flag, session_id,
                 *[arg for path in add_dirs for arg in ("--add-dir", str(path))]]
 
     def with_model(self, argv: list[str], model: str) -> list[str]:

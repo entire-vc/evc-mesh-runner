@@ -1222,6 +1222,17 @@ class AttemptLifecycle:
                 r.store.event(a.id, "api_refused", exc.reason)
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, exc.reason)
         reserved = False
+        probe_slot = ""
+        held = {}
+
+        def claim_start_probe():
+            nonlocal probe_slot, held
+            held = start_hold.covers(r.store, a.harness, intent["start_fp"])
+            if held:
+                probe_slot = start_hold.probe(r.store, a.harness, held)
+                if not probe_slot:
+                    raise LaunchProbeDenied("harness-start-held")
+
         try:                                # from the reservation on, any failure before a child returns it
             if api_attempt:
                 self._marks().set(
@@ -1279,16 +1290,20 @@ class AttemptLifecycle:
                                            registered, None if interactive_driver else interactive.delivery_path(
                                                interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id),
                                            rendezvous=rendezvous_spec, wrapper_pin=wrapper_pin,
-                                           write_policy=native_policy), log_path)
+                                           write_policy=native_policy, before_input=claim_start_probe), log_path)
         except config_ops_start.InvalidPhase:
             self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
             return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "config_ops_phase_changed",
                                      before_spawn if reserved else None, hold=False)
         except LaunchProbeDenied as exc:
+            if probe_slot:
+                start_hold.return_probe(r.store, a.harness, probe_slot)
             r.procs.pop(a.id, None)
             self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
             return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, exc.reason, before_spawn if reserved else None)
         except LaunchExecError as exc:
+            if probe_slot:
+                start_hold.return_probe(r.store, a.harness, probe_slot)
             r.procs.pop(a.id, None)
             self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
             r.life.to_starting(a, expect=a.state, wait=pending_wait,
@@ -1307,6 +1322,8 @@ class AttemptLifecycle:
             if a.id not in r.procs:      # no child was registered: the budget reservation goes back
                 self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
             raise
+        if probe_slot:
+            self._gate_coord().record_start_probe(a, a.harness, held["since"])
         mark_store = self._marks()
         if mark_store.is_set(runner_env.LAUNCH_READINESS_HOLD_MARK, a.task_id):
             mark_store.clear(runner_env.LAUNCH_READINESS_HOLD_MARK, a.task_id)
@@ -3650,16 +3667,22 @@ class AttemptLifecycle:
                 or journal["returncode"] <= 0 or not result.finished or adapter.stream_opened(events)
                 or any(e.get("type") == "mesh_runner.prompt_ack" for e in events)):
             return ""
-        if recovery and result.provider_status == "error":
+        if result.provider_status == "error":
             diagnostics = [e for e in events if e.get("type") == "diagnostic" and e.get("stage") == "transport"]
             if len(diagnostics) == 1:
                 refusal = diagnostics[0]
                 code = refusal.get("code")
+                calls = refusal.get("calls")
                 if (isinstance(code, str) and code.startswith("neurohub_payment_")
                         and refusal.get("status") == "error" and refusal.get("sent") is False
-                        and all(type(refusal.get(key)) is int and refusal[key] == 0
-                                for key in ("calls", "receipts"))):
-                    return "unsent"
+                        and type(calls) is int and calls == 0):
+                    receipts = refusal.get("receipts", 0)
+                    if type(receipts) is int and receipts == 0:
+                        if code == "neurohub_payment_review_selection" and refusal.get("http_status") == 409:
+                            # This recheck can reject a card before a receipt counter is emitted.
+                            return runner_env.NEUROHUB_BACKOFF_UNSENT
+                        if recovery and "receipts" in refusal:
+                            return "unsent"
         return {
             "auth": runner_env.NEUROHUB_AUTH_UNSENT,
             "quota": runner_env.HEADLESS_QUOTA_UNBOUND,

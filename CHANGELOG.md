@@ -1,3 +1,10 @@
+## 0.2.241 — 2026-12-15
+
+- Pi startup holds track the configured model and flags. A paid review recheck that refuses before sending retries with a delay, and startup probes claim their slot after prelaunch checks. Operators can clear a harness's startup hold with `mesh-runner clear-start-hold <harness>`.
+- Verify the original Result and its author attempt during paid Gemini operations review
+  admission and carry the Result UUID in the spend journal. An authorized lane can inspect
+  the bound Result on a waiting card with `mesh-runner ops-review-preflight`.
+
 ## 0.2.240 — 2026-12-15
 
 - **Antigravity account homes.** When `AGY_HOME` is set, conversation lookup, admission checks, and authentication holds use that account's `.gemini` directory. When it is unset, the runner uses the default home.

@@ -28,8 +28,8 @@ start_hold``; account routing checks the hold against this store and follows the
 record (``route``: its mark on the harness) says where the lane stands: ``calling`` while the command runs,
 ``moved`` off the harness, ``refused`` (the command switched nothing: the lane stays held), ``returned`` (back
 to the harness: the hold no longer covers the lane's configuration, or the lane takes the probe), ``probing``
-(its probe launch went through). Account routing ends the fallback when it reads ``returned``. A moved lane
-launches nothing on the held harness, so it takes its turn at the probe like a held lane does.
+(its probe launch went through). Account routing ends the fallback when it reads ``returned``. Checking
+probe availability during routing leaves the slot free until a launch reaches the hold gate.
 """
 from __future__ import annotations
 
@@ -160,13 +160,29 @@ def covers(store: Store, harness: str, fp: str, now: dt.datetime | None = None) 
     return hold if fp in (hold.get("fps") or {}) else {}
 
 
-def probe(store: Store, harness: str, hold: dict, now: dt.datetime | None = None) -> bool:
-    """True for the one launch per PROBE_MINUTES of a hold that goes through to see whether the harness
-    starts again; never in the hold's first interval."""
-    n = int(_age(hold.get("since", ""), _now(now)) // (PROBE_MINUTES * 60))
-    if n < 1:
-        return False
-    return store.claim(OWNER, PREFIX + harness, PROBE_KEY, f"{hold.get('since')}#{n}")
+def _probe_slot(hold: dict, now: dt.datetime | None) -> str:
+    age = _age(hold.get("since", ""), _now(now))
+    if age < PROBE_MINUTES * 60 or age == float("inf"):
+        return ""
+    return f"{hold['since']}#{int(age // (PROBE_MINUTES * 60))}"
+
+
+def probe_available(store: Store, harness: str, hold: dict, now: dt.datetime | None = None) -> bool:
+    """Whether routing can propose a probe. The launch still has to claim the slot."""
+    slot = _probe_slot(hold, now)
+    row = store.mark(OWNER, PREFIX + harness, PROBE_KEY)
+    return bool(slot) and (row is None or row[0] != slot)
+
+
+def probe(store: Store, harness: str, hold: dict, now: dt.datetime | None = None) -> str:
+    """Claim the slot for one launch per PROBE_MINUTES, never in the first interval."""
+    slot = _probe_slot(hold, now)
+    return slot if slot and store.claim(OWNER, PREFIX + harness, PROBE_KEY, slot) else ""
+
+
+def return_probe(store: Store, harness: str, slot: str) -> None:
+    """Return a slot if native exec was denied, without touching a later interval."""
+    store.compare_mark(OWNER, PREFIX + harness, PROBE_KEY, slot, "")
 
 
 def succeeded(store: Store, harness: str, fp: str, now: dt.datetime | None = None) -> bool:
@@ -193,11 +209,12 @@ def succeeded(store: Store, harness: str, fp: str, now: dt.datetime | None = Non
     return False
 
 
-def clear(store: Store, harness: str) -> bool:
+def clear(store: Store, harness: str, *, dry_run: bool = False) -> bool:
+    """Clear the harness's hold and observations, or report whether there is a record to clear."""
     raw, _ = _read_raw(store, harness)
     if not raw:
         return False
-    return store.compare_mark(OWNER, PREFIX + harness, KEY, raw, "")
+    return dry_run or store.compare_mark(OWNER, PREFIX + harness, KEY, raw, "")
 
 
 def route(store: Store, lane: str, harness: str) -> tuple[str | None, dict]:

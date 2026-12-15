@@ -395,7 +395,8 @@ class AgyAdapter(Adapter):
             mesh = mesh_servers(Path(launch.cwd) / ".agents" / "mcp_config.json")
             argv = _spare_mesh(launch.argv, mesh)
             if argv != launch.argv:
-                launch = Launch(argv, launch.cwd, launch.env, launch.prompt, launch.on_created, launch.gate_path)
+                launch = Launch(argv, launch.cwd, launch.env, launch.prompt, launch.on_created,
+                                launch.gate_path, before_input=launch.before_input)
         conversation = next((launch.argv[i + 1] for i, a in enumerate(launch.argv[:-1])
                              if a == "--conversation"), "")
         try:

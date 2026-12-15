@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -134,6 +135,8 @@ class Launch:
     wrapper_pin: tuple[int, dict[str, str]] | None = None
     write_policy: LaneWritePolicy | None = None
     isolate_driver: bool = False
+    # For supervisors/drivers that require a complete prompt before native work.
+    before_input: Callable[[], None] | None = None
 
 
 # Native loader failures differ by host (Darwin has distinct Mach-O errors).
@@ -143,7 +146,7 @@ _EXEC_ERRNOS = {getattr(errno, name) for name in (
 
 
 class LaunchProbeDenied(Exception):
-    """The final launch observation refused native exec; no native child was started."""
+    """A confirmed launch refusal before native work began."""
 
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -178,6 +181,10 @@ class Adapter:
                 or self.binary != pin["path"] or argv[:len(prefix)] != prefix):
             raise LaunchProbeDenied("headless-route-mismatch")
         return len(prefix) - 1, pin
+
+    def start_config_argv(self) -> list[str]:
+        """Start arguments used to fingerprint the launch configuration."""
+        return self.start_argv("", Path("/"), [])
 
     # -- to implement ----------------------------------------------------------------
     def start_argv(self, session_id: str, cwd: Path, add_dirs: list[Path]) -> list[str]:
@@ -414,7 +421,8 @@ class Adapter:
 
             threading.Thread(target=close_after_exit, daemon=True).start()
         assert proc.stdin is not None
-        feeder = None
+        input_ready = threading.Event() if launch.before_input is not None else None
+        input_admitted = input_ready is None
         try:
             prompt_bytes = launch.prompt.encode()
             if launch.on_created is not None:
@@ -422,6 +430,10 @@ class Adapter:
             stdin_pipe = proc.stdin
 
             def _feed_stdin() -> None:
+                if input_ready is not None:
+                    input_ready.wait()
+                    if not input_admitted:
+                        return
                 try:
                     view = memoryview(prompt_bytes)
                     while view:
@@ -440,6 +452,10 @@ class Adapter:
 
             feeder = threading.Thread(target=_feed_stdin, name="adapter-stdin", daemon=True)
             feeder.start()
+            if launch.before_input is not None:
+                launch.before_input()
+                input_admitted = True
+                input_ready.set()
             if status_read is not None:
                 try:
                     result = _read_status_line(status_read)
@@ -455,18 +471,35 @@ class Adapter:
                     result = json.loads(result)
                 except ValueError:
                     raise RuntimeError('native-exec-handoff-unconfirmed') from None
+                if not isinstance(result, dict):
+                    raise RuntimeError('native-exec-handoff-unconfirmed')
                 if isinstance(result.get('launch_denied'), str):
                     proc.wait(timeout=10)
                     raise LaunchProbeDenied(result['launch_denied'][:48])
-                if result.get('errno') in _EXEC_ERRNOS:
+                # The supervisor reports errno only when native Popen raised.
+                # Resource failures also prove nothing ran, but need only a bounded retry delay.
+                native_errno = result.get('errno')
+                if result.keys() == {'errno'} and (native_errno is None or
+                                                   type(native_errno) is int and native_errno > 0):
                     proc.wait(timeout=10)
-                    raise LaunchExecError(OSError(result['errno'], 'native-exec-denied'))
+                    if native_errno in _EXEC_ERRNOS:
+                        raise LaunchExecError(OSError(native_errno, 'native-exec-denied'))
+                    raise LaunchProbeDenied(f'native-start-failed:{native_errno}')
                 if result != {'exec_confirmed': True}:
                     raise RuntimeError('native-exec-handoff-unconfirmed')
                 feeder.join(timeout=1.0)
             else:
                 feeder.join(timeout=0.05)
         except BaseException:
+            if input_ready is not None and not input_admitted:
+                # The feeder cannot write. EOF lets the supervisor decline the empty handoff.
+                input_ready.set()
+                with suppress(OSError, ValueError):
+                    proc.stdin.close()
+                with suppress(OSError):
+                    proc.kill()
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=1)
             cancel_rendezvous()
             raise
         finally:
