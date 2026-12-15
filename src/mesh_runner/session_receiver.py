@@ -585,7 +585,6 @@ def qa_observer(cfg: ReceiverConfig, known=None, api=None, info=None, argv_of=No
     """The supported read-only proof of the ACTUAL target + producer for this config (see ``qa.observe_local``)."""
     if cfg.qa is None:
         raise Refusal("qa_not_enabled")
-    runner_id = cfg.settings.identity.fields["runner_id"]
     return qa.make_observer(cfg.qa.identity, cfg.pin,
                             lambda: _credential_runner_id(cfg.runner_credential_file), known or _known(cfg), api, info,
                             argv_of, local_host, clock or qa.now_epoch)

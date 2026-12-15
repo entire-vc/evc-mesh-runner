@@ -156,13 +156,13 @@ def prompt(lane: str, item: dict, read_only: bool = True, owner: str = "") -> st
             f"Answer with the Mesh command `answer_decision` (request_id `{rid}`, answer: your decision and why): "
             f"{lands}. Do not take, move or edit #{short}.\n"
             f"An ordinary answer comment ON TASK {task_id} also counts; start it with `Answer:`. "
-            + (f"This session has no worktree and cannot run commands or change files (reading files and Mesh works). "
-               f"If a sound answer needs work you cannot do here, "
+            + ("This session has no worktree and cannot run commands or change files (reading files and Mesh works). "
+               "If a sound answer needs work you cannot do here, "
                if read_only else
-               f"This session has no worktree of its own: read and run what the question names where it is, and "
-               f"change no files. If a sound answer needs changes or a worktree of your own, ")
-            + f"do NOT call `answer_decision`: comment `Needs work:` with the reason and stop — the question then reaches you as an "
-              f"ordinary request card.")
+               "This session has no worktree of its own: read and run what the question names where it is, and "
+               "change no files. If a sound answer needs changes or a worktree of your own, ")
+            + "do NOT call `answer_decision`: comment `Needs work:` with the reason and stop — the question then reaches you as an "
+              "ordinary request card.")
 
 
 def reminder(item: dict) -> str:

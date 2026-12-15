@@ -10,7 +10,6 @@ import json
 import re
 import time
 import uuid
-from pathlib import Path
 
 KEY = "access_hold_v1"
 REASON = "capability held; waits for authenticated own-access recheck"

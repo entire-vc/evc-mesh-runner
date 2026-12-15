@@ -20,7 +20,6 @@ import logging
 import os
 import re
 import threading
-import urllib.request
 import uuid
 from pathlib import Path
 

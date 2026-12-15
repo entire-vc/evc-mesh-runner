@@ -1657,7 +1657,6 @@ class Effects:
             return
         wait["recipient_id"] = addressee["id"]
         wait["access_request"] = self._access_request(wait, addressee)
-        note = (wait.get("note") or "").strip()
         key = self._decision_key(a.task_id, addressee["id"], wait)
         active = self._decision(a.task_id)
         if (not wait["access_request"] and not active and not wait.get("request")

@@ -12,7 +12,6 @@ import os
 import sqlite3
 import stat
 import time
-import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
