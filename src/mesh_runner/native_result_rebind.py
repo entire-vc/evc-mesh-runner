@@ -7,7 +7,6 @@ permission inferred from a Mesh comment. Historical ledger cursors stay intact.
 import argparse
 import copy
 import json
-import time
 
 from .native_result_ledger import Refused, binding, digest, fields, identity, uuid
 from .native_result_wait import current_receiver

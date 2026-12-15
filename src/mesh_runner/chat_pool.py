@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 # a stopped session stays in the runtime snapshot (process_alive=false) this long, so Mesh sees the stop
 # itself and not only an absence; past it an absent thread reads as stopped anyway

@@ -5,7 +5,7 @@ READY + pending wake text + the event mark in ONE Store CAS. This module never
 opens Runner SQLite, changes a lease, or treats a prepared outbox as an ACK.
 Receiver generation is the Mesh checkout generation captured when registering.
 """
-from .native_result_ledger import Ledger, Refused, receiver, uuid
+from .native_result_ledger import Ledger as Ledger, Refused, receiver, uuid
 
 
 def current_receiver(attempt, task, owner):

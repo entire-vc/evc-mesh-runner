@@ -46,12 +46,12 @@ def _format_reason(task_id, paths, gates, checked_at, addressees=()):
     # owner or chain must never look like a complete successful diagnostic.
     prefix = 'Blocking path diagnostic UNKNOWN (output overflow): '
     kept = []
-    for field in fields:
-        candidate = (prefix + '; '.join(kept + [field]) + '; omitted_fields='
+    for item in fields:
+        candidate = (prefix + '; '.join(kept + [item]) + '; omitted_fields='
                      + str(len(fields) - len(kept) - 1) + tail)
         if len(candidate) > 800:
             break
-        kept.append(field)
+        kept.append(item)
     return (prefix + '; '.join(kept) + '; omitted_fields='
             + str(len(fields) - len(kept)) + tail)
 

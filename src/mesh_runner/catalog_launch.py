@@ -15,7 +15,6 @@ import os
 import re
 import stat
 from datetime import datetime, timezone
-from pathlib import Path
 
 from . import launch_probe
 

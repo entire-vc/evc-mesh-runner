@@ -1,3 +1,4 @@
+import errno
 import fcntl
 import json
 import os
@@ -31,7 +32,9 @@ AGENT = "00000000-0000-4000-8000-000000000001"
 
 class SettingsTest(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        directory = tempfile.TemporaryDirectory(
+            dir="/private/tmp" if sys.platform == "darwin" else None
+        )
         self.addCleanup(directory.cleanup)
         root = Path(directory.name).resolve()
         ipc = root / "ipc"
@@ -134,6 +137,8 @@ def isolated_probes():
 class LiveOperation(Bench):
     def setUp(self):
         super().setUp()
+        self.root = self.root.resolve()
+        self.cfg.state_dir = self.cfg.state_dir.resolve()
         tmux_binary = check_tmux(self)
         ipc = tempfile.TemporaryDirectory(prefix="operation-", dir="/private/tmp")
         self.addCleanup(ipc.cleanup)
@@ -292,6 +297,7 @@ class LiveOperation(Bench):
         self.assertFalse(self.settings.readback_socket.exists())
         fcntl.flock(self.lock, fcntl.LOCK_UN)
         script = """
+import errno
 import fcntl, json, os, sys, threading
 from pathlib import Path
 from mesh_runner.isolated_operation import Service, Settings
@@ -445,7 +451,11 @@ with lock.open('r+') as handle:
             peer.connect(str(self.settings.readback_socket))
             if payload:
                 peer.sendall(payload)
-            peer.shutdown(socket.SHUT_WR)
+            try:
+                peer.shutdown(socket.SHUT_WR)
+            except OSError as exc:
+                if exc.errno != errno.ENOTCONN:
+                    raise
             return isolated_operation._read_frame(peer, 512, deadline)
 
     def test_service_refuses_to_publish_without_lock(self):

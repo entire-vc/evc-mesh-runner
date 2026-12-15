@@ -34,7 +34,6 @@ import re
 import socket
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
 
 log = logging.getLogger("mesh_runner.iterm_transport")
 

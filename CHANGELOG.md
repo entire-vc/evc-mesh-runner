@@ -1,3 +1,7 @@
+## 0.2.233 — 2026-12-14
+
+- Expand repository lint checks in CI and improve macOS test compatibility.
+
 ## 0.2.232 — 2026-12-14
 
 - Split the runner coordinator into smaller modules for merge, review, wake dispatch, gate handling, attempt lifecycle, and workspace management.

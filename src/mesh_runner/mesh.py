@@ -24,7 +24,7 @@ from typing import Any
 
 from . import checkout_fence, coalesced_http, progress
 from . import observation_budget as budget
-from .coalesced_http import SafeRedirectHandler
+from .coalesced_http import SafeRedirectHandler as SafeRedirectHandler
 
 log = logging.getLogger("mesh_runner")
 

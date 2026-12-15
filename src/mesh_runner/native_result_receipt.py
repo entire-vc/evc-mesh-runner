@@ -25,7 +25,7 @@ import re
 import stat
 
 from .native_result_ledger import (Refused, binding, canonical, digest, event, fields,
-                                    identity, positive, receiver, uuid)
+                                    identity, receiver, uuid)
 
 SCHEMA = "native-review-admission/v1"
 DOMAIN = "t12-successor-synthetic"
