@@ -338,16 +338,19 @@ class HeadlessSpawnGate(HeadlessFixture):
             interactive.write_delivery(directory, 'fixture', {'token': token, 'sha256': digest, 'phase': 'reserved'})
             read_fd, write_fd = os.pipe()
             try:
-                result = subprocess.run([sys.executable, str(Path(spawn_gate.__file__)),
-                    str(interactive.delivery_path(directory, 'fixture')), token, digest,
-                    str(write_fd), '--', str(self.native)], input=partial.encode(),
-                    pass_fds=(write_fd,), capture_output=True, timeout=5)
+                try:
+                    result = subprocess.run([sys.executable, str(Path(spawn_gate.__file__)),
+                        str(interactive.delivery_path(directory, 'fixture')), token, digest,
+                        str(write_fd), '--', str(self.native)], input=partial.encode(),
+                        pass_fds=(write_fd,), capture_output=True, timeout=5)
+                finally:
+                    os.close(write_fd)
                 self.assertEqual(result.returncode, 0)
+                self.assertEqual(json.loads(os.read(read_fd, 4096)), {'launch_denied': 'native-input-incomplete'})
                 self.assertEqual(self.records('starts'), [])
                 self.assertEqual(interactive.read_delivery(directory, 'fixture')['phase'], 'reserved')
             finally:
                 os.close(read_fd)
-                os.close(write_fd)
 
     def test_actual_native_exec_denial_keeps_readiness_and_mandatory_pending(self):
         self.configure('claude')

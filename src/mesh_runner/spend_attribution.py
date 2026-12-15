@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 SCHEMA_VERSION = 2
 GATE_HEAD = "RES_SPEND_HEAD"
 GATE_PROTOCOL = "RES_SPEND_PROTOCOL"
+OPS_RESULT_PREFIX = "ops-result:"
 JOURNAL_VAR = "_MESH_RUNNER_SPEND_JOURNAL"
 MODULE_VAR = "_MESH_RUNNER_SPEND_MODULE"
 _COVERAGE_EPOCH = uuid4().hex
@@ -66,6 +67,14 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def ops_result_id(revision):
+    if isinstance(revision, str) and revision.startswith(OPS_RESULT_PREFIX):
+        result = revision.removeprefix(OPS_RESULT_PREFIX)
+        if _uuid(result):
+            return result
+    return None
+
+
 @dataclass(frozen=True)
 class Subject:
     lane: str
@@ -80,10 +89,12 @@ class Subject:
             raise Refused("invalid spend subject")
         if self.artifact_id is None and self.artifact_revision is None:
             return
-        if (self.artifact_id != self.task_id or not isinstance(self.artifact_revision, str)
-                or not re.fullmatch(r"[0-9a-f]{40}", self.artifact_revision)
-                or not int(self.artifact_revision, 16)):
-            raise Refused("invalid spend review binding")
+        if self.artifact_id == self.task_id and isinstance(self.artifact_revision, str):
+            if ops_result_id(self.artifact_revision):
+                return
+            if re.fullmatch(r"[0-9a-f]{40}", self.artifact_revision) and int(self.artifact_revision, 16):
+                return
+        raise Refused("invalid spend review binding")
 
 
 def _connect(path, *, write=False, create=False, timeout=5.0):
@@ -242,7 +253,8 @@ def _launch_subject(lane, agent_id, task_id, mode, head):
     lane = lane.casefold()
     if head == "-" and mode == "work":
         return Subject(lane, agent_id, task_id)
-    if head != "-" and mode in {"review", "source-review"}:
+    code_review = mode == "source-review" and not ops_result_id(head)
+    if head != "-" and (mode == "review" or code_review):
         return Subject(lane, agent_id, task_id, task_id, head)
     raise Refused("invalid spend launch binding")
 

@@ -194,8 +194,8 @@ class GateCoordinator:
         """A lane its routing moved off a held harness (``start_hold``: ``moved``) comes back to it once the
         hold no longer covers the lane's configuration of it: lifted by a probe elsewhere, cleared, dropped
         out as stale, reopened as another generation, or the lane's model/flags changed. A moved lane
-        launches nothing there, so it also takes its turn at the hold's probe: one launch per probe interval
-        for the whole host. Account routing reads ``returned`` and puts the lane back on its primary."""
+        launches nothing there, so an available probe lets it try the original route again. Account
+        routing reads ``returned``. The host-wide slot is claimed only at the launch gate."""
         r = self.runner
         for harness, (raw, record) in start_hold.routes(r.store, r.agent.name).items():
             if record.get("state") != start_hold.MOVED:
@@ -204,7 +204,7 @@ class GateCoordinator:
             fp = self._call("_start_fingerprint", self.start_fingerprint, harness, str(record.get("task") or task_id))
             cause = ("lifted" if not hold or hold.get("since") != record.get("since")
                      or fp not in (hold.get("fps") or {}) else "")
-            if not cause and start_hold.probe(r.store, harness, hold):
+            if not cause and start_hold.probe_available(r.store, harness, hold):
                 cause = "probe"
             if not cause:
                 continue
@@ -216,7 +216,7 @@ class GateCoordinator:
                 r.emit("start_route", None, harness=harness, state=start_hold.RETURNED, cause=cause,
                           since=str(record.get("since") or ""))
                 log.warning("%s: the %s start hold %s: the lane's route returns to %s", r.agent.name, harness,
-                            "lets this lane probe" if cause == "probe" else "no longer covers this lane",
+                            "has a probe available" if cause == "probe" else "no longer covers this lane",
                             harness)
 
     def start_route_off(self, a: Attempt, harness: str, held: dict) -> bool:
@@ -1336,7 +1336,7 @@ class GateCoordinator:
         r = self.runner
         adapter = r.adapter_for(harness)
         try:
-            argv = adapter.start_argv("", Path("/"), [])
+            argv = adapter.start_config_argv()
             argv = self._call("_with_override_marks", self._life_coord().with_override_marks, adapter, argv, task_id, harness)
             if isinstance(adapter, interactive.InteractiveAdapter):
                 argv = interactive.native_tail(argv)
@@ -1345,9 +1345,8 @@ class GateCoordinator:
         return start_hold.fingerprint(harness, argv)
 
     def start_refusal_held(self, a: Attempt, harness: str) -> bool:
-        """A launch whose configuration the host's start hold covers is not made (``start_hold``): the card
-        stays with its executor, ready, with its unsent prompt, and is looked at again after a pause. One
-        launch per probe interval goes through; its conversation lifts the hold."""
+        """Defer a held launch unless a probe slot is available. The card keeps its unsent prompt
+        and executor. The actual launch must claim the slot after admission checks."""
         r = self.runner
         if not start_hold.active(r.store, harness):
             return False
@@ -1356,21 +1355,7 @@ class GateCoordinator:
             # choose it now, so a launch one level up is a new configuration, not held under the old one
             self._call("_effort_choice", self._life_coord().effort_choice, a, r._comments(a.task_id))
         held = start_hold.covers(r.store, harness, self._call("_start_fingerprint", self.start_fingerprint, harness, a.task_id))
-        if not held:
-            return False
-        raw, record = start_hold.route(r.store, r.agent.name, harness)
-        if (record.get("state") == start_hold.RETURNED and record.get("probe")
-                and record.get("since") == held.get("since") and not getattr(r, "_card_routed", False)
-                and start_hold.set_route(r.store, r.agent.name, harness, raw,
-                                         {**record, "state": start_hold.PROBING, "task": a.task_id, "at": store_mod.iso()})):
-            # the lane came back from its fallback to take the probe (_start_route_back)
-            r.store.event(a.id, "start_hold_probe", harness)
-            log.info("%s: #%s %s start hold: this launch is the probe of a lane back from its fallback",
-                     r.agent.name, a.task8, harness)
-            return False
-        if start_hold.probe(r.store, harness, held):
-            r.store.event(a.id, "start_hold_probe", harness)
-            log.info("%s: #%s %s start hold: this launch is the probe", r.agent.name, a.task8, harness)
+        if not held or start_hold.probe_available(r.store, harness, held):
             return False
         self._call("_release_gate", self.release_gate, a, "harness-start-held")
         self._call("_release_checkout", self._ws_coord().release_checkout, a)
@@ -1384,6 +1369,16 @@ class GateCoordinator:
         else:
             self._call("_set_resume_hold", self.set_resume_hold, a, time.monotonic() + start_hold.PAUSE_SECONDS, note)
         return True
+
+    def record_start_probe(self, a: Attempt, harness: str, since: str) -> None:
+        r = self.runner
+        raw, record = start_hold.route(r.store, r.agent.name, harness)
+        if (record.get("state") == start_hold.RETURNED and record.get("probe")
+                and record.get("since") == since and not getattr(r, "_card_routed", False)):
+            start_hold.set_route(r.store, r.agent.name, harness, raw,
+                                 {**record, "state": start_hold.PROBING, "task": a.task_id, "at": store_mod.iso()})
+        r.store.event(a.id, "start_hold_probe", harness)
+        log.info("%s: #%s %s start hold: this launch is the probe", r.agent.name, a.task8, harness)
 
     def signal_start_hold(self, harness: str, held: dict, reasons: list[str] | None = None) -> int:
         """One operator signal per harness and reason of a start hold, with the CLI's words (the masked

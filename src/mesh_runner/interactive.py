@@ -390,7 +390,8 @@ class InteractiveAdapter(Adapter):
         head, tail = self._split(launch.argv)
         argv = head[:-1] + ["--key", key, "--"] + tail
         return super().spawn(Launch(argv, launch.cwd, launch.env, launch.prompt, launch.on_created,
-                                    isolate_driver=self.write_policy is not None), log_path)
+                                    isolate_driver=self.write_policy is not None,
+                                    before_input=launch.before_input), log_path)
 
 
 def wrap(base: Adapter, agent: str, mode: str, state_dir: Path, tmux: str, max_sessions: int,

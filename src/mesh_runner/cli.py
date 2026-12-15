@@ -4,6 +4,7 @@
     mesh-runner once   --config runner.toml     # one tick, print status
     mesh-runner service chat|gmail --config runner.toml   # one side service as its own process (service_processes)
     mesh-runner status --config runner.toml     # attempts from the local registry, no Mesh calls
+    mesh-runner clear-start-hold pi --config runner.toml [--dry-run]
     mesh-runner plan   --config runner.toml     # dry run: what would start, and why not
     mesh-runner slots  --config runner.toml     # worktree pool, with reasons for held slots
     mesh-runner free-slot --config runner.toml --path <slot>   # return a held slot if it is safe now
@@ -38,6 +39,8 @@ from . import workspace_requests
 from .native_result_ledger import identity as native_wait_identity
 from . import auth
 from . import delivery_recovery
+from . import start_hold
+from .adapters.registry import HARNESSES
 from .runner import AlreadyRunning, Runner
 from .store import OPEN, Store
 from .workspace import WorkspaceError
@@ -379,6 +382,9 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "spend-attribution":
         from .spend_attribution import command
         return command(args_in[1:])
+    if args_in and args_in[0] == "ops-review-preflight":
+        from .ops_review import command
+        return command(args_in[1:])
     if args_in and args_in[0] == "manifest-review":
         from .manifest_review import command
         return command(args_in[1:])
@@ -438,7 +444,8 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "workspace-readiness":
         return _workspace_readiness(args_in[1:])
     p = argparse.ArgumentParser(prog="mesh-runner")
-    p.add_argument("command", choices=["run", "once", "status", "plan", "slots", "free-slot", "quarantine-list", "quarantine-restore", "pool", "suspend-wait-workspace", "admit-workspace-repo", "revoke-workspace-repo", "admit-workspace-handback", "workspace-maintenance", "clear-auth-hold", "rearm-cap", "rearm-review", "rearm-native-resume", "api-budget"])
+    p.add_argument("command", choices=["run", "once", "status", "plan", "slots", "free-slot", "quarantine-list", "quarantine-restore", "pool", "suspend-wait-workspace", "admit-workspace-repo", "revoke-workspace-repo", "admit-workspace-handback", "workspace-maintenance", "clear-auth-hold", "clear-start-hold", "rearm-cap", "rearm-review", "rearm-native-resume", "api-budget"])
+    p.add_argument("harness", nargs="?", help="harness named in status for clear-start-hold")
     p.add_argument("--config", required=True)
     p.add_argument("--path", help="slot path for free-slot / quarantine-list / quarantine-restore")
     p.add_argument("--run", help="quarantine-restore: quarantine run name (see quarantine-list)")
@@ -485,6 +492,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ttl-seconds", type=int, default=300)
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args(argv)
+    if args.command == "clear-start-hold":
+        if args.harness not in HARNESSES:
+            p.error("clear-start-hold requires a harness from status")
+    elif args.harness is not None:
+        p.error("the harness argument is only used by clear-start-hold")
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(message)s")
     if args.command in ("run", "once"):
         from . import launch_guard
@@ -604,6 +616,19 @@ def main(argv: list[str] | None = None) -> int:
         cleared = auth.clear(store, args.profile)
         print(json.dumps({"profile": args.profile, "cleared": cleared,
                           "note": "normal admission still applies; this command does not repair authentication"}))
+        return 0 if cleared else 1
+
+    if args.command == "clear-start-hold":
+        cfg = config_mod.load(args.config)
+        store = Store(cfg.state_dir / "runner.sqlite")
+        try:
+            cleared = start_hold.clear(store, args.harness, dry_run=args.dry_run)
+        finally:
+            store.close()
+        if args.dry_run:
+            print(json.dumps({"harness": args.harness, "dry_run": True, "would_clear": cleared}))
+        else:
+            print(json.dumps({"harness": args.harness, "cleared": cleared}))
         return 0 if cleared else 1
 
     if args.command == "suspend-wait-workspace":

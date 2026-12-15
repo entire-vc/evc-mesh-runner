@@ -6,7 +6,7 @@ startup, persists that boundary, then waits for the ordinary native child.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import hashlib
 import json
 import os
@@ -25,7 +25,32 @@ from mesh_runner.lane_write_policy import LaneWritePolicy, PolicyNotApplied
 
 
 def main(argv: list[str]) -> int:
-    path, token, digest, status_fd = Path(argv[1]), argv[2], argv[3], int(argv[4])
+    status_fd = int(argv[4])
+    can_report_preparation_failure = True
+
+    def finish_preparation():
+        nonlocal can_report_preparation_failure
+        can_report_preparation_failure = False
+
+    def status(**facts):
+        finish_preparation()
+        os.write(status_fd, (json.dumps(facts) + '\n').encode())
+        os.close(status_fd)
+
+    try:
+        return deliver(argv, status_fd, status, finish_preparation)
+    except (OSError, ValueError) as exc:
+        # A preparation failure proves that the native launcher was never called.
+        # Once it was called, only its own result can establish that nothing ran.
+        if not can_report_preparation_failure:
+            raise
+        reason = f'native-prepare-failed:{exc.errno}' if isinstance(exc, OSError) else 'native-prepare-invalid'
+        status(launch_denied=reason)
+        return 1
+
+
+def deliver(argv, status_fd, status, finish_preparation) -> int:
+    path, token, digest = Path(argv[1]), argv[2], argv[3]
     write_policy = None
     if argv[5] == '--':
         env = dict(os.environ)
@@ -43,19 +68,19 @@ def main(argv: list[str]) -> int:
     directory, key = path.parent, path.name.removesuffix('.delivery.json')
     journal = read_delivery(directory, key)
     if journal.get('token') != token or journal.get('sha256') != digest:
+        status(launch_denied='native-delivery-mismatch')
         return 1
 
     def phase(name, **facts):
         journal.update(phase=name, **facts)
         write_delivery(directory, key, journal)
 
-    def status(**facts):
-        os.write(status_fd, (json.dumps(facts) + '\n').encode())
-        os.close(status_fd)
-
     prompt = sys.stdin.buffer.read()
     if not prompt or hashlib.sha256(prompt).hexdigest() != digest:
-        return 0                    # EOF/partial input never authorizes native exec
+        # A parent that cancelled the handoff may have closed its status reader.
+        with suppress(BrokenPipeError):
+            status(launch_denied='native-input-incomplete')
+        return 0
     phase('received')
     env.pop('_MESH_RUNNER_PROMPT_INTENT', None)
     env.pop('_MESH_RUNNER_PROMPT_SHA256', None)
@@ -70,10 +95,11 @@ def main(argv: list[str]) -> int:
                 phase('launch-probe-denied', launch_status='denied', launch_reason=reason)
                 status(launch_denied=reason)
                 return 1
-        return launch(native, env, prompt, phase, status, status_fd, write_policy=write_policy)
+        return launch(native, env, prompt, phase, status, status_fd, finish_preparation,
+                      write_policy=write_policy)
 
 
-def launch(native, env, prompt, phase, status, status_fd, *, write_policy=None):
+def launch(native, env, prompt, phase, status, status_fd, finish_preparation, *, write_policy=None):
     helper = env.pop('_MESH_RUNNER_LAUNCH_PROBE', None)
     expect = env.pop('_MESH_RUNNER_LAUNCH_EXPECT', '')
     rv_spec = env.pop('_MESH_RUNNER_RENDEZVOUS', None)
@@ -116,7 +142,8 @@ def launch(native, env, prompt, phase, status, status_fd, *, write_policy=None):
             status(launch_denied='rendezvous_invalid_window')
             return 1
     try:
-        return supervise(native, env, prompt, phase, status, window, facts, write_policy=write_policy)
+        return supervise(native, env, prompt, phase, status, window, facts, finish_preparation,
+                         write_policy=write_policy)
     finally:
         if window is not None:
             window.close()
@@ -124,23 +151,28 @@ def launch(native, env, prompt, phase, status, status_fd, *, write_policy=None):
             os.close(parent_fd)
 
 
-def supervise(native, env, prompt, phase, status, window, facts, *, write_policy=None):
+def supervise(native, env, prompt, phase, status, window, facts, finish_preparation, *, write_policy=None):
     with tempfile.TemporaryFile() as stdin:
         stdin.write(prompt)
         stdin.seek(0)
         phase('native-exec-intent')
+        finish_preparation()
         try:
             if write_policy is None:
                 proc = subprocess.Popen(native, stdin=stdin, env=env)
             else:
                 proc = write_policy.spawn(native, env, stdin=stdin)
         except PolicyNotApplied:
-            phase('lane-policy-refused')
-            status(launch_denied='lane_write_policy_unconfirmed')
+            try:
+                phase('lane-policy-refused')
+            finally:
+                status(launch_denied='lane_write_policy_unconfirmed')
             return 1
         except OSError as exc:
-            phase('native-exec-error', errno=exc.errno)
-            status(errno=exc.errno)
+            try:
+                phase('native-exec-error', errno=exc.errno)
+            finally:
+                status(errno=exc.errno)
             return 1
         phase('native-exec-confirmed', native_pid=proc.pid, native_stamp=proc_stamp(proc.pid), **facts)
         status(exec_confirmed=True)

@@ -8,10 +8,13 @@ nothing. Two different (lane, card) refusals of one harness within the window no
 refused launch configuration: the cards stay with their executors with their unsent prompts, the operator is
 told once per harness and reason, and the hold lifts with a changed configuration or a probe that starts.
 """
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -19,9 +22,12 @@ from unittest import mock
 
 from fakes import FakeMesh, calls, task
 from mesh_runner import operator_alert, start_hold
+from mesh_runner.adapters.neurohub import NeuroHubAdapter
+from mesh_runner.cli import main
 from mesh_runner.config import AgentConfig
 from mesh_runner.runner import AgentRunner, START_REFUSED
 from mesh_runner.runner_messages import startup_error_excerpt
+from mesh_runner.store import Store
 from test_headless_start_refused import (FRESH, REFUSED, REFUSED_STDERR, ZCODE_STDERR, HeadlessStartRefused,
                                          MODEL_ERROR)
 
@@ -58,6 +64,75 @@ class StartHold(HeadlessStartRefused):
 
     def snapshot(self):
         return {tid: (t.get("assignee_id"), t.get("status_id")) for tid, t in self.mesh.tasks.items()}
+
+    def test_pi_fingerprint_tracks_launch_config_and_card_model(self):
+        adapter = self.r.alt_adapters["pi"] = NeuroHubAdapter("pi", "mesh-neurohub-pi", ["--model", "model-a"])
+        first, second = task(40)["id"], task(41)["id"]
+        base = self.r._start_fingerprint("pi", first)
+        self.assertEqual(self.r._start_fingerprint("pi", second), base)
+        adapter.extra_args = ["--model", "model-b"]
+        changed_model = self.r._start_fingerprint("pi", first)
+        self.assertNotEqual(changed_model, base)
+        adapter.extra_args.append("--read-only")
+        self.assertNotEqual(self.r._start_fingerprint("pi", first), changed_model)
+        self.r.store.mark(self.agent.name, first, "model", "model-b")
+        self.r.store.mark(self.agent.name, first, "override_harness", "pi")
+        adapter.extra_args = ["--model", "model-a"]
+        self.assertEqual(self.r._start_fingerprint("pi", first), changed_model)
+        self.assertEqual(self.r._start_fingerprint("pi", second), base)
+
+    def test_pi_payment_review_selection_retries_without_recording_start_refusals(self):
+        self.r.alt_adapters["pi"] = NeuroHubAdapter("pi", "mesh-neurohub-pi")
+        terminal = {"type": "result", "status": "error"}
+        refusal = {"type": "diagnostic", "stage": "transport", "code": "neurohub_payment_review_selection",
+                   "status": "error", "sent": False, "calls": 0, "http_status": 409}
+        for key, diagnostic in (("A", refusal), ("B", refusal), ("A", {**refusal, "receipts": 0})):
+            with self.subTest(card=key, diagnostic=diagnostic):
+                _, a = self.refuse(key, stream=[diagnostic, terminal], stderr="", harness="pi")
+                self.assertEqual(a.state, "ready")
+                intent = a.wait["interactive_prompt_intent"]
+                self.assertTrue(intent["retryable"])
+                self.assertEqual(intent["prompt"], self.PROMPT)
+                self.assertIn("neurohub_retry_after", intent)
+                self.assertNotIn("headless_start_refused", [kind for _, kind, _ in self.r.store.events(a.id)])
+        self.assertFalse(start_hold.active(self.r.store, "pi"))
+        self.assertEqual(self.hold_alerts(), [])
+        self.refuse("C", stream=[terminal], stderr="", harness="pi")
+        self.assertFalse(start_hold.active(self.r.store, "pi"))
+        self.refuse("D", stream=[terminal], stderr="", harness="pi")
+        self.assertTrue(start_hold.active(self.r.store, "pi"))
+
+    def start_fixture_probe(self, a, harness):
+        self.assertFalse(self.r._start_refusal_held(a, harness))
+        fp = self.r._start_fingerprint(harness, a.task_id)
+        held = start_hold.covers(self.r.store, harness, fp)
+        self.assertTrue(start_hold.probe(self.r.store, harness, held))
+        self.r._coord("gate").record_start_probe(a, harness, held["since"])
+
+    def test_pi_probe_survives_env_read_on_lane_that_can_only_route_cards_to_pi(self):
+        self.r.alt_adapters["pi"] = NeuroHubAdapter("pi", "mesh-neurohub-pi")
+        self.agent.task_route_harnesses = ["pi"]
+        ordinary, routed = task(40, cat="in_progress"), task(41, cat="in_progress")
+        routed["labels"] = ["runner-harness:pi"]
+        self.mesh.tasks.update({t["id"]: t for t in (ordinary, routed)})
+        self.clock = dt.datetime(2026, 12, 15, 16, 21, tzinfo=dt.timezone.utc)
+        fp = self.r._start_fingerprint("pi", routed["id"])
+        start_hold.observe(self.r.store, "pi", "one", "first", fp, "native CLI failed")
+        held, _ = start_hold.observe(self.r.store, "pi", "two", "second", fp, "native CLI failed")
+        start_hold.set_route(self.r.store, self.agent.name, "pi", None,
+                             {"since": held["since"], "state": start_hold.MOVED, "task": routed["id"]})
+        self.clock += dt.timedelta(minutes=start_hold.PROBE_MINUTES + 1)
+
+        self.r._fresh_env(ordinary["id"])
+        self.assertNotEqual(self.r._routed_harness, "pi")
+        self.r._fresh_env(routed["id"])
+        self.assertEqual(self.r._routed_harness, "pi")
+        self.assertTrue(self.r._card_routed)
+        a = self.r.store.create(self.agent.name, routed["id"], "pi", routed["title"])
+        self.start_fixture_probe(a, "pi")
+        self.assertIn("start_hold_probe", [kind for _, kind, _ in self.r.store.events(a.id)])
+        self.assertTrue(self.r._start_refusal_held(a, "pi"))
+
 
     # -- AC5: a mass refusal gives exactly one alert and no GAVE UP ------------------------------------------
 
@@ -240,7 +315,7 @@ class StartHold(HeadlessStartRefused):
         a = self.held_pair()
         b = self.r.store.get(self.cards["B"][0].id)
         self.clock = t0 + dt.timedelta(minutes=start_hold.PROBE_MINUTES + 1)
-        self.assertFalse(self.r._start_refusal_held(a, "agy"))   # the probe goes through
+        self.start_fixture_probe(a, "agy")
         self.assertTrue(self.r._start_refusal_held(b, "agy"))    # single flight: the next one is held
         # a refused probe: no new alert, still held, the card not given up
         ok, a = self.refuse("A")
@@ -249,7 +324,7 @@ class StartHold(HeadlessStartRefused):
         self.assertEqual(len(self.hold_alerts()), 1)
         # the next probe starts a conversation: the hold of that configuration lifts for every card
         self.clock = t0 + dt.timedelta(minutes=2 * start_hold.PROBE_MINUTES + 1)
-        self.assertFalse(self.r._start_refusal_held(self.r.store.get(a.id), "agy"))
+        self.start_fixture_probe(self.r.store.get(a.id), "agy")
         ok, a = self.refuse("A", stream=FRESH, stderr="", returncode=0)
         self.assertTrue(ok)
         self.assertEqual(start_hold.active(self.r.store, "agy"), {})
@@ -500,7 +575,7 @@ class StartHoldRoute(StartHold):
         b = self.r.store.get(self.cards["B"][0].id)
         self.r._fresh_env(b.task_id)                          # nobody on agy any more: the moved lane probes
         self.assertEqual(self.r._routed_harness, "agy")
-        self.assertFalse(self.r._start_refusal_held(b, "agy"))   # its launch is the probe
+        self.start_fixture_probe(b, "agy")
         self.assertEqual(self.details("start_hold_probe"), [])    # (details read the last refused card's)
         c = self.r.store.get(self.cards["C"][0].id)
         self.assertTrue(self.r._start_refusal_held(c, "agy"))   # single flight: the lane waits for its probe
@@ -538,7 +613,32 @@ class StartHoldModule(HeadlessStartRefused):
 def load_tests(loader, tests, pattern):
     """Only the tests of this file: the fixture class imported above is collected in its own module."""
     suite = unittest.TestSuite()
-    for cls in (StartHold, StartHoldRoute, StartHoldModule):
+    for cls in (StartHold, StartHoldRoute, StartHoldModule, ClearStartHoldCommand):
         for name in sorted(n for n in vars(cls) if n.startswith("test_")):
             suite.addTest(cls(name))
     return suite
+
+
+class ClearStartHoldCommand(unittest.TestCase):
+    def test_cli_previews_and_clears_only_the_named_harness(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = Path(root) / "runner.toml"
+            cfg.write_text(f'[runner]\nmesh_url="http://unused"\nstate_dir={json.dumps(root)}\n')
+            store = Store(Path(root) / "runner.sqlite")
+            self.addCleanup(store.close)
+            for harness in ("pi", "agy"):
+                for card in ("first", "second"):
+                    start_hold.observe(store, harness, "lane", card, "fp", "native CLI failed")
+            argv = ["clear-start-hold", "pi", "--config", str(cfg)]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main([*argv, "--dry-run"]), 0)
+                self.assertTrue(start_hold.active(store, "pi"))
+                self.assertEqual(main(argv), 0)
+                self.assertEqual(main(argv), 1)
+            preview, cleared, absent = map(json.loads, out.getvalue().splitlines())
+            self.assertTrue(preview["would_clear"])
+            self.assertTrue(cleared["cleared"])
+            self.assertFalse(absent["cleared"])
+            self.assertFalse(start_hold.active(store, "pi"))
+            self.assertTrue(start_hold.active(store, "agy"))

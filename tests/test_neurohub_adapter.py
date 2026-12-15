@@ -1,9 +1,14 @@
 """The native CLI process boundary, with real Runner launch, delivery and session reporting."""
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import errno
 import json
+import os
 import sqlite3
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -12,10 +17,12 @@ from uuid import uuid4
 import fakes
 
 from fakes import FakeMesh, task
-from mesh_runner import auth, delivery_requests, interactive, neurohub_work, spend_attribution
-from mesh_runner.adapters import neurohub
+from mesh_runner import auth, delivery_requests, interactive, neurohub_work, spend_attribution, start_hold
+from mesh_runner.adapters import base as adapters_base, neurohub
+from mesh_runner.adapters.base import LaunchProbeDenied
 from mesh_runner.execution_observations import launch_route
-from mesh_runner.runner import make_adapter, make_alt_adapter
+from mesh_runner.runner import AgentRunner, make_adapter, make_alt_adapter
+from mesh_runner.store import Store
 from mesh_runner.runner_messages import UNKNOWN_QUIET_MINUTES
 from mesh_runner.turn_usage import launch_facts
 from test_runner import Bench
@@ -206,6 +213,267 @@ class NeuroHubDelivery(Bench):
         code = interactive.read_delivery(directory, a.id)["returncode"]
         self.r.settle_finished()
         return code, self.current()
+
+    def pi_probe_runner(self, *cards):
+        self.agent.harness = "pi"
+        self.route.write_text("pi")
+        self.gate_variant.write_text("pi:neurohub/claude")
+        self.agent.inline_env.update({
+            neurohub.ACCOUNT_VAR: "neurohub/claude",
+            neurohub.ROUTE_GENERATION_VAR: "1234.6",
+        })
+        self.mesh.tasks.update({card["id"]: card for card in cards})
+        self.adapter = make_adapter(self.agent)
+        runner = self.runner(self.mesh)
+        self.addCleanup(runner.store.db.close)
+        runner.refresh_me()
+
+        opened = datetime(2026, 12, 15, 16, 21, tzinfo=timezone.utc)
+        now = opened + timedelta(minutes=start_hold.PROBE_MINUTES + 1)
+        self.enterContext(patch.object(start_hold, "_now", side_effect=lambda at=None: at or now))
+        fp = runner._start_fingerprint("pi", cards[0]["id"])
+        start_hold.observe(runner.store, "pi", "one", "first", fp, "native CLI failed", now=opened)
+        held, _ = start_hold.observe(runner.store, "pi", "two", "second", fp, "native CLI failed", now=opened)
+        return runner, held
+
+    def test_pi_probe_survives_checkout_fence_and_pre_exec_failures(self):
+        first, second, exec_failure, output_failure, pipe_failure, healthy = (
+            task(n, cat="in_progress") for n in range(1017, 1023)
+        )
+        runner, held = self.pi_probe_runner(first, second, exec_failure, output_failure, pipe_failure, healthy)
+
+        self.agent.inline_env.update(FIXTURE_TASK=first["id"], MESH_RUNNER_TASK=first["id"])
+        with patch.object(runner, "_publish_fence", return_value=False) as fence:
+            self.assertFalse(runner._start_one(first))
+        fence.assert_called_once()
+        self.assertFalse(runner.procs)
+        self.assertTrue(start_hold.probe_available(runner.store, "pi", held))
+
+        self.agent.inline_env.update(FIXTURE_TASK=second["id"], MESH_RUNNER_TASK=second["id"])
+        with patch.object(self.adapter, "spawn", side_effect=LaunchProbeDenied("fixture-denial")) as spawn:
+            self.assertFalse(runner._start_one(second))
+        spawn.assert_called_once()
+        self.assertFalse(runner.procs)
+        self.assertTrue(start_hold.probe_available(runner.store, "pi", held))
+
+        native = Path(self.agent.binary)
+        original_script = native.read_bytes()
+        spawn_real = self.adapter.spawn
+
+        def spawn_with_missing_interpreter(launch, log_path):
+            # Lose the interpreter after the Runner's readiness check.
+            native.write_text(f"#!{self.root / 'absent-python'}\n")
+            try:
+                return spawn_real(launch, log_path)
+            finally:
+                native.write_bytes(original_script)
+
+        self.agent.inline_env.update(FIXTURE_TASK=exec_failure["id"], MESH_RUNNER_TASK=exec_failure["id"])
+        with patch.object(self.adapter, "spawn", side_effect=spawn_with_missing_interpreter):
+            self.assertFalse(runner._start_one(exec_failure))
+        failed, = runner.store.on_task(exec_failure["id"])
+        self.assertIn(
+            ("launch_readiness_held", f"exec-denied:intended-exec-failed:{errno.ENOENT}"),
+            [(kind, detail) for _, kind, detail in runner.store.events(failed.id)],
+        )
+        self.assertFalse(runner.procs)
+        self.assertTrue(start_hold.probe_available(runner.store, "pi", held))
+
+        def spawn_with_unwritable_stderr(launch, log_path):
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.with_suffix(".stderr").mkdir()
+            return spawn_real(launch, log_path)
+
+        self.agent.inline_env.update(FIXTURE_TASK=output_failure["id"], MESH_RUNNER_TASK=output_failure["id"])
+        with patch.object(self.adapter, "spawn", side_effect=spawn_with_unwritable_stderr):
+            with self.assertRaises(IsADirectoryError):
+                runner._start_one(output_failure)
+        self.assertFalse(runner.procs)
+        self.assertTrue(start_hold.probe_available(runner.store, "pi", held))
+
+        popen = subprocess.Popen
+
+        def spawn_without_stdin_pipe(argv, *args, **kwargs):
+            if any(Path(arg).name == "spawn_gate.py" for arg in argv):
+                # Exercise Popen's own pipe setup after Adapter.spawn has prepared its resources.
+                with patch.object(os, "pipe", side_effect=OSError(errno.EMFILE, "fixture stdin pipe failure")):
+                    return popen(argv, *args, **kwargs)
+            return popen(argv, *args, **kwargs)
+
+        self.agent.inline_env.update(FIXTURE_TASK=pipe_failure["id"], MESH_RUNNER_TASK=pipe_failure["id"])
+        with patch.object(subprocess, "Popen", side_effect=spawn_without_stdin_pipe):
+            with self.assertRaisesRegex(OSError, "fixture stdin pipe failure"):
+                runner._start_one(pipe_failure)
+        self.assertFalse(runner.procs)
+
+        self.assert_pi_probe_starts_on_other_lane(healthy, held)
+
+    def assert_pi_probe_starts_on_other_lane(self, healthy, held):
+        second_agent = replace(self.agent, name="second-lane", inline_env={
+            **self.agent.inline_env,
+            "FIXTURE_TASK": healthy["id"], "MESH_RUNNER_TASK": healthy["id"],
+            "FIXTURE_LANE": "second-lane", "MESH_RUNNER_LANE": "second-lane",
+        })
+        other_runner = AgentRunner(self.cfg, second_agent, Store(self.root / "state" / "r.sqlite"),
+                                   mesh=FakeMesh([healthy]), adapter=make_adapter(second_agent))
+        self._runners.append(other_runner)
+        self.addCleanup(other_runner.store.db.close)
+        other_runner.refresh_me()
+        self.assertTrue(start_hold.probe_available(other_runner.store, "pi", held))
+        self.assertTrue(other_runner._start_one(healthy), other_runner.store.on_task(healthy["id"]))
+        launched, = other_runner.store.on_task(healthy["id"])
+        self.assertEqual(other_runner.procs[launched.id].wait(timeout=10), 0)
+        self.assertIn("start_hold_probe", [kind for _, kind, _ in other_runner.store.events(launched.id)])
+        self.assertFalse(start_hold.probe_available(other_runner.store, "pi", held))
+
+    def test_pi_probe_returns_after_confirmed_native_popen_resource_error(self):
+        self.assert_pi_probe_returns_after_gate_resource_error(
+            "native-popen", "native-exec-error", "native-start-failed",
+        )
+
+    def test_pi_probe_returns_after_confirmed_native_stdin_setup_error(self):
+        self.assert_pi_probe_returns_after_gate_resource_error(
+            "native-stdin", "received", "native-prepare-failed",
+        )
+
+    def assert_pi_probe_returns_after_gate_resource_error(self, operation, phase, reason):
+        first, healthy = (task(n, cat="in_progress") for n in (1025, 1026))
+        runner, held = self.pi_probe_runner(first, healthy)
+        self.agent.inline_env.update(FIXTURE_TASK=first["id"], MESH_RUNNER_TASK=first["id"])
+        with self.gate_with_resource_error(operation):
+            self.assertFalse(runner._start_one(first))
+        attempt, = runner.store.on_task(first["id"])
+        journal = interactive.read_delivery(interactive.agent_dir(self.cfg.state_dir, self.agent.name), attempt.id)
+        self.assertEqual(journal["phase"], phase)
+        if phase == "native-exec-error":
+            self.assertEqual(journal["errno"], errno.EMFILE)
+        events = [(kind, detail) for _, kind, detail in runner.store.events(attempt.id)]
+        self.assertIn(("launch_probe_denied", f"{reason}:{errno.EMFILE}"), events)
+        self.assertNotIn("launch_readiness_held", [kind for kind, _ in events])
+        self.assertFalse(runner.procs)
+        self.assertFalse((self.root / "sessions.jsonl").exists())
+        self.assert_pi_probe_starts_on_other_lane(healthy, held)
+
+    def gate_with_resource_error(self, operation):
+        shim = self.root / "gate_with_native_fd_limit.py"
+        shim.write_text('''\
+import os
+import resource
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+gate = sys.argv.pop(1)
+operation = sys.argv.pop(1)
+sys.path.insert(0, str(Path(gate).parent.parent))
+from mesh_runner import spawn_gate
+
+def at_fd_limit(func):
+    def run(*args, **kwargs):
+        limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (3, limit[1]))
+        try:
+            return func(*args, **kwargs)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, limit)
+    return run
+
+if operation == "native-popen":
+    subprocess.Popen = at_fd_limit(subprocess.Popen)
+elif operation == "native-stdin":
+    tempfile.gettempdir()  # Resolve the temp directory before exhausting file descriptors.
+    tempfile.TemporaryFile = at_fd_limit(tempfile.TemporaryFile)
+elif operation == "native-confirmation":
+    write_delivery = spawn_gate.write_delivery
+    def write_journal(directory, key, data):
+        if data["phase"] == "native-exec-confirmed":
+            os.wait()  # Let the native child complete before failing the confirmation.
+            return at_fd_limit(write_delivery)(directory, key, data)
+        return write_delivery(directory, key, data)
+    spawn_gate.write_delivery = write_journal
+raise SystemExit(spawn_gate.main([gate, *sys.argv[1:]]))
+''')
+        popen = subprocess.Popen
+
+        def spawn_with_limited_gate(argv, *args, **kwargs):
+            if len(argv) > 1 and Path(argv[1]).name == "spawn_gate.py":
+                argv = [argv[0], str(shim), argv[1], operation, *argv[2:]]
+            return popen(argv, *args, **kwargs)
+
+        return patch.object(subprocess, "Popen", side_effect=spawn_with_limited_gate)
+
+    def test_pi_probe_stays_claimed_when_supervisor_cannot_record_native_exec(self):
+        card = task(1027, cat="in_progress")
+        runner, held = self.pi_probe_runner(card)
+        self.agent.inline_env.update(FIXTURE_TASK=card["id"], MESH_RUNNER_TASK=card["id"])
+        with self.gate_with_resource_error("native-confirmation"):
+            with self.assertRaisesRegex(RuntimeError, "native-exec-handoff-unconfirmed"):
+                runner._start_one(card)
+        attempt, = runner.store.on_task(card["id"])
+        self.assertEqual(runner.procs[attempt.id].wait(timeout=10), 1)
+        self.assertTrue((self.root / "sessions.jsonl").exists())
+        self.assertFalse(start_hold.probe_available(runner.store, "pi", held))
+
+    def test_pi_probe_stays_claimed_when_exec_handoff_is_unconfirmed(self):
+        card = task(1022, cat="in_progress")
+        runner, held = self.pi_probe_runner(card)
+        self.agent.inline_env.update(FIXTURE_TASK=card["id"], MESH_RUNNER_TASK=card["id"])
+        read_status = adapters_base._read_status_line
+
+        def lose_exec_confirmation(fd):
+            self.assertEqual(json.loads(read_status(fd)), {"exec_confirmed": True})
+            return b""
+
+        with patch.object(adapters_base, "_read_status_line", side_effect=lose_exec_confirmation):
+            with self.assertRaisesRegex(RuntimeError, "native-exec-handoff-unconfirmed"):
+                runner._start_one(card)
+        launched, = runner.store.on_task(card["id"])
+        self.assertEqual(runner.procs[launched.id].wait(timeout=10), 0)
+        self.assertFalse(start_hold.probe_available(runner.store, "pi", held))
+
+    def test_pi_probe_survives_stdin_feeder_start_failure(self):
+        card = task(1023, cat="in_progress")
+        runner, held = self.pi_probe_runner(card)
+        self.agent.inline_env.update(FIXTURE_TASK=card["id"], MESH_RUNNER_TASK=card["id"])
+        start_thread = threading.Thread.start
+
+        def fail_feeder(thread):
+            if thread.name == "adapter-stdin":
+                raise RuntimeError("fixture feeder start failure")
+            return start_thread(thread)
+
+        with patch.object(threading.Thread, "start", fail_feeder):
+            with self.assertRaisesRegex(RuntimeError, "fixture feeder start failure"):
+                runner._start_one(card)
+        attempt, = runner.store.on_task(card["id"])
+        self.assertIsNotNone(runner.procs[attempt.id].poll())
+        self.assertFalse((self.root / "sessions.jsonl").exists())
+        self.assertTrue(start_hold.probe_available(runner.store, "pi", held))
+
+    def test_pi_does_not_send_prompt_after_losing_probe_to_another_lane(self):
+        card = task(1024, cat="in_progress")
+        runner, held = self.pi_probe_runner(card)
+        self.agent.inline_env.update(FIXTURE_TASK=card["id"], MESH_RUNNER_TASK=card["id"])
+        spawn_real = self.adapter.spawn
+
+        other_store = Store(self.root / "state" / "r.sqlite")
+        with closing(other_store.db):
+            def spawn_after_other_claim(launch, log_path):
+                # Another lane wins after the early preview but before our actual claim.
+                self.assertTrue(start_hold.probe(other_store, "pi", held))
+                return spawn_real(launch, log_path)
+
+            with patch.object(self.adapter, "spawn", side_effect=spawn_after_other_claim):
+                self.assertFalse(runner._start_one(card))
+
+        attempt, = runner.store.on_task(card["id"])
+        self.assertEqual((attempt.state, attempt.turns, attempt.pid), ("aborted", 0, 0))
+        self.assertIn(("launch_probe_denied", "harness-start-held"),
+                      [(kind, detail) for _, kind, detail in runner.store.events(attempt.id)])
+        self.assertFalse(runner.procs)
+        self.assertFalse((self.root / "sessions.jsonl").exists())
+        self.assertFalse(start_hold.probe_available(runner.store, "pi", held))
 
     def test_start_resume_and_two_turn_costs(self):
         code, initial = self.run_turn()
