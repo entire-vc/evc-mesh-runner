@@ -287,6 +287,19 @@ class SessionKnown(unittest.TestCase):
         self.assertTrue(ad.session_known(CID, Path("/p"), env))
         self.assertFalse(ad.session_known("../x", Path("/p"), env))
 
+    def test_reads_only_the_selected_account_conversation_store(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            home = root / "home"
+            account_home = root / "account home"
+            for directory in (home, account_home):
+                (directory / ".gemini" / "antigravity-cli" / "conversations").mkdir(parents=True)
+            (account_home / ".gemini" / "antigravity-cli" / "conversations" / f"{CID}.db").touch()
+            ad = AgyAdapter()
+            env = {"HOME": str(home)}
+            self.assertFalse(ad.session_known(CID, root, env))
+            self.assertTrue(ad.session_known(CID, root, {**env, "AGY_HOME": str(account_home)}))
+
 
 class Launching(unittest.TestCase):
     def setUp(self):
@@ -329,6 +342,15 @@ class Launching(unittest.TestCase):
         self.assertEqual(caught.exception.reason, "agy-admission-2-refused:3")
         self.assertEqual(guard.read_text(), str(self.root / "home" / ".gemini"))   # the launch's own home
         self.assertFalse(self.native.exists())
+
+    def test_admission_substitutes_the_account_gemini_dir(self):
+        account_home = self.root / "account home"
+        ready = account_home / ".gemini" / "ready"
+        ready.parent.mkdir(parents=True)
+        ready.touch()
+        ad = self.adapter(["/bin/test", "-f", "{gemini_dir}/ready"])
+        self.assertEqual(ad.admit(self.env), "agy-admission-1-refused:1")
+        self.assertEqual(ad.admit({**self.env, "AGY_HOME": str(account_home)}), "")
 
     def test_without_admission_commands_nothing_starts(self):
         with self.assertRaises(LaunchProbeDenied) as caught:
@@ -647,3 +669,23 @@ class AgyAuthHold(Bench):
         self.assertEqual(a, auth.agy_profile_id({"HOME": "/h1", "OTHER": "v"}))
         self.assertNotEqual(a, auth.agy_profile_id({"HOME": "/h2"}))
         self.assertNotEqual(a, auth.codex_profile_id({"HOME": "/h1"}))
+
+    def test_account_home_has_its_own_fingerprint_and_hold(self):
+        home = self.root / "home"
+        account_home = self.root / "account home"
+        default = auth.agy_profile_id({"HOME": str(home)})
+        selected = auth.agy_profile_id({"HOME": str(home), "AGY_HOME": str(account_home)})
+        self.assertEqual(selected, auth.agy_profile_id({"HOME": str(account_home)}))
+        store = self.runner(FakeMesh([])).store
+        self.assertFalse(auth.held(store, default))
+        auth.hold(store, selected)
+        self.assertTrue(auth.held(store, selected))
+        self.assertFalse(auth.held(store, default))
+
+    def test_login_label_names_the_selected_gemini_home(self):
+        home = self.root / "home"
+        account_home = self.root / "account home"
+        env = {"HOME": str(home)}
+        self.assertEqual(auth.account_label("agy", env), f"agy login {home.resolve() / '.gemini'}")
+        self.assertEqual(auth.account_label("agy", {**env, "AGY_HOME": str(account_home)}),
+                         f"agy login {account_home.resolve() / '.gemini'}")

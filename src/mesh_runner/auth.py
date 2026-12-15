@@ -14,6 +14,7 @@ import shlex
 import uuid
 from pathlib import Path
 
+from .adapters.agy import gemini_dir
 from .store import Store, iso
 
 OWNER = "_runtime"
@@ -56,9 +57,9 @@ def codex_profile_id(env: dict[str, str], profile: str = "") -> str:
 
 
 def agy_profile_id(env: dict[str, str]) -> str:
-    """Fingerprint the Antigravity login a spawn uses: its Gemini home (``$HOME/.gemini``).
+    """Fingerprint the Antigravity login a spawn uses: its selected Gemini directory.
     Credential values never participate."""
-    home = Path(env.get("HOME") or Path.home()) / ".gemini"
+    home = gemini_dir(env)
     return hashlib.sha256(json.dumps(["agy", os.path.realpath(home)]).encode()).hexdigest()[:32]
 
 
@@ -104,7 +105,7 @@ def account_label(harness: str, env: dict[str, str], cwd: Path | None = None) ->
         # This label is persisted and sent to the operator, so omit the URL entirely.
         return "claude API key"
     if harness == "agy":
-        return f"agy login {os.path.realpath(Path(env.get('HOME') or Path.home()) / '.gemini')}"
+        return f"agy login {os.path.realpath(gemini_dir(env))}"
     directory, default, var = _login_dir(harness, env, cwd)
     if os.path.realpath(directory) == os.path.realpath(default):
         return f"{harness} default login ~/{default.name} (no {var})"
