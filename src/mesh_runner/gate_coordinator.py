@@ -66,6 +66,7 @@ from . import wake as wake_mod
 from . import workspace as workspace_mod
 from . import workspace_requests
 from . import workspace_scope
+from .adapters import agy as adapters_agy
 from .adapters import base as adapters_base
 from .adapters import codex as adapters_codex
 from .adapters import neurohub
@@ -293,8 +294,10 @@ class GateCoordinator:
         """Ask the lane's env command for a route the API chat can launch."""
         r = self.runner
         adapters = {r.agent.harness: r.adapter, **r.alt_adapters}
-        supported = [harness for harness, adapter in adapters.items()
-                     if isinstance(adapter, interactive.InteractiveAdapter)]
+        supported_types = (interactive.InteractiveAdapter,)
+        if r.cfg.chat_mcp_command:
+            supported_types += (adapters_agy.AgyAdapter,)
+        supported = [harness for harness, adapter in adapters.items() if isinstance(adapter, supported_types)]
         return self._call("_read_env", self.read_env, chat_harnesses=supported, reason="chat-check")
 
     def read_env(self, task_id: str = "", task_harness: str = "",

@@ -569,7 +569,7 @@ state_dir = "~/.local/state/mesh-runner"
 # comment_wake = "all"                    # "addressed": agents' unaddressed comments do not end a pipeline/MR/merge/card/time/decision wait
 # comment_wake_always_from = []           # author names that always wake, with comment_wake = "addressed"
 
-[chat]                                    # optional: Agent Chat (interactive sessions only, never headless)
+[chat]                                    # optional: Agent Chat (interactive sessions or isolated native agy)
 # enabled = false
 # agents = ["builder"]                    # agents whose chats this runner serves
 # credential_file = "~/.config/mesh-runner/chat.credential"   # runner credential, chmod 600
@@ -583,7 +583,8 @@ state_dir = "~/.local/state/mesh-runner"
                                           # with the agent can then make it use them
 # mcp_command = ["/usr/local/bin/evc-mesh-mcp", "--transport", "stdio"]   # Mesh MCP of a chat, run with the
 #                                         # thread's token (MESH_CHAT_TOKEN_FILE), never the agent key; it
-#                                         # replaces the profile's `evc-mesh` server in the session
+#                                         # replaces the profile's `evc-mesh` server in the session.
+#                                         # Required to offer native agy to the API chat router.
 # mcp_url = ""                            # MESH_API_URL for it; empty = [runner] mesh_url
 
 [gitlab]                                  # optional: pipeline/mr waits

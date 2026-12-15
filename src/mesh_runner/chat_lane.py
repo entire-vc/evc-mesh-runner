@@ -45,7 +45,7 @@ class ChatLane:
         return getattr(self.owner, "_routed_harness", "") or self.owner.agent.harness
 
     def read_env(self, *, for_chat: bool = False) -> dict:
-        """Read the session environment, asking for an interactive route for API Chat."""
+        """Read the session environment, asking for a supported route for API Chat."""
         return self.owner._read_chat_env() if for_chat else self.owner._read_env()
 
     def route_env(self, raw: dict, *, for_chat: bool = False) -> tuple[dict, str, object]:
