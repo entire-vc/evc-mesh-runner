@@ -237,62 +237,56 @@ class IgnoredCleanup(unittest.TestCase):
         self.assertEqual(done['errors'], 0)
         self.assertEqual(self.run_prune(idle_hours=24)['skipped'], {'nothing-to-prune': 2, 'leased': 1})
 
-    def test_runner_flag_off_skips_cleanup(self):
+    def test_periodic_pass_leaves_ignored_directories_untouched(self):
         from mesh_runner.runner import Runner
         runner = Runner.__new__(Runner)
-        # the periodic pass always runs (checkpoint cleanup is unconditional); this option only adds
-        # the regenerable-directory cleanup to it
-        runner.cfg = type('C', (), {'ignored_cleanup': False, 'ignored_cleanup_idle_hours': 0,
-                                    'ignored_cleanup_interval_minutes': 1, 'checkpoint_gc_grace_hours': 24.0,
+        # the periodic pass always runs (checkpoint cleanup is unconditional); pruned ignored_cleanup never runs automatically
+        runner.cfg = type('C', (), {'ignored_cleanup_interval_minutes': 1, 'checkpoint_gc_grace_hours': 24.0,
                                     'checkpoint_budget_gb': 0.0, 'pool_root': self.pool.root.parent})()
         runner._ignored_next = 0.0
-        runner.ignored_freed_bytes = 0
+        runner.checkpoint_gc_freed_bytes = 0
         runner.agents = [type('A', (), {'pool': self.pool, 'agent': type('N', (), {'name': 'x'})()})()]
         slot = self.slot()
         runner._prune_ignored_if_due()
         runner._ignored_worker.join(30)
         self.assertTrue((slot / 'node_modules' / 'blob').exists())
-        self.assertEqual(runner.ignored_freed_bytes, 0)
-        runner.cfg.ignored_cleanup = True
-        runner._ignored_next = 0.0                  # the next pass is due
-        runner._prune_ignored_if_due()
-        runner._ignored_worker.join(30)
-        self.assertFalse((slot / 'node_modules').exists())
-        self.assertGreater(runner.ignored_freed_bytes, 0)
 
-    def test_cleanup_is_off_by_default(self):
+    def test_retired_cleanup_option_is_pruned_and_ignored(self):
+        import dataclasses
         from mesh_runner.config import RunnerConfig as Config
-        self.assertFalse(Config.__dataclass_fields__['ignored_cleanup'].default)
-        # no longer a [runner] option: the loader never reads it, so a file cannot turn cleanup on
+        self.assertNotIn('ignored_cleanup', {f.name for f in dataclasses.fields(Config)})
         from mesh_runner import config
         self.assertIn('ignored_cleanup', config.RETIRED_RUNNER_OPTIONS)
         cfg = self.root / 'on.toml'
         cfg.write_text('[runner]\nmesh_url = "x"\nstate_dir = "%s"\nignored_cleanup = true\n' % self.root)
         with self.assertLogs('mesh_runner', 'WARNING'):
-            self.assertFalse(config.load(cfg).ignored_cleanup)
+            self.assertFalse(hasattr(config.load(cfg), 'ignored_cleanup'))
 
     def test_slow_pools_share_one_deadline_and_never_block_the_loop(self):
         from mesh_runner.runner import Runner
         seen = []
 
-        def slow(pool, idle_hours, apply, deadline):
+        def slow(pool, grace_hours, apply, deadline):
             seen.append(deadline)
             time.sleep(0.3)
             return {'freed_bytes': 1}
         runner = Runner.__new__(Runner)
-        runner.cfg = type('C', (), {'ignored_cleanup': True, 'ignored_cleanup_idle_hours': 0,
-                                    'ignored_cleanup_interval_minutes': 1})()
+        runner.cfg = type('C', (), {'checkpoint_gc_grace_hours': 24.0,
+                                    'ignored_cleanup_interval_minutes': 1,
+                                    'checkpoint_budget_gb': 0.0,
+                                    'pool_root': self.root})()
         runner._ignored_next = 0.0
-        runner.ignored_freed_bytes = 0
+        runner.checkpoint_gc_freed_bytes = 0
         runner.agents = [type('A', (), {'pool': None, 'agent': type('N', (), {'name': f'x{i}'})()})() for i in range(4)]
-        with patch('mesh_runner.pool_ops.prune_ignored', slow):
+        with patch('mesh_runner.pool_ops.prune_checkpoints', slow), \
+                patch('mesh_runner.pool_ops.compact_checkpoints', return_value={'freed_bytes': 0}):
             t0 = time.monotonic()
             runner._prune_ignored_if_due()
             self.assertLess(time.monotonic() - t0, 0.2)          # main loop is not held
             runner._ignored_worker.join(10)
         self.assertEqual(len(seen), 4)
         self.assertEqual(len(set(seen)), 1)                      # one budget, not one per agent
-        self.assertEqual(runner.ignored_freed_bytes, 4)
+        self.assertEqual(runner.checkpoint_gc_freed_bytes, 4)
 
     def test_symlinked_slot_or_ancestor_is_refused(self):
         slot = self.slot('a')

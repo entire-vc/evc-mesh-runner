@@ -16,13 +16,19 @@ from pathlib import Path
 
 from .interactive import (Tmux, delivery_path, read_delivery, read_meta, read_progress,
                           pid_alive, session_name, meta_path, progress_path)
+from .adapters import registry as adapters_registry
 from .adapters.base import group_alive, precise_stamp
+from .adapters.interactive_dialect import CODEX_DIALECT, TAKEN_THEN_FAILED
 from .platform_boundary import PlatformBoundary, default_platform
 from .qa_assignment import native_session_in_argv
-from .tui_driver import Driver, DriverError, _exact
+from .tui_driver import Driver, DriverError
 
 
 START_LINE = re.compile(r"exited during start-up, starting again \(\d+/\d+\) in \d+s: Error: .*failed during TUI bootstrap")
+
+
+def _dialect_for(harness: object):
+    return adapters_registry.interactive_dialect(harness if isinstance(harness, str) else '')
 
 
 def legacy_bootstrap_unsent(journal: dict, intent: dict, other_sessions: frozenset = frozenset()) -> bool:
@@ -31,7 +37,8 @@ def legacy_bootstrap_unsent(journal: dict, intent: dict, other_sessions: frozens
     rollout bound, the driver's own stderr names typed bootstrap failures and never a finished turn, and no
     codex rollout for this cwd appeared after the send-intent (any candidate leaves it pending). A rollout whose
     id is the bound session of a DIFFERENT attempt (`other_sessions`) belongs to that attempt, not to this send."""
-    if journal.get('harness') != 'codex' or journal.get('session_id') or journal.get('rollout'):
+    dialect = _dialect_for(journal.get('harness'))
+    if dialect is None or not dialect.supports_bootstrap_unsent or journal.get('session_id') or journal.get('rollout'):
         return False
     try:
         stderr = Path(intent['log_path']).with_suffix('.stderr').read_text(errors='replace')
@@ -53,8 +60,10 @@ def unbound_bootstrap_proof(directory: Path, key: str, intent: dict, other_sessi
         if journal.get('token') != intent.get('token') or journal.get('sha256') != intent.get('sha256'):
             return False
         if journal.get('phase') == 'bootstrap-failed':
-            return bool(journal.get('bootstrap_error')) and journal.get('harness') == 'codex' \
-                and not journal.get('session_id') and not journal.get('rollout')
+            dialect = _dialect_for(journal.get('harness'))
+            return (bool(journal.get('bootstrap_error')) and dialect is not None
+                    and dialect.supports_bootstrap_unsent
+                    and not journal.get('session_id') and not journal.get('rollout'))
         return journal.get('phase') not in ('reserved', 'received') and legacy_bootstrap_unsent(
             journal, {**intent, 'directory': str(directory), 'key': key}, other_sessions)
     except (OSError, ValueError, KeyError, TypeError):
@@ -69,8 +78,10 @@ def _quota_unsent(journal: dict, intent: dict) -> bool:
         digest = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
     except UnicodeError:
         return False
+    j_dialect = _dialect_for(journal.get('harness'))
+    i_dialect = _dialect_for(intent.get('harness'))
     return (journal.get('phase') == 'pre-send-failed' and journal.get('failure_kind') == 'quota'
-            and journal.get('harness') == 'claude' and intent.get('harness') == 'claude'
+            and j_dialect is not None and j_dialect is i_dialect and j_dialect.records_presend_quota_failure
             and digest == intent.get('sha256'))
 
 
@@ -87,9 +98,11 @@ def proven_quota_unsent(directory: Path, key: str, intent: dict) -> bool:
 def _busy_unsent(journal: dict, intent: dict) -> bool:
     """A typed idle timeout from before send-intent, bound to the exact prompt and harness."""
     prompt = intent.get('prompt')
+    j_dialect = _dialect_for(journal.get('harness'))
+    i_dialect = _dialect_for(intent.get('harness'))
     return (journal.get('phase') == 'pre-send-failed' and journal.get('failure_kind') == 'busy'
-            and journal.get('harness') in ('claude', 'codex')
-            and journal.get('harness') == intent.get('harness') and isinstance(prompt, str)
+            and j_dialect is not None and j_dialect is i_dialect
+            and isinstance(prompt, str)
             and hashlib.sha256(prompt.encode('utf-8')).hexdigest() == intent.get('sha256'))
 
 
@@ -97,11 +110,13 @@ def legacy_journal_unsent(journal: dict, intent: dict) -> bool:
     """Exact legacy non-delivery proof, including the pending UTF-8 bytes."""
     try:
         prompt, token, digest = intent.get('prompt'), intent.get('token'), intent.get('sha256')
+        dialect = _dialect_for(intent.get('harness'))
         return (set(journal) == {'version', 'token', 'sha256', 'phase'}
                 and type(journal['version']) is int and journal['version'] == 1
                 and journal['phase'] in ('reserved', 'received')
                 and type(intent.get('version')) is int and intent['version'] == 1
-                and intent.get('kind') == 'interactive' and intent.get('harness') == 'claude'
+                and intent.get('kind') == 'interactive'
+                and dialect is not None and dialect.supports_legacy_journal_unsent
                 and intent.get('retryable') is True and intent.get('resume') is True
                 and isinstance(intent.get('session_id'), str) and bool(intent['session_id'])
                 and isinstance(token, str) and bool(token) and journal['token'] == token
@@ -182,23 +197,15 @@ def _session_process_absent(session_id: str, key: str) -> bool:
 
 def native_writer_stopped(directory: Path, key: str, intent: dict, harness: str, agent: str, tmux: Tmux) -> bool:
     """An operator token on a terminal row must also exclude its identifiable native writer."""
+    dialect = _dialect_for(harness)
+    if dialect is None:
+        return False
     try:
         journal = read_delivery(directory, key)
     except (OSError, ValueError):
         journal = {}
     try:
-        binding = {'harness': harness, 'token': intent['token'], 'sha256': intent['sha256']}
-        registered = intent.get('session_id')
-        session = journal.get('session_id')
-        if harness == 'claude' and intent.get('harness') == harness and registered:
-            # Claude receives this UUID in its launch argv. Preserve any conflicting journal evidence.
-            session = registered
-            binding['session_id'] = registered
-            if any(journal.get(field) not in (None, '', value) for field, value in binding.items()):
-                return False
-        elif (any(journal.get(field) != value for field, value in binding.items())
-              or registered not in (None, '', session)):
-            return False
+        session = dialect.resolve_bound_session_id(journal, intent)
         if (not isinstance(session, str)
                 or re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', session) is None):
             return False
@@ -228,17 +235,19 @@ def legacy_processes_stopped(directory: Path, key: str, intent: dict, agent: str
         except OSError:
             return False
     progress, meta = read_progress(directory, key), read_meta(directory, key)
+    meta_dialect = _dialect_for(meta.get('harness'))
+    legacy_harness_ok = meta_dialect is not None and meta_dialect.supports_legacy_journal_unsent
     driver = progress.get('pid')
     if present == [False, True]:
         # Ordinary cleanup removes DONE progress before retiring the idle
         # session metadata. Extra matching idle metadata is not a live writer;
         # window and complete session/attempt process absence remain mandatory.
-        if (meta.get('session_id') != intent['session_id'] or meta.get('harness') != 'claude'
+        if (meta.get('session_id') != intent['session_id'] or not legacy_harness_ok
                 or type(meta.get('busy_pid')) is not int or meta['busy_pid'] != 0):
             return False
     elif any(present):
         if (type(driver) is not int or driver <= 0 or progress.get('phase') != 'done'
-                or meta.get('session_id') != intent['session_id'] or meta.get('harness') != 'claude'
+                or meta.get('session_id') != intent['session_id'] or not legacy_harness_ok
                 or type(meta.get('busy_pid')) is not int or meta['busy_pid'] not in (0, driver)
                 or pid_alive(driver) or group_alive(driver)):
             return False
@@ -295,7 +304,10 @@ def unknown_restored_unsent(db, directory: Path, key: str, agent: str, tmux: Tmu
     try:
         row = db.execute('SELECT state,pid,harness,session_id,workspaces,wait FROM attempts '
                          'WHERE id=? AND agent=?', (key, agent)).fetchone()
-        if not row or tuple(row[:4]) != ('unknown', 0, 'claude', ''):
+        if not row:
+            return False
+        dialect = _dialect_for(row[2])
+        if (row[0], row[1], row[3]) != ('unknown', 0, '') or dialect is None or not dialect.supports_legacy_journal_unsent:
             return False
         paths, wait = json.loads(row[4]), json.loads(row[5])
         intent = wait.get('interactive_prompt_intent')
@@ -312,7 +324,6 @@ _NEEDS_NATIVE = ("the exact native acceptance record for this token and prompt h
 # The driver itself saw the session take the prompt (journal phase ``accepted``), but the session ended without
 # the native record of it: the turn ran and failed. Still unknown and never replayed, yet not the same event as
 # a prompt that may never have gone in (such failures used to be labelled as the other).
-TAKEN_THEN_FAILED = 'prompt-taken-session-failed'
 EXPLAIN = {
     TAKEN_THEN_FAILED: ("the driver saw the session take the prompt, then the session ended without "
                         + _NEEDS_NATIVE + "; the turn ran and failed, its result is unknown"),
@@ -406,7 +417,8 @@ def recover(directory: Path, key: str, intent: dict, agent: str, tmux: Tmux,
     if journal.get('phase') == 'bootstrap-failed' and journal.get('bootstrap_error'):
         return 'unsent'                    # the driver proved the window died before it could take input
     harness = journal.get('harness')
-    if harness not in ('claude', 'codex'):
+    dialect = _dialect_for(harness)
+    if dialect is None:
         return 'native-contract-unavailable'
     # Recovery uses only explicit journal paths, never an ambient account/profile.
     d = Driver(harness, agent, directory, tmux, 0, Path(journal['cwd']),
@@ -425,43 +437,12 @@ def recover(directory: Path, key: str, intent: dict, agent: str, tmux: Tmux,
                 journal, {**intent, 'directory': str(directory), 'key': key}, other_sessions):
             return 'unsent'
         return 'session-unbound'
-    if harness == 'codex':
-        return recover_codex(d, journal, native, base, sid, intent)
-    submits = [(i, e) for i, e in enumerate(native[base:], base)
-               if e.get('hook_event_name') == 'UserPromptSubmit']
-    ours = [(i, e) for i, e in submits if e.get('session_id') == sid and e.get('prompt_id')
-            and _exact(str(e.get('prompt') or '')) == _exact(intent['prompt'])]
-    if len(ours) != 1:
-        return TAKEN_THEN_FAILED if not ours and journal.get('phase') == 'accepted' else 'acceptance-unproven'
-    index, submitted = ours[0]
-    if any(i > index for i, _ in submits):
-        return 'later-native-prompt'
-    ends = [e for e in native[index + 1:] if e.get('hook_event_name') in ('Stop', 'StopFailure')
-            and e.get('session_id') == sid and e.get('prompt_id') == submitted['prompt_id']]
-    if not ends:
-        return 'native-running-or-incomplete'
-    end = ends[-1]
-    d.meta = dict(journal.get('meta') or {})
-    if d.meta.get('transcript') and end.get('transcript_path') != d.meta['transcript']:
-        return 'transcript-mismatch'
-    d.prompt, d.prompt_id, d.turn_offset = intent['prompt'], submitted['prompt_id'], journal['offset']
-    if d.window_state() == 'alive':
-        if d.busy():
-            return 'native-running-or-incomplete'
-        size = d.transcript_size()
-        time.sleep(d.t['settle'])
-        if d.busy() or d.transcript_size() != size:
-            return 'native-running-or-incomplete'
-    if d.read_events() != native:
-        return 'native-evidence-changing'
-    try:
-        d.emit_claude({'event': end, 'offset': journal['offset'], 'totals': {}})
-    except DriverError:
-        return 'native-result-incomplete'
-    d.emit({'type': 'mesh_runner.prompt_ack', 'token': intent['token'], 'sha256': intent['sha256'],
-            'recovered_from': 'claude.session-prompt-id-stop'})
-    persist_result(d, intent)
-    return 'completed'
+    return dialect.recover_turn(
+        d, journal, native, base, sid, intent,
+        sleep_fn=lambda secs: time.sleep(secs),
+        persist_fn=lambda: persist_result(d, intent),
+        driver_error_cls=DriverError,
+    )
 
 
 def persist_result(d: Driver, intent: dict) -> None:
@@ -483,148 +464,27 @@ def persist_result(d: Driver, intent: dict) -> None:
 
 
 def recover_codex(d: Driver, journal: dict, native: list[dict], base: int, sid: str, intent: dict) -> str:
-    # notify is terminal evidence only. A busy-screen transition never proves
-    # delivery, and a rollout task end alone does not identify its user prompt.
-    notes = [e for e in native[base:] if e.get('type') == 'agent-turn-complete'
-             and e.get('thread-id') == sid]
-    if not any(e.get('type') == 'agent-turn-complete' for e in native[base:]):
-        failed = recover_codex_failed_turn(d, journal, native, sid, intent)
-        if failed is not None:
-            return failed
-    ours = [e for e in notes if e.get('turn-id') and isinstance(e.get('input-messages'), list)
-            and e['input-messages'] and isinstance(e['input-messages'][-1], str)
-            and _exact(e['input-messages'][-1]) == _exact(intent['prompt'])]
-    if len(ours) != 1:
-        return TAKEN_THEN_FAILED if not ours and journal.get('phase') == 'accepted' else 'codex-acceptance-unproven'
-    end = ours[0]
-    if notes != [end]:
-        return 'later-native-prompt'
-    if journal.get('turn_id') and journal['turn_id'] != end['turn-id']:
-        return 'codex-turn-mismatch'
-    cursor, rollout = journal.get('rollout_cursor'), journal.get('rollout')
-    if type(cursor) is not int or cursor < 0 or not rollout:
-        return 'codex-rollout-unbound'
-    raw = Path(rollout).read_bytes()
-    if len(raw) < cursor or hashlib.sha256(raw[:cursor]).hexdigest() != journal.get('rollout_prefix'):
-        return 'codex-rollout-cursor-mismatch'
-    lines = raw[cursor:].splitlines()
-    starts = [d.codex_task_start(line) for line in lines if d.codex_task_start(line) is not None]
-    ends = [d.codex_task_end(line) for line in lines if d.codex_task_end(line) is not None]
-    if starts != [end['turn-id']] or len(ends) != 1 or ends[0]['error']:
-        return 'codex-native-turn-incomplete'
-    if ends[0]['message'] != end.get('last-assistant-message'):
-        return 'codex-native-result-mismatch'
-    d.meta = dict(journal.get('meta') or {})
-    d.prompt, d.turn_id = intent['prompt'], end['turn-id']
-    d.rollout, d.scan_from = rollout, cursor
-    if d.rollout_thread() != sid:
-        return 'codex-native-session-mismatch'
-    if d.window_state() == 'alive':
-        if d.busy():
-            return 'native-running-or-incomplete'
-        time.sleep(d.t['settle'])
-        if d.busy() or Path(rollout).read_bytes() != raw:
-            return 'native-evidence-changing'
-    if d.read_events() != native:
-        return 'native-evidence-changing'
-    d.emit_codex({'event': end, 'totals': journal.get('totals') or {}})
-    d.emit({'type': 'mesh_runner.prompt_ack', 'token': intent['token'], 'sha256': intent['sha256'],
-            'recovered_from': 'codex.session-turn-notify-rollout'})
-    persist_result(d, intent)
-    return 'completed'
+    return CODEX_DIALECT.recover_turn(
+        d, journal, native, base, sid, intent,
+        sleep_fn=lambda secs: time.sleep(secs),
+        persist_fn=lambda: persist_result(d, intent),
+        driver_error_cls=DriverError,
+    )
 
 
 def _codex_user_text(line: bytes) -> str | None:
     """Extract a text-only user message. Invalid user content rejects the whole proof."""
-    if b'"response_item"' not in line or b'"user"' not in line:
-        return None
-    rec = json.loads(line)
-    item = rec.get('payload') if isinstance(rec, dict) and rec.get('type') == 'response_item' else None
-    if not isinstance(item, dict) or item.get('type') != 'message' or item.get('role') != 'user':
-        return None
-    content = item.get('content')
-    if not isinstance(content, list) or not content or not all(
-            isinstance(part, dict) and set(part) == {'type', 'text'}
-            and part['type'] in ('input_text', 'text') and isinstance(part['text'], str)
-            for part in content):
-        raise ValueError('user message is not exclusively typed text')
-    return ''.join(part['text'] for part in content)
+    return CODEX_DIALECT.rollout_user_text(line)
 
 
 def _typed_codex_error(error) -> bool:
-    """Codex's typed task error: exactly ``message`` and ``codex_error_info``, both non-empty strings.
-    Any other shape (a bare string, a dict missing a field or carrying others) is not a typed refusal."""
-    return (isinstance(error, dict) and set(error) == {'message', 'codex_error_info'}
-            and all(isinstance(error[k], str) and error[k].strip() for k in error))
+    """Codex's typed task error: exactly ``message`` and ``codex_error_info``, both non-empty strings."""
+    return CODEX_DIALECT.typed_error(error)
 
 
 def recover_codex_failed_turn(d: Driver, journal: dict, native: list[dict], sid: str, intent: dict) -> str | None:
-    """Codex calls its notify only for a task that finished with a message. A turn the provider refused
-    (2026-11-10: HTTP 400 for every turn of an outdated CLI) ends within a second with a typed
-    ``task_complete.error`` and no notify, so the live driver may never see it busy and the send stays
-    unproven. The bound rollout is then the native acceptance record: after the journal's verified cursor
-    exactly one task, holding exactly one user message equal to this prompt, ended with a typed error and
-    no model output. Anything else (no such record, a second task or prompt, model output, an abort, an
-    unreadable line) returns None and the caller keeps the notify rule."""
-    cursor, rollout = journal.get('rollout_cursor'), journal.get('rollout')
-    if type(cursor) is not int or cursor < 0 or not rollout:
-        return None
-    try:
-        raw = Path(rollout).read_bytes()
-    except OSError:
-        return None                      # a gone or unreadable rollout proves nothing
-    if len(raw) < cursor or hashlib.sha256(raw[:cursor]).hexdigest() != journal.get('rollout_prefix'):
-        return None
-    starts, users, ends = [], [], []
-    try:
-        for index, line in enumerate(raw[cursor:].splitlines()):
-            if not line.strip():
-                continue
-            if d.codex_turn_aborted(line) is not None or d.codex_reply(line):
-                return None
-            started = d.codex_task_start(line)
-            if started is not None:
-                starts.append((index, started))
-                continue
-            text = _codex_user_text(line)
-            if text is not None:
-                users.append((index, text))
-                continue
-            if b'"task_complete"' in line:
-                payload = json.loads(line).get('payload') or {}
-                ends.append((index, payload, d.codex_task_end(line)))
-    except (ValueError, AttributeError):
-        return None
-    if len(starts) != 1 or len(users) != 1 or len(ends) != 1:
-        return None
-    (s_at, turn), (u_at, text), (e_at, payload, end) = starts[0], users[0], ends[0]
-    if (not turn or not s_at < u_at < e_at or _exact(text) != _exact(intent['prompt'])
-            or end is None or not end['error'] or end['message'] or not _typed_codex_error(payload.get('error'))
-            or payload.get('turn_id') != turn
-            or (journal.get('turn_id') and journal['turn_id'] != turn)):
-        return None
-    d.meta = dict(journal.get('meta') or {})
-    d.prompt, d.turn_id = intent['prompt'], turn
-    d.rollout, d.scan_from = rollout, cursor
-    if d.rollout_thread() != sid:
-        return None
-    if d.window_state() == 'alive':
-        if d.busy():
-            return 'native-running-or-incomplete'
-        time.sleep(d.t['settle'])
-        try:
-            changed = d.busy() or Path(rollout).read_bytes() != raw
-        except OSError:
-            return 'native-evidence-changing'
-        if changed:
-            return 'native-evidence-changing'
-    if d.read_events() != native:
-        return 'native-evidence-changing'
-    why = 'no model output; ' + end['error']
-    d.emit_codex({'event': {'type': 'agent-turn-complete', 'thread-id': sid, 'turn-id': turn,
-                            'last-assistant-message': '', 'no-reply': why},
-                  'totals': journal.get('totals') or {}})
-    d.emit({'type': 'mesh_runner.prompt_ack', 'token': intent['token'], 'sha256': intent['sha256'],
-            'recovered_from': 'codex.session-rollout-failed-turn'})
-    persist_result(d, intent)
-    return 'completed'
+    return CODEX_DIALECT.recover_failed_turn(
+        d, journal, native, sid, intent,
+        sleep_fn=lambda secs: time.sleep(secs),
+        persist_fn=lambda: persist_result(d, intent),
+    )

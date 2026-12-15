@@ -17,7 +17,7 @@ log = logging.getLogger("mesh_runner")
 EXIT_OK, EXIT_CONFIG, EXIT_RUNNING = 0, 2, 3
 BACKOFF_FIRST, BACKOFF_CAP = 1.0, 300.0
 HEALTHY_AFTER = 60.0           # a process that ran this long restarts at once, not after the backoff it had
-STOP_GRACE = 15.0              # SIGTERM to SIGKILL; the editor drains within 10 s
+STOP_GRACE = 15.0              # SIGTERM to SIGKILL
 LOG_ROTATE_BYTES = 10 * 1024 * 1024
 
 

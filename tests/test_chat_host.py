@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -6,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fake_chat_mesh import FakeChatMesh
+from test_agy_adapter import CID, FRESH
 from mesh_runner import config
 from mesh_runner.chat_delivery import DriverDelivery, window_key
 from mesh_runner.chat_host import ChatHost, ChatRefused, make_plan, session_id_for
@@ -321,6 +323,64 @@ print("MESH_RUNNER_HARNESS=agy")
                          [("error", "acp_read_only_unsupported", False)])
         popen.assert_not_called()
         self.assertEqual(pool.mock_calls, [])
+
+
+class AgyDelivery(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.state = Path(root.name)
+        self.cli = self.state / "stream.py"
+        stream = "\n".join(map(json.dumps, FRESH))
+        self.cli.write_text(f"#!{sys.executable}\nimport sys\n"
+                            "assert '--print=the question' in sys.argv or sys.stdin.read() == 'the question'\n"
+                            f"print({stream!r})\n")
+        self.cli.chmod(0o700)
+
+    def test_chat_turn_posts_what_the_routed_agy_driver_yields(self):
+        mesh = FakeChatMesh()
+        client = ChatClient("https://mesh.test", "secret", opener=mesh)
+        queued = mesh.queue_turn()
+        turn = client.claim(["agent-1"])["turns"][0]
+        plan = lambda _: ([str(self.cli)], self.state, {}, "the question", "agy")
+        delivery = DriverDelivery("claude", plan, self.state / "logs", poll=0.02)
+        with self.assertNoLogs("mesh_runner.chat_delivery", level="WARNING"):
+            outcome = ChatTurnRunner(client, delivery).run(turn)
+
+        self.assertEqual((outcome.state, queued["state"], queued["text"]), ("done", "done", "OK\n"))
+        self.assertEqual([ev["type"] for ev in queued["events"]],
+                         ["session", "text_delta", "text_delta", "usage", "final"])
+        self.assertEqual(queued["events"][0]["session_id"], CID)
+        self.assertEqual(queued["events"][-2]["tokens_in"], 9500)
+        self.assertEqual(queued["events"][-1]["stop_reason"], "end_turn")
+
+    def test_answer_desk_finishes_a_native_agy_turn_and_records_its_session(self):
+        from mesh_runner.adapters.agy import AgyAdapter
+        from mesh_runner.answer_desk import AnswerDesk, _native_dir, thread_of
+        from mesh_runner.interactive import read_meta
+        from mesh_runner.store import Store
+
+        adapter = AgyAdapter(binary=str(self.cli))
+        lane = runner(self.state, adapter)
+        lane.agent.name = "lead"
+        lane.launch_mode = "headless"
+        lane._routed_harness = "agy"
+        lane._read_env = lambda: {}
+        lane._route_env = lambda env: (env, "agy", None)
+        lane.cfg.cardless_question_lanes = ["lead"]
+        lane.cfg.interactive_max_sessions = 2
+        store = Store(self.state / "desk.sqlite")
+        self.addCleanup(store.db.close)
+        tmux = SimpleNamespace(all_windows=lambda: [])  # external tmux has no sessions on the fixture host
+        desk = AnswerDesk(lane.cfg, [lane], store, tmux=tmux)
+        desk._set("lead", "request-id", {"state": "queued"})
+        with self.assertNoLogs("mesh_runner.chat_delivery", level="WARNING"):
+            ended = desk._drive(lane, "request-id", "task-id", "the question")
+
+        self.assertEqual(ended, "end_turn")
+        self.assertTrue(desk._get("lead", "request-id")["first_turn"])
+        meta = read_meta(_native_dir(self.state, "lead"), window_key(thread_of("task-id")))
+        self.assertEqual((meta["session_id"], meta["harness"]), (CID, "agy"))
 
 
 class Confinement(unittest.TestCase):

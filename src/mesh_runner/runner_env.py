@@ -273,6 +273,43 @@ LAUNCH_OBS_TTL = 60.0
 REPO_PREFLIGHT = "repo_preflight"
 REPO_HOLD_RECHECK_SECONDS = 600
 GATE_SEEN_MARK = marks.MarkKey("gate_seen", scope=marks.TASK_SCOPE, codec=marks.BOOL, default=False)
+OUTAGE_SINCE_MARK = marks.MarkKey("outage_since", scope=marks.TASK_SCOPE, codec=marks.ISO, default=None)
+AUTH_LAUNCH_MARK = marks.MarkKey("auth_launch", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+START_PAUSE_MARK = marks.MarkKey(START_PAUSE, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+START_REFUSED_MARK = marks.MarkKey(START_REFUSED, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default_factory=dict)
+API_SPEND_MARK = marks.MarkKey("api_spend", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+TURN_LAUNCH_MARK = marks.MarkKey("turn_launch", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+GATE_MARK = marks.MarkKey("gate", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+CAP_WAIT_MARK = marks.MarkKey(CAP_WAIT, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+CAP_OBSERVATION_MARK = marks.MarkKey("cap_observation", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+CAP_REASSIGNED_MARK = marks.MarkKey(CAP_REASSIGNED, scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+HANDBACK_WAIT_MARK = marks.MarkKey(HANDBACK_WAIT, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+GAVE_UP_REFED_MARK = marks.MarkKey(GAVE_UP_REFED, scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+QUOTA_ADMISSION_REQUIRED_MARK = marks.MarkKey(
+    "quota_admission_required", scope=marks.TASK_SCOPE, codec=marks.STR, default=""
+)
+CHILDREN_MARK = marks.MarkKey("children", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+LAUNCH_READINESS_HOLD_MARK = marks.MarkKey(
+    "launch_readiness_hold", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None
+)
+NEUROHUB_TEXT_RULE_MARK = marks.MarkKey("neurohub_text_rule", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+NEUROHUB_WORK_RULE_MARK = marks.MarkKey("neurohub_work_rule", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+WORKSPACE_SCOPE_MARK = marks.MarkKey("workspace_scope", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+ADMISSION_NOTICE_MARK = marks.MarkKey(ADMISSION_NOTICE, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+OWNERSHIP_LOSS_MARK = marks.MarkKey(OWNERSHIP_LOSS, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+TURN_CAP_CARRY_MARK = marks.MarkKey(TURN_CAP_CARRY, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+MOVED_NOTICE_MARK = marks.MarkKey(MOVED_NOTICE, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+WORKSPACE_READY_HOLD_MARK = marks.MarkKey(
+    "workspace_ready_hold", scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None
+)
+MET_WAKE_MARK = marks.MarkKey("met_wake", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+RECHECK_WAKE_MARK = marks.MarkKey("recheck_wake", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+TURN_WORK_MARK = marks.MarkKey("turn_work", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+NO_OUTCOME_WINDOW_MARK = marks.MarkKey(NO_OUTCOME_WINDOW, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+CONTEXT_ROTATE_KEY = marks.MarkKey(CONTEXT_ROTATE_MARK, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+EDGE_REMOVED_PREFIX = marks.MarkKey("card_edge_user_removed", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
+CHECKOUT_PENDING_MARK = marks.MarkKey(CHECKOUT_PENDING, scope=marks.TASK_SCOPE, codec=marks.JSON_DICT, default=None)
+REVIEW_GATE_HOLD_MARK = marks.MarkKey("review_gate_hold", scope=marks.TASK_SCOPE, codec=marks.ISO, default=None)
 
 
 def cycle_signature(target8: str, other_task_id: str, other_wait: dict) -> str:

@@ -2,7 +2,7 @@
 
     mesh-runner run    --config runner.toml     # service loop
     mesh-runner once   --config runner.toml     # one tick, print status
-    mesh-runner service chat|editor|gmail --config runner.toml   # one side service as its own process (service_processes)
+    mesh-runner service chat|gmail --config runner.toml   # one side service as its own process (service_processes)
     mesh-runner status --config runner.toml     # attempts from the local registry, no Mesh calls
     mesh-runner plan   --config runner.toml     # dry run: what would start, and why not
     mesh-runner slots  --config runner.toml     # worktree pool, with reasons for held slots
@@ -171,60 +171,6 @@ def _reviewer_merge(argv: list[str]) -> int:
     return 0 if out["ready"] else 1
 
 
-def _editor_control(argv: list[str]) -> int:
-    """`editor-control`: the operator's signed call to the running runner's editor lifecycle (loopback only)."""
-    import secrets
-    import time
-    import urllib.error
-    import urllib.request
-    from . import editor_control as ec
-    p = argparse.ArgumentParser(prog="mesh-runner editor-control")
-    p.add_argument("action", choices=ec.ACTIONS)
-    p.add_argument("--config", required=True)
-    p.add_argument("--expected-generation", type=int, help="generation from `status`; required for every change")
-    p.add_argument("--expected-pid", type=int, help="pid from `status`; required for every change")
-    p.add_argument("--expected-started-at", type=int, help="started_at from `status`; required for every change")
-    p.add_argument("--expected-instance", help="instance from `status`; required for every change")
-    p.add_argument("--expected-digest", help="applied_digest from `status`; required while an editor is applied")
-    args = p.parse_args(argv)
-    cfg = config_mod.load(args.config)
-    if not cfg.tgpeek_editor_control_secret_file or not cfg.extension_enabled:
-        print(json.dumps({"error": "operator_control_disabled"}))
-        return 2
-    try:
-        secret = Path(cfg.tgpeek_editor_control_secret_file).read_text().strip()
-    except OSError:
-        print(json.dumps({"error": "secret_unreadable"}))
-        return 2
-    req = {"request_id": secrets.token_hex(16)}
-    if args.expected_generation is not None:
-        req["expected_generation"] = args.expected_generation
-    for key, value in (("expected_pid", args.expected_pid), ("expected_started_at", args.expected_started_at)):
-        if value is not None:
-            req[key] = value
-    if args.expected_instance:
-        req["expected_instance"] = args.expected_instance
-    if args.expected_digest:
-        req["expected_digest"] = args.expected_digest
-    body = json.dumps(req).encode()
-    path, ts = ec.PREFIX + args.action, str(int(time.time()))
-    host = "127.0.0.1" if cfg.extension_host in ("", "0.0.0.0", "::") else cfg.extension_host
-    # the editor process listens on its own port (config.editor_port); in the runner it is the extension port
-    http_req = urllib.request.Request(f"http://{host}:{config_mod.editor_port(cfg)}{path}", data=body, method="POST", headers={
-        "X-Mesh-Timestamp": ts, "X-Operator-Signature": ec.sign_request(secret, ts, path, body), "Content-Type": "application/json"})
-    from . import coalesced_http
-    try:
-        with coalesced_http.safe_urlopen(http_req, timeout=60) as resp:
-            status, out = resp.status, resp.read()
-    except urllib.error.HTTPError as e:
-        status, out = e.code, e.read()
-    except OSError:
-        print(json.dumps({"error": "runner_unreachable"}))
-        return 2
-    print(out.decode(errors="replace"))
-    return 0 if 200 <= status < 300 else 1
-
-
 def _watch(argv: list[str]) -> int:
     """`watch gmail register|status|cancel|rearm`: manage a read-only Gmail subscription
     through Runner's own store API (never by hand into its database)."""
@@ -368,7 +314,7 @@ def _recovery_wait(argv: list[str]) -> int:
             lane = next(a for a in cfg.agents if a.name == args.agent)
             mesh = MeshClient(cfg.mesh_url, lane.key, basic_auth=cfg.mesh_basic_auth, bearer=cfg.extension_token)
             rw.supersede(store, args.agent, args.task, args.reg_id, mesh.comments_all(args.task),
-                         cfg.recovery_supersede_authors, args.reason, time.time())
+                         (), args.reason, time.time())
         out = rw.inspect(store, args.agent, args.task)
     except Exception as exc:    # noqa: BLE001 - a Mesh read failure refuses the supersede (fail closed)
         print(json.dumps({"error": str(exc)[:200]}))
@@ -468,8 +414,6 @@ def main(argv: list[str] | None = None) -> int:
     if args_in and args_in[0] == "recheck-access":
         from .access_recovery import command
         return command(args_in[1:], runner_cls=Runner)
-    if args_in and args_in[0] == "editor-control":
-        return _editor_control(args_in[1:])
     if args_in and args_in[0] == "native-result-config":
         from .native_result_config import command
         return command(args_in[1:])

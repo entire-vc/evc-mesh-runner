@@ -127,6 +127,12 @@ def _encode_json_dict(value: dict[str, Any]) -> str:
     return _encode_json(value)
 
 
+def _encode_json_dict_ordered(value: dict[str, Any]) -> str:
+    if not isinstance(value, dict):
+        raise TypeError(f"expected dict, got {type(value).__name__}")
+    return json.dumps(value, allow_nan=False)
+
+
 def _decode_json_dict(raw: str) -> dict[str, Any]:
     parsed = _decode_json(raw)
     if not isinstance(parsed, dict):
@@ -167,6 +173,7 @@ FLOAT: MarkCodec[float] = MarkCodec("float", _encode_float, _decode_float)
 BOOL: MarkCodec[bool] = MarkCodec("bool", _encode_bool, _decode_bool)
 JSON: MarkCodec[Any] = MarkCodec("json", _encode_json, _decode_json)
 JSON_DICT: MarkCodec[dict[str, Any]] = MarkCodec("json_dict", _encode_json_dict, _decode_json_dict)
+JSON_DICT_ORDERED: MarkCodec[dict[str, Any]] = MarkCodec("json_dict_ordered", _encode_json_dict_ordered, _decode_json_dict)
 JSON_LIST: MarkCodec[list[Any]] = MarkCodec("json_list", _encode_json_list, _decode_json_list)
 ISO: MarkCodec[dt.datetime] = MarkCodec("iso", _encode_iso, _decode_iso)
 
@@ -177,6 +184,7 @@ CODECS: dict[str, MarkCodec[Any]] = {
     "bool": BOOL,
     "json": JSON,
     "json_dict": JSON_DICT,
+    "json_dict_ordered": JSON_DICT_ORDERED,
     "json_list": JSON_LIST,
     "iso": ISO,
 }

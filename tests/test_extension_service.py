@@ -271,6 +271,15 @@ class HttpTest(unittest.TestCase):
         ok_conn.close()
         self.assertEqual(ok_resp.status, 200)
 
+    def test_retired_editor_routes_return_404_while_native_operator_stays_403_when_off(self):
+        self.assertEqual(self.call("POST", "/v1/tgpeek/editor-jobs", b"{}"), (404, {"error": "not found"}))
+        self.assertEqual(self.call("DELETE", "/v1/tgpeek/editor-jobs/job-1"), (404, {"error": "not found"}))
+        self.assertEqual(self.call("POST", "/operator/editor/status", b"{}"), (404, {"error": "not found"}))
+        self.assertEqual(
+            self.call("POST", "/operator/native-result-config/status", b"{}"),
+            (403, {"error": "operator_control_disabled"}),
+        )
+
 
 class TokenTest(unittest.TestCase):
     def test_bearer_header_replaces_agent_key(self):

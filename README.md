@@ -1363,12 +1363,12 @@ refuses the start.
 
 ## Service processes
 
-Agent Chat, the tgpeek editor-job routes and the Gmail observer can run as processes of their own,
+Agent Chat and the Gmail observer can run as processes of their own,
 so they keep working while the task loop is busy, restarting or crashed, and cannot slow a lane's
 tick down. One top-level key, above `[runner]`, chooses them:
 
 ```toml
-service_processes = ["chat", "editor", "gmail"]   # default [] = every service in the runner process
+service_processes = ["chat", "gmail"]   # default [] = every service in the runner process
 
 [runner]
 ...
@@ -1391,7 +1391,6 @@ when it stops. The service's output goes to `<state_dir>/services/<name>.log`.
 | Service | As a process | What the operator sets |
 |---|---|---|
 | `gmail` | reads mail on its own schedule (every `poll_seconds`) and writes the `gmail_*` rows and the outbox; the lanes only wake on the wake rows | `gmail_watch_v1 = true` and `gmail_watch_reader`, as before |
-| `editor` | the editor-job routes and `/operator/editor/*` on a listener of their own at `[extension] host`, port **`[extension] port + 1`**; `/mesh/install` and `/mesh/events` stay on the runner's listener | `[extension] enabled = true` and `[tgpeek_editor]` / `[tgpeek_editor_control]`, as before; the product client's bridge URL must point at port + 1. `mesh-runner editor-control` follows by itself |
 | `chat` | the claim loops and turn workers, over the chat agents' routing, adapters and start gate | `[chat] enabled = true`; `chat_workspace` `"none"` or `"read"`: a `"write"` chat leases card worktree slots, whose lock holds only inside one process, so the config refuses it as a process |
 
 A chat process that starts (after a crash, or a runner stop) stops the chat windows a previous

@@ -14,6 +14,7 @@ from .agy import MCP_NAME_RE, AgyAdapter
 from .base import Adapter
 from .claude import ClaudeAdapter
 from .codex import CodexAdapter
+from .interactive_dialect import CLAUDE_DIALECT, CODEX_DIALECT, InteractiveDialect
 from .kimi import KimiAdapter
 from .metadata import (
     AGY_LARGE_FILE_RULE as AGY_LARGE_FILE_RULE,
@@ -58,6 +59,7 @@ class AdapterSpec:
     supports_mcp_allow: bool = False
     is_container: bool = False
     refusal_counterpart: str = ""
+    interactive_dialect: InteractiveDialect | None = None
 
     def __post_init__(self) -> None:
         if not self.launch_family:
@@ -212,6 +214,7 @@ _SPECS: dict[str, AdapterSpec] = {
         headless_acceptance="claude",
         supports_auth=True,
         refusal_counterpart="codex",
+        interactive_dialect=CLAUDE_DIALECT,
     ),
     "codex": AdapterSpec(
         name="codex",
@@ -228,6 +231,7 @@ _SPECS: dict[str, AdapterSpec] = {
         headless_acceptance="codex",
         supports_auth=True,
         refusal_counterpart="claude",
+        interactive_dialect=CODEX_DIALECT,
     ),
     "kimi": AdapterSpec(
         name="kimi",
@@ -319,6 +323,9 @@ REFUSAL_COUNTERPART: Mapping[str, str] = MappingProxyType(
 )
 AGENT_TYPE: Mapping[str, str] = MappingProxyType(
     {name: spec.agent_type for name, spec in REGISTRY.items() if spec.agent_type != "custom"}
+)
+INTERACTIVE_HARNESSES: tuple[str, ...] = tuple(
+    name for name, spec in REGISTRY.items() if spec.interactive_dialect is not None
 )
 
 
@@ -451,6 +458,17 @@ def allows_alt(harness: str) -> bool:
 def supports_mcp_allow(harness: str) -> bool:
     spec = get_spec(harness)
     return bool(spec is not None and spec.supports_mcp_allow)
+
+
+def interactive_dialect(harness: str) -> InteractiveDialect | None:
+    """Return the ``InteractiveDialect`` for ``harness``, or ``None`` when unsupported."""
+    spec = get_spec(harness)
+    return spec.interactive_dialect if spec is not None else None
+
+
+def supports_interactive(harness: str) -> bool:
+    """Return whether ``harness`` has an interactive TUI driver dialect."""
+    return interactive_dialect(harness) is not None
 
 
 def validate_harness_config(

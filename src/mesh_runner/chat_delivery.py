@@ -50,17 +50,69 @@ def _no_reply(why: str) -> dict:
     return {"type": "error", "code": "empty_reply", "retryable": False, "message": msg[:200]}
 
 
+def _tool_event(cid, name, status: str) -> dict:
+    label = ("Using " + str(name or "a tool"))[:LABEL_MAX]
+    return {"type": "tool_status", "tool_call_id": str(cid), "label": label, "status": status}
+
+
 def _tool_status(cid, name) -> Iterator[dict]:
     """One tool call as a started/finished pair: a short label, never the input or the output."""
-    label = ("Using " + str(name or "a tool"))[:LABEL_MAX]
     for status in ("started", "finished"):
-        yield {"type": "tool_status", "tool_call_id": str(cid), "label": label, "status": status}
+        yield _tool_event(cid, name, status)
+
+
+def _no_result() -> dict:
+    return {"type": "error", "code": "no_result", "retryable": False,
+            "message": "the session ended the turn without a result"}
+
+
+def _translate_agy(lines: Iterable[dict]) -> Iterator[dict]:
+    from .adapters import agy
+
+    sid = ""
+    texted = False
+    usage: dict = {}
+    tool_states = {"ACTIVE": "started", "DONE": "finished"}
+    for event in lines:
+        kind, payload = agy.stream_payload(event)
+        if not sid and payload.get("conversation_id"):
+            sid = str(payload["conversation_id"])
+            yield {"type": "session", "session_id": sid, "harness": "agy"}
+        if kind == "step_update":
+            state = str(payload.get("state") or "")
+            if state == "DONE":
+                agy.add_usage(usage, payload.get("usage"))
+            delta = payload.get("text_delta")
+            if payload.get("step_type") == "agent_response" and isinstance(delta, str) and delta:
+                texted = True
+                yield {"type": "text_delta", "text": delta}
+            elif payload.get("step_type") == "tool" and state in tool_states and "step_index" in payload:
+                yield _tool_event(payload["step_index"], payload.get("tool_name"), tool_states[state])
+        elif kind == "result":
+            error = agy.result_error(payload)
+            response = payload.get("response")
+            if not error and not texted and isinstance(response, str) and response:
+                yield {"type": "text_delta", "text": response}
+            # Agy reports conversation totals. Avoid counting earlier turns when it identifies a resumed turn.
+            if not usage and payload.get("num_turns") in (None, 1):
+                agy.add_usage(usage, payload.get("usage"))
+            yield {"type": "usage", "tokens_in": usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0),
+                   "tokens_out": usage.get("output_tokens", 0)}
+            if error:
+                yield {"type": "error", "code": "harness_error", "retryable": False, "message": error[:200]}
+            else:
+                yield {"type": "final", "stop_reason": "end_turn"}
+            return
+    yield _no_result()
 
 
 def translate(lines: Iterable[dict], harness: str) -> Iterator[dict]:
     """Driver output events → protocol events (no ``seq``). Always ends with final or error;
-    a turn that delivered no text ends with an ``empty_reply`` error."""
-    sid, ended, calls, texted = "", False, 0, False
+    Claude and Codex require a text reply, while an agy result can complete a tool-only turn."""
+    if harness == "agy":
+        yield from _translate_agy(lines)
+        return
+    sid, calls, texted = "", 0, False
     for ev in lines:
         t = ev.get("type")
         if t == "system" and ev.get("subtype") == "init" and ev.get("session_id"):
@@ -94,7 +146,6 @@ def translate(lines: Iterable[dict], harness: str) -> Iterator[dict]:
             tin = sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens",
                                                    "cache_creation_input_tokens"))
             yield {"type": "usage", "tokens_in": tin, "tokens_out": int(u.get("output_tokens") or 0)}
-            ended = True
             if ev.get("is_error"):
                 yield {"type": "error", "code": "harness_error", "retryable": False,
                        "message": str(ev.get("result") or "turn failed")[:200]}
@@ -107,17 +158,13 @@ def translate(lines: Iterable[dict], harness: str) -> Iterator[dict]:
             u = ev.get("usage") or {}
             yield {"type": "usage", "tokens_in": int(u.get("input_tokens") or 0),
                    "tokens_out": int(u.get("output_tokens") or 0)}
-            ended = True
             yield {"type": "final", "stop_reason": "end_turn"} if texted else _no_reply(str(ev.get("no_reply") or ""))
             return
         elif t == "turn.failed":
-            ended = True
             yield {"type": "error", "code": "harness_error", "retryable": False,
                    "message": str((ev.get("error") or {}).get("message") or "turn failed")[:200]}
             return
-    if not ended:
-        yield {"type": "error", "code": "no_result", "retryable": False,
-               "message": "the session ended the turn without a result"}
+    yield _no_result()
 
 
 def read_log(path: Path) -> list[dict]:

@@ -2085,7 +2085,7 @@ if phase == 'admit':
         self.assertEqual({row["repo"] for row in r.pool._checkpoint_rows(attempt.id)}, {"extra"})
         self.assertFalse(any(row["pool"].endswith("/app") for row in r.pool.rows()))
 
-    def merge_ready(self, r, mesh, card, attempt=None):
+    def merge_waiting(self, r, mesh, card, attempt=None):
         target = "g/extra!7"
         head, merged = "a" * 40, "b" * 40
         if attempt is None:
@@ -2108,11 +2108,79 @@ if phase == 'admit':
             "state": "merged", "sha": head, "merge_commit_sha": merged,
             "merged_at": iso(now() + dt.timedelta(seconds=1)),
         }
+        return attempt
+
+    def merge_ready(self, r, mesh, card, attempt=None):
+        attempt = self.merge_waiting(r, mesh, card, attempt)
+        wait_id = attempt.wait["mesh_wait_id"]
         r._wake_budgeted(attempt)
         ready = r.store.get(attempt.id)
         self.assertEqual(ready.state, "ready")
-        self.assertEqual(mesh.resolved[-1][1:3], (native["id"], "met"))
+        self.assertEqual(mesh.resolved[-1][1:3], (wait_id, "met"))
         return ready
+
+    def test_native_merge_syncs_and_resumes_with_a_reference_to_the_same_url(self):
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        attempt = self.merge_waiting(r, mesh, card)
+        wait_id = attempt.wait["mesh_wait_id"]
+        link, = mesh.links[card["id"]]
+        del link["metadata"]["merged_sha"]
+        reference = {"id": str(uuid.uuid4()), "link_type": "reference", "url": link["url"]}
+        mesh.links[card["id"]].insert(0, reference)
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+
+        def patch_delivery(task_id, link_id, changes):
+            self.assertEqual((task_id, link_id), (card["id"], link["id"]))
+            link["metadata"].update(changes)
+            return copy.deepcopy(link)
+
+        # mock: external boundary — Mesh stores and returns delivery metadata for the canonical link.
+        with patch.object(mesh, "patch_vcs_delivery", side_effect=patch_delivery, create=True) as delivery:
+            r._wake_budgeted(attempt)
+            ready = r.store.get(attempt.id)
+            self.assertEqual(ready.state, "ready", ready.wait["merge"].get("link_sync_error"))
+            self.assertEqual(ready.wait["merge"][checkout_scope.MERGE_SHA], "b" * 40)
+            self.assertEqual(mesh.resolved[-1][1:3], (wait_id, "met"))
+            r.resume_ready(1)
+            delivery.assert_called_once_with(card["id"], link["id"], {
+                "implementation_sha": "a" * 40, "merged_sha": "b" * 40,
+            })
+
+        resumed = r.store.get(attempt.id)
+        self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(attempt.id))
+        self.assertEqual([Path(path).parent.name for path in resumed.workspaces], ["extra"])
+
+    def test_native_merge_with_reference_preserves_binding_guards(self):
+        cases = [
+            ("duplicate MR", "exact Mesh MR binding missing or ambiguous"),
+            ("mismatched merge SHA", "Mesh MR binding differs from the confirmed merge"),
+            ("incomplete Mesh response", "exact Mesh MR binding missing or ambiguous"),
+        ]
+        cards = [task(i) for i in range(1, len(cases) + 1)]
+        r, mesh = self.setup_runner(*cards)
+        for card, (case, reason) in zip(cards, cases):
+            with self.subTest(case=case):
+                attempt = self.merge_waiting(r, mesh, card)
+                links = mesh.links[card["id"]]
+                link, = links
+                links.append({"link_type": "reference", "url": link["url"]})
+                if case == "duplicate MR":
+                    links.append({**link, "id": str(uuid.uuid4()), "link_type": "merge_request"})
+                elif case == "mismatched merge SHA":
+                    link["metadata"]["merged_sha"] = "c" * 40
+
+                # mock: external boundary — simulate an incomplete VCS list and observe delivery writes.
+                with (patch.object(mesh, "vcs_links_for_checkout",
+                                   return_value=(links, case != "incomplete Mesh response")),
+                      patch.object(mesh, "patch_vcs_delivery", create=True) as delivery):
+                    r._wake_budgeted(attempt)
+                    delivery.assert_not_called()
+                held = r.store.get(attempt.id)
+                self.assertEqual(held.state, "waiting")
+                self.assertNotIn(checkout_scope.MERGE_SHA, held.wait["merge"])
+                self.assertIn(reason, held.wait["merge"]["link_sync_error"])
+                self.assertEqual(getattr(mesh, "resolved", []), [])
 
     def test_native_merge_resumes_without_unrelated_pool(self):
         card = task(1)

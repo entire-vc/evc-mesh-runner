@@ -77,7 +77,7 @@ class BusyTimeout(_State):
 class CleanupPassConnection(_State):
     def runner(self, pool):
         r = Runner.__new__(Runner)
-        r.cfg = SimpleNamespace(checkpoint_gc_grace_hours=6.0, ignored_cleanup=True, ignored_cleanup_idle_hours=24.0)
+        r.cfg = SimpleNamespace(checkpoint_gc_grace_hours=6.0)
         r.agents = [SimpleNamespace(agent=SimpleNamespace(name="lane-a"), pool=pool)]
         r._measure_checkpoints = lambda: None
         return r
@@ -93,10 +93,9 @@ class CleanupPassConnection(_State):
             return {"freed_bytes": 0}
 
         with patch.object(pool_ops, "prune_checkpoints", record), \
-                patch.object(pool_ops, "prune_ignored", record), \
                 patch.object(pool_ops, "compact_checkpoints", record):
             Runner._prune_ignored_pass(self.runner(pool))
-        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(seen), 2)
         self.assertEqual(len({id(s) for s in seen}), 1)        # one connection for the whole pass
         self.assertIsNot(seen[0], self.lane)
         self.assertEqual(seen[0].path, self.lane.path)
@@ -119,7 +118,6 @@ class CleanupPassConnection(_State):
             return {"freed_bytes": 0}
 
         with patch.object(pool_ops, "prune_checkpoints", slow_prune), \
-                patch.object(pool_ops, "prune_ignored", return_value={"freed_bytes": 0}), \
                 patch.object(pool_ops, "compact_checkpoints", return_value={"freed_bytes": 0}):
             t = threading.Thread(target=Runner._prune_ignored_pass, args=(self.runner(pool),))
             t.start()

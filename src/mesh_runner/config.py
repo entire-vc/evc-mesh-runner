@@ -4,8 +4,8 @@ Secrets are referenced by file path or environment variable name, never
 written inline: ``key_file`` / ``key_env`` for the Mesh agent key and
 ``token_file`` / ``token_env`` for the GitLab token.
 
-    # service_processes = ["chat", "editor", "gmail"]   # top-level (above [runner]): these side services run as
-    #                                                   # processes of their own, supervised by `run` (README)
+    # service_processes = ["chat", "gmail"]   # top-level (above [runner]): these side services run as
+    #                                         # processes of their own, supervised by `run` (README)
     [runner]
     mesh_url = "https://mesh.example.com"
     state_dir = "~/.local/state/mesh-runner"
@@ -540,7 +540,6 @@ class RunnerConfig:
     # the harness shows no first output / no progress for this long, instead of at max_turn_minutes.
     turn_first_output_minutes: float = 0.0       # from the turn's start until the harness has replied
     turn_idle_minutes: float = 0.0               # no progress while nothing is running
-    turn_external_wait_minutes: float = 0.0      # no progress while the harness runs a tool / background task
     # every wait is re-checked by its agent: first after wait_first_recheck_hours (a wrong or
     # unexplained deferral is caught fast), then every max_wait_hours while it stands. These
     # re-checks do not count against daily_wait_budget.
@@ -557,14 +556,12 @@ class RunnerConfig:
     dead_slot_hours: float = 24.0
     workspace_wait_release_minutes: float = 0.0  # 0 disables durable WAIT suspension
     workspace_readiness_v1: bool = False  # signed private observations, existing owner tick only
-    ignored_cleanup: bool = False      # opt-in; sizes are du estimates, not Data.free gain. drop regenerable ignored dirs (node_modules, target...) in idle free slots
     ignored_cleanup_idle_hours: float = 24.0     # idle = since the slot became free (slots.updated_at)
     ignored_cleanup_interval_minutes: float = 30.0
     checkpoint_gc_grace_hours: float = 6.0       # since the attempt ended / the generation was replaced
     checkpoint_budget_gb: float = 4.0            # total size of all WAIT snapshots; over it = warning + gauge, never a deletion
     # Directory names a WAIT snapshot leaves out (when nothing under them is tracked): build caches.
     checkpoint_exclude_names: tuple = (".gocache", "node_modules", "target", ".venv", "__pycache__", "var")
-    recovery_supersede_authors: tuple = ()   # Mesh agent ids besides the receipt author whose comment may supersede a recovery gate
     gmail_watch_v1: bool = False       # `WAIT gmail:<id>` on an operator-registered read-only Gmail observation (docs/gmail-watch.md)
     gmail_watch_reader: tuple = ()     # fixed argv of the read-only wrapper (JSON on stdin/stdout); never a shell string
     gmail_watch_interval_seconds: float = 120.0
@@ -622,7 +619,6 @@ class RunnerConfig:
     # side services run as their own processes (`mesh-runner service <name>`), supervised by `run`; empty =
     # every service is a thread of the runner, as before (top-level key, see service_process.py)
     service_processes: tuple = ()
-    metrics_file: Path | None = None   # Prometheus textfile (node_exporter textfile collector)
     named_result_wait_prompts: bool = False  # enable after API and MCP support result waits
     shared_result_waits: bool = False        # separate opt-in receiver protocol; never v12 fallback
     shared_result_wait_prompts: bool = False # additionally requires negotiated API capability
@@ -734,8 +730,6 @@ class RunnerConfig:
     extension_tolerance_seconds: int = 300
     extension_token: object = field(default=None, repr=False)   # ExtensionToken: file or env name, never a value
     extension_rotate_days: float = 0.0          # self-rotate the token this often; 0 = never
-    tgpeek_editor: object = None                # EditorConfig of [tgpeek_editor]; None = the editor-job routes are off
-    tgpeek_editor_control_secret_file: str = ""  # [tgpeek_editor_control] secret_file; empty = operator editor lifecycle off
     config_path: str = ""                       # the file this config was read from (the source of an operator reconfigure)
     # Not options (always so): a task that hits START CAP, TURN CAP, LOOP or COMPACTION CAP goes back to
     # todo with the same assignee (or to a free peer of its pool) and restarts on new input, never on a
@@ -757,9 +751,6 @@ class RunnerConfig:
     repo_access_contacts: tuple = ()
     hard_ask_patterns: tuple = asks.DEFAULT_HARD_PATTERNS     # keyword fragments of a hard question
     hard_ask_labels: tuple = asks.DEFAULT_HARD_LABELS         # task labels that make a question hard
-    # slugs of Mesh users that are test or service accounts: nobody answers them (the roster
-    # does not mark them)
-    unanswerable_users: tuple = ()
     # `⏳ WAIT merge:<group>/<project>!<iid> after=<sha>`: the runner runs this argv (no shell) with the
     # lane's session environment until the merge request is merged or something needs the agent.
     # Placeholders: {target} {project} {iid} {sha}. Empty = merge waits are rejected.
@@ -1040,7 +1031,7 @@ def _gitlab_username(value, agent: str) -> str | None:
     return value.strip()
 
 
-SERVICE_NAMES = ("chat", "editor", "gmail")
+SERVICE_NAMES = ("chat", "gmail")
 
 
 def _service_processes(raw: dict) -> tuple:
@@ -1071,18 +1062,6 @@ def check_service_processes(cfg: "RunnerConfig") -> None:
                               'or leave chat out of service_processes')
     if "gmail" in names and not (cfg.gmail_watch_v1 and cfg.gmail_watch_reader):
         raise ConfigError('service_processes: "gmail" needs [runner] gmail_watch_v1 = true and gmail_watch_reader')
-    if "editor" in names:
-        if not cfg.extension_enabled or not (cfg.tgpeek_editor is not None or cfg.tgpeek_editor_control_secret_file):
-            raise ConfigError('service_processes: "editor" needs [extension] enabled = true and [tgpeek_editor] '
-                              'or [tgpeek_editor_control]')
-        if editor_port(cfg) > 65535:
-            raise ConfigError("service_processes: the editor process listens on [extension] port + 1, which is out of range")
-
-
-def editor_port(cfg: "RunnerConfig") -> int:
-    """Where the editor-job routes and the operator editor control listen. As a process the editor cannot share
-    the runner's extension listener (Mesh delivers /mesh/events there), so it takes the next port."""
-    return cfg.extension_port + 1 if "editor" in cfg.service_processes else cfg.extension_port
 
 
 def _repo_spec(x: dict, where: str, project: tuple = ()) -> RepoSpec:
@@ -1225,12 +1204,9 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
             mode = ext_token.file.stat().st_mode & 0o077
             if mode:
                 raise ConfigError(f"extension token: {ext_token.file} is readable by group/others; chmod 600")
-    from .editor_job import parse_config as _editor_config
-    tgpeek_editor = _editor_config(raw.get("tgpeek_editor") or {}, _path(r.get("state_dir") or _default_state_dir()), ConfigError)
-    control = raw.get("tgpeek_editor_control") or {}
-    control_secret_file = str(control.get("secret_file") or "")
-    if control_secret_file and not os.path.isabs(control_secret_file):
-        raise ConfigError("[tgpeek_editor_control] secret_file must be an absolute path")
+    for retired_section in ("tgpeek_editor", "tgpeek_editor_control"):
+        if retired_section in raw:
+            log.warning("[%s] has been retired and is ignored", retired_section)
     ext_ws = str(ext.get("workspace_id") or "")
     if ext.get("enabled", False) is True and not re.fullmatch(
             r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", ext_ws):
@@ -1458,8 +1434,6 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         extension_tolerance_seconds=_positive(ext.get("tolerance_seconds", 300), "tolerance_seconds", integer=True),
         extension_token=ext_token,
         extension_rotate_days=float(ext.get("rotate_days", 0.0)),
-        tgpeek_editor=tgpeek_editor,
-        tgpeek_editor_control_secret_file=control_secret_file,
         config_path=str(Path(path).resolve()),
         login_ask_check=tuple(_string_list(r.get("login_ask_check"), "login_ask_check", ())),
         repo_access_contacts=_repo_access_contacts(r.get("repo_access_contacts")),

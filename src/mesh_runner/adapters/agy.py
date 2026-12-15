@@ -89,6 +89,32 @@ _USAGE_KEYS = (("input_tokens", "input_tokens"), ("output_tokens", "output_token
                ("cache_read_tokens", "cache_read_input_tokens"), ("thinking_tokens", "thinking_tokens"))
 
 
+def stream_payload(event: dict) -> tuple[str, dict]:
+    kind = event.get("event")
+    if kind == "init":
+        return kind, event
+    if kind in ("step_update", "result"):
+        payload = event.get(kind)
+        if isinstance(payload, dict):
+            return kind, payload
+    return "", {}
+
+
+def add_usage(total: dict, usage: object) -> None:
+    if isinstance(usage, dict):
+        for src, dst in _USAGE_KEYS:
+            value = usage.get(src)
+            if type(value) is int:
+                total[dst] = total.get(dst, 0) + value
+
+
+def result_error(result: dict) -> str:
+    status = str(result.get("status") or "")
+    if status == "SUCCESS":
+        return ""
+    return str(result.get("error") or "").strip() or f"turn ended with status {status or 'unknown'}"
+
+
 def _settings(permissions: dict) -> str:
     return json.dumps({"permissions": permissions}, separators=(",", ":"))
 
@@ -324,8 +350,8 @@ class AgyAdapter(Adapter):
         block of zeros (no ``init``, no step). Any other result without a conversation (a success, a
         cancel, a missing count or usage) reads as opened: it does not prove the prompt reached no model."""
         for ev in events:
-            result = ev.get("result")
-            if ev.get("event") != "result" or not isinstance(result, dict):
+            kind, result = stream_payload(ev)
+            if kind != "result":
                 return True
             error, turns, usage = result.get("error"), result.get("num_turns"), result.get("usage")
             refusal = (result.get("status") == "ERROR" and isinstance(error, str) and bool(error.strip())
@@ -342,29 +368,26 @@ class AgyAdapter(Adapter):
         usage: dict = {}
         result = None
         for ev in read_events(log_path):
-            kind = ev.get("event")
+            kind, payload = stream_payload(ev)
             if kind == "init":
-                r.session_id = str(ev.get("conversation_id") or r.session_id)
-                init = ev.get("init") if isinstance(ev.get("init"), dict) else {}
+                r.session_id = str(payload.get("conversation_id") or r.session_id)
+                init = payload.get("init") if isinstance(payload.get("init"), dict) else {}
                 r.model = str(init.get("model") or r.model)
-            elif kind == "step_update" and isinstance(ev.get("step_update"), dict):
-                step = ev["step_update"]
+            elif kind == "step_update":
+                step = payload
                 if step.get("step_type") == "tool":
                     worked = True
                 elif step.get("step_type") == "agent_response" and step.get("text_delta"):
                     worked = True
                 if step.get("state") == "DONE" and isinstance(step.get("usage"), dict):
-                    for src, dst in _USAGE_KEYS:
-                        v = step["usage"].get(src)
-                        if type(v) is int:
-                            usage[dst] = usage.get(dst, 0) + v
+                    add_usage(usage, step["usage"])
                     # the context this one call carried: its fresh input plus the implicit cache read
                     # (input_tokens does not include the cached part)
                     context = sum(v for v in (step["usage"].get("input_tokens"),
                                               step["usage"].get("cache_read_tokens")) if type(v) is int)
                     r.peak_context = max(r.peak_context, context)
-            elif kind == "result" and isinstance(ev.get("result"), dict):
-                result = ev["result"]
+            elif kind == "result":
+                result = payload
         try:
             stderr = log_path.with_suffix(".stderr").read_text(errors="replace")
         except OSError:
@@ -379,10 +402,8 @@ class AgyAdapter(Adapter):
             r.session_id = str(result.get("conversation_id") or r.session_id)
             if isinstance(result.get("response"), str):
                 r.final_text = result["response"]
-            status = str(result.get("status") or "")
-            if status != "SUCCESS":
-                r.is_error = True
-                r.error_details = str(result.get("error") or "").strip() or f"turn ended with status {status or 'unknown'}"
+            r.error_details = result_error(result)
+            r.is_error = bool(r.error_details)
             denied = [str(d.get("action")) for d in result.get("denied_actions") or [] if isinstance(d, dict)]
             if denied and not r.is_error:
                 # not a failed turn, but the lane's permissions lacked something it tried

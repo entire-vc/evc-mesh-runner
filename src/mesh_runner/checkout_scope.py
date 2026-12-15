@@ -147,7 +147,8 @@ def _merge_links(runner, task_id: str, origin: str, path: str) -> list[dict]:
     links, complete = runner.mesh.vcs_links_for_checkout(task_id)
     if not complete:
         raise MergeScopeRefused("post-merge checkout: exact Mesh MR binding missing or ambiguous")
-    return [link for link in links if _merge_url_matches(link.get("url"), origin, path)]
+    return [link for link in links if link.get("link_type") in repo_requirements.MR_TYPES
+            and _merge_url_matches(link.get("url"), origin, path)]
 
 
 def record_merge(runner, attempt, wait: dict, mr: dict, commit: str) -> bool:
@@ -227,10 +228,9 @@ def read_merge(runner, attempt, commit: str) -> Scope:
     except (MeshError, OSError, ValueError) as exc:
         raise MergeScopeRefused("post-merge checkout: GitLab or Mesh evidence unreadable") from exc
     _check_gitlab_merge(wait, mr, head, commit)
-    candidates = [link for link in links if link.get("link_type") in repo_requirements.MR_TYPES]
-    if len(candidates) != 1:
+    if len(links) != 1:
         raise MergeScopeRefused("post-merge checkout: exact Mesh MR binding missing or ambiguous")
-    link, = candidates
+    link, = links
     metadata = _merge_binding(link, attempt.task_id, iid, origin, path)
     if (link.get("status") != "merged" or metadata.get("merged_sha") not in (None, "", commit)
             or metadata.get("head_sha", metadata.get("implementation_sha")) != head):

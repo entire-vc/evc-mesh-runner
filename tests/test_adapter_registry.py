@@ -10,6 +10,7 @@ import unittest
 
 from mesh_runner import config as config_mod
 from mesh_runner import headless_acceptance, profile_runtime, prompt as prompts, runner as runner_mod, runner_env
+from mesh_runner.adapters import interactive_dialect
 from mesh_runner.adapters import metadata as adapters_metadata
 from mesh_runner.adapters import neurohub
 from mesh_runner.adapters import registry
@@ -292,6 +293,16 @@ class CapabilityMetadataTests(unittest.TestCase):
         for h in neurohub.HARNESSES:
             self.assertEqual(registry.headless_acceptance_mode(h), "neurohub")
         self.assertEqual(registry.headless_acceptance_mode("unknown"), "")
+
+    def test_interactive_dialect_registry_integration(self):
+        self.assertEqual(registry.INTERACTIVE_HARNESSES, ("claude", "codex"))
+        self.assertIs(registry.interactive_dialect("claude"), interactive_dialect.CLAUDE_DIALECT)
+        self.assertIs(registry.interactive_dialect("codex"), interactive_dialect.CODEX_DIALECT)
+        self.assertTrue(registry.supports_interactive("claude"))
+        self.assertTrue(registry.supports_interactive("codex"))
+        for non_interactive in ("kimi", "zcode", "agy", "acp", *neurohub.HARNESSES, "", "unknown"):
+            self.assertIsNone(registry.interactive_dialect(non_interactive))
+            self.assertFalse(registry.supports_interactive(non_interactive))
 
 
 class ValidationAndHeadlessAcceptanceTests(unittest.TestCase):

@@ -8,7 +8,7 @@ from mesh_runner.runner import Runner
 
 class CompactInGcPass(unittest.TestCase):
     def _runner(self):
-        cfg = SimpleNamespace(checkpoint_gc_grace_hours=6.0, ignored_cleanup=False)
+        cfg = SimpleNamespace(checkpoint_gc_grace_hours=6.0)
         ar = SimpleNamespace(agent=SimpleNamespace(name='a'), pool=object())
         return SimpleNamespace(cfg=cfg, agents=[ar], _measure_checkpoints=lambda: None)
 

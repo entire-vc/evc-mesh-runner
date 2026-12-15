@@ -40,7 +40,7 @@ log = logging.getLogger("mesh_runner")
 
 REVIEW_UNSTARTABLE = marks.MarkKey("review_unstartable", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
 REVIEW_UNSTARTABLE_SIG = marks.MarkKey("review_unstartable_sig", scope=marks.TASK_SCOPE, codec=marks.STR, default="")
-REVIEW_GATE_HOLD = marks.MarkKey("review_gate_hold", scope=marks.TASK_SCOPE, codec=marks.ISO, default=None)
+REVIEW_GATE_HOLD = runner_env.REVIEW_GATE_HOLD_MARK
 REVIEW_GATE_HOLD_N = marks.MarkKey("review_gate_hold_n", scope=marks.TASK_SCOPE, codec=marks.INT, default=None)
 REVIEW_UNSTARTABLE_TOLD = marks.MarkKey(
     "review_unstartable_told", scope=marks.TASK_WIDE_SCOPE, codec=marks.STR, default=""

@@ -175,5 +175,24 @@ class TestReadEnvIsolation(unittest.TestCase):
             self.assertNotIn("super-secret-value", str(ctx.exception))
 
 
+class TestRetiredEditorSections(unittest.TestCase):
+    def test_retired_tgpeek_editor_sections_warn_and_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = Path(d) / "runner.toml"
+            cfg_path.write_text(
+                f'[runner]\nmesh_url = "http://mesh"\nstate_dir = "{d}/st"\n'
+                '[tgpeek_editor]\nenabled = true\n'
+                '[tgpeek_editor_control]\nsecret_file = "relative"\n',
+                encoding="utf-8",
+            )
+            with self.assertLogs("mesh_runner", "WARNING") as logs:
+                cfg = config.load(cfg_path)
+            self.assertFalse(hasattr(cfg, "tgpeek_editor"))
+            self.assertFalse(hasattr(cfg, "tgpeek_editor_control_secret_file"))
+            joined = "\n".join(logs.output)
+            self.assertIn("[tgpeek_editor] has been retired", joined)
+            self.assertIn("[tgpeek_editor_control] has been retired", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

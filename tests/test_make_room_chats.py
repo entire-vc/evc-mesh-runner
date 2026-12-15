@@ -73,30 +73,3 @@ class MakeRoomChats(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class WindowGauges(unittest.TestCase):
-    def test_write_status_exports_card_and_chat_windows(self):
-        from types import SimpleNamespace
-        from mesh_runner import interactive, runner as rn
-        with tempfile.TemporaryDirectory() as tmp:
-            metrics = Path(tmp) / "m.prom"
-            r = rn.Runner.__new__(rn.Runner)
-            r.store = None
-            r.cfg = SimpleNamespace(state_dir=Path(tmp), metrics_file=metrics,
-                                    pool_root=Path(tmp), checkpoint_budget_gb=1, tmux_binary="tmux",
-                                    interactive_max_sessions=22)
-            import mesh_runner.pool_ops as po
-            real_summary, po.summary = po.summary, lambda store, root: {}
-            orig = interactive.Tmux.all_windows
-            interactive.Tmux.all_windows = lambda self: [("mr-a", "card-1"), ("mr-a", "chat-x"), ("mr-b", "card-2")]
-            try:
-                with mock.patch.object(rn.queue_wait, "publish"):      # the queue manifest is not this test's subject
-                    r.write_status([])
-            finally:
-                interactive.Tmux.all_windows = orig
-                po.summary = real_summary
-            text = metrics.read_text()
-        self.assertIn('mesh_runner_interactive_windows{kind="card"} 2', text)
-        self.assertIn('mesh_runner_interactive_windows{kind="chat"} 1', text)
-        self.assertIn("mesh_runner_interactive_max_sessions 22", text)
