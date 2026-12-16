@@ -7,9 +7,11 @@ produced on demand, its wording follows the CLI's own classifier (``RESOURCE_EXH
 exhausted your capacity|rate.?limit``, read from the binary). The egress line is the wrapper's
 refusal format (exit 69).
 """
+import errno
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,7 +19,7 @@ import unittest
 import uuid
 from pathlib import Path
 
-from mesh_runner import auth, interactive, turn_usage
+from mesh_runner import auth, interactive, lane_write_policy, turn_usage
 from mesh_runner.adapters.agy import AgyAdapter, LANE_PERMISSIONS, READ_ONLY_PERMISSIONS, write_workspace_mcp
 from mesh_runner.adapters.base import Launch, LaunchProbeDenied
 from mesh_runner.runner import EGRESS_HINT, PROVIDER_OUTAGE_HINT
@@ -500,6 +502,68 @@ class Launching(unittest.TestCase):
         self.assertIn("mcp(playwright/*)", settings["permissions"]["deny"])
         self.assertIn("command(*)", settings["permissions"]["deny"])
         self.assertEqual(sorted(self.workspace()), ["evc-mesh", "playwright"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_guarded_start_and_resume_keep_policy_after_spared_mesh_server(self):
+        state = self.root.resolve() / "state"
+        state.mkdir()
+        witness = state / "witness"
+        witness.touch()
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="agy-") as sockets:
+            broker = Path(sockets).resolve() / "broker"
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(broker))
+                server.listen()
+                self._guarded_start_and_resume(state, witness, broker)
+
+    def _guarded_start_and_resume(self, state, witness, broker):
+        policy = lane_write_policy.LaneWritePolicy(
+            lane_write_policy.profile([state], control_sockets=[broker], loopback_tcp=True), witness)
+        native = self.root / "guarded-agy"
+        native.write_text(f"""#!{sys.executable}
+import json
+import socket
+import sys
+from pathlib import Path
+
+def outcome(operation):
+    try:
+        operation()
+    except OSError as error:
+        return error.errno
+    return 0
+
+with socket.socket(socket.AF_UNIX) as peer:
+    settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+    print(json.dumps({{
+        "write": outcome(lambda: Path({str(witness)!r}).write_text("changed")),
+        "connect": outcome(lambda: peer.connect({str(broker)!r})),
+        "deny": settings["permissions"]["deny"],
+        "session": sys.argv[sys.argv.index("--conversation") + 1] if "--conversation" in sys.argv else "",
+    }}))
+""")
+        native.chmod(0o700)
+        ad = AgyAdapter(str(native), admission_commands=[["/usr/bin/true"]], mcp_allow=["evc-mesh"])
+        for session in ("", CID):
+            for selected_policy, expected_errno in ((None, 0), (policy, errno.EPERM)):
+                with self.subTest(session=session, guarded=selected_policy is not None):
+                    witness.write_bytes(b"")
+                    prompt, token = "hello", uuid.uuid4().hex
+                    digest = hashlib.sha256(prompt.encode()).hexdigest()
+                    interactive.write_delivery(state, token, {"token": token, "sha256": digest, "phase": "reserved"})
+                    env = dict(self.env, _MESH_RUNNER_PROMPT_INTENT=token, _MESH_RUNNER_PROMPT_SHA256=digest)
+                    argv = (ad.resume_argv if session else ad.start_argv)(session, self.profile, [])
+                    log = state / f"{token}.jsonl"
+                    launch = Launch(ad.with_read_only(argv), self.profile, env, prompt,
+                                    gate_path=interactive.delivery_path(state, token), write_policy=selected_policy)
+                    proc = ad.spawn(launch, log)
+                    self.assertEqual(proc.wait(timeout=10), 0)
+                    probe = json.loads(log.read_text())
+                    self.assertEqual((probe["write"], probe["connect"]), (expected_errno, expected_errno))
+                    self.assertEqual(probe["session"], session)
+                    self.assertNotIn("mcp(evc-mesh/*)", probe["deny"])
+                    self.assertEqual(witness.read_bytes(), b"changed" if selected_policy is None else b"")
+                    self.assertEqual(json.loads(launch.gate_path.read_text())["phase"], "native-exited")
 
     def test_unchanged_workspace_file_is_not_rewritten(self):
         self.assertTrue(write_workspace_mcp(self.profile))

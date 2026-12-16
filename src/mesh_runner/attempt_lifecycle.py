@@ -717,7 +717,7 @@ class AttemptLifecycle:
             self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, str(exc)[:200])
             return False
         workspaces = [Path(p) for p in issued]
-        if resume and issued != list(a.workspaces) and not prompt_is_complete:
+        if resume and launch_harness != "acp" and issued != list(a.workspaces) and not prompt_is_complete:
             prompt_text += ("\n[runner] The sole writable checkout(s) for this task are now "
                             + json.dumps(issued) + ". Use only these physical paths; the earlier paths "
                             + json.dumps([p for p, i in zip(a.workspaces, issued) if p != i])
@@ -774,19 +774,26 @@ class AttemptLifecycle:
         if r.cfg.runtime_identity is not None and runtime_identity.resume_held(r.store, a):
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, runtime_identity.RESUME_NOTE, expect)
             return False
-        if r.cfg.runtime_identity is not None and resume and a.session_id:
-            # A pinned runtime can resume only a session it can verify locally.
+        pinned_runtime = r.cfg.runtime_identity is not None
+        acp_resume = a.harness == launch_harness == "acp"
+        if resume and a.session_id and (pinned_runtime or acp_resume):
+            # ACP needs the prior receipt even when the runtime is not pinned.
             session_adapter = r.adapter_for(a.harness)
             try:
                 if isinstance(session_adapter, adapters_acp.ACPAdapter):
-                    present = bool(a.log_path) and session_adapter.session_receipt_verified(
-                        Path(a.log_path), a.session_id, a.turns)
+                    present = acp_lifecycle.resume_receipt_verified(session_adapter, a)
                 else:
                     present = session_adapter.session_verified(a.session_id, r.agent.profile_dir, env)
             except OSError:
                 present = False
-            if routed != a.harness or not present or self._call("_context_overheated", self.context_overheated, a):
-                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "runtime-identity: native resume requires owner reconciliation", expect)
+            if pinned_runtime and (routed != a.harness or not present
+                                   or self._call("_context_overheated", self.context_overheated, a)):
+                self._call("_hold_task_env", self._gate_coord().hold_task_env, a,
+                           "runtime-identity: native resume requires owner reconciliation", expect)
+                return False
+            if acp_resume and not present:
+                self._call("_hold_task_env", self._gate_coord().hold_task_env, a,
+                           "ACP resume held: previous turn has no verified session receipt", expect)
                 return False
         if metadata:
             try:
@@ -5153,7 +5160,8 @@ class AttemptLifecycle:
                         a, workspaces=paths, pid=0, stamp="",
                         wake_text=a.wake_text if released else (
                             a.wake_text + "\n[runner] Normal repository admission "
-                            "completed. Use only these leased workspaces for code: " + json.dumps(paths)))
+                            "completed. Use only these leased workspaces for code: "
+                            + json.dumps(prompts.workspace_paths(paths, a.harness))))
             if not (metadata or retry.get("retryable") or scope_recovery):
                 # A repository added to the lane while this attempt waited reaches it now, not only new
                 # attempts. Retry/scope recovery pin the exact workspaces of an unsent prompt: left alone.
@@ -5210,7 +5218,8 @@ class AttemptLifecycle:
                     self._call("_first_prompt", self.first_prompt, task, a.mode, a.workspaces, attempt_id=a.id))
             if restored:
                 context = [{"previous_session": m["metadata"].get("session_id", ""),
-                            "previous_workspaces": m["metadata"].get("workspaces", []),
+                            "previous_workspaces": prompts.workspace_paths(m["metadata"].get("workspaces", []),
+                                                                           runner._routed_harness),
                             "head": m["fingerprint"]["head"], "wait": m["metadata"].get("wait", {})}
                            for m in restored]
                 text += "\n\n[runner] Restored verified WAIT checkpoint into these leased workspaces. " \
@@ -5317,7 +5326,8 @@ class AttemptLifecycle:
                     manifests = [runner.pool._checkpoints().read(Path(row["checkpoint"]))
                                  for row in runner.pool._checkpoint_rows(a.id)]
                     history = [{"previous_session": m["metadata"].get("session_id", ""),
-                                "previous_workspaces": m["metadata"].get("workspaces", []),
+                                "previous_workspaces": prompts.workspace_paths(m["metadata"].get("workspaces", []),
+                                                                               runner._routed_harness),
                                 "head": m["fingerprint"]["head"],
                                 "wait": {k: v for k, v in m["metadata"].get("wait", {}).items()
                                          if k not in ("interactive_prompt_intent", "unsent_scope_recovery")}}

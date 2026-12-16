@@ -187,7 +187,8 @@ def _where_you_stopped(runner, task: dict, paths: list[str], comments: list[dict
     line = ((prev or a).wait or {}).get("line") or ""
     write_policy = getattr(runner, "_lane_write_policy", None)
     statuses = [(p, runner._git_status(p, write_policy=write_policy)) for p in paths]
-    return prompts.where_you_stopped_block(reason, closing, line, _linked_merge_requests(runner, task), statuses)
+    return prompts.where_you_stopped_block(reason, closing, line, _linked_merge_requests(runner, task), statuses,
+                                           harness=runner._routed_harness)
 
 
 def _fresh_start_reason(runner, a: Attempt, task: dict, prev: Attempt | None) -> str | None:

@@ -170,6 +170,11 @@ def harness_rules(harness: str) -> str:
     return adapters_metadata.prompt_rules(harness)
 
 
+def workspace_paths(paths: list[str], harness: str) -> list[str]:
+    """Render the leased checkout as it is seen by the harness."""
+    return [adapters_metadata.ACP_WORKSPACE] if harness == "acp" and paths else paths
+
+
 def ensure_turn_rule(text: str, harness: str) -> str:
     """Cover stored wakes and corrections without repeating the rule on a replay."""
     rule = adapters_metadata.turn_rule(harness)
@@ -185,8 +190,8 @@ def start_prompt(task: dict, agent_name: str, workspaces: list[str], comments: l
     """``stopped``: the ``where_you_stopped_block`` of a fresh session on a card this lane worked on;
     ``evidence``: the ``evidence_edges_block`` of the card ('' when nothing waits on it)."""
     short = task["id"][:8]
-    where = "\n".join(f"  - {p}" for p in workspaces) or "  - (no repository configured)"
-    return f"""{preamble.strip()}
+    where = "\n".join(f"  - {p}" for p in workspace_paths(workspaces, harness)) or "  - (no repository configured)"
+    return f"""{preamble.strip() if harness != "acp" else ""}
 
 [runner] Task #{short} — {task.get('title', '')}
 Mesh task id: {task['id']} · priority {task.get('priority', '')}
@@ -205,7 +210,7 @@ STATUS_LINES = 20
 
 
 def where_you_stopped_block(reason: str, closing: dict | None, outcome_line: str, merge_requests: list[str],
-                            statuses: list[tuple[str, list[str] | None]]) -> str:
+                            statuses: list[tuple[str, list[str] | None]], *, harness: str = "") -> str:
     """Opens a fresh session on a card this lane already worked on. A new session has none of the old one's
     memory: without this it re-read the card and redid or contradicted its own last turn. ``closing``: the
     lane's own last comment on the card, shown whole up to ``CLOSING_COMMENT_MAX``; ``statuses``: (path,
@@ -224,6 +229,8 @@ def where_you_stopped_block(reason: str, closing: dict | None, outcome_line: str
         rows.append("Linked merge requests:")
         rows += [f"  - {mr}" for mr in merge_requests]
     for path, lines in statuses:
+        if harness == "acp":
+            path = adapters_metadata.ACP_WORKSPACE
         if lines is None:
             rows.append(f"Working copy {path}: git status unavailable")
         elif not lines:
@@ -268,7 +275,7 @@ def review_prompt(task: dict, agent_name: str, workspaces: list[str], comments: 
     ``unreviewed_hours``: its own work nobody reviewed for that long: routed on, never
     accepted (this replaces the review protocol, an operator's one included)."""
     short = task["id"][:8]
-    where = "\n".join(f"  - {p}" for p in workspaces) or "  - (no repository configured)"
+    where = "\n".join(f"  - {p}" for p in workspace_paths(workspaces, harness)) or "  - (no repository configured)"
     since = ""
     if changed:
         since = (f"\nYou worked on this task yourself. It comes back to you because something changed since "
@@ -277,7 +284,7 @@ def review_prompt(task: dict, agent_name: str, workspaces: list[str], comments: 
         since = news
     rules = (UNREVIEWED_PROTOCOL.format(hours=unreviewed_hours) if unreviewed_hours is not None
              else (protocol or REVIEW_PROTOCOL))
-    return f"""{preamble.strip()}
+    return f"""{preamble.strip() if harness != "acp" else ""}
 
 [runner] Review #{short} — {task.get('title', '')}
 Mesh task id: {task['id']}
@@ -313,12 +320,15 @@ def wake_event(text: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def moved_workspaces_block(moves: dict[str, str]) -> str:
+def moved_workspaces_block(moves: dict[str, str], *, harness: str = "") -> str:
     """Opens the first resumed turn after the session's working copies moved to other slots. The
     session's history still names the old paths, which may now hold someone else's work; the path
     guard refuses them, and this says why before the agent runs into the refusal."""
     if not moves:
         return ""
+    if harness == "acp":
+        return (f"[runner] The checkout was reissued while the task waited. "
+                f"Continue in {adapters_metadata.ACP_WORKSPACE}.\n\n")
     lines = ["[runner] Your working copies moved while the task waited:"]
     lines += [f"  {old} -> {new}" for old, new in sorted(moves.items())]
     lines.append("Paths in earlier messages are stale: use the new ones; the old ones belong to other work "

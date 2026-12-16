@@ -53,13 +53,17 @@ pending prompt is kept, never a quota). Without admission commands every start i
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 import re
+import signal
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
+from ..lane_write_policy import LaneWritePolicy, PolicyNotApplied
 from .base import Adapter, Launch, LaunchProbeDenied, TurnResult, classify_quota, read_events
 
 _SHELL = 'prompt=$(cat); exec "$0" "$@" "--print=$prompt"'
@@ -365,7 +369,7 @@ class AgyAdapter(Adapter):
                                               "--disable-slash-commands", "--log-file", os.devnull]
 
     # -- launch -----------------------------------------------------------------------
-    def admit(self, env: dict) -> str:
+    def admit(self, env: dict, policy: LaneWritePolicy | None = None) -> str:
         """'' when every admission command exits 0 under the launch env, else the refusal."""
         if not self.admission_commands:
             return "agy-admission-unconfigured"
@@ -373,30 +377,61 @@ class AgyAdapter(Adapter):
         for n, command in enumerate(self.admission_commands, 1):
             argv = [a.replace("{gemini_dir}", home) for a in command]
             try:
-                rc = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=ADMISSION_TIMEOUT).returncode
-            except (OSError, subprocess.TimeoutExpired):
+                rc = self._run_preparation(argv, env, policy)
+            except (OSError, PolicyNotApplied, subprocess.TimeoutExpired):
                 return f"agy-admission-{n}-unavailable"
             if rc != 0:
                 return f"agy-admission-{n}-refused:{rc}"
         return ""
 
+    @staticmethod
+    def _run_preparation(argv: list[str], env: dict[str, str], policy: LaneWritePolicy | None) -> int:
+        opts = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if policy is None:
+            return subprocess.run(argv, env=env, timeout=ADMISSION_TIMEOUT, **opts).returncode
+        proc = policy.spawn(argv, env, start_new_session=True, **opts)
+        try:
+            return proc.wait(timeout=ADMISSION_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise
+
     def spawn(self, launch: Launch, log_path: Path):
-        refused = self.admit(launch.env)
+        policy = launch.write_policy
+        refused = self.admit(launch.env, policy)
         if refused:
             raise LaunchProbeDenied(refused[:48])
         try:
-            if not write_workspace_mcp(Path(launch.cwd), self.mcp_allow):
-                raise LaunchProbeDenied("agy-mesh-mcp-missing")
-        except OSError:
+            if policy is None:
+                configured = write_workspace_mcp(Path(launch.cwd), self.mcp_allow)
+            else:
+                # The workspace can contain its own links and MCP input. Prepare it
+                # under the same kernel write boundary as the native command.
+                setup = ("import sys\n"
+                         "from pathlib import Path\n"
+                         "sys.path.insert(0, sys.argv[1])\n"
+                         "from mesh_runner.adapters.agy import write_workspace_mcp\n"
+                         "sys.exit(0 if write_workspace_mcp(Path(sys.argv[2]), sys.argv[3:]) else 2)")
+                source = Path(__file__).resolve().parents[2]
+                rc = self._run_preparation([sys.executable, "-I", "-S", "-B", "-c", setup,
+                                            str(source), str(launch.cwd), *self.mcp_allow], {}, policy)
+                if rc not in (0, 2):
+                    raise LaunchProbeDenied("agy-mesh-mcp-unwritable")
+                configured = rc == 0
+        except (OSError, PolicyNotApplied, subprocess.TimeoutExpired):
             raise LaunchProbeDenied("agy-mesh-mcp-unwritable") from None
+        if not configured:
+            raise LaunchProbeDenied("agy-mesh-mcp-missing")
         if self.mcp_allow:
             # a read-only turn denies the allowed servers by name; never the Mesh server it requires
             mesh = mesh_servers(Path(launch.cwd) / ".agents" / "mcp_config.json")
             argv = _spare_mesh(launch.argv, mesh)
             if argv != launch.argv:
-                launch = Launch(argv, launch.cwd, launch.env, launch.prompt, launch.on_created,
-                                launch.gate_path, before_input=launch.before_input)
+                launch = replace(launch, argv=argv)
         conversation = next((launch.argv[i + 1] for i, a in enumerate(launch.argv[:-1])
                              if a == "--conversation"), "")
         try:

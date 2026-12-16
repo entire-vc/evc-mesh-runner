@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -8,8 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fakes import FakeMesh, task, turn_rows, wait_card
-from mesh_runner import acp_lifecycle
-from mesh_runner.acp_bridge import verifier_failed
+from mesh_runner import acp_lifecycle, prompt
+from mesh_runner.acp_bridge import Config as ACPConfig, verifier_failed
 from mesh_runner import repo_access
 from mesh_runner.checkout_scope import acp_gitlab_target
 from mesh_runner import lane_write_policy
@@ -23,6 +24,113 @@ SESSION = "b5a24f06-770d-4c48-b860-e3c035501339"
 TASK = "10edbf1e-5cc5-45eb-83d6-d188b1798667"
 ATTEMPT = "cca86294-42a4-4c06-bc22-a339a01ab5c2"
 REVIEWER = "0ea934c5-a0c8-4a2d-a8af-bfa0cf6b94ee"
+
+
+class ACPPromptTests(unittest.TestCase):
+    def test_only_container_paths_are_rendered_for_acp(self):
+        source = task(1)
+        old, current = "/host/worktrees/slot-1", "/host/worktrees/slot-2"
+        preamble = "Read ~/host/fleet/AGENTS.md before touching the checkout."
+        self.assertNotIn(preamble, prompt.start_prompt(source, "agent", [current], [], preamble, harness="acp"))
+        for render in (
+            lambda h: prompt.start_prompt(source, "agent", [current], [], harness=h),
+            lambda h: prompt.review_prompt(source, "agent", [current], [], harness=h),
+            lambda h: prompt.where_you_stopped_block("a new session", None, "", [],
+                                                     [(current, [" M app.py"])], harness=h),
+            lambda h: prompt.moved_workspaces_block({old: current}, harness=h),
+        ):
+            with self.subTest(render=render):
+                self.assertIn(current, render("codex"))
+                message = render("acp")
+                self.assertIn("/tmp/workspace", message)
+                self.assertNotIn(current, message)
+                self.assertNotIn(old, message)
+        self.assertIn(" M app.py", prompt.where_you_stopped_block(
+            "a new session", None, "", [], [(current, [" M app.py"])], harness="acp"))
+        rule = prompt.harness_rules("acp")
+        self.assertIn("cwd=/tmp/workspace", rule)
+        self.assertIn("exactly one Mesh turn command", rule)
+        self.assertIn("even if a tool fails", rule)
+        wake = prompt.ensure_turn_rule("Wake", "acp")
+        self.assertIn(rule.strip(), wake)
+        self.assertEqual(prompt.ensure_turn_rule(wake, "acp"), wake)
+
+
+class ACPNativeReceiptTests(Bench):
+    def start_lane(self, status):
+        # mock: external boundary — stand in for the native evc-cli process and its receipt contract
+        binary = self.root / "evc-cli"
+        binary.write_text(f"#!{sys.executable}\nfirst = {status!r}\n" + '''\
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+def arg(name):
+    return args[args.index(name) + 1]
+turn = int(arg("--acp-turn"))
+with Path(__file__).with_name("calls.jsonl").open("a") as out:
+    print(json.dumps({"turn": turn, "prompt": sys.stdin.read(), "workdir": arg("--workdir")}), file=out)
+if turn > 1 and first != "passed":
+    sys.exit("evc-cli headless: previous ACP turn has no successful receipt")
+status = first if turn == 1 else "passed"
+print(json.dumps(dict(type="acp_result", version=1, session_id=arg("--acp-session"), turn=turn, status=status)))
+sys.exit(0 if status == "passed" else 1)
+''')
+        binary.chmod(0o700)
+        self.agent.harness = "acp"
+        self.agent.launch_mode = "headless"
+        self.agent.api_optin = True
+        self.agent.binary = str(binary)
+        self.agent.acp = ACPConfig("docker", "build", "sha256:" + "a" * 64, "sha256:" + "b" * 64,
+                                   "neurohub", "https://provider.test", "fixture", "TEST_ACP_KEY",
+                                   1.0, 2.0, 2.0, 1.0, 1.0)
+        self.cfg.mesh_url = "https://mesh.test"
+        self.adapter = make_adapter(self.agent)
+        runner = self.runner(FakeMesh([task(1)], max_concurrent=1))
+        runner.tick()
+        attempt, = runner.store.by_state(self.agent.name, ("running",))
+        runner.procs[attempt.id].wait(timeout=10)
+        self.assertTrue(self.calls.exists(), Path(attempt.log_path).with_suffix(".stderr").read_text())
+        return runner, attempt
+
+    def calls_made(self):
+        return [json.loads(row) for row in self.calls.read_text().splitlines()]
+
+    def test_failed_result_settles_without_a_second_native_launch(self):
+        runner, attempt = self.start_lane("provider_usage_unavailable")
+        runner.tick()
+        if proc := runner.procs.get(attempt.id):
+            proc.wait(timeout=10)
+            runner.tick()
+        current = runner.store.get(attempt.id)
+        self.assertEqual(current.state, "failed")
+        self.assertIn("provider_usage_unavailable", current.note)
+        self.assertEqual(current.turns, 1)
+        self.assertNotIn("interactive_prompt_intent", current.wait)
+        self.assertEqual([call["turn"] for call in self.calls_made()], [1])
+
+    def test_restart_cannot_resume_a_legacy_ready_attempt_without_a_receipt(self):
+        runner, attempt = self.start_lane("provider_usage_unavailable")
+        self.assertTrue(runner._reconcile_interactive_prompt(attempt))
+        runner.store.update(attempt, state="ready", pid=0, stamp="", wake_text="pending wake")
+        runner = self.runner(runner.mesh)
+        runner.tick()
+        current = runner.store.get(attempt.id)
+        self.assertEqual((current.state, current.session_id, current.turns, current.wake_text),
+                         ("ready", attempt.session_id, 1, "pending wake"))
+        self.assertIn("receipt", current.note)
+        self.assertNotIn("interactive_prompt_intent", current.wait)
+        self.assertEqual([call["turn"] for call in self.calls_made()], [1])
+
+    def test_passed_receipt_can_resume_and_both_prompts_use_the_container_path(self):
+        runner, attempt = self.start_lane("passed")
+        runner.tick()
+        runner.procs[attempt.id].wait(timeout=10)
+        calls = self.calls_made()
+        self.assertEqual([call["turn"] for call in calls], [1, 2])
+        for call in calls:
+            self.assertEqual(call["workdir"], attempt.workspaces[0])
+            self.assertIn("cwd=/tmp/workspace", call["prompt"])
+            self.assertNotIn(call["workdir"], call["prompt"])
 
 
 class ACPBoundaryTests(Bench):

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import local_canon
+from . import local_canon, prompt
 from .adapters.acp import ACPAdapter
 from .adapters.base import group_alive
 from .store import Attempt
@@ -83,4 +83,4 @@ def notice(a: Attempt, previous: dict[str, str]) -> str:
         return ""
     return ("\n[runner] Clean workspaces returned to the pool during this wait. "
             "Check HEAD and the checked-out branch before editing. Current leased workspaces: "
-            + json.dumps(a.workspaces))
+            + json.dumps(prompt.workspace_paths(a.workspaces, a.harness)))
