@@ -1,3 +1,9 @@
+## 0.2.246 — 2026-12-16
+
+- **Run AGY task starts and resumes under the lane write boundary.** Admission checks, workspace MCP setup, and the native launch inherit the lane policy, including when read-only settings are rewritten to retain Mesh access.
+- Docker ACP prompts use the container checkout and include a Mesh turn-command reminder in every turn.
+  Runner reports failed ACP turns that lack a successful receipt and protects their sessions from replay.
+
 ## 0.2.245 — 2026-12-16
 
 - Card waits on epic subtasks now resume when the awaited card completes or the wait's blocking link is removed.

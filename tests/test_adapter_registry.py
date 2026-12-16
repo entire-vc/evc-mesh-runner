@@ -218,15 +218,16 @@ class CapabilityMetadataTests(unittest.TestCase):
         self.assertEqual(registry.write_policy("claude"), "supported")
         self.assertEqual(registry.write_policy("codex"), "supported")
         self.assertEqual(registry.write_policy("zcode"), "pinned")
-        self.assertEqual(registry.write_policy("agy"), "unsupported")
+        self.assertEqual(registry.write_policy("agy"), "supported")
         self.assertEqual(registry.write_policy("unknown"), "unsupported")
 
         self.assertTrue(registry.allows_write_policy("claude"))
         self.assertTrue(registry.allows_write_policy("codex"))
+        self.assertTrue(registry.allows_write_policy("agy"))
         self.assertFalse(registry.allows_write_policy("zcode"))
         self.assertFalse(registry.allows_write_policy("zcode", {}))
         self.assertTrue(registry.allows_write_policy("zcode", {"zcode": {"path": "/bin/z"}}))
-        for unsupported in ("kimi", "agy", "acp", "deepseek", "qwen", "grok", "pi", "unknown"):
+        for unsupported in ("kimi", "acp", "deepseek", "qwen", "grok", "pi", "unknown"):
             self.assertFalse(registry.allows_write_policy(unsupported, {unsupported: {"path": "/x"}}))
 
     def test_context_ceiling_and_rotate_limit(self):
@@ -250,10 +251,12 @@ class CapabilityMetadataTests(unittest.TestCase):
         self.assertEqual(registry.prompt_rules("agy"), adapters_metadata.AGY_LARGE_FILE_RULE)
         self.assertEqual(prompts.harness_rules("kimi"), registry.KIMI_TURN_RULE)
         self.assertEqual(prompts.harness_rules("agy"), registry.AGY_LARGE_FILE_RULE)
+        self.assertEqual(prompts.harness_rules("acp"), registry.prompt_rules("acp"))
+        self.assertEqual(registry.turn_rule("acp"), adapters_metadata.ACP_RULES)
         self.assertEqual(registry.turn_rule("kimi"), registry.KIMI_TURN_RULE)
         self.assertEqual(registry.turn_rule("agy"), "")
 
-        for h in ("claude", "codex", "zcode", "acp", *neurohub.HARNESSES, "unknown"):
+        for h in ("claude", "codex", "zcode", *neurohub.HARNESSES, "unknown"):
             self.assertEqual(registry.prompt_rules(h), "")
             self.assertEqual(prompts.harness_rules(h), "")
             self.assertEqual(registry.turn_rule(h), "")

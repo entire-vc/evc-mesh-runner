@@ -1111,7 +1111,8 @@ class WorkspaceCoordinator:
             return ""
         added = n.get('added') or [{'repo': n.get('repo'), 'path': n.get('path')}]
         return "".join("\n[runner] Repository " + str(x.get('repo')) + " was added to this task; its leased "
-                       "workspace is " + str(x.get('path')) + ". Existing workspaces are unchanged."
+                       "workspace is " + prompts.workspace_paths([str(x.get('path'))], a.harness)[0]
+                       + ". Existing workspaces are unchanged."
                        for x in added if isinstance(x, dict) and x.get('repo') not in (reissued or {}))
 
     def workspace_request(self, request: dict) -> str:
@@ -1311,7 +1312,8 @@ class WorkspaceCoordinator:
 
     def moved_notice(self, a: Attempt) -> str:
         """The block that opens the first resumed turn after a move ("" when there is nothing to tell)."""
-        return prompts.moved_workspaces_block(self._call("_session_moves", self.session_moves, a, self._const("MOVED_NOTICE")) or {})
+        moves = self._call("_session_moves", self.session_moves, a, self._const("MOVED_NOTICE")) or {}
+        return prompts.moved_workspaces_block(moves, harness=a.harness)
 
     def path_guard_launch(self, a: Attempt) -> str | None:
         """Prepare the path guard for resuming ``a``'s session: "" when the session has no moved working
@@ -1355,7 +1357,7 @@ class WorkspaceCoordinator:
                 continue
             path = Path(paths[row['path']])
             receipt.append({'pool': spec.name, 'pool_alias_of': spec.pool_alias_of,
-                            'project': spec.project._asdict(), 'workspace': str(path),
+                            'project': spec.project._asdict(), 'workspace': prompts.workspace_paths([str(path)], a.harness)[0],
                             'head': r.pool.run_git(path, 'rev-parse', 'HEAD', env=r.pool.env),
                             'branch': r.pool.run_git(path, 'rev-parse', '--symbolic-full-name', 'HEAD',
                                                         env=r.pool.env)})

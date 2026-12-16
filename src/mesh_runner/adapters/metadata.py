@@ -19,13 +19,22 @@ KIMI_TURN_RULE = (
     "Text, `add_comment` and `move_task` do not end the turn.\n"
 )
 
+ACP_WORKSPACE = "/tmp/workspace"
+ACP_RULES = (
+    f"\n[runner] Containerized ACP runs with cwd={ACP_WORKSPACE}. Use this checkout or relative paths "
+    "for file and shell tools. Host paths and host instructions are outside the container. "
+    "End every turn with exactly one Mesh turn command for this card, even if a tool fails.\n"
+)
+
 PROMPT_RULES = MappingProxyType({
     "kimi": KIMI_TURN_RULE,
     "agy": AGY_LARGE_FILE_RULE,
+    "acp": ACP_RULES,
 })
 
 TURN_RULES = MappingProxyType({
     "kimi": KIMI_TURN_RULE,
+    "acp": ACP_RULES,
 })
 
 

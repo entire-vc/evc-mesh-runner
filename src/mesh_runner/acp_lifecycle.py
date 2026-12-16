@@ -1,8 +1,10 @@
 """Runner-side settlement and wake rules for the containerized ACP lane."""
 
 import logging
+from pathlib import Path
 
 from . import acp_bridge
+from .adapters.acp import ACPAdapter
 from .gitlab_reads import GitLabDown, GitLabReads, TargetUnreadable
 from .mesh import MeshError
 from .wake import gitlab_mr_targets
@@ -10,10 +12,19 @@ from .wake import gitlab_mr_targets
 log = logging.getLogger("mesh_runner")
 
 
+def resume_receipt_verified(adapter: ACPAdapter, attempt) -> bool:
+    """The latest turn must have committed before evc-cli can load its session."""
+    try:
+        return bool(attempt.log_path) and adapter.session_receipt_verified(
+            Path(attempt.log_path), attempt.session_id, attempt.turns)
+    except OSError:
+        return False
+
+
 def settle_result(runner, attempt, task, result, *, changed_session: bool) -> bool:
-    """Reconcile a durable Mesh outcome after an ACP wall timeout or telemetry failure."""
-    if (attempt.harness != "acp" or not result.finished or not result.session_id or changed_session
-            or result.provider_status not in ("telemetry_failed", "max_wall_minutes")):
+    """Honor durable Mesh outcomes and stop definitively failed, non-resumable ACP turns."""
+    if (attempt.harness != "acp" or not result.finished or not result.is_error or not result.session_id
+            or changed_session or result.provider_status == "delivery_unknown"):
         return False
 
     comments = runner._comments(attempt.task_id)
@@ -36,7 +47,12 @@ def settle_result(runner, attempt, task, result, *, changed_session: bool) -> bo
         return True
 
     if outcome is None:
-        return False
+        adapter = runner.adapter_for(attempt.harness)
+        if not isinstance(adapter, ACPAdapter) or resume_receipt_verified(adapter, attempt):
+            return False
+        runner._give_up(attempt, task, f"ACP turn failed ({result.provider_status}); "
+                        "no successful session receipt")
+        return True
     runner._close_no_outcome_window(attempt)
     runner._settle_outcome(attempt, task, result, comments, read)
     return True
