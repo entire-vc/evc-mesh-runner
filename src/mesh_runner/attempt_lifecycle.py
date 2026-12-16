@@ -77,7 +77,7 @@ from . import shared_result_wait
 from . import single_start
 from . import source_review
 from . import spend
-from . import spend_attribution
+from . import protected_pi_review, spend_attribution
 from . import stall_wait
 from . import start_gate as start_gate_mod
 from . import start_hold
@@ -676,10 +676,16 @@ class AttemptLifecycle:
         launch_harness = routed if rebind_harness else a.harness
         write_policy = getattr(r, "_lane_write_policy", None)
         pinned_routes = r.cfg.headless_route_pins.get(r.agent.name)
-        if write_policy is not None and not adapters_registry.allows_write_policy(launch_harness, pinned_routes):
+        gate = self._call("_gate_of", self._gate_coord().gate_of, a)
+        protected_review = None
+        if protected_pi_review.required(gate, task_id=a.task_id, lane=r.agent.name):
+            protected_review = protected_pi_review.authorize(r, a, launch_harness, env, gate, write_policy)
+            if protected_review is None or metadata:
+                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, protected_pi_review.UNVERIFIED, expect)
+                return False
+        elif write_policy is not None and not adapters_registry.allows_write_policy(launch_harness, pinned_routes):
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "lane-write-boundary-unsupported-route", expect)
             return False
-        gate = self._call("_gate_of", self._gate_coord().gate_of, a)
         expected_review_family = gate.get("ORIGINAL_REVIEW_CROSS_FAMILY")
         # For pi, resolve against the reservation checked against the live paid route above.
         launch_family = adapters_registry.launch_family(launch_harness, gate.get("RES_PROFILE"))
@@ -693,6 +699,13 @@ class AttemptLifecycle:
             return False
         if not self._call("_launch_ready", self._gate_coord().launch_ready, a, env, expect):
             return False
+        fresh_gate = self._call("_gate_of", self._gate_coord().gate_of, a)
+        if protected_review is not None or protected_pi_review.required(fresh_gate, task_id=a.task_id, lane=r.agent.name):
+            observed = protected_pi_review.authorize(r, a, launch_harness, env, fresh_gate, write_policy)
+            if protected_review is None or observed != protected_review:
+                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, protected_pi_review.UNVERIFIED, expect)
+                return False
+            gate = fresh_gate
         try:
             local_canon.validate_paths(r, a)
             issued = [r.pool.issue(a.id, p) for p in a.workspaces]
@@ -804,6 +817,9 @@ class AttemptLifecycle:
             a = r.store.get(a.id) or a
         adapter = r.adapter_for(a.harness)
         interactive_driver = isinstance(adapter, interactive.InteractiveAdapter)
+        if protected_review is not None and not isinstance(adapter, neurohub.NeuroHubAdapter):
+            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, protected_pi_review.UNVERIFIED, expect)
+            return False
         if write_policy is not None and interactive_driver and (
                 adapter.write_policy != write_policy or adapter.tmux_socket != r._lane_tmux_socket):
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "lane-write-boundary-unsupported-route", expect)
@@ -1099,6 +1115,7 @@ class AttemptLifecycle:
                     producer.register(a, issued, policy=write_policy)
 
         launch_env = self._call("_writer_launch_env", self.writer_launch_env, a, env, expect)
+        launch_env.pop(protected_pi_review.HANDOFF, None)
         if container_acp:
             if launch_env.get("MESH_RUNNER_TASK") != a.task_id or not r.agent.key:
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "acp_writer_changed")
@@ -1168,7 +1185,7 @@ class AttemptLifecycle:
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, exc.reason)
             argv = api_mode.with_budget(argv, min(self._call("_api_cfg", self._gate_coord().api_cfg).pools[p].run for p in api_route.pools))
             api_attempt = f"{a.id}:turn{intent['turn']}"
-        native_policy = None if interactive_driver else write_policy
+        native_policy = None if interactive_driver or protected_review is not None else write_policy
         if not interactive_driver and adapters_registry.has_headless_acceptance_hook(a.harness):
             directory = interactive.agent_dir(r.cfg.state_dir, r.agent.name)
             if native_policy is not None:
@@ -1266,6 +1283,17 @@ class AttemptLifecycle:
                 argv = adapter.route_resume_argv(argv, a, acp_lifecycle.current_routing_head(r, a))
             wrapper_pin = adapter.headless_wrapper_pin(
                 a.harness, pinned_routes, argv, interactive_driver)
+            if protected_review is not None:
+                try:
+                    current_gate = self._call("_gate_of", self._gate_coord().gate_of, a)
+                    current = protected_pi_review.authorize(r, a, routed, env, current_gate, write_policy)
+                    if current != protected_review or wrapper_pin is not None:
+                        raise ValueError(protected_pi_review.UNVERIFIED)
+                    argv, proof = protected_pi_review.launch_argv(current, argv, write_policy)
+                    launch_env = protected_pi_review.launch_environment(launch_env, proof)
+                except (OSError, ValueError):
+                    return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, protected_pi_review.UNVERIFIED,
+                                             before_spawn if reserved else None)
             if neurohub.account_ref(routed, env) == "neurohub/gemini":
                 # Drop the incoming values. Only the admitted Runner can place
                 # its private dispatch writer into the canonical bridge.
@@ -1290,7 +1318,8 @@ class AttemptLifecycle:
                                            registered, None if interactive_driver else interactive.delivery_path(
                                                interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id),
                                            rendezvous=rendezvous_spec, wrapper_pin=wrapper_pin,
-                                           write_policy=native_policy, before_input=claim_start_probe), log_path)
+                                           write_policy=native_policy, protected_bridge=protected_review is not None,
+                                           before_input=claim_start_probe), log_path)
         except config_ops_start.InvalidPhase:
             self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)
             return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "config_ops_phase_changed",

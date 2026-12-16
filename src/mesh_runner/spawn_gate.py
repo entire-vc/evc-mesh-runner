@@ -55,14 +55,18 @@ def deliver(argv, status_fd, status, finish_preparation) -> int:
     if argv[5] == '--':
         env = dict(os.environ)
         native = argv[6:]
-    elif len(argv) > 10 and argv[5] == '--lane-write-policy' and argv[9] == '--':
-        write_policy = LaneWritePolicy(argv[6], Path(argv[7]))
-        env_fd = int(argv[8])
+    elif ((len(argv) > 8 and argv[5] == '--protected-bridge' and argv[7] == '--')
+          or (len(argv) > 10 and argv[5] == '--lane-write-policy' and argv[9] == '--')):
+        fd_index = 6
+        if argv[5] == '--lane-write-policy':
+            write_policy = LaneWritePolicy(argv[6], Path(argv[7]))
+            fd_index = 8
+        env_fd = int(argv[fd_index])
         if env_fd <= 2 or env_fd == status_fd:
             return 1
         with os.fdopen(env_fd, "rb") as source:
             env = json.load(source)
-        native = argv[10:]
+        native = argv[fd_index + 2:]
     else:
         return 1
     directory, key = path.parent, path.name.removesuffix('.delivery.json')

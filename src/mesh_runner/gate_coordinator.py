@@ -188,7 +188,22 @@ class GateCoordinator:
         env = self._call("_read_env", self.read_env, task_id, route, reason=reason or ("start" if task_id else "lane"))
         result = self._call("_apply_env", self.apply_env, env, route, task_id=task_id)
         self._call("_check_runtime_identity", self.check_runtime_identity, result)
+        if task_id and not route and not self.runner._card_routed:
+            self.release_mismatched_start_probes()
         return result
+
+    def release_mismatched_start_probes(self) -> None:
+        """Settle a proposed return once account routing has resolved the lane's actual harness."""
+        r = self.runner
+        for harness, (raw, record) in start_hold.routes(r.store, r.agent.name).items():
+            if (harness == r._routed_harness or record.get("state") != start_hold.RETURNED
+                    or not record.get("probe")):
+                continue
+            value = {**record, "cause": "harness-changed", "at": store_mod.iso()}
+            value.pop("probe")
+            if start_hold.set_route(r.store, r.agent.name, harness, raw, value):
+                r.emit("start_route", None, harness=harness, state=start_hold.RETURNED,
+                       cause=value["cause"], since=record.get("since", ""), routed_harness=r._routed_harness)
 
     def start_route_back(self, task_id: str) -> None:
         """A lane its routing moved off a held harness (``start_hold``: ``moved``) comes back to it once the
@@ -215,7 +230,7 @@ class GateCoordinator:
             if start_hold.set_route(r.store, r.agent.name, harness, raw, value):
                 r.emit("start_route", None, harness=harness, state=start_hold.RETURNED, cause=cause,
                           since=str(record.get("since") or ""))
-                log.warning("%s: the %s start hold %s: the lane's route returns to %s", r.agent.name, harness,
+                log.warning("%s: the %s start hold %s: requested return to %s", r.agent.name, harness,
                             "has a probe available" if cause == "probe" else "no longer covers this lane",
                             harness)
 
@@ -719,7 +734,10 @@ class GateCoordinator:
                     continue
                 if previous.mode != mode:
                     return False
-                if (previous.turns or previous.log_path or previous.workspaces
+                # Checkout paths can remain on an aborted row even when the agent never started.
+                if (previous.turns or previous.log_path or previous.source_read_at
+                        or previous.state in ('unknown', 'archived-unknown')
+                        or (previous.workspaces and previous.state != 'aborted')
                         or r.pool.leased_to(previous.id) or r.pool._checkpoint_rows(previous.id)):
                     marked = (receipt == previous.id
                               or bool(r.store.mark(r.agent.name, task_id, f'neurohub_work_rule:{previous.id}')))
@@ -1373,10 +1391,11 @@ class GateCoordinator:
     def record_start_probe(self, a: Attempt, harness: str, since: str) -> None:
         r = self.runner
         raw, record = start_hold.route(r.store, r.agent.name, harness)
-        if (record.get("state") == start_hold.RETURNED and record.get("probe")
+        if (record.get("state") == start_hold.RETURNED
                 and record.get("since") == since and not getattr(r, "_card_routed", False)):
             start_hold.set_route(r.store, r.agent.name, harness, raw,
-                                 {**record, "state": start_hold.PROBING, "task": a.task_id, "at": store_mod.iso()})
+                                 {**record, "state": start_hold.PROBING, "cause": "probe", "probe": True,
+                                  "task": a.task_id, "at": store_mod.iso()})
         r.store.event(a.id, "start_hold_probe", harness)
         log.info("%s: #%s %s start hold: this launch is the probe", r.agent.name, a.task8, harness)
 

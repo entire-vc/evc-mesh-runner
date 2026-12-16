@@ -135,6 +135,7 @@ class Launch:
     wrapper_pin: tuple[int, dict[str, str]] | None = None
     write_policy: LaneWritePolicy | None = None
     isolate_driver: bool = False
+    protected_bridge: bool = False
     # For supervisors/drivers that require a complete prompt before native work.
     before_input: Callable[[], None] | None = None
 
@@ -322,7 +323,10 @@ class Adapter:
             validate(spec['binding'])
             # Validate serialization before opening logs or pipes.
             rendezvous_spec = json.dumps(spec, separators=(',', ':'))
-        protected_output = launch.write_policy is not None or launch.isolate_driver
+        if launch.protected_bridge and (launch.gate_path is None or launch.write_policy is not None
+                                        or launch.rendezvous is not None or launch.wrapper_pin is not None):
+            raise LaunchProbeDenied("protected_bridge_requires_supervisor")
+        protected_output = launch.write_policy is not None or launch.isolate_driver or launch.protected_bridge
         out = None
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -372,7 +376,7 @@ class Adapter:
                 env_fd = None
                 if launch.gate_path is not None:
                     policy = launch.write_policy
-                    if policy is None:
+                    if policy is None and not launch.protected_bridge:
                         argv = [sys.executable, *gate_args, '--', *argv]
                     else:
                         native_env_file = tempfile.TemporaryFile()
@@ -380,9 +384,10 @@ class Adapter:
                         native_env_file.seek(0)
                         env_fd = native_env_file.fileno()
                         # The trusted gate starts isolated. Only the confined native exec gets the lane env.
+                        boundary_args = (['--protected-bridge'] if policy is None
+                                         else ['--lane-write-policy', policy.profile, str(policy.witness)])
                         argv = [sys.executable, '-I', '-S', *gate_args,
-                                '--lane-write-policy', policy.profile, str(policy.witness),
-                                str(env_fd), '--', *argv]
+                                *boundary_args, str(env_fd), '--', *argv]
                         env = {}
                 if launch.isolate_driver:
                     from mesh_runner.lane_write_policy import spawn_driver
