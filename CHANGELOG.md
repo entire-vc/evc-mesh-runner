@@ -1,3 +1,7 @@
+## 0.2.247 — 2026-12-16
+
+- **Wake a retained incident on an authenticated Alertmanager resolution.** An explicitly armed manual wait can consume a signed receipt already on the incident, once per alert episode. See [the receipt contract](docs/alert-resolved-wait.md).
+
 ## 0.2.246 — 2026-12-16
 
 - **Run AGY task starts and resumes under the lane write boundary.** Admission checks, workspace MCP setup, and the native launch inherit the lane policy, including when read-only settings are rewritten to retain Mesh access.

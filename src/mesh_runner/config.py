@@ -227,16 +227,16 @@ def _path(value: str | None) -> Path | None:
     return Path(os.path.expandvars(os.path.expanduser(value))) if value else None
 
 
-def _workspace_pool_root(value) -> Path | None:
+def _explicit_absolute_path(value, key: str) -> Path | None:
     if value is None:
         return None
     if not isinstance(value, (str, Path)):
-        raise ConfigError("workspace_pool_root must be an explicit absolute path")
+        raise ConfigError(f"{key} must be an explicit absolute path")
     raw = str(value)
     if (not raw or "\0" in raw or not Path(raw).is_absolute()
             or raw.startswith("//") or os.path.normpath(raw) != raw):
-        raise ConfigError("workspace_pool_root must be an explicit normalized absolute path")
-    # Do not expand a different HOME, resolve aliases, create or inspect the pool.
+        raise ConfigError(f"{key} must be an explicit normalized absolute path")
+    # Keep the configured path without inspecting the filesystem or expanding environment variables.
     return Path(raw)
 
 
@@ -250,10 +250,17 @@ def _bob_checkout_scope(value) -> tuple[Path | None, str]:
     pool = value.get("pool", "")
     if not isinstance(pool, str) or ("pool" in value and not pool.strip()):
         raise ConfigError("[runner.bob_checkout_scope].pool must be a non-empty string")
-    try:
-        return _workspace_pool_root(value["policy_file"]), pool.strip()
-    except ConfigError:
-        raise ConfigError(f"{key} must be an explicit normalized absolute path") from None
+    return _explicit_absolute_path(value["policy_file"], key), pool.strip()
+
+
+def _alert_resolved_key_file(value) -> Path | None:
+    if value is None:
+        return None
+    key = "[runner.alert_resolved].key_file"
+    if (not isinstance(value, dict) or set(value) != {"key_file"}
+            or not isinstance(value["key_file"], str)):
+        raise ConfigError(f"{key} is required and is the only supported field")
+    return _explicit_absolute_path(value["key_file"], key)
 
 
 def _label_prefix(value) -> str:
@@ -266,7 +273,7 @@ def _label_prefix(value) -> str:
 
 def _writer_lock(value) -> Path | None:
     try:
-        return _workspace_pool_root(value)
+        return _explicit_absolute_path(value, "workspace_pool_root")
     except ConfigError:
         raise ConfigError("writer_lock must be an explicit normalized absolute path") from None
 
@@ -499,6 +506,7 @@ class RunnerConfig:
     source_preparation_enabled: bool = False
     poll_seconds: int = 20
     wake_poll_seconds: int = 120
+    alert_resolved_key_file: Path | None = None
     # one shared deadline for every read and backoff of a single WAIT observation (docs/wait-observation-budget.md)
     wake_budget_seconds: float = 45.0
     heartbeat_seconds: int = 300
@@ -784,7 +792,7 @@ class RunnerConfig:
 
     @property
     def pool_root(self) -> Path:
-        return _workspace_pool_root(self.workspace_pool_root) or self.state_dir / "worktrees"
+        return _explicit_absolute_path(self.workspace_pool_root, "workspace_pool_root") or self.state_dir / "worktrees"
 
     @property
     def pool_owners(self) -> dict[str, bool]:
@@ -1379,7 +1387,7 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         bob_checkout_scope=scope_policy_file,
         bob_checkout_scope_pool=scope_pool,
         state_dir=state_dir,
-        workspace_pool_root=_workspace_pool_root(r.get("workspace_pool_root")),
+        workspace_pool_root=_explicit_absolute_path(r.get("workspace_pool_root"), "workspace_pool_root"),
         agents=agents,
         artifact_peer_admission=peer_admission,
         isolated_operation=isolated,
@@ -1387,6 +1395,7 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         host_repositories=_host_repositories(raw.get("repositories")),
         local_canon_repositories=_local_canon_repositories(raw.get("local_canon_repositories")),
         source_preparation_enabled=_source_preparation_enabled(r),
+        alert_resolved_key_file=_alert_resolved_key_file(r.get("alert_resolved")),
         poll_seconds=int(r.get("poll_seconds", 20)),
         daily_start_cap=int(r.get("daily_start_cap", 0)),
         comment_wake=comment_wake,
