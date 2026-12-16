@@ -1,3 +1,8 @@
+## 0.2.245 — 2026-12-16
+
+- Card waits on epic subtasks now resume when the awaited card completes or the wait's blocking link is removed.
+- Preserve the author's merge wake when the GitLab webhook moves the card to review. After confirming the merge, the runner returns the card to in progress before resuming the author for verification.
+
 ## 0.2.244 — 2026-12-16
 
 - The Darwin lane write boundary can opt in to loopback TCP for local interactive services while retaining exact per-lane Unix socket grants. A registry inside private state can omit absent aliases for lanes without repositories or Unix grants. See `docs/mini-supervisor-write-boundary.md`.

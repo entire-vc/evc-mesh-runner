@@ -14,7 +14,7 @@ from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fakes import AGENT_ID, FakeGitLab, FakeMesh, calls, task, write_replies
+from fakes import AGENT_ID, FakeGitLab, FakeMesh, calls, finish, task, wait_card, write_replies
 from mesh_runner import repo_access
 from mesh_runner.config import AgentConfig, RepoSpec
 from mesh_runner.mesh import MeshClient, MeshError
@@ -114,23 +114,35 @@ class ShipBench(MergeBench):
     def publish_merge(self, t, mesh, gl, attempt):
         """Publish the same merge in GitLab and the task's typed Mesh binding."""
         merge = "c" * 40
-        merged_at = dt.datetime.fromisoformat(attempt.wait["since"]) + dt.timedelta(seconds=1)
+        since = dt.datetime.fromisoformat(attempt.wait["since"])
+        merged_at = max(soon(0), since + dt.timedelta(milliseconds=1))
         gl.mr_rows[TARGET] = mr_row("merged", merge_commit_sha=merge, merged_at=iso(merged_at))
         mesh.links[t["id"]][0].update(id="link-1", task_id=t["id"], provider="gitlab", external_id="56",
                                       status="merged", metadata={"head_sha": SHA, "merged_sha": merge})
+
+    def webhook_review(self, mesh, tid, *, commit="ccccccc"):
+        mesh.set_category(tid, "review")
+        mesh.tasks[tid]["pre_review_assignee_id"] = AGENT_ID
+        merged_at = dt.datetime.fromisoformat(mesh.gitlab.mr_rows[TARGET]["merged_at"])
+        comment = mesh.add_comment(tid, f"🤖 Auto: MR !56 merged (commit `{commit}`) → moved to review.",
+                                   author=None, at=max(soon(0), merged_at))
+        comment.update(author_type="system", system_code="vcs_webhook", metadata={"source": "gitlab-webhook"})
 
     def verdict(self, r, t, line=f"Verify: SHIP @{SHA}", by="agent-reviewer"):
         r.mesh.add_comment(t["id"], line, author=by, at=soon())
         r._hold_cache.clear()
         r.tick()
 
-    def hand_back(self, r, t, line=f"Verify: SHIP @{SHA}", by="agent-reviewer", after=()):
-        """The reviewer's verdict, then its hand_off: a note and the card back with the author in todo."""
-        r.mesh.add_comment(t["id"], line, author=by, at=soon())
-        r.mesh.add_comment(t["id"], "Handed over to the author: the head is reviewed.", author=by, at=soon(2))
+    def hand_back(self, r, t, line=f"Verify: SHIP @{SHA}", by="agent-reviewer", after=(), category="todo",
+                  *, verdict_at=None):
+        """The reviewer's verdict, then its hand_off: a note and the card back with the author."""
+        at = verdict_at or soon()
+        r.mesh.add_comment(t["id"], line, author=by, at=at)
+        r.mesh.add_comment(t["id"], "Handed over to the author: the head is reviewed.", author=by,
+                           at=at + dt.timedelta(microseconds=1))
         for n, (author, body) in enumerate(after):
             r.mesh.add_comment(t["id"], body, author=author, at=soon(3 + n))
-        r.mesh.set_category(t["id"], "todo")
+        r.mesh.set_category(t["id"], category)
         r._hold_cache.clear()
         r.tick()
 
@@ -445,6 +457,332 @@ class HandedBack(ShipBench):
         r.tick()
         self.settle_all(r)
         self.assertEqual(len(mesh.declared), 1)                     # never again for the same verdict
+
+    def test_merge_webhook_preserves_the_authors_work_wake(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        self.say("merged ok\n", rc=0)
+        self.hand_back(r, t, category="in_progress")
+        a = self.started(r)
+        self.assertEqual((a.mode, a.state, a.wait["kind"], a.wait["runner_declared"]),
+                         ("work", "waiting", "merge", "ship"))
+        self.publish_merge(t, mesh, gl, a)
+        self.webhook_review(mesh, tid)
+        self.assertTrue(r._coord("review").awaits_reviewer(mesh.task(tid), "review"))
+
+        r._wake_budgeted(r.store.get(a.id))
+
+        ready = r.store.get(a.id)
+        self.assertEqual(ready.state, "ready", ready.note)
+        self.assertIn(f"MR !56 ({PROJECT}) merged at {'c' * 40}", ready.wake_text)
+        self.assertEqual([x[:3] for x in mesh.resolved], [(tid, "wait-1", "met")])
+        r.resume_ready(1)
+        self.assertEqual(r.cats.category(mesh.task(tid)), "in_progress")
+        self.settle_all(r)
+        work = self.work_prompts()
+        self.assertEqual(len(work), 2, self.prompts())
+        self.assertIn(f"MR !56 ({PROJECT}) merged at {'c' * 40}", work[-1])
+        self.assertEqual(self.review_prompts(), [])
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_merge_webhook_restores_work_with_a_stale_open_link(self):
+        self.check_merge_with_other_mr("merged", "open", expect_resume=True)
+
+    def test_merge_webhook_preserves_open_mr_review_with_a_stale_merged_link(self):
+        self.check_merge_with_other_mr("opened", "merged", expect_resume=False)
+
+    def test_merge_webhook_preserves_review_with_another_open_mr(self):
+        self.check_merge_with_other_mr("opened", "open", expect_resume=False)
+
+    def test_merge_webhook_restores_work_with_an_open_review_reference(self):
+        self.check_merge_with_other_mr("opened", "open", expect_resume=True, metadata={"role": "review"})
+
+    def test_merge_webhook_restores_work_with_a_compact_review_reference(self):
+        self.check_merge_with_other_mr("opened", "open", expect_resume=True, role="review")
+
+    def check_merge_with_other_mr(self, state, cached_state, *, expect_resume, **link_fields):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        self.hand_back(r, t, category="in_progress")
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        gl.mr_rows[TARGET2] = mr_row(state)
+        link = pr(f"{gl.base_url}/{PROJECT}/-/merge_requests/57")
+        mesh.links[tid].append(dict(link, id="link-2", task_id=tid, provider="gitlab", external_id="57",
+                                    status=cached_state, status_synced_at=None, **link_fields))
+        self.webhook_review(mesh, tid)
+        r._wake_budgeted(r.store.get(a.id))
+        self.assertEqual([x[:3] for x in mesh.resolved], [(tid, "wait-1", "met")])
+
+        r.resume_ready(1)
+
+        if expect_resume:
+            self.assertEqual(r.cats.category(mesh.task(tid)), "in_progress")
+            self.settle_all(r)
+            self.assertEqual(len(self.work_prompts()), 2)
+            self.assertIn(f"MR !56 ({PROJECT}) merged at {'c' * 40}", self.work_prompts()[1])
+            self.assertEqual(self.review_prompts(), [])
+        else:
+            self.assertEqual(r.store.get(a.id).state, "completed")
+            self.assertEqual(r.cats.category(mesh.task(tid)), "review")
+            self.assertTrue(r._coord("review").awaits_reviewer(mesh.task(tid), "review"))
+            self.assertEqual(len(self.work_prompts()), 1)
+
+    def test_merge_wake_survives_review_status_ahead_of_webhook_comment(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        self.hand_back(r, t, category="in_progress")
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        mesh.set_category(tid, "review")
+        mesh.tasks[tid]["pre_review_assignee_id"] = AGENT_ID
+        r._wake_budgeted(r.store.get(a.id))
+        self.assertEqual([x[:3] for x in mesh.resolved], [(tid, "wait-1", "met")])
+
+        for _ in range(3):
+            r.resume_ready(1)
+            ready = r.store.get(a.id)
+            self.assertEqual(ready.state, "ready", ready.note)
+            self.assertEqual(r.cats.category(mesh.task(tid)), "review")
+
+        self.webhook_review(mesh, tid)
+        r.resume_ready(1)
+        self.assertEqual(r.cats.category(mesh.task(tid)), "in_progress")
+        self.settle_all(r)
+        self.assertIn(f"MR !56 ({PROJECT}) merged at {'c' * 40}", self.work_prompts()[1])
+        self.assertEqual(self.review_prompts(), [])
+
+    def test_merge_webhook_after_wake_restores_work_on_resume(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        self.hand_back(r, t, category="in_progress")
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        r._wake_budgeted(r.store.get(a.id))
+        self.assertEqual(r.store.get(a.id).state, "ready")
+        self.webhook_review(mesh, tid)
+
+        move = mesh.move
+
+        def replay_webhook(*args, **kwargs):
+            moved = move(*args, **kwargs)
+            self.webhook_review(mesh, tid)
+            return moved
+
+        with patch.object(mesh, "move", side_effect=replay_webhook):
+            r.resume_ready(1)
+        self.assertEqual(r.store.get(a.id).state, "ready")
+
+        r.resume_ready(1)
+        self.assertEqual(r.cats.category(mesh.task(tid)), "in_progress")
+        self.settle_all(r)
+        self.assertIn(f"MR !56 ({PROJECT}) merged at {'c' * 40}", self.work_prompts()[1])
+
+    def test_merge_webhook_during_addressed_comment_read_prefers_merge_wake(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        self.cfg.comment_wake = "addressed"
+        self.hand_back(r, t, category="in_progress")
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        mesh.add_comment(tid, f"@{self.agent.name} Please check the deployment.",
+                         author="agent-lead", at=soon(5))
+        comments = mesh.comments
+
+        def webhook_before_comments(task_id):
+            self.webhook_review(mesh, tid)
+            return comments(task_id)
+
+        with patch.object(mesh, "comments", side_effect=webhook_before_comments):
+            r._wake_budgeted(r.store.get(a.id))
+
+        self.assertEqual([x[:3] for x in mesh.resolved], [(tid, "wait-1", "met")])
+        r.resume_ready(1)
+        self.assertEqual(r.cats.category(mesh.task(tid)), "in_progress")
+        self.settle_all(r)
+        self.assertIn(f"MR !56 ({PROJECT}) merged at {'c' * 40}", self.work_prompts()[1])
+
+    def test_merge_webhook_with_addressed_comment_survives_gitlab_timeout(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        self.cfg.comment_wake = "addressed"
+        self.hand_back(r, t, category="in_progress")
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        mesh.add_comment(tid, f"@{self.agent.name} Please check the deployment.",
+                         author="agent-lead", at=soon(5))
+        comments = mesh.comments
+
+        def webhook_before_comments(task_id):
+            self.webhook_review(mesh, tid)
+            return comments(task_id)
+
+        with (patch.object(mesh, "comments", side_effect=webhook_before_comments),
+              patch.object(gl, "get_mr", side_effect=TimeoutError)):
+            r._wake_budgeted(r.store.get(a.id))
+
+        self.assertEqual(r.store.get(a.id).state, "waiting")
+        self.assertEqual(getattr(mesh, "resolved", []), [])
+        r._wake_budgeted(r.store.get(a.id))
+        self.assertEqual([x[:3] for x in mesh.resolved], [(tid, "wait-1", "met")])
+        r.resume_ready(1)
+        self.assertEqual(r.cats.category(mesh.task(tid)), "in_progress")
+        self.settle_all(r)
+        self.assertIn(f"MR !56 ({PROJECT}) merged at {'c' * 40}", self.work_prompts()[1])
+
+    def test_merge_webhook_during_opened_response_defers_comment_wake(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        self.cfg.comment_wake = "addressed"
+        self.hand_back(r, t, category="in_progress")
+        a = self.started(r)
+        mesh.add_comment(tid, f"@{self.agent.name} Please check the deployment.",
+                         author="agent-lead", at=soon(5))
+        opened = gl.get_mr(TARGET)
+
+        def stale_opened_response(target):
+            self.assertEqual(target, TARGET)
+            self.publish_merge(t, mesh, gl, a)
+            self.webhook_review(mesh, tid)
+            return opened
+
+        with patch.object(gl, "get_mr", side_effect=stale_opened_response):
+            r._wake_budgeted(r.store.get(a.id))
+
+        self.assertEqual(r.store.get(a.id).state, "waiting")
+        self.assertEqual(getattr(mesh, "resolved", []), [])
+        r._wake_budgeted(r.store.get(a.id))
+        self.assertEqual([x[:3] for x in mesh.resolved], [(tid, "wait-1", "met")])
+        r.resume_ready(1)
+        self.assertEqual(r.cats.category(mesh.task(tid)), "in_progress")
+        self.settle_all(r)
+        self.assertIn(f"MR !56 ({PROJECT}) merged at {'c' * 40}", self.work_prompts()[1])
+
+    def test_merge_webhook_during_post_merge_turn_preserves_next_wait(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        dependency = task(2, assignee_id="agent-lead")
+        mesh.tasks[dependency["id"]] = dependency
+        self.hand_back(r, t, category="in_progress", verdict_at=soon(0))
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        r._wake_budgeted(r.store.get(a.id))
+        write_replies(self.replies, {tid[:8]: wait_card(dependency["id"], condition="accepted")})
+
+        r.resume_ready(1)
+        self.assertEqual(r.store.get(a.id).state, "running")
+        self.webhook_review(mesh, tid)
+        self.settle_all(r)
+
+        settled = r.store.get(a.id)
+        self.assertEqual(settled.state, "waiting", settled.note)
+        self.assertEqual(settled.wait["kind"], "card")
+        self.assertEqual(r.cats.category(mesh.task(tid)), "in_progress")
+        self.assertIn(f"MR !56 ({PROJECT}) merged at {'c' * 40}", self.work_prompts()[1])
+
+    def test_merge_webhook_after_post_merge_turn_preserves_active_wait(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        dependency = task(2, assignee_id="agent-lead")
+        mesh.tasks[dependency["id"]] = dependency
+        self.hand_back(r, t, category="in_progress", verdict_at=soon(0))
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        r._wake_budgeted(r.store.get(a.id))
+        write_replies(self.replies, {tid[:8]: wait_card(dependency["id"], condition="accepted")})
+        r.resume_ready(1)
+        self.settle_all(r)
+        parked = r.store.get(a.id)
+        self.assertEqual((parked.state, parked.wait["kind"]), ("waiting", "card"))
+
+        self.webhook_review(mesh, tid)
+        r._wake_budgeted(r.store.get(a.id))
+
+        current = r.store.get(a.id)
+        self.assertEqual(current.state, "waiting", current.note)
+        self.assertEqual(current.wait["mesh_wait_id"], parked.wait["mesh_wait_id"])
+        self.assertEqual([x[:3] for x in mesh.resolved], [(tid, "wait-1", "met")])
+        self.assertEqual(r.cats.category(mesh.task(tid)), "in_progress")
+
+    def test_review_for_a_new_open_mr_is_preserved_during_post_merge_wait(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        dependency = task(2, assignee_id="agent-lead")
+        mesh.tasks[dependency["id"]] = dependency
+        self.hand_back(r, t, category="in_progress", verdict_at=soon(0))
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        self.webhook_review(mesh, tid)
+        r._wake_budgeted(r.store.get(a.id))
+        write_replies(self.replies, {tid[:8]: wait_card(dependency["id"], condition="accepted")})
+        r.resume_ready(1)
+        self.settle_all(r)
+        parked = r.store.get(a.id)
+        self.assertEqual((parked.state, parked.wait["kind"]), ("waiting", "card"))
+
+        # A lead requests review of another MR while the card still belongs to the author.
+        gl.mr_rows[TARGET2] = mr_row()
+        mesh.links[tid].append(pr(f"{gl.base_url}/{PROJECT}/-/merge_requests/57"))
+        mesh.set_category(tid, "review")
+        mesh.tasks[tid]["pre_review_assignee_id"] = AGENT_ID
+        r._wake_budgeted(r.store.get(a.id))
+
+        self.assertEqual(r.cats.category(mesh.task(tid)), "review")
+        self.assertTrue(r._coord("review").awaits_reviewer(mesh.task(tid), "review"))
+        self.assertEqual(r.store.get(a.id).state, "completed")
+        self.assertEqual([x[:3] for x in mesh.resolved],
+                         [(tid, "wait-1", "met"), (tid, parked.wait["mesh_wait_id"], "cancelled")])
+
+    def test_review_webhook_for_a_different_commit_does_not_restore_author_work(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        self.hand_back(r, t, category="in_progress", verdict_at=soon(0))
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        r._wake_budgeted(r.store.get(a.id))
+        self.assertEqual(r.store.get(a.id).state, "ready")
+
+        self.webhook_review(mesh, tid, commit="ddddddd")
+        r.resume_ready(1)
+        r.resume_ready(1)
+
+        self.assertEqual(r.store.get(a.id).state, "ready")
+        self.assertEqual(r.cats.category(mesh.task(tid)), "review")
+        self.assertTrue(r._coord("review").awaits_reviewer(mesh.task(tid), "review"))
+        self.assertEqual(len(self.work_prompts()), 1)
+
+    def test_post_merge_author_can_send_card_to_review(self):
+        r, t, mesh, gl = self.flow(scoped=True)
+        tid = t["id"]
+        self.hand_back(r, t, category="in_progress", verdict_at=soon(0))
+        a = self.started(r)
+        self.publish_merge(t, mesh, gl, a)
+        r._wake_budgeted(r.store.get(a.id))
+        write_replies(self.replies, {tid[:8]: finish(to="review")})
+
+        r.resume_ready(1)
+        self.assertEqual(r.store.get(a.id).state, "running")
+        self.webhook_review(mesh, tid)
+        self.settle_all(r)
+
+        self.assertEqual(r.store.get(a.id).state, "completed")
+        self.assertEqual(r.cats.category(mesh.task(tid)), "review")
+        self.assertEqual(len(self.work_prompts()), 2)
+
+    def test_open_mr_in_review_does_not_resume_the_author(self):
+        r, t, mesh, gl = self.flow()
+        tid = t["id"]
+        self.hand_back(r, t, category="in_progress")
+        a = self.started(r)
+        mesh.set_category(tid, "review")
+        mesh.tasks[tid]["pre_review_assignee_id"] = AGENT_ID
+
+        r._wake_budgeted(r.store.get(a.id))
+
+        self.assertEqual(r.store.get(a.id).state, "completed")
+        self.assertEqual(r.cats.category(mesh.task(tid)), "review")
+        self.assertEqual([x[:3] for x in mesh.resolved], [(tid, "wait-1", "cancelled")])
+        self.assertEqual(len(self.runs()), 1)
 
     def test_someone_else_after_the_verdict_starts_the_author(self):
         r, t, mesh, gl = self.flow()

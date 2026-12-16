@@ -50,6 +50,19 @@ class CardEdgeRemoved(Bench):
         r._wake_one(a)
         self.assertEqual(r.store.get(a.id).state, 'waiting')
 
+    def test_deleted_wait_edge_wakes_epic_child_while_target_is_open(self):
+        r, a, t, target = self.flow(lambda t, g: [
+            dict(edge_row(t['id'], task(4)['id'], 'parent'), dependency_type='is_child_of'),
+        ])
+
+        r._wake_one(a)
+
+        ready = r.store.get(a.id)
+        self.assertEqual((ready.state, ready.id, ready.session_id), ('ready', a.id, 'native-session'))
+        self.assertNotIn('edge', ready.wait)
+        self.assertIn('removed', ready.wake_text)
+        self.assertEqual(r.mesh.dependencies(t['id'])['outgoing'][0]['dependency_type'], 'is_child_of')
+
     def test_unrelated_edge_deleted_is_not_ours(self):
         r, a, t, g = self.flow(lambda t, g: [edge_row(t['id'], g['id'])])
         r.mesh.deps[t['id']] = [edge_row(t['id'], g['id'])]

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from .blocking_path import NONBLOCKING_TYPES
+
 
 _DEPENDENCY_CONDITIONS = ("task_done", "access_ready", "contract_ready",
                           "artifact_published", "shipped", "deployed", "accepted")
@@ -69,31 +71,17 @@ def blocks_stale_observation(rows: dict, task_id: str, target: str) -> bool:
     the current target (other blockers beside it do not retire the target).
     Unsupported or ambiguous edges preserve WAIT.
     """
-    if (not isinstance(rows, dict) or not isinstance(rows.get('outgoing'), list)
-            or rows.get('has_more') or rows.get('next')):
+    outgoing = readable_outgoing(rows, task_id)
+    if outgoing is None:
         return True
     # Validate even informational links before excluding them: malformed,
     # foreign, unknown or duplicate rows must not weaken the guard.
     edges = []
-    seen = set()
     seen_semantic = set()
-    for edge in rows['outgoing']:
-        destination = edge.get("depends_on_task_id") if isinstance(edge, dict) else None
-        if (not isinstance(destination, str)
-                or not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', destination)
-                or destination == task_id or edge.get("task_id") != task_id
-                or not isinstance(edge.get("id"), str) or not edge["id"].strip()
-                or edge.get("dependency_type") not in ("blocks", "relates_to")
-                or edge.get("condition") not in _DEPENDENCY_CONDITIONS
-                or (edge.get("dependency_type") == "relates_to"
-                    and edge.get("condition") != "task_done")
-                or type(edge.get("condition_satisfied")) is not bool
-                or edge["id"] in seen):
-            return True
-        semantic = (edge["task_id"], destination, edge["dependency_type"], edge["condition"])
+    for edge in outgoing:
+        semantic = (edge["depends_on_task_id"], edge["dependency_type"], edge["condition"])
         if semantic in seen_semantic:
             return True
-        seen.add(edge["id"])
         seen_semantic.add(semantic)
         if edge["dependency_type"] == "blocks":
             edges.append(edge)
@@ -124,24 +112,10 @@ def removed_wait_edge(rows: dict, wait: dict, task_id: str) -> str | None:
     edge_id = wait.get("edge")
     if not isinstance(edge_id, str) or not edge_id:
         return None
-    if (not isinstance(rows, dict) or not isinstance(rows.get("outgoing"), list)
-            or rows.get("has_more") or rows.get("next")):
+    outgoing = readable_outgoing(rows, task_id)
+    if outgoing is None:
         return None
-    seen = set()
-    for edge in rows["outgoing"]:
-        if not isinstance(edge, dict):
-            return None
-        destination = edge.get("depends_on_task_id")
-        if (not isinstance(edge.get("id"), str) or not edge["id"].strip() or edge["id"] in seen
-                or edge.get("task_id") != task_id
-                or not isinstance(destination, str)
-                or not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', destination)
-                or destination == task_id
-                or edge.get("dependency_type") not in ("blocks", "relates_to")
-                or edge.get("condition") not in _DEPENDENCY_CONDITIONS
-                or type(edge.get("condition_satisfied")) is not bool):
-            return None
-        seen.add(edge["id"])
+    for edge in outgoing:
         if edge["id"] == edge_id:
             return None
         if edge["dependency_type"] == "blocks" and not edge["condition_satisfied"]:
@@ -205,12 +179,14 @@ def readable_outgoing(rows: dict, task_id: str) -> list[dict] | None:
         if not isinstance(edge, dict):
             return None
         destination = edge.get("depends_on_task_id")
+        kind, condition = edge.get("dependency_type"), edge.get("condition")
         if (not isinstance(edge.get("id"), str) or not edge["id"].strip() or edge["id"] in seen
                 or edge.get("task_id") != task_id
                 or not isinstance(destination, str) or not _UUID.fullmatch(destination)
                 or destination == task_id
-                or edge.get("dependency_type") not in ("blocks", "relates_to")
-                or edge.get("condition") not in _DEPENDENCY_CONDITIONS
+                or kind not in ("blocks", *NONBLOCKING_TYPES)
+                or condition not in _DEPENDENCY_CONDITIONS
+                or (kind in NONBLOCKING_TYPES and condition != "task_done")
                 or type(edge.get("condition_satisfied")) is not bool):
             return None
         seen.add(edge["id"])
