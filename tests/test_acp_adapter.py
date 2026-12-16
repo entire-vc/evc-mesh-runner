@@ -1,5 +1,7 @@
 import datetime as dt
+import hashlib
 import json
+import socket
 import sys
 import tempfile
 import unittest
@@ -13,7 +15,7 @@ from mesh_runner import acp_lifecycle, prompt
 from mesh_runner.acp_bridge import Config as ACPConfig, verifier_failed
 from mesh_runner import repo_access
 from mesh_runner.checkout_scope import acp_gitlab_target
-from mesh_runner import lane_write_policy
+from mesh_runner import host_bridge_admission, lane_write_policy
 from mesh_runner.adapters.base import TurnResult
 from mesh_runner.config import AgentConfig, ConfigError, load
 from mesh_runner.runner import AgentRunner, make_adapter
@@ -57,7 +59,7 @@ class ACPPromptTests(unittest.TestCase):
 
 
 class ACPNativeReceiptTests(Bench):
-    def start_lane(self, status):
+    def start_lane(self, status, *, guarded=False):
         # mock: external boundary — stand in for the native evc-cli process and its receipt contract
         binary = self.root / "evc-cli"
         binary.write_text(f"#!{sys.executable}\nfirst = {status!r}\n" + '''\
@@ -85,7 +87,45 @@ sys.exit(0 if status == "passed" else 1)
                                    1.0, 2.0, 2.0, 1.0, 1.0)
         self.cfg.mesh_url = "https://mesh.test"
         self.adapter = make_adapter(self.agent)
+        if guarded:
+            self.cfg.workspace_pool_root = self.root.resolve() / "worktrees"
         runner = self.runner(FakeMesh([task(1)], max_concurrent=1))
+        if guarded:
+            root = self.root.resolve()
+            state = runner.cfg.state_dir.resolve()
+            journal = state / "logs" / self.agent.name
+            journal.mkdir(parents=True, exist_ok=True)
+            docker = root / "docker"
+            docker.write_bytes(b"fixture")
+            docker.chmod(0o500)
+            sockets = root / "sockets"
+            sockets.mkdir()
+            colima = sockets / "colima.sock"
+            listener = socket.socket(socket.AF_UNIX)
+            self.addCleanup(listener.close)
+            listener.bind(str(colima))
+            colima.chmod(0o600)
+            witness = root / "runner.toml"
+            witness.touch()
+            self.agent.binary = str(binary.resolve())
+            self.adapter.binary = self.agent.binary
+            runner.cfg.lane_write_boundary = lane_write_policy.BoundarySettings(
+                (binary.resolve(), docker, sockets), state / "tmux.sock", sockets / "provenance.sock")
+            rules = lane_write_policy.profile([witness, state, binary.resolve(), docker, sockets])
+            runner._lane_write_policy = lane_write_policy.LaneWritePolicy(rules, witness)
+            pin = {
+                "binary": {"path": self.agent.binary, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()},
+                "docker": {"path": str(docker), "sha256": hashlib.sha256(docker.read_bytes()).hexdigest()},
+                "colima_socket": str(colima), "journal": str(journal),
+                "sidecar_image": self.agent.acp.sidecar_image, "workspace_image": self.agent.acp.workspace_image,
+            }
+            binding = {"state": str(state), "release": str(root), host_bridge_admission.PROOF: {
+                "acp": {self.agent.name: pin}}}
+            runner.cfg.guarded_reload = SimpleNamespace(startup_binding=json.dumps(binding))
+            # mock: external boundary — root-owned dispatch projection
+            dispatch = patch.object(host_bridge_admission, "_verify_dispatch", return_value=binding)
+            dispatch.start()
+            self.addCleanup(dispatch.stop)
         runner.tick()
         attempt, = runner.store.by_state(self.agent.name, ("running",))
         runner.procs[attempt.id].wait(timeout=10)
@@ -132,6 +172,14 @@ sys.exit(0 if status == "passed" else 1)
             self.assertIn("cwd=/tmp/workspace", call["prompt"])
             self.assertNotIn(call["workdir"], call["prompt"])
 
+    @unittest.skipUnless(sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(), "Darwin Seatbelt")
+    def test_signed_acp_route_runs_and_resumes_through_the_native_gate(self):
+        runner, attempt = self.start_lane("passed", guarded=True)
+        runner.tick()
+        runner.procs[attempt.id].wait(timeout=10)
+        self.assertEqual([call["turn"] for call in self.calls_made()], [1, 2])
+        self.assertEqual(runner.store.get(attempt.id).session_id, attempt.session_id)
+
 
 class ACPBoundaryTests(Bench):
     def test_legacy_gitlab_publication_requires_exact_inventory_and_lease(self):
@@ -174,6 +222,27 @@ class ACPBoundaryTests(Bench):
         with patch.object(mesh, "me", return_value=denied):
             self.assertIsNone(acp_gitlab_target(runner, attempt))
         self.assertIsNone(acp_gitlab_target(runner, attempt))
+
+    def test_admitted_container_start_and_resume_reach_readiness(self):
+        sources = [task(1), task(2)]
+        runner = self.runner(FakeMesh(sources))
+        self.addCleanup(runner.store.db.close)
+        runner.agent.harness = runner._routed_harness = "acp"
+        witness = self.root.resolve() / "boundary.json"
+        witness.touch()
+        runner._lane_write_policy = lane_write_policy.LaneWritePolicy(
+            lane_write_policy.profile([witness]), witness)
+        pin = {"binary": {"path": "/test/evc-cli", "sha256": "a" * 64}}
+        binding = {"lane_write_boundary_host_bridges": {"acp": {runner.agent.name: pin}}}
+        runner.cfg.guarded_reload = SimpleNamespace(startup_binding=json.dumps(binding))
+        for source, resume in zip(sources, (False, True)):
+            with self.subTest(resume=resume):
+                attempt = runner.store.create(self.agent.name, source["id"], "acp")
+                runner.store.update(attempt, state="ready", session_id=SESSION if resume else "", turns=int(resume))
+                with patch.object(runner, "_launch_ready", return_value=False) as readiness:
+                    self.assertFalse(runner._spawn(attempt, "prompt", resume, ("ready",), env={}))
+                readiness.assert_called_once()
+                self.assertFalse(runner.procs)
 
     def test_boundary_refuses_container_before_native_readiness_or_spawn(self):
         sources = [task(1), task(2)]

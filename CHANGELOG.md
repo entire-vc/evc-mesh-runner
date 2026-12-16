@@ -1,3 +1,14 @@
+## 0.2.249 — 2026-12-16
+
+- **Keep ACP bridge tests portable in CI.** The socket fixtures use short Unix
+  socket paths even when the CI temporary directory is deeply nested.
+
+## 0.2.248 — 2026-12-16
+
+- **Admit guarded ACP and Pi starts and resumes.** The lane write boundary supports
+  signed host bridges for container ACP and Pi while keeping the broker socket
+  grant scoped to its configured interactive lane.
+
 ## 0.2.247 — 2026-12-16
 
 - **Wake a retained incident on an authenticated Alertmanager resolution.** An explicitly armed manual wait can consume a signed receipt already on the incident, once per alert episode. See [the receipt contract](docs/alert-resolved-wait.md).

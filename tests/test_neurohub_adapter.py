@@ -11,13 +11,15 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import fakes
 
 from fakes import FakeMesh, task
-from mesh_runner import auth, delivery_requests, interactive, neurohub_work, spend_attribution, start_hold
+from mesh_runner import (auth, delivery_requests, host_bridge_admission, interactive, lane_write_policy,
+                         neurohub_work, spend_attribution, start_hold)
 from mesh_runner.adapters import base as adapters_base, neurohub
 from mesh_runner.adapters.base import LaunchProbeDenied
 from mesh_runner.execution_observations import launch_route
@@ -43,7 +45,12 @@ parser.add_argument("--add-dir", action="append", default=[])
 parser.add_argument("--read-only", action="store_true")
 parser.add_argument("--session-id")
 parser.add_argument("--resume")
+parser.add_argument("--runner-pi-boundary-v1", action="store_true")
 a = parser.parse_args()
+assert a.runner_pi_boundary_v1 == ("MESH_RUNNER_NEUROHUB_PI_BOUNDARY" in os.environ)
+if a.runner_pi_boundary_v1:
+    handoff = json.loads(os.environ["MESH_RUNNER_NEUROHUB_PI_BOUNDARY"])
+    assert handoff["attempt_id"] == os.environ["MESH_RUNNER_ATTEMPT"]
 assert a.read_only == (os.environ.get("FIXTURE_EXPECT_READ_ONLY", "0") == "1")
 assert os.environ["MESH_RUNNER_TASK"] == os.environ["FIXTURE_TASK"]
 assert os.environ["MESH_RUNNER_LANE"] == os.environ["FIXTURE_LANE"]
@@ -1514,6 +1521,12 @@ raise SystemExit(spawn_gate.main([gate, *sys.argv[1:]]))
         self.assertEqual(len(self.mesh.reports), 1)
 
     def test_kimi_paid_route_resumes_its_own_session(self):
+        self.run_kimi_start_and_resume()
+
+    def test_signed_pi_route_runs_and_resumes_through_the_native_gate(self):
+        self.run_kimi_start_and_resume(guarded=True)
+
+    def run_kimi_start_and_resume(self, *, guarded=False):
         self.agent.alt = {"pi": {"binary": self.agent.binary, "args": self.agent.args}}
         self.route.write_text("pi")
         self.gate_variant.write_text("pi:neurohub/kimi")
@@ -1524,6 +1537,24 @@ raise SystemExit(spawn_gate.main([gate, *sys.argv[1:]]))
             "FIXTURE_MODEL": "kimi-test-fixture",
         })
         self.r = self.runner(self.mesh)
+        if guarded:
+            root = self.root.resolve()
+            state = self.cfg.state_dir.resolve()
+            config = root / "runner.toml"
+            config.touch()
+            self.cfg.workspace_pool_root = root / "external"
+            self.cfg.pool_root.mkdir()
+            boundary = lane_write_policy.BoundarySettings(
+                (), state / "tmux.sock", root / "provenance.sock", loopback_tcp=True)
+            self.cfg.lane_write_boundary = boundary
+            self.r._lane_write_policy = lane_write_policy.LaneWritePolicy(
+                lane_write_policy.profile([state, config]), config)
+            binding = {"state": str(state), "release": str(root), "config": str(config),
+                       host_bridge_admission.PROOF: {"pi": {"fixture": True}}}
+            self.cfg.guarded_reload = SimpleNamespace(startup_binding=json.dumps(binding))
+            self.enterContext(patch.object(host_bridge_admission, "_verify_dispatch", return_value=binding))
+            self.enterContext(patch.object(host_bridge_admission, "_pi_assets",
+                                           return_value=(Path(sys.executable).resolve(), Path(self.agent.binary).resolve())))
         self.r.refresh_me()
 
         _, initial = self.run_turn()
