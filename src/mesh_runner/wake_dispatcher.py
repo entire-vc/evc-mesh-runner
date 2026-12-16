@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from . import (
     acp_lifecycle,
+    alert_resolved_wait,
     card_wait,
     card_wait_reconcile,
     deploy_inventory,
@@ -832,6 +833,8 @@ class WakeDispatcher:
         stored = r.store.get(a.id)
         if stored is None or stored.state != "waiting":
             return
+        if alert_resolved_wait.armed(stored.wait):
+            return  # Observability errors never consume or satisfy a signed alert wait.
         if stored.wait.get("kind") == "result" and stored.wait.get("result_cancel_request"):
             # After an ambiguous resolve, only the terminal receipt can resume this attempt.
             return
@@ -1322,6 +1325,9 @@ class WakeDispatcher:
             return
         if a.wait.get("kind") == "native":
             self._call("_wake_native", self.wake_native, a, task)
+            return
+        if alert_resolved_wait.armed(a.wait):
+            alert_resolved_wait.observe(r, a, task)
             return
         comments = None
         # An open typed edge (or an edge set that cannot be read) holds the TARGET's event only: no

@@ -63,7 +63,7 @@ PROTOCOL_KEYS = frozenset(native_result_config.FIELDS)
 # Structured installation tables have their own validation and do not enter the scalar budget.
 INSTALLATION_TABLES = frozenset({
     "runtime_identity", "artifact_peer_admission", "bob_checkout_scope", "lane_write_boundary",
-    "isolated_operation",
+    "isolated_operation", "alert_resolved",
 })
 
 RECIPIENT = "66666666-7777-8888-9999-000000000000"
@@ -218,6 +218,21 @@ class RunnerOptions(Base):
             f'[runner.bob_checkout_scope]\npolicy_file = "{path.parent}/../scope.json"',
             f'[runner.bob_checkout_scope]\npolicy_file = "{path}"\npool = ""',
             f'[runner.bob_checkout_scope]\npolicy_file = "{path}"\nextra = true',
+        ):
+            with self.subTest(extra=extra), self.assertRaises(config_mod.ConfigError):
+                self.load(extra)
+
+    def test_alert_resolved_is_a_validated_installation_table(self):
+        self.assertIsNone(self.load().alert_resolved_key_file)
+        path = Path(self.tmp) / "alert-receipt.key"
+        cfg = self.load(f'[runner.alert_resolved]\nkey_file = "{path}"')
+        self.assertEqual(cfg.alert_resolved_key_file, path)
+        for extra in (
+            f'alert_resolved = "{path}"',
+            '[runner.alert_resolved]',
+            '[runner.alert_resolved]\nkey_file = "relative.key"',
+            f'[runner.alert_resolved]\nkey_file = "{path.parent}/../alert-receipt.key"',
+            f'[runner.alert_resolved]\nkey_file = "{path}"\nextra = true',
         ):
             with self.subTest(extra=extra), self.assertRaises(config_mod.ConfigError):
                 self.load(extra)

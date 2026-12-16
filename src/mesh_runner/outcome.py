@@ -198,13 +198,13 @@ _RECEIPT_SOURCE = re.compile(r"(?:comment|artifact):" + _UUID.pattern + r"|card:
 _NOT_TIME_EVENTS = ("mr:", "pipeline:", "card:", "decision:", "poll:")
 
 
-def _flat(value) -> str:
+def flatten_whitespace(value) -> str:
     return " ".join(str(value or "").split())
 
 
 def _typed_note(row: dict, wait: dict | None) -> str:
     """The explanation of a typed outcome: the wait's own note, else the outcome's."""
-    return _flat((wait or {}).get("note")) or _flat(row.get("note"))
+    return flatten_whitespace((wait or {}).get("note")) or flatten_whitespace(row.get("note"))
 
 
 def _provenance(row: dict, wait: dict | None) -> dict:
@@ -239,7 +239,7 @@ def typed_unparsed(row: dict, wait: dict | None, problem: str) -> Outcome:
 
 
 def _typed_next(row: dict, wait: dict | None, now: dt.datetime, task8: str) -> Outcome:
-    note = _flat(row.get("note"))
+    note = flatten_whitespace(row.get("note"))
     return Outcome("next", note=note, line="↻ NEXT" + (f": {note}" if note else ""))
 
 
@@ -481,7 +481,7 @@ def _typed_human(row: dict, wait: dict, now: dt.datetime, task8: str) -> Outcome
     who = str(wait.get("addressee") or "").strip().removeprefix("@")
     if not _HANDLE.fullmatch(who):
         return typed_unparsed(row, wait, f"addressee `{who[:70] or 'missing'}` is not a username")
-    question = _flat(wait.get("question"))
+    question = flatten_whitespace(wait.get("question"))
     if not question:
         return typed_unparsed(row, wait, "the human wait carries no question")
     if not str(wait.get("human_gate_ref") or ""):
@@ -500,7 +500,7 @@ def _typed_time(row: dict, wait: dict, now: dt.datetime, task8: str) -> Outcome:
         return typed_unparsed(row, wait, f"until_at `{raw or 'missing'}` is not a time with a timezone")
     if until > now + MAX_ABSOLUTE:
         return typed_unparsed(row, wait, f"until_at `{raw}` is more than {MAX_ABSOLUTE.days} days ahead")
-    event, source, why = (_flat(wait.get(k)) for k in ("event_ref", "source", "why"))
+    event, source, why = (flatten_whitespace(wait.get(k)) for k in ("event_ref", "source", "why"))
     missing = [k for k, v in (("event_ref", event), ("source", source), ("why", why)) if not v]
     if missing:
         return typed_unparsed(row, wait, f"the time wait has no {', '.join(missing)}")
