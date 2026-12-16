@@ -1,3 +1,9 @@
+## 0.2.242 — 2026-12-15
+
+- Admit the enrolled Gemini operations review through a pinned Pi bridge only while
+  the signed lane write boundary and the current review authority are valid.
+- **NeuroHub QA can retry after an aborted start that only recorded checkout paths.** Startup routing also releases a Pi probe proposal when the lane returns on another harness, leaving the host slot available for a Pi launch.
+
 ## 0.2.241 — 2026-12-15
 
 - Pi startup holds track the configured model and flags. A paid review recheck that refuses before sending retries with a delay, and startup probes claim their slot after prelaunch checks. Operators can clear a harness's startup hold with `mesh-runner clear-start-hold <harness>`.

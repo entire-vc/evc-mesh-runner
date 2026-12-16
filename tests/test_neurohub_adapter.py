@@ -728,6 +728,26 @@ raise SystemExit(spawn_gate.main([gate, *sys.argv[1:]]))
         self.assertEqual(self.r._hook_env(self.a.task_id, 'work', 'reserve').get(key), '1')
         self.assertNotIn(key, self.r._hook_env(self.a.task_id, 'work', 'end'))
 
+    def test_working_intake_ignores_only_unstarted_aborted_workspace_paths(self):
+        self.agent.neurohub_work_tasks = True
+        key = 'MESH_RUNNER_NEUROHUB_WORK_ELIGIBLE'
+        cases = (
+            ({'state': 'aborted'}, '1'),
+            ({'state': 'aborted', 'turns': 1}, None),
+            ({'state': 'aborted', 'log_path': '/tmp/pi.log'}, None),
+            ({'state': 'aborted', 'source_read_at': '2026-12-16T00:00:00Z'}, None),
+            ({'state': 'unknown', 'workspaces': [],
+              'wait': {'interactive_prompt_intent': {'kind': 'headless'}}}, None),
+            ({'state': 'ready'}, None),
+        )
+        for i, (fields, eligible) in enumerate(cases, 980):
+            with self.subTest(fields=fields):
+                card = task(i, cat='in_progress')
+                self.mesh.tasks[card['id']] = card
+                previous = self.r.store.create(self.agent.name, card['id'], 'pi')
+                self.assertTrue(self.r.store.update(previous, **{'workspaces': ['/tmp/slot-old'], **fields}))
+                self.assertEqual(self.r._hook_env(card['id'], 'work', 'reserve').get(key), eligible)
+
     def test_working_intake_survives_closed_review_and_own_work_while_refusing_legacy(self):
         self.agent.neurohub_work_tasks = True
         key = 'MESH_RUNNER_NEUROHUB_WORK_ELIGIBLE'

@@ -327,7 +327,7 @@ def inspect_lane_boundary(release: Path, config: Path) -> dict:
     return binding
 
 
-def read_root_projection(path: Path, *, max_size: int = 256 * 1024) -> bytes:
+def read_root_projection(path: Path, *, max_size: int = 256 * 1024, mode: int = 0o444) -> bytes:
     """Read the authorized installer's projection through root-owned directories."""
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     directory = os.open(path.anchor, dir_flags)
@@ -346,7 +346,7 @@ def read_root_projection(path: Path, *, max_size: int = 256 * 1024) -> bytes:
         with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
-                    or stat.S_IMODE(info.st_mode) != 0o444 or not 0 < info.st_size <= max_size):
+                    or stat.S_IMODE(info.st_mode) != mode or not 0 < info.st_size <= max_size):
                 raise GuardRefused(DISPATCH_UNVERIFIED)
             lane_writer_lock.require_no_acl(fd)
             content = stream.read(info.st_size + 1)

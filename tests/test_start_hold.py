@@ -383,14 +383,15 @@ ROUTE_ENV = r'''
 import json, sqlite3, sys
 from pathlib import Path
 db, route, lane = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+held, primary = sys.argv[4:6]
 now = route.read_text().strip()
-if now != "agy":
+if now != primary:
     with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as con:
         row = con.execute("SELECT value FROM marks WHERE agent=? AND task_id=? AND key=?",
-                          (lane, "_harness_start_agy", "start_route")).fetchone()
+                          (lane, "_harness_start_" + held, "start_route")).fetchone()
     if row and row[0] and json.loads(row[0]).get("state") == "returned":
-        route.write_text("agy")
-        now = "agy"
+        route.write_text(primary)
+        now = primary
 print("MESH_RUNNER_HARNESS=" + now)
 '''
 ROUTE_SWITCH = r'''
@@ -422,7 +423,7 @@ class StartHoldRoute(StartHold):
         env_py.write_text(ROUTE_ENV)
         switch_py.write_text(ROUTE_SWITCH)
         self.agent.env_command = [sys.executable, str(env_py), str(self.r.store.path), str(self.route),
-                                  self.agent.name]
+                                  self.agent.name, "agy", "agy"]
         self.switch_with(0)
         binary = Path(self.r.alt_adapters["agy"].binary)      # installed: a held launch gets as far as the hold
         binary.write_text("#!/bin/sh\nexit 1\n")
@@ -566,6 +567,35 @@ class StartHoldRoute(StartHold):
         self.clock = t0 + dt.timedelta(hours=start_hold.STALE_HOURS, minutes=1)
         self.r._fresh_env(self.cards["B"][1]["id"])
         self.assertEqual(self.r._routed_harness, "agy")
+
+    def test_return_to_codex_releases_the_pi_route_without_taking_its_probe(self):
+        self.r.alt_adapters["pi"] = NeuroHubAdapter("pi", "mesh-neurohub-pi")
+        self.agent.env_command[-2:] = ["pi", "codex"]
+        self.route.write_text("claude")
+        self.clock = dt.datetime(2026, 12, 16, 0, 0, tzinfo=dt.timezone.utc)
+        card = self.t["id"]
+        fp = self.r._start_fingerprint("pi", card)
+        start_hold.observe(self.r.store, "pi", "one", "first", fp, "native CLI failed")
+        held, _ = start_hold.observe(self.r.store, "pi", "two", "second", fp, "native CLI failed")
+        self.assertTrue(start_hold.set_route(self.r.store, self.agent.name, "pi", None,
+                                             {"since": held["since"], "state": start_hold.MOVED, "task": card}))
+        self.clock += dt.timedelta(minutes=start_hold.PROBE_MINUTES + 1)
+
+        self.r._fresh_env(card)
+
+        self.assertEqual(self.r._routed_harness, "codex")
+        _, record = start_hold.route(self.r.store, self.agent.name, "pi")
+        self.assertEqual(record["state"], start_hold.RETURNED)
+        self.assertNotIn("probe", record)
+        self.assertTrue(start_hold.probe_available(self.r.store, "pi", held))
+
+        self.agent.env_command[-1] = "pi"
+        self.r._fresh_env(card)
+        self.assertEqual(self.r._routed_harness, "pi")
+        a = self.r.store.create(self.agent.name, card, "pi")
+        self.start_fixture_probe(a, "pi")
+        _, record = start_hold.route(self.r.store, self.agent.name, "pi")
+        self.assertEqual(record["state"], start_hold.PROBING)
 
     def test_a_moved_lane_takes_the_probe_and_a_refused_probe_moves_it_again(self):
         t0 = dt.datetime(2026, 11, 26, 17, 50, tzinfo=dt.timezone.utc)
