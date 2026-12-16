@@ -28,12 +28,13 @@ import tomllib
 from pathlib import Path
 
 if __package__:
-    from . import (artifact_peer, config_reload_admission, headless_enrollment, isolated_operation,
+    from . import (artifact_peer, config_reload_admission, headless_enrollment, host_bridge_admission, isolated_operation,
                    lane_write_policy, lane_writer_lock, limit_router_activation, runtime_identity)
 else:  # the installed launcher is invoked by its absolute script path
     import artifact_peer
     import config_reload_admission
     import headless_enrollment
+    import host_bridge_admission
     import isolated_operation
     import lane_write_policy
     import lane_writer_lock
@@ -277,6 +278,9 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
         isolated = runner.get("isolated_operation")
         if settings is None and isolated is not None:
             isolated_operation.parse_settings(isolated, raw.get("agents", []), None)
+        bridge_settings = runner.get("host_bridge_admission")
+        if bridge_settings is not None and settings is None:
+            raise ValueError(host_bridge_admission.UNVERIFIED)
         if settings is not None:
             pool_root = runner.get("workspace_pool_root")
             if not isinstance(pool_root, str) or Path(pool_root).as_posix() != pool_root:
@@ -298,6 +302,12 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
             if operation is not None:
                 settings = operation.protect(settings)
             binding.update(settings.profile_digests(release, config, state, Path(pool_root), pool_owners=owners))
+            bridge_proof = host_bridge_admission.verify_inputs(
+                bridge_settings, raw.get("agents", []), settings, state,
+                binding=binding, pool_root=Path(pool_root), read_projection=read_root_projection,
+                unique_pairs=_unique_pairs)
+            if bridge_proof is not None:
+                binding[host_bridge_admission.PROOF] = bridge_proof
         verified = headless_enrollment.verify_enrollment(snapshot, config)
         if verified is not None:
             binding[headless_enrollment.VERIFIED_CONFIG], binding[headless_enrollment.VERIFIED_ROUTES] = verified
@@ -309,7 +319,7 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
             lanes = [agent.get('name') for agent in agents]
             limit_router_activation.verify(release, pin, lanes)
             binding[limit_router_activation.RECEIPT] = pin
-    except (ValueError, limit_router_activation.AdapterRefused) as exc:
+    except (OSError, ValueError, limit_router_activation.AdapterRefused, lane_writer_lock.Refused) as exc:
         raise GuardRefused(str(exc)) from None
     return snapshot
 

@@ -45,8 +45,9 @@ plan, and host admission. Keep registration disabled through that admission.
 | Lane-triggered merge subprocess | The command inherits the effective lane policy in its configured working directory and keeps the existing output and timeout handling. | Run the merge helper with disposable files. Verify denial on private state and a supervisor write after the command. |
 | Standing and interactive Mesh chat | Start on the dedicated tmux endpoint and require the bound pane identity for reuse. | Cold and warm starts and the idle probe succeed on the private endpoint. A foreign session gets an explicit refusal, including with adoption enabled. |
 | ACP read-only chat | The selected adapter must have the owning lane's bound profile and dedicated tmux endpoint. ACP additionally requests a read-only harness mode. | Require refusal for an unbound adapter before driver launch. Verify both kernel write denial and usable read-only start and resume on each exact harness. The Codex inner sandbox needs separate compatibility proof. |
-| Container ACP task start and resume | The lane boundary refuses this route before native readiness checks or workspace issue. | Confirm `lane-write-boundary-unsupported-route` and an unchanged session and turn count for a disposable launch and resume. |
+| Container ACP task start and resume | Signed dispatch names the lane's ACP host bridge, images, Colima endpoint and existing journal root. The host command inherits Seatbelt with a Colima grant and journal writes. The agent runs in its two containers. | Start a disposable session and resume the same ID. Verify journal continuity, Colima access by the host CLI and Unix broker denial from the CLI and containers. |
 | AGY task start and resume | Admission commands, workspace MCP preparation, and the native launch use the lane's Seatbelt profile. Configure TCP loopback for a local egress proxy. | Exercise a fresh turn and a resume of the same conversation. Check that read-only settings retain the Mesh server and that the native process cannot connect to another lane's Unix socket. |
+| Pi task start and resume | Signed dispatch names the installed Pi bridge manifest. The bridge applies one combined Runner and workspace Seatbelt profile to Pi and its MCP descendants. | Check a new session and a resume with the same MCP configuration. Require Unix broker and protected write denial from Pi and stdio MCP. Change an installed pin and confirm a refusal before native dispatch. |
 | One-shot Ops PRE-CHANGE native reviewer | The worker refuses in boundary mode before claiming the native lease. | Verify `native-lane-write-boundary-unverified` and an unchanged assigned receipt. |
 | Answer Desk | The interactive driver uses the pinned pane route. The native branch refuses in boundary mode. | Exercise the configured interactive route and require a typed refusal before native dispatch. |
 | Pinned headless artifact enrollment | The dispatch binding names the verified headless routes and their exact wrapper pins. The trusted launch gate executes the pinned wrapper inside the lane's confirmed Seatbelt profile. | Use a wrapper reviewed for supervisor confinement. Confirm broker admission from the leased checkout, denial from a foreign checkout, and refusal after changing the wrapper or its pin. |
@@ -74,6 +75,47 @@ and `system_dns = true` for the physical macOS resolver socket.
 `artifact_peer_admission.broker_sockets` must still match the corresponding
 lane's Unix grant, and the broker must attest each accepted peer before
 serving the request.
+
+### Host bridges for ACP and Pi
+
+`[runner.host_bridge_admission]` is available with the lane boundary. Enter
+physical paths and lowercase SHA-256 values for the active host assets.
+ACP and Pi require admission in the signed dispatch binding.
+
+```toml
+[runner.host_bridge_admission.pi]
+manifest = "/private/var/db/mesh-runner/bridges/pi/<manifest-sha256>/manifest.json"
+manifest_sha256 = "<manifest-sha256>"
+
+[runner.host_bridge_admission.acp.example]
+binary = { path = "/physical/bridge/bin/evc-cli", sha256 = "<digest>" }
+docker = { path = "/physical/docker/bin/docker", sha256 = "<digest>" }
+colima_socket = "/physical/colima/default/docker.sock"
+journal = "/physical/runner-state/logs/example"
+# Required when agents.acp.gitlab_publish is true.
+glab = { path = "/physical/glab/bin/glab", sha256 = "<digest>" }
+```
+
+The inspection checks the root-owned Pi package against its manifest and
+verifies its Python and sandbox executables. The per-attempt handoff includes
+the signed paths, workspace registry anchors and loopback setting. Pi and its
+MCP descendants have no outbound Unix grants. Keep the framework and its
+dependencies under the protected paths if installed under the service UID.
+
+For ACP, the bridge binary must match the configured headless lane. The
+inspection copies both image digests from its `[agents.acp]` table into the
+binding. Place Colima's physical parent in a protected tree and keep its
+socket separate from every broker and Runner control socket. Use a
+mode-0600 socket owned by the Runner UID. The host command uses the selected
+Docker endpoint and ordinary TCP and UDP for host services. The container
+arguments use Docker volumes with no host socket or journal mounts. Keep
+the existing journal root because the CLI derives the Docker volume
+identity from its physical session directory.
+
+Host executable paths must be root-owned or covered by a protected tree.
+The guard checks the signed inputs again before native exec. An unavailable
+or changed pin refuses the affected route. The inspection and signed
+projection include `lane_write_boundary_host_bridges` when configured.
 
 A workspace registry inside private state requires a pinned `checkpoints`
 alias and aliases for configured lanes with repositories, Unix grants, or

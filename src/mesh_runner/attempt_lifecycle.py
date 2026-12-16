@@ -77,7 +77,7 @@ from . import shared_result_wait
 from . import single_start
 from . import source_review
 from . import spend
-from . import protected_pi_review, spend_attribution
+from . import host_bridge_admission, lane_writer_lock, launch_guard, protected_pi_review, spend_attribution
 from . import stall_wait
 from . import start_gate as start_gate_mod
 from . import start_hold
@@ -678,14 +678,17 @@ class AttemptLifecycle:
         pinned_routes = r.cfg.headless_route_pins.get(r.agent.name)
         gate = self._call("_gate_of", self._gate_coord().gate_of, a)
         protected_review = None
+        host_bridge = None
         if protected_pi_review.required(gate, task_id=a.task_id, lane=r.agent.name):
             protected_review = protected_pi_review.authorize(r, a, launch_harness, env, gate, write_policy)
             if protected_review is None or metadata:
                 self._call("_hold_task_env", self._gate_coord().hold_task_env, a, protected_pi_review.UNVERIFIED, expect)
                 return False
         elif write_policy is not None and not adapters_registry.allows_write_policy(launch_harness, pinned_routes):
-            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "lane-write-boundary-unsupported-route", expect)
-            return False
+            host_bridge = host_bridge_admission.admitted(r.cfg, r.agent.name, launch_harness)
+            if host_bridge is None or metadata:
+                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "lane-write-boundary-unsupported-route", expect)
+                return False
         expected_review_family = gate.get("ORIGINAL_REVIEW_CROSS_FAMILY")
         # For pi, resolve against the reservation checked against the live paid route above.
         launch_family = adapters_registry.launch_family(launch_harness, gate.get("RES_PROFILE"))
@@ -832,6 +835,10 @@ class AttemptLifecycle:
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "lane-write-boundary-unsupported-route", expect)
             return False
         container_acp = isinstance(adapter, adapters_acp.ACPAdapter)
+        if host_bridge is not None and not (container_acp if launch_harness == "acp"
+                                            else isinstance(adapter, neurohub.NeuroHubAdapter)):
+            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, host_bridge_admission.UNVERIFIED, expect)
+            return False
         fenced_acp = container_acp and adapter.config.mesh_checkout_fence
         if container_acp and (len(workspaces) != 1 or (a.turns and (not resume or not a.session_id))):
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "ACP requires one workspace and continuity of an accepted session", expect)
@@ -1123,6 +1130,7 @@ class AttemptLifecycle:
 
         launch_env = self._call("_writer_launch_env", self.writer_launch_env, a, env, expect)
         launch_env.pop(protected_pi_review.HANDOFF, None)
+        launch_env.pop(host_bridge_admission.HANDOFF, None)
         if container_acp:
             if launch_env.get("MESH_RUNNER_TASK") != a.task_id or not r.agent.key:
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "acp_writer_changed")
@@ -1192,7 +1200,8 @@ class AttemptLifecycle:
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, exc.reason)
             argv = api_mode.with_budget(argv, min(self._call("_api_cfg", self._gate_coord().api_cfg).pools[p].run for p in api_route.pools))
             api_attempt = f"{a.id}:turn{intent['turn']}"
-        native_policy = None if interactive_driver or protected_review is not None else write_policy
+        protected_bridge = protected_review is not None or (host_bridge is not None and launch_harness == "pi")
+        native_policy = None if interactive_driver or protected_bridge else write_policy
         if not interactive_driver and adapters_registry.has_headless_acceptance_hook(a.harness):
             directory = interactive.agent_dir(r.cfg.state_dir, r.agent.name)
             if native_policy is not None:
@@ -1317,6 +1326,17 @@ class AttemptLifecycle:
                     except (KeyError, OSError, sqlite3.Error, spend_attribution.Refused):
                         return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, "neurohub_spend_journal_unavailable",
                                                  before_spawn if reserved else None)
+            if host_bridge is not None:
+                try:
+                    if wrapper_pin is not None or rendezvous_spec is not None:
+                        raise ValueError(host_bridge_admission.UNVERIFIED)
+                    argv, launch_env = host_bridge_admission.prepare(
+                        r.cfg, launch_harness, host_bridge, argv, launch_env, a.id, adapter)
+                    if launch_harness == "acp":
+                        native_policy = host_bridge_admission.acp_policy(write_policy, host_bridge)
+                except (OSError, ValueError, launch_guard.GuardRefused, lane_writer_lock.Refused):
+                    return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait,
+                                      host_bridge_admission.UNVERIFIED, before_spawn if reserved else None)
             ops_guard = (config_ops_start.runner_phase(r, recovery, a.task_id, fresh_task=True)
                          if recovery and "directory" in recovery else nullcontext())
             with ops_guard:
@@ -1325,7 +1345,7 @@ class AttemptLifecycle:
                                            registered, None if interactive_driver else interactive.delivery_path(
                                                interactive.agent_dir(r.cfg.state_dir, r.agent.name), a.id),
                                            rendezvous=rendezvous_spec, wrapper_pin=wrapper_pin,
-                                           write_policy=native_policy, protected_bridge=protected_review is not None,
+                                           write_policy=native_policy, protected_bridge=protected_bridge,
                                            before_input=claim_start_probe), log_path)
         except config_ops_start.InvalidPhase:
             self._call("_api_unspent", self._gate_coord().api_unspent, a, api_attempt)

@@ -131,7 +131,6 @@ class SourceReviewQueueTest(Bench):
             "else:\n print(json.dumps(dict(version=1, job_id=request['unit']['job_id'], " +
             "status=" + repr(result) + " if request['phase']=='result' else " + repr(check) + ", note_id=51254)))\n")
         self.agent.source_review_command = [sys.executable, str(path)]
-        self.agent.source_review_timeout_seconds = 1
 
     def test_verified_external_subject_enters_selected_reviewers_queue_with_original_owner(self):
         source = task(1, cat="in_progress", assignee_id="delivery-owner", human_gate=True,
