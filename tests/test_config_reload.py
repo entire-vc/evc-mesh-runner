@@ -317,7 +317,7 @@ provenance_socket = {json.dumps(str(root / "operator/sock"))}
             "release": str(release), "config": str(self.path.resolve()), "state": str(cfg.state_dir),
             "config_sha256": launch_guard.digest(original), launch_guard.DISPATCH_PLAN_SHA256: plan,
             **cfg.lane_write_boundary.profile_digests(release, self.path.resolve(), cfg.state_dir, cfg.pool_root,
-                                                       pool_owners=[agent.name for agent in cfg.agents]),
+                                                       pool_owners=cfg.pool_owners),
         }
         cfg.guarded_reload = guarded_config_reload.GuardedConfig.start(binding, original)
         clone_root = root / "other-clone"

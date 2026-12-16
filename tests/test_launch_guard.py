@@ -122,7 +122,8 @@ class LaunchGuard(unittest.TestCase):
         guard.verify_activation_inputs(release, source, binding)
         checked = self.invoke(None, "--check")
         self.assertIn("lane-write-boundary-dispatch-unverified", checked.stderr)
-        source.write_text(nested_fixture + '\n[[agents]]\nname="missing-owner"\n')
+        source.write_text(nested_fixture + '\n[[agents]]\nname="missing-owner"\n'
+                          '[[agents.repos]]\nname="fixture-repo"\n')
         binding["config_sha256"] = guard.digest(source.read_bytes())
         with self.assertRaisesRegex(guard.GuardRefused, "workspace alias is missing"):
             guard.verify_activation_inputs(release, source, binding)
@@ -172,6 +173,7 @@ class LaunchGuard(unittest.TestCase):
                 f'[runner.lane_write_boundary]\nprotected_paths={json.dumps([str(broker_dir)])}\n'
                 f'tmux_socket={json.dumps(str(state / "tmux"))}\n'
                 f'provenance_socket={json.dumps(str(state / "read"))}\n'
+                'loopback_tcp=true\n'
                 f'[runner.lane_write_boundary.lane_unix_sockets]\n'
                 f'fixture={json.dumps([str(endpoint)])}\n'
                 '[[agents]]\nname="fixture"\n[[agents]]\nname="neighbor"\n'
@@ -181,7 +183,7 @@ class LaunchGuard(unittest.TestCase):
             guard.verify_activation_inputs(release, source, binding)
             settings = lane_write_policy.parse_settings(
                 tomllib.loads(source.read_text())['runner']['lane_write_boundary'])
-            owners = ('fixture', 'neighbor')
+            owners = {'fixture': False, 'neighbor': False}
             default = settings.bind(release, source, state, pool, pool_owners=owners)
             routed = settings.bind(release, source, state, pool, pool_owners=owners, lane='fixture')
             self.assertNotEqual(default.digest, routed.digest)
@@ -221,6 +223,63 @@ class LaunchGuard(unittest.TestCase):
                     self.assertEqual(inspected.returncode, 2, inspected.stderr)
                     self.assertIn(reason, inspected.stderr)
                     self.assertEqual(inspected.stdout, '')
+
+    def test_inspection_accepts_an_unprovisioned_lane_without_repos(self):
+        from mesh_runner import config, lane_write_policy
+
+        root = self.root.resolve()
+        state = self.state.resolve()
+        registry = state / 'worktrees'
+        registry.mkdir(parents=True)
+        names = [f'lane-{index}' for index in range(75)]
+        aliases = {}
+        for name in ['checkpoints', *names[:66]]:
+            target = root / name
+            target.mkdir()
+            (registry / name).symlink_to(target, target_is_directory=True)
+            aliases[name] = str(target)
+        base = (
+            f'[runner]\nmesh_url="http://invalid.local"\nstate_dir={json.dumps(str(state))}\n'
+            f'workspace_pool_root={json.dumps(str(registry))}\n'
+            f'[runner.lane_write_boundary]\nprotected_paths={json.dumps([str(state)])}\n'
+            f'tmux_socket={json.dumps(str(state / "tmux"))}\n'
+            f'provenance_socket={json.dumps(str(state / "read"))}\n'
+        )
+        inventory = '[runner.lane_write_boundary.workspace_pool_aliases]\n' + ''.join(
+            f'{name}={json.dumps(path)}\n' for name, path in aliases.items()
+        )
+        key = root / 'key'
+        key.write_text('fixture')
+        key.chmod(0o600)
+        agents = ''.join(f'[[agents]]\nname="{name}"\nkey_file={json.dumps(str(key))}\n'
+                         f'profile_dir={json.dumps(str(root))}\n' for name in names)
+        content = base + inventory + agents
+        self.config.write_text(content)
+        inspected = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(inspected.returncode, 0, inspected.stderr)
+        self.assertIn(lane_write_policy.VERIFIED_PROFILE, json.loads(inspected.stdout))
+        cfg = config.load(self.config)
+        inspected_source = guard.inspect_lane_boundary(SOURCE, self.config)
+        self.assertEqual(config.bind_lane_write_policy(cfg, names[-1]).digest,
+                         inspected_source[lane_write_policy.VERIFIED_PROFILE])
+
+        unprovisioned = registry / names[-1]
+        unprovisioned.symlink_to(state, target_is_directory=True)
+        refused = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn('workspace alias is missing', refused.stderr)
+        unprovisioned.unlink()
+
+        self.config.write_text(content + '[[agents.repos]]\nname="now-required"\n')
+        refused = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn('workspace alias is missing', refused.stderr)
+
+        self.config.write_text(content)
+        (registry / 'checkpoints').unlink()
+        refused = self.invoke(None, '--inspect-lane-boundary')
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn('workspace alias is missing', refused.stderr)
 
     def test_isolated_operation_config_and_guard_pin_the_managed_ingress(self):
         from mesh_runner import config_reload, lane_write_policy

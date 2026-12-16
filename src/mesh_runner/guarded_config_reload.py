@@ -83,7 +83,7 @@ class GuardedConfig:
         settings = cfg.lane_write_boundary
         release, config_path = Path(binding["release"]), Path(binding["config"])
         profiles = settings.profile_digests(release, config_path, cfg.state_dir, cfg.pool_root,
-                                            pool_owners=(agent.name for agent in cfg.agents))
+                                            pool_owners=cfg.pool_owners)
         return {key for key, value in profiles.items() if binding.get(key) != value}
 
     def unsafe_repos(self, previous: bytes, candidate) -> set[str]:

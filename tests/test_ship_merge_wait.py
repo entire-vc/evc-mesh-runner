@@ -368,6 +368,11 @@ class ShipMergeWait(ShipBench):
         self.verdict(r, t)
         self.assert_fed(r, t)
 
+    def test_a_hold_keeps_the_ordinary_feed(self):
+        r, t, mesh, gl = self.flow(rows={TARGET: mr_row(labels=["hold"])})
+        self.verdict(r, t)
+        self.assert_fed(r, t)
+
     def test_merge_gate_off_keeps_the_ordinary_feed(self):
         self.cfg.merge_command = ()
         r, t, mesh, gl = self.flow()

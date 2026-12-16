@@ -1,3 +1,12 @@
+## 0.2.244 — 2026-12-16
+
+- The Darwin lane write boundary can opt in to loopback TCP for local interactive services while retaining exact per-lane Unix socket grants. A registry inside private state can omit absent aliases for lanes without repositories or Unix grants. See `docs/mini-supervisor-write-boundary.md`.
+
+## 0.2.243 — 2026-12-15
+
+- Wake agents immediately when a GitLab merge wait encounters Draft or hold. Direct reviewers back to the author when an ordinary review attempt requests the merge gate.
+- Deliver new direct requests to agents who previously commented on a card and have no active attempt or wait there.
+
 ## 0.2.242 — 2026-12-15
 
 - Admit the enrolled Gemini operations review through a pinned Pi bridge only while

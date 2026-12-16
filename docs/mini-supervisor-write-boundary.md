@@ -63,16 +63,26 @@ Audit files must have one link and a stable parent outside the authority of
 lanes and delegated operations. Leave routes closed until their authority
 and the native launcher are verified together.
 
-The policy denies outbound connections by default, including local Unix
-connections. A signed lane configuration can grant exact protected Unix
-endpoints. Runner rejects nonempty `loopback_tcp_ports`. The optional
-`system_dns` setting grants the physical macOS resolver socket.
+The policy denies outbound connections by default. Set `loopback_tcp = true`
+in `[runner.lane_write_boundary]` to allow outbound TCP to Darwin's
+`localhost` at any port across lane profiles. This accommodates local
+services that choose their ports at runtime. Review the services listening
+on localhost as part of the signed plan. UDP and non-loopback destinations
+remain denied. Use `lane_unix_sockets` for exact protected Unix endpoints
+and `system_dns = true` for the physical macOS resolver socket.
+`artifact_peer_admission.broker_sockets` must still match the corresponding
+lane's Unix grant, and the broker must attest each accepted peer before
+serving the request.
 
-A workspace registry inside private state requires explicit aliases for all
-configured owners and `checkpoints`. Each alias must point to its pinned
+A workspace registry inside private state requires a pinned `checkpoints`
+alias and aliases for configured lanes with repositories, Unix grants, or
+an existing registry entry. A lane can omit its pin if it has no repositories,
+Unix grants, or registry entry. Each declared alias must point to its pinned
 physical directory outside protected paths. Inspection refuses missing or
-changed aliases. For pre-install inspection, reproduce planned aliases and
-other physical inputs on disposable paths and record the substitutions.
+changed pins. Provision a newly required alias and update the signed inventory
+before enabling the lane's repositories or Unix grant. For pre-install
+inspection, reproduce planned physical inputs on disposable paths and record
+the substitutions.
 
 ## Host admission and rollback
 

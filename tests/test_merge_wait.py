@@ -63,14 +63,14 @@ class MergeBench(Bench):
         p = self.gate_dir / "runs.log"
         return p.read_text().splitlines() if p.exists() else []
 
-    def waiting(self, **merge):
-        t = task(1)
+    def waiting(self, *, mode="work", **merge):
+        t = task(1, cat="review" if mode == "review" else "todo")
         gl = FakeGitLab()
         gl.mr_rows[TARGET] = mr_row()
         mesh = FakeMesh([t])
         r = self.runner(mesh, gl)
         r.refresh_me()
-        a = r.store.create(self.agent.name, t["id"], "claude")
+        a = r.store.create(self.agent.name, t["id"], "claude", mode=mode)
         r.store.update(a, state="waiting", wait={
             "kind": "merge", "target": TARGET, "merge": {"sha": SHA, "runs": 0, **merge},
             "since": iso(), "started": iso()})
@@ -217,6 +217,47 @@ class Declaration(MergeBench):
         self.settle_all(r)
         self.assertEqual(r.store.by_state(self.agent.name, ("waiting",)), [])
         self.assertEqual(self.runs(), [])
+
+
+class BlockedMergeWait(MergeBench):
+    def assert_blocked(self, reason, **fields):
+        r, a, _, gl = self.waiting()
+        gl.mr_rows[TARGET] = mr_row(**fields)
+        a = self.check(r, a)
+        self.assertNotIn(a.id, r._merge_jobs)
+        self.assertEqual(a.state, "ready")
+        self.assertIn(f"blocked by {reason}", a.wake_text)
+        self.assertIn("kind:ops", a.wake_text)
+        self.assertIn("wait_for on=card", a.wake_text)
+
+    def test_draft_wakes_without_running_the_gate(self):
+        self.assert_blocked("Draft", draft=True)
+
+    def test_work_in_progress_wakes_without_running_the_gate(self):
+        self.assert_blocked("Draft", work_in_progress=True)
+
+    def test_hold_wakes_without_running_the_gate(self):
+        self.assert_blocked("hold", labels=["hold"])
+
+    def test_combined_blocks_are_both_named(self):
+        self.assert_blocked("Draft and hold", draft=True, labels=["hold"])
+
+    def test_review_attempt_on_an_ordinary_card_wakes_without_running_the_gate(self):
+        r, a, _, _ = self.waiting(mode="review")
+        a = self.check(r, a)
+        self.assertNotIn(a.id, r._merge_jobs)
+        self.assertEqual(a.state, "ready")
+        self.assertIn("hand_off", a.wake_text)
+        self.assertIn("author", a.wake_text)
+        self.assertIn("merge-only", a.wake_text)
+
+    def test_review_attempt_wakes_even_when_merge_order_would_hold_the_gate(self):
+        r, a, _, gl = self.waiting(mode="review", after=[f"mr:{PROJECT}!55"])
+        gl.mr_rows[f"{PROJECT}!55"] = mr_row()
+        a = self.check(r, a)
+        self.assertEqual(a.state, "ready")
+        self.assertIn("hand_off", a.wake_text)
+        self.assertNotIn(a.id, r._merge_jobs)
 
 
 class BoundedOutput(MergeBench):
