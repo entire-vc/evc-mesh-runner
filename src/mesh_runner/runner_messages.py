@@ -143,6 +143,15 @@ def mention_request(body: str, slug: str) -> bool:
     # Quoted history is context, never a fresh request to the addressee.
     text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(">"))
     text = re.sub(r"^\s*(?:@[\w.-]+[,:]?\s*)+", "", text)
+    merge_actions = (r"(?:(?:lift|remove|clear)\s+(?:the\s+)?`?(?:draft|hold|gate)|"
+                     r"(?:file|open|create)\s+(?:a\s+)?`?kind:ops)\b")
+    reply = re.match(r"^(?:done|thanks|thank you|ok|okay|готово|спасибо|ок)\b[\s,:.!]*", text, re.I)
+    if reply:
+        rest = text[reply.end():]
+        if re.match(r"(?:please|could you|can you|пожалуйста|прошу)\b|" + merge_actions, rest, re.I):
+            text = rest
+        else:
+            text = text.partition("\n")[2]
     if re.match(r"^(?:merge|deploy|install|restart|review|check)\s+(?:is\s+)?(?:complete|completed|done|finished)\b", text, re.I):
         return False
     return bool("?" in text or re.search(
@@ -150,7 +159,8 @@ def mention_request(body: str, slug: str) -> bool:
         r"подтверди\w*|проверь\w*|ответь\w*|посмотри\w*|сделай\w*|дай|выдай\w*|"
         r"разреши\w*|установи\w*|перезапусти\w*|выполни\w*|обнови\w*|выложи\w*|"
         r"смёржи\w*|смержи\w*|прими\w*|оставь\w*|закрой\w*|закрыть|влей\w*|выведи\w*|сними\w*|"
-        r"верни\w*|исправь\w*|почини\w*|check|confirm|answer|review|deploy|install|restart|grant|merge)\b",
+        r"верни\w*|исправь\w*|почини\w*|check|confirm|answer|review|deploy|install|restart|grant|merge)\b|\b"
+        + merge_actions,
         text, re.I))
 
 

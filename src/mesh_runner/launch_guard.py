@@ -281,7 +281,7 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
             pool_root = runner.get("workspace_pool_root")
             if not isinstance(pool_root, str) or Path(pool_root).as_posix() != pool_root:
                 raise ValueError("lane write boundary requires explicit workspace_pool_root")
-            modes = {}
+            modes, owners = {}, {}
             admission = runner.get("artifact_peer_admission")
             if settings.workspace_pool_aliases or settings.lane_unix_sockets or admission is not None or isolated is not None:
                 agents = raw.get("agents", [])
@@ -290,13 +290,14 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
                 ):
                     raise ValueError("lane write boundary lane inventory is invalid")
                 modes = {agent["name"]: agent.get("launch_mode", "") for agent in agents}
+                owners = {agent["name"]: bool(agent.get("repos")) for agent in agents}
             state = Path(binding["state"])
             artifact = artifact_peer.parse_settings(admission, modes, boundary=settings, state=state)
             operation = isolated_operation.parse_settings(isolated, raw.get("agents", []), settings,
                                                           artifact=artifact, state=state)
             if operation is not None:
                 settings = operation.protect(settings)
-            binding.update(settings.profile_digests(release, config, state, Path(pool_root), pool_owners=modes))
+            binding.update(settings.profile_digests(release, config, state, Path(pool_root), pool_owners=owners))
         verified = headless_enrollment.verify_enrollment(snapshot, config)
         if verified is not None:
             binding[headless_enrollment.VERIFIED_CONFIG], binding[headless_enrollment.VERIFIED_ROUTES] = verified
@@ -530,8 +531,7 @@ def inherited_lock(cfg, *, require_if_enrolled: bool = False):
         if lane_boundary is not None:
             loaded_sha = value.get(LOADED_CONFIG_SHA256, loaded_sha)
             profiles = lane_boundary.profile_digests(Path(value['release']), Path(cfg.config_path),
-                                                     cfg.state_dir, cfg.pool_root,
-                                                     pool_owners=(agent.name for agent in cfg.agents))
+                                                     cfg.state_dir, cfg.pool_root, pool_owners=cfg.pool_owners)
             if (any(value.get(key) != expected for key, expected in profiles.items()) or
                     loaded_sha != cfg.native_config_preimage):
                 raise ValueError()

@@ -786,6 +786,11 @@ class RunnerConfig:
     def pool_root(self) -> Path:
         return _workspace_pool_root(self.workspace_pool_root) or self.state_dir / "worktrees"
 
+    @property
+    def pool_owners(self) -> dict[str, bool]:
+        """Configured lanes and whether each has worktree repositories."""
+        return {agent.name: bool(agent.repos) for agent in self.agents}
+
 
 LAUNCH_MODES = ("interactive", "headless")
 
@@ -1142,8 +1147,7 @@ def bind_lane_write_policy(cfg: RunnerConfig, lane: str) -> lane_write_policy.La
     if boundary is None:
         return None
     return boundary.bind(Path(__file__).resolve().parents[2], Path(cfg.config_path),
-                         cfg.state_dir, cfg.pool_root,
-                         pool_owners=(agent.name for agent in cfg.agents), lane=lane)
+                         cfg.state_dir, cfg.pool_root, pool_owners=cfg.pool_owners, lane=lane)
 
 
 def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:

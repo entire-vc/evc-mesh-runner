@@ -169,13 +169,18 @@ class PeerFixture(Bench):
         self.cfg.launch_mode = self.agent.launch_mode = self.runner.launch_mode = "interactive"
         self.cfg.artifact_peer_admission = self.producer.settings
         self.runner._lane_write_policy = lane_write_policy.LaneWritePolicy(lane_write_policy.profile(
-            [state], control_sockets=[tmux_socket, broker], unix_sockets=[broker]), witness)
+            [state], control_sockets=[tmux_socket, broker], unix_sockets=[broker], loopback_tcp=True), witness)
         self.runner._lane_tmux_socket = tmux_socket
         self.runner._tmux = tmux
+        listener = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(listener.close)
+        listener.settimeout(12)
         probe = '\n    '.join((
             'import socket',
             'worktree, = [args[i+1] for i, value in enumerate(args) if value == "--add-dir"]',
             'os.chdir(worktree)',
+            f'with socket.create_connection({listener.getsockname()!r}, timeout=3) as local:',
+            '    local.sendall(b"ready")',
             'with socket.socket(socket.AF_UNIX) as peer:',
             f'    peer.connect({str(broker)!r})',
             '    peer.sendall(b"fixture")',
@@ -194,6 +199,10 @@ class PeerFixture(Bench):
         self.runner.tick()
         attempts = self.runner.store.by_state("builder", ("running",))
         self.assertEqual(len(attempts), 1)
+        local, _ = listener.accept()
+        with local, local.makefile('rb') as reader:
+            local.settimeout(2)
+            self.assertEqual(reader.read(5), b'ready')
         self.brokers["builder"].settimeout(12)
         conn = self.accept("builder")
         self.assert_admitted(attempts[0], conn)

@@ -72,12 +72,14 @@ class Addressee(Bench):
         self.assertNotIn("next_actor=operator", body)
         self.assertIn(f'"next_actor": "{contact}"', body)
 
-    def delivered(self, body, contact="Steward", answered="", author="agent-lead"):
+    def delivered(self, body, contact="Steward", answered="", author="agent-lead", active_wait=False):
         """The contact's runner reading this comment as a mention files exactly one request card.
         ``answered``: an ordinary comment the contact's own session wrote on that card 30 min before.
         ``author``: who Mesh records as the comment's author (the card's assignee by default)."""
         theirs = task(9, assignee_id="agent-lead")             # the refused lane's card, not the contact's
         mesh = FakeMesh([theirs])
+        if active_wait:
+            mesh.waits = {theirs["id"]: {"id": "open-wait", "agent_id": AGENT_ID}}
         if answered:
             mesh.add_comment(theirs["id"], answered, author=AGENT_ID,
                              at=dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=30))
@@ -201,16 +203,14 @@ class Addressee(Bench):
         notes = self.notes(mesh, t)
         self.assertEqual(len(notes), 1)
         answer = "@lead use the shared runner, the token is in place"
-        with self.assertLogs("mesh_runner", "INFO") as logs:
-            made = self.delivered(notes[0], answered=answer)
+        made = self.delivered(notes[0], answered=answer)
         self.assertEqual(len(made), 1)
         self.assertIn("@Steward repository access for lane builder", made[0]["title"])
         self.assertIn(rr.MESH_ACTIONS[rr.NO_MEMBERSHIP][1], made[0]["description"])
-        self.assertFalse(any("already in the conversation" in line for line in logs.output))
         # positive control on the same fixture: a plain reply addressed to the contact is still dropped
         self.assertEqual(self.delivered("@Steward thanks, granted?", answered=answer), [])
 
-    def test_a_full_refusal_shape_from_anyone_but_the_assignee_keeps_the_conversation_rule(self):
+    def test_only_the_assignees_repository_refusal_bypasses_an_active_wait(self):
         # The text is typeable by anyone; only the author Mesh records proves the refusing lane wrote it.
         self.grant = access(1, "g/app")
         t = task(1)
@@ -218,12 +218,8 @@ class Addressee(Bench):
         self.ticks(r)
         note = self.notes(mesh, t)[0]
         answer = "@lead use the shared runner, the token is in place"
-        with self.assertLogs("mesh_runner", "INFO") as logs:
-            forged = self.delivered(note, answered=answer, author="agent-bystander")
-        self.assertEqual(forged, [])
-        self.assertTrue(any("not filed: already in the conversation" in line for line in logs.output))
-        self.assertEqual(len(self.delivered(note, answered=answer)), 1)    # the assignee's own refusal: filed
-        # with no conversation, a third party's address is filed as any mention is
+        self.assertEqual(self.delivered(note, answered=answer, author="agent-bystander", active_wait=True), [])
+        self.assertEqual(len(self.delivered(note, answered=answer, active_wait=True)), 1)
         self.assertEqual(len(self.delivered(note, author="agent-bystander")), 1)
 
     def test_only_the_exact_refusal_shape_skips_the_conversation_rule(self):

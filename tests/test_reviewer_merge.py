@@ -365,8 +365,8 @@ class Identity(MergeBench):
 class Gate(MergeBench):
     """The runner side: merge-only cards run the gate only on the named head, under the named lane."""
 
-    def merge_only(self, lane=None, sha=SHA, label=True, block=True):
-        r, a, t, gl = self.waiting()
+    def merge_only(self, lane=None, sha=SHA, label=True, block=True, mode="work"):
+        r, a, t, gl = self.waiting(mode=mode)
         req = {"key": "rm-" + "1" * 12, "source_task": "00000001-0000-4000-8000-000000000001", "project": PROJECT, "iid": IID, "sha": sha,
                "reviewer_lane": lane or self.agent.name, "reviewer_username": "reviewer-codex"}
         r.mesh.tasks[t["id"]]["labels"] = [rm.LABEL] if label else []
@@ -381,7 +381,7 @@ class Gate(MergeBench):
         self.assertEqual(len(self.runs()), 1)
 
     def test_matching_identity_runs_the_gate(self):
-        r, a = self.merge_only()
+        r, a = self.merge_only(mode="review")
         with mock.patch.object(rm, "check_identity") as ci:
             self.check(r, a)
         ci.assert_called_once()

@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Iterable, Mapping
 
 if TYPE_CHECKING:
     from .platform_boundary import ConfinementBackend
@@ -35,21 +35,21 @@ class BoundarySettings:
     runner_ingress: Path | None = None
     executor_socket: Path | None = None
     readback_socket: Path | None = None
+    loopback_tcp: bool = False
 
     def profile_digests(self, release: Path, config: Path, state: Path, pool_root: Path, *,
-                        pool_owners: Iterable[str]) -> dict:
-        owners = tuple(pool_owners)
-        default = self.bind(release, config, state, pool_root, pool_owners=owners)
+                        pool_owners: Mapping[str, bool]) -> dict:
+        default = self.bind(release, config, state, pool_root, pool_owners=pool_owners)
         return {
             VERIFIED_PROFILE: default.digest,
             VERIFIED_ROUTED_PROFILES: {
-                lane: self.bind(release, config, state, pool_root, pool_owners=owners, lane=lane).digest
+                lane: self.bind(release, config, state, pool_root, pool_owners=pool_owners, lane=lane).digest
                 for lane, _ in self.lane_unix_sockets
             },
         }
 
     def bind(self, release: Path, config: Path, state: Path, pool_root: Path, *,
-             pool_owners: Iterable[str] = (), lane: str | None = None,
+             pool_owners: Mapping[str, bool] | None = None, lane: str | None = None,
              confinement: ConfinementBackend | None = None) -> LaneWritePolicy:
         if not release.is_dir() or not config.is_file() or not state.is_dir():
             raise ValueError("lane write boundary requires release, configuration and state")
@@ -67,18 +67,18 @@ class BoundarySettings:
         pool_root = _physical(pool_root)
         if not pool_root.is_dir():
             raise ValueError("lane write boundary requires a physical workspace pool directory")
-        owners = set(pool_owners)
+        owners = pool_owners or {}
+        routes = dict(self.lane_unix_sockets)
+        if not routes.keys() <= owners.keys():
+            raise ValueError("lane write boundary Unix socket lane is not configured")
         anchors = (pool_root,)
         overlap = tuple(path for path in protected if _overlap(pool_root, path))
         if self.workspace_pool_aliases:
             if not overlap or set(overlap) != {state} or pool_root == state:
                 raise ValueError("lane write boundary workspace aliases require a registry inside private state")
-            anchors += self._workspace_alias_anchors(pool_root, protected, owners)
+            anchors += self._workspace_alias_anchors(pool_root, protected, owners, routes.keys())
         elif overlap:
             raise ValueError("lane write boundary workspace pool overlaps protected paths")
-        routes = dict(self.lane_unix_sockets)
-        if not routes.keys() <= owners:
-            raise ValueError("lane write boundary Unix socket lane is not configured")
         route_sockets = tuple(endpoint for endpoints in routes.values() for endpoint in endpoints)
         for endpoint in route_sockets:
             if (endpoint in sockets or endpoint == SYSTEM_RESOLVER_SOCKET or
@@ -99,13 +99,21 @@ class BoundarySettings:
         controls += tuple(path for path in (self.executor_socket, self.readback_socket) if path is not None)
         rules = profile(protected, control_sockets=controls, directory_anchors=anchors,
                         system_dns=self.system_dns, unix_sockets=routes.get(lane, ()),
-                        runner_ingress=self.runner_ingress)
+                        runner_ingress=self.runner_ingress, loopback_tcp=self.loopback_tcp)
         return LaneWritePolicy(rules, config, confinement=confinement)
 
     def _workspace_alias_anchors(self, root: Path, protected: tuple[Path, ...],
-                                 owners: Iterable[str]) -> tuple[Path, ...]:
+                                 owners: Mapping[str, bool], routed_lanes: Iterable[str]) -> tuple[Path, ...]:
         aliases = dict(self.workspace_pool_aliases)
-        if not {"checkpoints", *owners} <= aliases.keys():
+        required = {"checkpoints", *routed_lanes}
+        required.update(name for name, has_repos in owners.items() if has_repos or not _alias_name(name))
+        if not required <= aliases.keys():
+            raise ValueError("lane write boundary workspace alias is missing")
+        for name in owners.keys() - aliases.keys():
+            try:
+                (root / name).lstat()
+            except FileNotFoundError:
+                continue
             raise ValueError("lane write boundary workspace alias is missing")
         for name, target in aliases.items():
             alias = root / name
@@ -126,11 +134,15 @@ def _overlap(a: Path, b: Path) -> bool:
     return a.is_relative_to(b) or b.is_relative_to(a)
 
 
+def _alias_name(name: object) -> bool:
+    return isinstance(name, str) and name.isprintable() and Path(name).name == name and name not in ("", ".", "..")
+
+
 def parse_settings(raw: object) -> BoundarySettings | None:
     if raw is None:
         return None
     keys = {"protected_paths", "tmux_socket", "provenance_socket"}
-    options = {"loopback_tcp_ports", "system_dns", "workspace_pool_aliases", "lane_unix_sockets"}
+    options = {"loopback_tcp", "loopback_tcp_ports", "system_dns", "workspace_pool_aliases", "lane_unix_sockets"}
     if not isinstance(raw, dict) or not keys <= raw.keys() <= keys | options:
         raise ValueError("invalid [runner.lane_write_boundary] settings")
     protected = raw["protected_paths"]
@@ -147,12 +159,15 @@ def parse_settings(raw: object) -> BoundarySettings | None:
         raise ValueError("lane write boundary tmux socket cannot contain commas")
     if raw.get("loopback_tcp_ports", []) != []:
         raise ValueError("lane write boundary does not support loopback TCP ports")
+    loopback_tcp = raw.get("loopback_tcp", False)
+    if type(loopback_tcp) is not bool:
+        raise ValueError("lane policy requires a boolean loopback_tcp")
     system_dns = raw.get("system_dns", False)
     if type(system_dns) is not bool:
         raise ValueError("lane policy requires a boolean system_dns")
     aliases = raw.get("workspace_pool_aliases", {})
     if not isinstance(aliases, dict) or any(
-        not isinstance(name, str) or Path(name).name != name or name in ("", ".", "..") or not name.isprintable()
+        not _alias_name(name)
         or not isinstance(path, str) or not Path(path).is_absolute() or Path(path).as_posix() != path
         or not path.isprintable()
         for name, path in aliases.items()
@@ -175,6 +190,7 @@ def parse_settings(raw: object) -> BoundarySettings | None:
         tuple(Path(path) for path in protected), tmux, provenance, system_dns,
         tuple((name, Path(path)) for name, path in sorted(aliases.items())),
         tuple((lane, tuple(sorted(map(Path, paths)))) for lane, paths in sorted(routes.items())),
+        loopback_tcp=loopback_tcp,
     )
 
 
@@ -218,7 +234,7 @@ def open_lane_output(path: Path):
 def profile(protected: Iterable[Path], *, control_sockets: Iterable[Path] = (),
             directory_anchors: Iterable[Path] = (),
             system_dns: bool = False, unix_sockets: Iterable[Path] = (),
-            runner_ingress: Path | None = None) -> str:
+            runner_ingress: Path | None = None, loopback_tcp: bool = False) -> str:
     """Protect directory trees, exact files, and the directory entries above them.
 
     An ancestor rule is literal so writes to unrelated siblings still work.
@@ -254,6 +270,8 @@ def profile(protected: Iterable[Path], *, control_sockets: Iterable[Path] = (),
     lines.extend(f"  {_literal('literal', path)}" for path in sorted(exact))
     lines.append(")")
     lines.append("(deny network-outbound)")
+    if loopback_tcp:
+        lines.append('(allow network-outbound (remote tcp "localhost:*"))')
     lines.extend(f"(allow network-outbound (remote unix-socket {_literal('path-literal', endpoint)}))"
                  for endpoint in sorted(allowed_unix))
     lines.extend(("(deny mach-lookup)", "(deny mach-register)", "(deny appleevent-send)",

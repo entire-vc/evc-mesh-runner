@@ -1,4 +1,4 @@
-"""Owner-tick recovery of one unchanged request after an earlier QA answer."""
+"""Owner-tick recovery of one unchanged request after its source wait ends."""
 import datetime as dt
 import hashlib
 
@@ -10,7 +10,7 @@ class Replay(Bench):
     def source(self, body=None):
         t = task(2, assignee_id='agent-lead')
         mesh = FakeMesh([t])
-        mesh.add_comment(t['id'], 'STOP INCONCLUSIVE; navigation=0 evaluation=0', author=AGENT_ID)
+        mesh.waits = {t['id']: {'id': 'qa-wait', 'agent_id': AGENT_ID}}
         body = body or ('@builder\nPlease run the single approved v2 entry.\n'
                         + 'Exact guard evidence remains pinned.\n' * 55
                         + 'STOP on drift. No retries. Cleanup even on refusal.')
@@ -25,6 +25,7 @@ class Replay(Bench):
         r.deliver_mentions()
         self.assertEqual(mesh.created, [])
         self.assertEqual(r.store.mark('builder', '_mention:' + c['id'], 'state')[0], 'handled')
+        del mesh.waits[t['id']]
         return mesh, r, t, c
 
     def enqueue(self, r, t, c):

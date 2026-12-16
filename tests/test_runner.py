@@ -1540,8 +1540,8 @@ class MeshEffects(Bench):
 
     def mention_after_own_comment(self, body, metadata=None, *, attempts=(), assignee="agent-lead",
                                   address="@builder signal: please check two sessions on one card",
-                                  replies=()):
-        """A lead's ``@builder …`` line on a foreign card where builder's key wrote ``body`` first;
+                                  replies=(), active_attempt=False, active_wait=False, author="lead"):
+        """An ``@builder …`` line on a foreign card where builder's key wrote ``body`` first;
         ``attempts``: (agent, mode) attempts the runner's store already holds on that card;
         ``replies``: builder comments written after the address was filed (the request card's answer);
         -> (request cards filed, runner log lines)."""
@@ -1550,8 +1550,8 @@ class MeshEffects(Bench):
         mine = mesh.add_comment(theirs["id"], body, author=AGENT_ID)
         if metadata is not None:
             mine["metadata"] = metadata
-        mesh.mention_rows = [{"comment_id": f"c-{mine['id']}", "task_id": theirs["id"], "author_id": "agent-lead",
-                              "author_name": "lead", "comment_body": address,
+        mesh.mention_rows = [{"comment_id": f"c-{mine['id']}", "task_id": theirs["id"], "author_id": f"agent-{author}",
+                              "author_name": author, "comment_body": address,
                               "extracted_at": "2099-01-01T00:00:00Z", "mentioned_slug": "builder"}]
         for row in mesh.mention_rows:
             mesh.comment_log.setdefault(row["task_id"], []).append({
@@ -1563,6 +1563,11 @@ class MeshEffects(Bench):
         for agent, mode in attempts:
             a = r.store.create(agent, theirs["id"], "claude", mode=mode)
             r.store.update(a, state="completed")
+        if active_attempt:
+            a = r.store.create(self.agent.name, theirs["id"], "claude")
+            r.store.update(a, state="waiting")
+        if active_wait:
+            mesh.waits = {theirs["id"]: {"id": "open-wait", "agent_id": AGENT_ID}}
         r.refresh_me()
         with self.assertLogs("mesh_runner", "INFO") as logs:
             r.deliver_mentions()
@@ -1583,13 +1588,39 @@ class MeshEffects(Bench):
                 self.assertIn("@builder signal", made[0]["description"])
                 self.assertTrue(any("mention by lead on #" in line and "→ request #" in line for line in logs))
 
-    def test_an_actor_labelled_own_comment_still_keeps_the_conversation(self):
+    def test_an_actor_labelled_own_comment_does_not_hide_a_new_request(self):
         for metadata in (None, {}, {"source": "mcp"}, {"source": "API"}, {"command": "finish_task"},
                          {"informational": True}, {"source": 7}):
             with self.subTest(metadata=metadata):
-                made, logs = self.mention_after_own_comment("@reviewer: could you check?", metadata)
+                made, _ = self.mention_after_own_comment("@reviewer: could you check?", metadata)
+                self.assertEqual(len(made), 1)
+
+    def test_a_current_attempt_or_wait_receives_the_mention_on_the_source_card(self):
+        for route in ("active_attempt", "active_wait"):
+            with self.subTest(route=route):
+                made, logs = self.mention_after_own_comment("Answer: checking.", **{route: True})
                 self.assertEqual(made, [])
-                self.assertTrue(any("not filed: already in the conversation" in line for line in logs))
+                self.assertTrue(any("already has an active" in line for line in logs))
+
+    def test_ship_action_reaches_the_hold_owner_after_an_ask_agent_answer(self):
+        address = (f"Verify: SHIP @{'a' * 40}\n\n"
+                   "@builder lift Draft and hold on !231.")
+        made, _ = self.mention_after_own_comment(
+            "Answer: I own the release gate.", {"command": "answer_decision", "answers": "old-ask"},
+            assignee="agent-reviewer", author="reviewer", address=address)
+        self.assertEqual(len(made), 1)
+        self.assertIn(address.splitlines()[-1], made[0]["description"])
+
+    def test_an_acknowledgement_can_include_a_new_explicit_request(self):
+        made, _ = self.mention_after_own_comment(
+            "Answer: I own the gate.", address="@builder Thanks, open a `kind:ops` card to remove hold.")
+        self.assertEqual(len(made), 1)
+
+    def test_acknowledgements_after_prior_participation_file_nothing(self):
+        for address in ("@builder done", "@builder done: merge gate lifted", "@builder thanks, granted?"):
+            with self.subTest(address=address):
+                made, _ = self.mention_after_own_comment("Answer: I own the gate.", address=address)
+                self.assertEqual(made, [])
 
     # The card's author sent it to review ("Result: review", its own comment under 24h), the
     # card went to a reviewer lane, and the lead's directive to the author was dropped as "already in
@@ -1601,13 +1632,11 @@ class MeshEffects(Bench):
     def test_a_directive_to_the_former_owner_of_a_card_in_review_is_filed(self):
         for address in (self.LEAD, self.FENCE):
             with self.subTest(address=address[:30]):
-                made, logs = self.mention_after_own_comment(
+                made, _ = self.mention_after_own_comment(
                     "Result: review. MR !11 ready", attempts=[("builder", "work")],
                     assignee="agent-reviewer", address=address)
                 self.assertEqual(len(made), 1)
                 self.assertIn(address[:40], made[0]["description"])
-                self.assertTrue(any("addressed to its former owner" in line for line in logs))
-                self.assertFalse(any("not filed: already in the conversation" in line for line in logs))
 
     def test_a_second_directive_after_the_owner_answered_is_still_filed(self):
         # the author answered the first directive on the card: a fresh own comment does not make it a guest
@@ -1616,14 +1645,13 @@ class MeshEffects(Bench):
             address=self.LEAD, replies=["@lead done: !11 closed, !10 out of Draft"])
         self.assertEqual(len(made), 1)
 
-    def test_a_past_review_turn_or_another_lanes_ownership_keeps_the_conversation(self):
+    def test_a_past_review_turn_or_another_lanes_ownership_does_not_hide_the_directive(self):
         for attempts in ([], [("builder", "review")], [("other-lane", "work")]):
             with self.subTest(attempts=attempts):
-                made, logs = self.mention_after_own_comment(
+                made, _ = self.mention_after_own_comment(
                     "@reviewer: could you check?", attempts=attempts, assignee="agent-reviewer",
                     address=self.LEAD)
-                self.assertEqual(made, [])
-                self.assertTrue(any("not filed: already in the conversation" in line for line in logs))
+                self.assertEqual(len(made), 1)
 
     def test_a_plain_notice_to_the_former_owner_files_nothing(self):
         made, _ = self.mention_after_own_comment(

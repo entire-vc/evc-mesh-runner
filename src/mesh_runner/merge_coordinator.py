@@ -33,6 +33,18 @@ if TYPE_CHECKING:
 log = logging.getLogger("mesh_runner")
 
 
+def merge_blockers(mr: dict) -> list[str]:
+    blockers = ["Draft"] if mr.get("draft") or mr.get("work_in_progress") else []
+    if "hold" in (mr.get("labels") or []):
+        blockers.append("hold")
+    return blockers
+
+
+def reviewer_wait(a: Attempt, wait: dict) -> bool:
+    # A sessionless SHIP wait can be fed to the author from the review queue. Only the
+    # runner sets this marker, and an agent's later wait on that attempt has its own payload.
+    return a.mode == "review" and (a.turns != 0 or wait.get("runner_declared") != "ship")
+
 
 class MergeCoordinator:
     """Coordinate merge-gate runs, merge-only lead handoffs, and SHIP merge waits."""
@@ -140,6 +152,16 @@ class MergeCoordinator:
             return f"MR {target} was closed without merge" + self._call("_merge_tail", self.merge_tail, result)
         if state == "locked":
             return ""                          # GitLab is merging it right now
+        blockers = merge_blockers(mr)
+        if blockers:
+            return (f"MR {target} is blocked by {' and '.join(blockers)}. "
+                    "The author should file or reuse a kind:ops card for the hold owner to lift the block, "
+                    "then use `wait_for on=card`. A reviewer on an ordinary card should use "
+                    "`hand_off` to return it to the author.")
+        if reviewer_wait(a, wait):
+            refusal = self._call("_merge_only_refusal", self.merge_only_refusal, a, wait, m, None)
+            if refusal != "":
+                return refusal or ""
         head = str(mr.get("sha") or "")
         if not (m.get("job_trigger") or m.get("external_ship")) and head != m["sha"] \
                 and re.fullmatch(r"[0-9a-f]{40,64}", head) \
@@ -605,11 +627,10 @@ class MergeCoordinator:
             m["order"] = why
         return None
 
-    def merge_only_refusal(self, a: Attempt, wait: dict, m: dict, env: dict) -> str | None:
-        """A merge-only card (reviewer_merge) runs the gate only for the head it names and only
-        under the reviewer it names: the lane's /user is read with the same fresh env the gate
-        gets, before anything is merged. '' = not such a card, or all matches; None = the card
-        could not be read yet (retry)."""
+    def merge_only_refusal(self, a: Attempt, wait: dict, m: dict, env: dict | None) -> str | None:
+        """Check the card's merge role, then validate identity and target when given a gate environment.
+
+        An empty result allows the wait to proceed; None means the card could not be read yet."""
         r = self.runner
         try:
             task = r.mesh.task(a.task_id)
@@ -625,6 +646,12 @@ class MergeCoordinator:
             if m["task_errors"] >= runner_env.MERGE_ENV_RETRIES:
                 return f"cannot read the card to check the merge request ({type(e).__name__}); not merging"
             return None
+        labelled = reviewer_merge.LABEL in [str(l.get("name") if isinstance(l, dict) else l) for l in task.get("labels") or []]
+        if reviewer_wait(a, wait) and not labelled:
+            return ("Use `hand_off` to return the card to the author. "
+                    "`wait_for on=merge` is for the author or a merge-only card.")
+        if env is None:
+            return ""
         m.pop("task_errors", None)
         if m.get("external_ship"):
             if (task.get("assignee_id") != r.agent_id or r.cats.category(task) not in runner_env.WORKING
@@ -635,7 +662,6 @@ class MergeCoordinator:
                 reviewer_merge.check_gitlab_identity(env, r.agent.gitlab_username, r.cfg.gitlab_url)
             except reviewer_merge.Refused as e:
                 return f"external SHIP: author identity check failed ({e})"
-        labelled = reviewer_merge.LABEL in [str(l.get("name") if isinstance(l, dict) else l) for l in task.get("labels") or []]
         if not labelled and reviewer_merge.MARKER not in text:
             return ""
         if not labelled:
@@ -834,6 +860,8 @@ class MergeCoordinator:
         if target is None:
             return False
         project, iid, head, mr = target
+        if merge_blockers(mr):
+            return False
         external_key = ""
         evidence = {}
         if external:

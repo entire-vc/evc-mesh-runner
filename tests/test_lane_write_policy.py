@@ -85,6 +85,10 @@ class Policy(unittest.TestCase):
                     'provenance_socket': '/state/observe.sock'}
         default = lane_write_policy.parse_settings(settings)
         self.assertFalse(default.system_dns)
+        self.assertFalse(default.loopback_tcp)
+        self.assertTrue(lane_write_policy.parse_settings(dict(settings, loopback_tcp=True)).loopback_tcp)
+        with self.assertRaisesRegex(ValueError, 'boolean loopback_tcp'):
+            lane_write_policy.parse_settings(dict(settings, loopback_tcp=1))
         self.assertEqual(default, lane_write_policy.parse_settings(dict(settings, loopback_tcp_ports=[])))
         for value in (443, [443], [True], ['443'], [0], [65536]):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'loopback TCP ports'):
@@ -117,6 +121,7 @@ class KernelPolicy(unittest.TestCase):
                 "protected_paths": [str(directory)],
                 "tmux_socket": str(state / "tmux.sock"),
                 "provenance_socket": str(state / "read.sock"),
+                "loopback_tcp": True,
                 "lane_unix_sockets": {"Primary": [str(broker), str(relay)], "Neighbor": [str(neighbor)]},
             })
             probe = """
@@ -157,9 +162,9 @@ for path in (broker, relay, neighbor):
                     server.listen()
                     server.settimeout(3)
                 with self.assertRaisesRegex(ValueError, "Unix socket lane is not configured"):
-                    settings.bind(release, witness, state, pool, pool_owners=("Primary",))
+                    settings.bind(release, witness, state, pool, pool_owners={"Primary": False})
                 argv = [sys.executable, "-I", "-c", probe, *map(str, sockets)]
-                owners = ("Primary", "Neighbor", "Unlisted")
+                owners = dict.fromkeys(("Primary", "Neighbor", "Unlisted"), False)
                 for lane, allowed in ((None, ()), ("Primary", (broker, relay)), ("Neighbor", (neighbor,)), ("Unlisted", ())):
                     with self.subTest(lane=lane):
                         policy = settings.bind(release, witness, state, pool, pool_owners=owners, lane=lane)
@@ -293,7 +298,7 @@ else:
                 "provenance_socket": str(state / "observer"),
                 "workspace_pool_aliases": {"fixture": str(workspace), "checkpoints": str(checkpoints)},
             })
-            policy = settings.bind(release, source, state, registry, pool_owners=("fixture",))
+            policy = settings.bind(release, source, state, registry, pool_owners={"fixture": True})
 
             with closing(Store(state / "runner.db")) as store:
                 pool = WorkspacePool(store, registry, [], owner="fixture", write_policy=policy)
@@ -334,12 +339,12 @@ for change in (
 
             restored = state / "replacement"
             with self.assertRaisesRegex(ValueError, "workspace alias is missing"):
-                settings.bind(release, source, state, restored, pool_owners=("fixture", "missing-owner"))
+                settings.bind(release, source, state, restored, pool_owners={"fixture": True, "missing-owner": True})
             alias = restored / "fixture"
             alias.unlink()
             alias.symlink_to(checkpoints, target_is_directory=True)
             with self.assertRaisesRegex(ValueError, "workspace alias target changed"):
-                settings.bind(release, source, state, restored, pool_owners=("fixture",))
+                settings.bind(release, source, state, restored, pool_owners={"fixture": True})
 
     def test_confined_child_cannot_look_up_mach_services(self):
         probe = """
@@ -410,6 +415,10 @@ print(json.dumps([
             policy = lane_write_policy.LaneWritePolicy(profile, sentinel)
             closed = json.loads(subprocess.check_output(policy.command(argv), timeout=7))
             self.assertEqual([errno.EPERM] * 6, closed)
+            profile = lane_write_policy.profile([sentinel], loopback_tcp=True)
+            policy = lane_write_policy.LaneWritePolicy(profile, sentinel)
+            loopback = json.loads(subprocess.check_output(policy.command(argv), timeout=7))
+            self.assertEqual([0] * 4 + [errno.EPERM] * 2, loopback)
 
     def test_confined_child_may_signal_own_child_but_cannot_control_supervisor(self):
         probe = ('import errno, os, subprocess, sys\n'

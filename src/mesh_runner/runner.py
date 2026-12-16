@@ -1229,9 +1229,11 @@ class AgentRunner:
             return False
         tid = str(m.get("task_id") or "")
         task = self._task(tid) if tid else None
-        if not task or task.get("assignee_id") == self.agent_id or not task.get("project_id"):
+        if not task or not task.get("project_id"):
             return False
         assignee = task.get("assignee_id") or (task.get("assignee") or {}).get("id")
+        if assignee == self.agent_id:
+            return False
         refusal = bool(author) and author == assignee and repo_requirements.access_handoff_to(body, slug)
         if not refusal and not mention_request(body, slug):
             return False
@@ -1241,43 +1243,22 @@ class AgentRunner:
             raise MeshError(0, "mention source comment is not readable")
         if replay and (source.get("body") != body or source.get("author_id") != author):
             return False
-        if not refusal and (automation_comment(source) or not mention_request(body, slug)):
+        if not refusal and automation_comment(source):
             return False
-        # Already part of the conversation on that task (this agent commented there in the
-        # last day): the reply reaches it as an answer to its own ask, not as a new ask.
-        # Without this, "@A done" on a third party's task would bounce cards between agents.
-        # A program writing under the agent's key (a runner note, a census digest) asked
-        # nothing, so nothing reaches the agent as an answer: that comment does not count.
-        # A repository-access refusal is a new request from the refusing lane's runner, never a
-        # reply: it is filed even when the contact just answered on that card. Its text alone
-        # proves nothing (anyone can type it); a runner only starts, and so only refuses, a card
-        # assigned to its lane, so the refusal counts only when Mesh names the card's assignee
-        # as the comment's author. A third party's "@A done" in that shape keeps the rule.
-        # A former owner is no guest in that conversation: the card's author handed it to a reviewer
-        # or another lane, and its own reports there ("Result: review") are its work, not a reply
-        # in someone else's thread. A lead's or a reviewer's "@author do X" on that card is a new
-        # directive that wakes nobody else, since the author neither holds nor waits on the card; the
-        # rule dropped it (a lead's directive to the author, six seconds after the card went
-        # to its reviewer). Ownership is this lane's own work attempt on the card
-        # in the runner's store; a past review turn is not ownership, the runner re-assigns reviewers.
-        recent = store_mod.now() - dt.timedelta(hours=24)
-        owner = not refusal and any(a.agent == self.agent.name and a.mode == "work"
-                                    for a in self.store.on_task(tid))
-        if refusal:
-            log.info("%s: mention by %s on #%s is a repository access refusal: filed whatever the "
-                     "conversation", self.agent.name, m.get("author_name") or "someone", tid[:8])
-        elif owner:
-            log.info("%s: mention by %s on #%s is addressed to its former owner: filed whatever the "
-                     "conversation", self.agent.name, m.get("author_name") or "someone", tid[:8])
-        for c in ([] if refusal or owner or desk_fallback or replay else self._comments(tid)):
-            if automation_comment(c):
-                continue
-            at = parse_time(c.get("created_at"))
-            cauthor = c.get("author_id") or (c.get("author") or {}).get("id")
-            if cauthor == self.agent_id and at and at > recent:
-                log.info("%s: mention by %s on #%s not filed: already in the conversation there "
-                         "(own comment %s)", self.agent.name, m.get("author_name") or "someone", tid[:8],
-                         str(c.get("id") or "")[:8])
+        # Only a current attempt or wait can receive the comment on this card. Past answers
+        # and completed turns leave the addressee without a route for a fresh request.
+        if not (refusal or desk_fallback or replay):
+            if self.store.open_for_task(self.agent.name, tid):
+                log.info("%s: mention on #%s already has an active attempt", self.agent.name, tid[:8])
+                return False
+            try:
+                wait = self.mesh.active_wait(tid, self.agent_id) or {}
+            except MeshError as e:
+                if e.status != 403:
+                    raise
+                wait = {}  # Without access to the wait, use the direct delivery path.
+            if wait.get("id"):
+                log.info("%s: mention on #%s already has an active wait", self.agent.name, tid[:8])
                 return False
         desk = getattr(self.effects, "desk", None)
         ops = (self.agent_id in set(getattr(self.cfg, "decision_request_metadata_only_recipients", None) or [])
@@ -1567,7 +1548,7 @@ class AgentRunner:
     def _merge_order_hold(self, a: Attempt, m: dict) -> str | None:
         return _coord_for(self, "merge").merge_order_hold(a, m)
 
-    def _merge_only_refusal(self, a: Attempt, wait: dict, m: dict, env: dict) -> str | None:
+    def _merge_only_refusal(self, a: Attempt, wait: dict, m: dict, env: dict | None) -> str | None:
         return _coord_for(self, "merge").merge_only_refusal(a, wait, m, env)
 
     def _run_merge_command(self, argv: list[str], env: dict) -> tuple[int, str]:

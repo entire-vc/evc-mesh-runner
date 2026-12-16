@@ -68,7 +68,7 @@ class DurableFence(unittest.TestCase):
         agent = SimpleNamespace(name="builder", repos=[])
         cfg = SimpleNamespace(state_dir=root, pool_root=root / "pool", config_path=root / "runner.toml",
                               gitlab_url="https://git.example", host_repositories=[],
-                              agents=[agent], lane_write_boundary=boundary)
+                              agents=[agent], pool_owners={agent.name: False}, lane_write_boundary=boundary)
         generation = str(uuid4())
 
         def replay(*args, **kwargs):
@@ -82,7 +82,7 @@ class DurableFence(unittest.TestCase):
                 "mesh_runner.checkpoint_archive.plan", side_effect=replay), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(single_start.command(argv), 0)
         boundary.bind.assert_called_once_with(mock.ANY, cfg.config_path, cfg.state_dir, cfg.pool_root,
-                                              pool_owners=mock.ANY, lane=agent.name)
+                                              pool_owners={agent.name: False}, lane=agent.name)
         self.assertIsNone(workspace_write_policy())
 
     def test_preview_idempotency_and_explicit_replacement(self):
