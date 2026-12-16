@@ -3,7 +3,9 @@ import copy
 import datetime as dt
 import unittest
 
-from mesh_runner.card_wait_reconcile import blocks_stale_observation, sole_dependency
+from mesh_runner.card_wait_reconcile import (
+    blocks_stale_observation, readable_outgoing, removed_wait_edge, sole_dependency,
+)
 from mesh_runner.store import iso
 from fakes import FakeMesh, task
 from test_runner import Bench
@@ -19,6 +21,28 @@ def edge(n, tid=TID, satisfied=True):
             "condition_satisfied": satisfied}
 
 class Predicate(unittest.TestCase):
+    def test_epic_parent_is_readable_alongside_a_satisfied_wait_edge(self):
+        parent = dict(edge(1, satisfied=False), dependency_type="is_child_of")
+        waited = edge(2)
+        rows = {"outgoing": [parent, waited]}
+        wait = {"edge": waited["id"]}
+
+        self.assertFalse(blocks_stale_observation(rows, TID, "00000002"))
+        self.assertEqual(readable_outgoing(rows, TID), [parent, waited])
+        self.assertIsNone(removed_wait_edge(rows, wait, TID))
+        self.assertEqual(removed_wait_edge({"outgoing": [parent]}, wait, TID), waited["id"])
+        self.assertIsNone(sole_dependency({"outgoing": [parent]}, TID, "00000001"))
+
+    def test_malformed_epic_parent_keeps_wait_edge_authority(self):
+        parent = dict(edge(1), dependency_type="is_child_of")
+        for change in ({"condition": "deployed"}, {"condition_satisfied": "true"},
+                       {"depends_on_task_id": "bad"}, {"task_id": "foreign"}, {"id": ""}):
+            with self.subTest(change=change):
+                rows = {"outgoing": [dict(parent, **change)]}
+                self.assertTrue(blocks_stale_observation(rows, TID, "00000002"))
+                self.assertIsNone(readable_outgoing(rows, TID))
+                self.assertIsNone(removed_wait_edge(rows, {"edge": "edge-2"}, TID))
+
     def test_informational_link_does_not_hide_current_card_observer(self):
         # A live publisher had this sole outgoing link to an unrelated card.
         for satisfied in (False, True):
@@ -194,6 +218,23 @@ class SameAttemptWake(Bench):
         self.assertEqual(b.wait["target"], original_wait["target"])
         self.assertFalse(r.procs)
         self.assertFalse(self.calls.exists())
+
+    def test_closed_target_wakes_epic_child_in_same_attempt(self):
+        r, a = self.prepare(body="FYI progress only")
+        target = task(2)["id"]
+        r.mesh.tasks[target]["status_id"] = "s-done"
+        parent = dict(edge(3, a.task_id, satisfied=False), dependency_type="is_child_of")
+        r.mesh.deps[a.task_id] = [parent, dict(edge(2, a.task_id), depends_on_task_id=target)]
+        r.store.update(a, session_id="preserved-session")
+        a = r.store.get(a.id)
+
+        r._wake_one(a)
+
+        ready = r.store.get(a.id)
+        self.assertEqual((ready.state, ready.id, ready.session_id),
+                         ("ready", a.id, "preserved-session"))
+        self.assertIn("done", ready.wake_text)
+        self.assertEqual(ready.wait["target"], target[:8])
 
     def test_closed_target_wakes_beside_open_sibling_block(self):
         # Seen live: the closed target's edge is satisfied, another block is still open.

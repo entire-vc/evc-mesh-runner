@@ -1265,24 +1265,43 @@ class WakeDispatcher:
         r = self.runner
         if r._maintenance_held(a):
             return                           # WAIT stays exactly as declared until the owner finishes
-        if a.wait.get("kind") == "shared_result":
-            if r.cfg.shared_result_waits is not True or not shared_result_wait.current(r, a, a.wait):
-                return
-            task = r._task(a.task_id)
-            if not r._still_ours(task, a.mode):
-                r._note_ownership_loss(a, task)
-                r._finish(a, "completed", "task left the agent while waiting")
-                return
-            shared_result_wait.observe(r, a, task)
-            return                           # no comments, card edges, time or legacy fallback
+        shared = a.wait.get("kind") == "shared_result"
+        if shared and (r.cfg.shared_result_waits is not True or not shared_result_wait.current(r, a, a.wait)):
+            return
         if a.wait.get("kind") == "result" and not named_result_wait.current(r, a, a.wait):
             return
         task = r._task(a.task_id)
+        review_merge = None
         if not r._still_ours(task, a.mode):
-            queue_wait.cancel(r.store, a)
-            r._note_ownership_loss(a, task)
-            r._finish(a, "completed", "task left the agent while waiting")
-            return
+            merge = r._coord("merge")
+            author_in_review = merge.author_in_review(a, task)
+            if author_in_review and (post_merge := merge.post_merge_receipt(a)):
+                task = merge.restore_author_work(a, task, post_merge)
+                if task is None:
+                    return
+            elif author_in_review and merge.author_merge_wait(a):
+                # The merge webhook can put the card in review before this observer sees the merge.
+                # Only a confirmed merge may leave the wait on this path.
+                if r.gitlab is None:
+                    return
+                try:
+                    mr = r.gitlab.get_mr(a.wait["target"])
+                except Exception as exc:         # GitLab transport or an unreadable target
+                    r.store.event(a.id, "post_merge_read_failed", type(exc).__name__)
+                    return
+                state = mr.get("state") if isinstance(mr, dict) else None
+                if state == "merged":
+                    review_merge = mr
+                elif state not in ("opened", "closed") or merge.merge_review_webhook(a, a.wait):
+                    return
+            if review_merge is None and not r._still_ours(task, a.mode):
+                queue_wait.cancel(r.store, a)
+                r._note_ownership_loss(a, task)
+                r._finish(a, "completed", "task left the agent while waiting")
+                return
+        if shared:
+            shared_result_wait.observe(r, a, task)
+            return                           # no comments, card edges, time or legacy fallback
         if quota_time_wait(a.wait):
             self._call("_reject_quota_time_wait", self.reject_quota_time_wait, a, task)
             return
@@ -1369,8 +1388,16 @@ class WakeDispatcher:
         wait.pop("ci_action_observation", None)
         wait.pop("card_comment_observation", None)
         wait.pop("acp_routing_verdict", None)
+        merge_event = ""
+        if review_merge is not None:
+            merge_event = merge.merged_event(a, wait, review_merge)
+            if not merge_event:
+                # The GitLab observation alone cannot authorize an unbound checkout.
+                if wait != expected_wait:
+                    r.store.update_with_marks(a, {}, expect="waiting", expect_wait=expected_wait, wait=wait)
+                return
         self._call("_classify_person_ask", self.classify_person_ask, wait)
-        cycle = self._call("_wait_cycle", self.wait_cycle, a, wait)
+        cycle = "" if merge_event else self._call("_wait_cycle", self.wait_cycle, a, wait)
         cycle_sig = wait.get("cycle_told") if cycle else None
         if target_held:
             self._call("_wake_held_card", self.wake_held_card, a, task, expected_wait, wait,
@@ -1384,7 +1411,7 @@ class WakeDispatcher:
         owner_decision = (r._gate_decision_for(task)
                           if a.mode == "work" and wait.get("kind") == "blocking" else "")
         owner_event = f"pending owner decision {owner_decision}; human gate remains active" if owner_decision else ""
-        event = owner_event or cycle
+        event = merge_event or owner_event or cycle
         if not event:
             if wait.get("kind") == "merge":
                 event = self._call(

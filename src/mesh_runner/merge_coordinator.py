@@ -11,14 +11,14 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
-from . import checkout_scope, merge_job, merge_order, prechange_verdict, reviewer_merge, ship_handoff
+from . import checkout_scope, merge_job, merge_order, prechange_verdict, repo_requirements, reviewer_merge, ship_handoff
 from .gitlab_reads import GitLabDown, GitLabReads, TargetUnreadable
 from .merge_command import MERGE_QUEUED, MERGE_RIGHTS, merge_404, render_argv
 from .mesh import MeshError
 from .outcome import from_typed
 from .selection import parse_time
 from .store import Attempt, OPEN
-from .wake import PIPELINE_DONE, foreign_comments, wakes_on_comment
+from .wake import PIPELINE_DONE, foreign_comments, gitlab_mr_targets, wakes_on_comment
 from . import __version__
 from . import merge_command as merge_command_mod
 from . import progress
@@ -67,6 +67,134 @@ class MergeCoordinator:
     def merge_tail(result: tuple[int, str] | None) -> str:
         return f"\nLast merge gate output (exit {result[0]}):\n{result[1]}" if result and result[1] else ""
 
+    POST_MERGE = "post_merge"
+
+    @staticmethod
+    def author_merge_wait(a: Attempt, wait: dict | None = None) -> bool:
+        if wait is None:
+            wait = getattr(a, "wait", None) or {}
+        baseline = wait.get("merge") or {}
+        return (wait.get("kind") == "merge" and bool(wait.get("mesh_wait_id"))
+                and bool(baseline.get("sha")) and not baseline.get("job_trigger") and a.mode == "work")
+
+    def author_merge_receipt(self, a: Attempt) -> dict | None:
+        if self.author_merge_wait(a) and (commit := checkout_scope.merge_wake(self.runner, a)):
+            return {"target": a.wait["target"], "since": a.wait["since"], "commit": commit}
+        return None
+
+    def post_merge_receipt(self, a: Attempt) -> dict | None:
+        if a.mode != "work":
+            return None
+        wait = getattr(a, "wait", None) or {}
+        return wait.get(self.POST_MERGE) or self.author_merge_receipt(a)
+
+    def author_in_review(self, a: Attempt, task: dict | None) -> bool:
+        r = self.runner
+        return (a.mode == "work" and bool(task and r.agent_id
+                         and task.get("pre_review_assignee_id") == task.get("assignee_id") == r.agent_id
+                         and r.cats.category(task) == "review"))
+
+    def merge_review_webhook(self, a: Attempt, receipt: dict) -> str:
+        since = parse_time(receipt.get("since"))
+        iid = str(receipt.get("target") or "").rpartition("!")[2]
+        if since is None or not iid.isdecimal():
+            return ""
+        commit = receipt.get("commit")
+        for comment in reversed(self.runner.mesh.comments(a.task_id)):
+            at = parse_time(comment.get("created_at"))
+            if at is None or at < since:
+                continue
+            if (comment.get("author_type") != "system" or comment.get("system_code") != "vcs_webhook"
+                    or (comment.get("metadata") or {}).get("source") != "gitlab-webhook"):
+                continue
+            match = re.fullmatch(rf"🤖 Auto: MR !{iid} merged \(commit `([0-9a-f]{{7,64}})`\) → moved to review\.",
+                                 comment.get("body") or "")
+            if match and (not commit or commit.startswith(match[1])):
+                return str(comment.get("id") or "")
+        return ""
+
+    def other_review_mr_open(self, links: list[dict], merged_target: str) -> bool | None:
+        """Check linked MRs on the merge's GitLab. Wait for uncertain or in-flight states."""
+        r = self.runner
+        if r.gitlab is None:
+            return None
+        reads = GitLabReads(r)
+        unreadable = False
+        for link in links:
+            if link.get("link_type") not in repo_requirements.MR_TYPES:
+                continue
+            # Fiddler excludes the MR a card reviews from the card's own review artifacts.
+            metadata = link.get("metadata")
+            if link.get("role") == "review" or (isinstance(metadata, dict) and metadata.get("role") == "review"):
+                continue
+            targets = gitlab_mr_targets([link], r.gitlab.base_url)
+            if not targets:
+                if link.get("status") in ("open", "opened", "locked"):
+                    return True
+                continue
+            target, = targets
+            if target == merged_target:
+                continue
+            try:
+                mr = reads.get_mr(f"gitlab:{target}")
+            except (GitLabDown, TargetUnreadable):
+                unreadable = True
+                continue
+            state = mr.get("state") if isinstance(mr, dict) else None
+            if state == "opened":
+                return True
+            if state not in ("merged", "closed"):
+                unreadable = True
+        return None if unreadable else False
+
+    def restore_author_work(self, a: Attempt, task: dict, receipt: dict) -> dict | None:
+        """Restore the author's work after the webhook for this merge. None defers the decision."""
+        r = self.runner
+        links, complete = r.mesh.vcs_links_for_checkout(a.task_id)
+        if not complete:
+            return None
+        open_mr = self.other_review_mr_open(links, receipt["target"])
+        if open_mr is None:
+            return None
+        if open_mr:
+            return task
+        webhook = self.merge_review_webhook(a, receipt)
+        if not webhook:
+            # The status and its webhook comment can become visible on different ticks.
+            # Keep the merge receipt available while the transition is unconfirmed.
+            return None
+        version, source = task.get("version"), task.get("status_id")
+        key = f"post-merge-webhook|{a.id}"
+        used = r.store.mark(a.agent, a.task_id, key)
+        if used and used[0] == webhook:
+            return task
+        target = next((s["id"] for s in r.mesh.statuses(task["project_id"])
+                       if s.get("category") == "in_progress"), "")
+        if not isinstance(version, int) or not source or not target:
+            raise ValueError("post-merge resume needs a versioned review status and an in-progress status")
+        try:
+            r.mesh.move(a.task_id, target, expected_version=version, expected_status_id=source)
+        except MeshError as exc:
+            if exc.status != 409:
+                raise
+            return None                            # re-read the changed card on the next pass
+        r.store.mark(a.agent, a.task_id, key, webhook)
+        r._comment(a.task_id, "Returned to in progress so the author can continue after the confirmed merge.",
+                   key=f"post-merge-work|{a.id}")
+        task = r._task(a.task_id)
+        return None if self.author_in_review(a, task) else task
+
+    def merged_event(self, a: Attempt, wait: dict, mr: dict, result: tuple[int, str] | None = None) -> str:
+        if wait["merge"].get("job_trigger"):
+            return self._call("_merge_job_finished", self.merge_job_finished, a, wait, mr, result)
+        commit = checkout_scope.merge_commit(mr)
+        if wait.get("mesh_wait_id") and not checkout_scope.record_merge(self.runner, a, wait, mr, commit):
+            return ""
+        wait["met"] = True
+        project, iid = wait["target"].rsplit("!", 1)
+        at = commit or mr.get("sha") or "unknown"
+        return f"MR !{iid} ({project}) merged at {at}: deploy / verify as the task requires"
+
     def merge_cap_event(self, wait: dict) -> str:
         """Event text for a declared ``merge`` wait of a capped task, '' while it cannot be told.
 
@@ -114,13 +242,18 @@ class MergeCoordinator:
             foreign = [x for x in foreign
                        if wakes_on_comment(x, wait, r.own_handles, r.cfg.comment_wake_always_from)]
         c = foreign[-1] if foreign else None
+        comment_event = ""
         if c:
             who = c.get("author_name") or (c.get("author") or {}).get("name") or "someone"
-            return f"{who} commented: {(c.get('body') or '')[:300]}"
-        if r.gitlab is None or not m.get("sha") or "!" not in target:
-            return ""                          # no observer here: the wait stands, nothing is guessed
+            comment_event = f"{who} commented: {(c.get('body') or '')[:300]}"
+        author_wait = self.author_merge_wait(a, wait)
+        if (comment_event and not author_wait) or r.gitlab is None \
+                or not m.get("sha") or "!" not in target:
+            return comment_event
         job = r._merge_jobs.get(a.id)
-        if job and job["result"] is None:
+        result = job["result"] if job else None
+        running = job is not None and result is None
+        if running and not comment_event:
             return ""                          # the gate is running
         try:
             mr = r.gitlab.get_mr(target)
@@ -129,29 +262,33 @@ class MergeCoordinator:
                 raise ValueError("MR state unavailable")
         except Exception as e:                 # noqa: BLE001 - transient or misconfigured: count, then tell
             m["errors"] = int(m.get("errors", 0)) + 1
-            if m["errors"] >= 5:
-                return f"cannot read MR {target} ({type(e).__name__}); check the merge request yourself"
+            if m["errors"] >= 5 and not running:
+                # A temporary read error cannot give the comment priority over a pending merge.
+                if author_wait and self.author_in_review(a, r._task(a.task_id)):
+                    return ""
+                return comment_event or f"cannot read MR {target} ({type(e).__name__}); check the merge request yourself"
             return ""
         m["errors"] = 0
-        project, iid = target.rsplit("!", 1)
-        result = None
-        if job:
+        # The webhook may have changed the card while comments were read. Prefer
+        # the merge receipt, and keep observing until it can be bound to the card.
+        if running and state != "merged":
+            return ""
+        if job and not running:
             del r._merge_jobs[a.id]
-            if job["target"] == target and job["sha"] == m["sha"]:
-                result = job["result"]
+            if job["target"] != target or job["sha"] != m["sha"]:
+                result = None
         if state == "merged":
-            if m.get("job_trigger"):
-                return self._call("_merge_job_finished", self.merge_job_finished, a, wait, mr, result)
-            commit = checkout_scope.merge_commit(mr)
-            if wait.get("mesh_wait_id") and not checkout_scope.record_merge(r, a, wait, mr, commit):
-                return ""
-            wait["met"] = True
-            at = commit or mr.get("sha") or "unknown"
-            return f"MR !{iid} ({project}) merged at {at}: deploy / verify as the task requires"
-        if state == "closed":
-            return f"MR {target} was closed without merge" + self._call("_merge_tail", self.merge_tail, result)
+            return self.merged_event(a, wait, mr, result)
         if state == "locked":
             return ""                          # GitLab is merging it right now
+        if comment_event:
+            # GitLab may have read the open MR before the webhook changed the card.
+            # Re-observe the merge instead of cancelling its wait from that stale snapshot.
+            if author_wait and not r._still_ours(r._task(a.task_id), a.mode):
+                return ""
+            return comment_event
+        if state == "closed":
+            return f"MR {target} was closed without merge" + self._call("_merge_tail", self.merge_tail, result)
         blockers = merge_blockers(mr)
         if blockers:
             return (f"MR {target} is blocked by {' and '.join(blockers)}. "

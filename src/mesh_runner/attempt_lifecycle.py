@@ -1757,12 +1757,29 @@ class AttemptLifecycle:
         if a.mode == source_review.MODE:
             source_review.settle(r, a, result)
             return
-        task = r._task(a.task_id)
+        read = mesh_wait
         if mesh_wait is not None:
             comments = r._comments(a.task_id)
             if not self._call("_consume_prompt_intent", self.consume_prompt_intent, a, a.wait["interactive_prompt_intent"], native_ack=False):
                 return
             r.store.event(a.id, "prompt_mesh_wait_recovered", mesh_wait.outcome.typed["wait_id"])
+        merge = self._merge_coord()
+        post_merge = merge.post_merge_receipt(a)
+        if post_merge and read is None:
+            # Read the turn's decision before the card: the webhook can still arrive during the read.
+            comments = r._comments(a.task_id)
+            read = self._call("_read_outcome", self.read_outcome, a, result, comments)
+        task = r._task(a.task_id)
+        if post_merge and merge.author_in_review(a, task):
+            if read.deferred:
+                self._call("_defer_outcome_read", self.defer_outcome_read, a)
+                return
+            # A deliberate review handoff also leaves the author assigned in review.
+            kind = (read.outcome.typed or {}).get("kind") if read.outcome is not None else None
+            if kind not in ("done", "review", "handoff", "cancelled"):
+                task = merge.restore_author_work(a, task, post_merge)
+                if task is None:
+                    return
         if r._still_ours(task, a.mode) and not self._call("_settle_native", self._wake_coord().settle_native, a, task):
             return
         auth_profile = None
@@ -1918,8 +1935,9 @@ class AttemptLifecycle:
             return
         if result.compactions and self._call("_over_compaction_cap", self.over_compaction_cap, a, task, result.compactions):
             return
-        comments = r._comments(a.task_id)
-        read = self._call("_read_outcome", self.read_outcome, a, result, comments)
+        if read is None:
+            comments = r._comments(a.task_id)
+            read = self._call("_read_outcome", self.read_outcome, a, result, comments)
         if read.deferred:
             self._call("_defer_outcome_read", self.defer_outcome_read, a)
             return
@@ -2277,6 +2295,11 @@ class AttemptLifecycle:
                     late=late_at, seen=at)
                 return
         if outcome.typed.get("wait_id"):
+            merge = self._merge_coord()
+            if receipt := merge.author_merge_receipt(a):
+                # The webhook can still arrive after the author records the first follow-up wait.
+                # Carry the receipt with this wait without affecting checkout at its wake.
+                wait[merge.POST_MERGE] = receipt
             # the Mesh wait this attempt now observes: resolved on Mesh when the attempt leaves it
             # (``_resolve_left_wait``); kept on the attempt so it survives a restart
             wait["mesh_wait_id"] = outcome.typed["wait_id"]
@@ -4670,6 +4693,13 @@ class AttemptLifecycle:
                 gate_admitted.append(self._call("_gate_decision_for", self._gate_coord().gate_decision_for, t, consume=True, attempt_id=a.id))
             return not gate_admitted[0]
         task = runner._task(a.task_id)
+        merge_sha = checkout_scope.merge_wake(runner, a)
+        merge = self._merge_coord()
+        post_merge = merge.post_merge_receipt(a)
+        if post_merge and merge.author_in_review(a, task):
+            task = merge.restore_author_work(a, task, post_merge)
+            if task is None:
+                return
         if not runner._still_ours(task, a.mode):
             self._call("_note_ownership_loss", self._ws_coord().note_ownership_loss, a, task)
             self._call("_retire_proven_unsent_intent", self.retire_proven_unsent_intent, a)
@@ -4906,15 +4936,19 @@ class AttemptLifecycle:
         fresh_paths: list[str] = []
         admission_recorded = False
         prior_workspaces = list(a.workspaces)
-        merge_sha = checkout_scope.merge_wake(runner, a)
         try:
             released = waiting_worktrees.released(runner, a)
             blocked = self._call("_auth_blocked", self._gate_coord().auth_blocked, a, env)
             if blocked:
                 self._call("_authentication_failed", self._gate_coord().authentication_failed, a, blocked, current_route=True)
                 return
-            if prior_scope or merge_sha is not None:
+            if prior_scope or merge_sha is not None or post_merge:
                 fresh_task = task = runner._task(a.task_id)  # the checkout may have changed the request scope
+                if post_merge and merge.author_in_review(a, task):
+                    # The webhook arrived during admission. Retry the ready attempt from the start.
+                    self._call("_release_gate", self._gate_coord().release_gate, a, "post-merge-webhook")
+                    self._call("_release_checkout", self._ws_coord().release_checkout, a)
+                    return
                 if not runner._still_ours(task, a.mode):
                     self._call("_note_ownership_loss", self._ws_coord().note_ownership_loss, a, task)
                     self._call("_finish", self.finish, a, "completed", "task left the agent before resuming")
