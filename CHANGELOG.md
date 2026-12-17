@@ -1,3 +1,7 @@
+## 0.2.251 — 2026-12-17
+
+- Admit a root-pinned Google AGY subscription for the protected operational review under the lane write boundary. Reserve, admit and launch verify the original Result and its recorded author attempt.
+
 ## 0.2.250 — 2026-12-16
 
 - ACP lanes can set a cached input token rate for sidecar budget accounting, including zero. The sidecar uses the full input rate by default.

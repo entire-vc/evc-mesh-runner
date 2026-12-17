@@ -75,6 +75,27 @@ The associated board gate and bridge must support the Result reference and
 verify the same immutable binding with fresh authority before each paid POST.
 The tagged Result uses the journal's existing review-revision field and schema.
 
+### Protected subscription review
+
+The operator can enroll the protected review card and lane for Google AGY using
+`/private/var/db/mesh-runner/agy-review.json`. The root projection contains
+`version` (integer `1`), `agy_home` (the canonical absolute directory of the
+enrolled AGY account) and exactly the nine immutable receipt fields above.
+It pins one Result, one recorded Codex attempt, one reviewer and one subscription
+profile. Use the same ownership, mode and atomic publication as for the Result
+provenance file. The provenance file and live launch history still govern the
+author binding. Removing the AGY projection revokes subscription admission.
+
+Reserve and admit each return the exact `RES_PROFILE`, `RES_TASK_ROUTE` and
+`RES_TASK_ROUTE_GENERATION` along with the Result receipt. Admit returns
+`RES_ADMITTED=1`, a fresh receipt, and the same route generation. The task
+environment command selects AGY and returns the same profile and generation as
+`MESH_RUNNER_OPS_REVIEW_PROFILE` and `MESH_RUNNER_TASK_ROUTE_GENERATION`, and
+the enrolled account directory as `AGY_HOME`. Before dispatch Runner also checks
+the effective account directory, the Result and the launch history. AGY admission
+commands, workspace MCP setup and native launch use the configured kernel
+write boundary. The subscription route has no paid bridge or spend dispatch.
+
 ## Readback
 
 Run this from the trusted Runner environment with its configured state directory

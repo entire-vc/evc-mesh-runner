@@ -1,4 +1,4 @@
-"""Exact subject and admission for paid review of an operational Result."""
+"""Exact subject and admission for review of an operational Result."""
 
 import argparse
 import json
@@ -17,6 +17,13 @@ from .spend_attribution import (
 )
 
 GATE_RECEIPT = "RES_OPS_REVIEW"
+PROTECTED_TASK = "7fa4756f-96a5-4fbd-a749-50ffa083a64a"
+PROTECTED_LANE = "relay-reviewer-claude"
+AGY_UNVERIFIED = "lane-write-boundary-agy-review-unverified"
+_AGY_PROJECTION = Path("/private/var/db/mesh-runner/agy-review.json")
+_ROUTE_GENERATION = "RES_TASK_ROUTE_GENERATION"
+_ENV_PROFILE = "MESH_RUNNER_OPS_REVIEW_PROFILE"
+_ENV_GENERATION = "MESH_RUNNER_TASK_ROUTE_GENERATION"
 _MAX_AGE = timedelta(minutes=30)
 _FINISH_COMMENT_DELAY = timedelta(seconds=1)
 _PROVENANCE_DIR = Path("/private/var/db/mesh-runner/ops-review-provenance")
@@ -178,7 +185,36 @@ def _unique_pairs(pairs):
     return obj
 
 
-def check_gate(gate, *, task_id, agent_id, lane, mode, previous=None, now=None, current=True):
+def _subscription_profile(profile):
+    return isinstance(profile, str) and re.fullmatch(r"google/[a-z0-9_-]+/subscription", profile) is not None
+
+
+def _check_subscription_binding(receipt, agy_home):
+    if (receipt["task_id"], receipt["lane"], receipt["author_family"]) != (
+            PROTECTED_TASK, PROTECTED_LANE, "codex"):
+        raise Refused("ops review subscription subject differs")
+    try:
+        raw = launch_guard.read_root_projection(_AGY_PROJECTION, max_size=4096)
+        pin = json.loads(raw, object_pairs_hook=_unique_pairs)
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        raise Refused("ops review subscription binding unreadable") from None
+    pinned_home = pin.pop("agy_home", None) if isinstance(pin, dict) else None
+    if (not isinstance(pinned_home, str) or type(pin.get("version")) is not int
+            or pin != {"version": 1, **{key: receipt[key] for key in _BINDING}}):
+        raise Refused("ops review subscription binding differs")
+    home = Path(pinned_home)
+    if not home.is_absolute() or home.as_posix() != pinned_home or ".." in home.parts:
+        raise Refused("ops review subscription account home is invalid")
+    if agy_home is not None:
+        try:
+            matches = agy_home == pinned_home and home.resolve(strict=True) == home and home.is_dir()
+        except (OSError, RuntimeError, ValueError):
+            matches = False
+        if not matches:
+            raise Refused("ops review subscription account home differs")
+
+
+def check_gate(gate, *, task_id, agent_id, lane, mode, previous=None, now=None, current=True, agy_home=None):
     """Validate a trusted gate response and preserve its immutable binding across phases."""
     revision = gate.get(GATE_HEAD)
     tagged = isinstance(revision, str) and revision.startswith(OPS_RESULT_PREFIX)
@@ -201,13 +237,20 @@ def check_gate(gate, *, task_id, agent_id, lane, mode, previous=None, now=None, 
             or receipt["lane"] != lane or receipt["result_id"] != ops_result_id(revision)
             or receipt["author_id"] == agent_id):
         raise Refused("ops review subject differs")
-    if any(profile != _GEMINI for profile in (receipt["profile"], gate.get("RES_PROFILE"),
-                                              gate.get("RES_TASK_ROUTE"))):
+    profile = receipt["profile"]
+    subscription = _subscription_profile(profile)
+    if ((profile != _GEMINI and not subscription)
+            or gate.get("RES_PROFILE") != profile or gate.get("RES_TASK_ROUTE") != profile):
         raise Refused("ops review profile differs")
     author, reviewer = receipt["author_family"], receipt["reviewer_family"]
     if (not isinstance(author, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", author)
-            or reviewer != launch_family("pi", _GEMINI) or author == reviewer):
+            or reviewer != launch_family("agy" if subscription else "pi", profile) or author == reviewer):
         raise Refused("ops review family differs or is shared")
+    if subscription:
+        generation = gate.get(_ROUTE_GENERATION)
+        if not isinstance(generation, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", generation):
+            raise Refused("ops review subscription route generation missing or invalid")
+        _check_subscription_binding(receipt, agy_home)
     checked, expires = (_time(receipt[key]) for key in ("checked_at", "expires_at"))
     now = now or datetime.now(timezone.utc)
     if (checked is None or expires is None or checked > now
@@ -219,6 +262,31 @@ def check_gate(gate, *, task_id, agent_id, lane, mode, previous=None, now=None, 
         if checked <= _time(previous["checked_at"]):
             raise Refused("ops review observation was not refreshed")
     return receipt
+
+
+def authorize_subscription(runner, attempt, harness, env, gate, policy):
+    """Keep the exact admitted subscription on the kernel-confined AGY path."""
+    if (harness != "agy" or policy is None or runner.cfg.guarded_reload is None
+            or gate.get("RES_ADMITTED") != "1"
+            or not _subscription_profile(gate.get("RES_PROFILE"))
+            or env.get(_ENV_PROFILE) != gate.get("RES_PROFILE")
+            or env.get(_ENV_GENERATION) != gate.get(_ROUTE_GENERATION)):
+        return None
+    try:
+        receipt = check_gate(gate, task_id=attempt.task_id, agent_id=runner.agent_id,
+                             lane=runner.agent.name, mode=attempt.mode, agy_home=env.get("AGY_HOME") or "")
+    except Refused:
+        return None
+    if receipt is not None:
+        return {key: receipt[key] for key in _BINDING}
+    return None
+
+
+def check_author_provenance(mesh, store, binding):
+    observed = preflight(mesh, store, task_id=binding["task_id"], author_id=binding["author_id"],
+                         result_id=binding["result_id"])
+    if any(binding[key] != value for key, value in observed.items()):
+        raise Refused("ops review author provenance differs")
 
 
 def check_phase(mesh, store, phase, prior, fresh, **context):
@@ -238,10 +306,11 @@ def check_phase(mesh, store, phase, prior, fresh, **context):
     binding = check_gate({**prior, **fresh}, previous=expected, **context)
     if binding is None:
         raise Refused("ops review subject missing")
-    observed = preflight(mesh, store, task_id=binding["task_id"], author_id=binding["author_id"],
-                         result_id=binding["result_id"])
-    if any(binding[key] != value for key, value in observed.items()):
-        raise Refused("ops review author provenance differs")
+    if _subscription_profile(binding["profile"]) and expected is not None:
+        if (fresh.get("RES_ADMITTED") != "1" or fresh.get(_ROUTE_GENERATION) != prior.get(_ROUTE_GENERATION)
+                or any(fresh.get(key) != binding["profile"] for key in ("RES_PROFILE", "RES_TASK_ROUTE"))):
+            raise Refused("ops review subscription route was not rechecked")
+    check_author_provenance(mesh, store, binding)
 
 
 def command(argv):
