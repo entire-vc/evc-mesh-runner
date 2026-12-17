@@ -8,9 +8,10 @@ import hashlib
 import json
 import logging
 import re
-import urllib.error
-from types import SimpleNamespace
 import time
+import urllib.error
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import (
@@ -30,6 +31,7 @@ from . import (
     native_result_wait,
     next_action,
     observation_budget,
+    op_resolve,
     queue_wait,
     recovery_wait,
     shared_result_wait,
@@ -37,6 +39,7 @@ from . import (
     task_env_hold,
     waiting_worktrees,
 )
+from .adapters import neurohub
 from .effects import own_schedule
 from .gitlab_reads import GitLabReads
 from .mesh import MeshError
@@ -1264,6 +1267,28 @@ class WakeDispatcher:
             self._marks().set(WAIT_RESOLVED_KEY, expected["mesh_wait_id"], a.task_id)
             r.emit("wake", a, event=event)
 
+    def wake_neurohub_result(self, a: Attempt, task: dict) -> None:
+        """An operator can resume a paid answer. Recover legacy waits with verified empty responses."""
+        r = self.runner
+        reason = op_resolve.read(r.cfg.state_dir, a.id)
+        if reason:
+            event = "operator resumed the NeuroHub result: " + reason
+        elif a.log_path and not a.wait.get("answer_checked"):
+            result = r.adapter_for(a.harness).parse(Path(a.log_path))
+            if not (result.finished and not result.is_error and neurohub.no_provider_answer(result)):
+                r.store.update_with_marks(a, {}, expect="waiting", expect_wait=a.wait,
+                                          wait={**a.wait, "answer_checked": True})
+                return
+            event = "the previous NeuroHub turn returned no answer. Check the provider error before continuing."
+        else:
+            return
+        if r.life.to_ready(a, marks={}, expect="waiting", expect_wait=a.wait, wait={},
+                           wake_text=prompts.wake_prompt(task, event)):
+            if reason:
+                op_resolve.consume(r.cfg.state_dir, a.id)
+            r.store.event(a.id, "neurohub_result_resumed", event)
+            r.emit("wake", a, event="neurohub result resumed")
+
     def wake_one(self, a: Attempt) -> None:
         r = self.runner
         if r._maintenance_held(a):
@@ -1320,7 +1345,10 @@ class WakeDispatcher:
         if a.wait.get("kind") == "result":
             named_result_wait.observe(r, a, task)
             return
-        if a.wait.get("kind") in ("ops-review", "neurohub-result"):
+        if a.wait.get("kind") == "neurohub-result":
+            self.wake_neurohub_result(a, task)
+            return
+        if a.wait.get("kind") == "ops-review":
             # Retired observer: preserve any legacy wait without a generic comment/time wake.
             return
         if a.wait.get("kind") == "native":

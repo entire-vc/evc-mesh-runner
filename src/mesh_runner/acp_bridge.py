@@ -28,6 +28,7 @@ _LIMITS = {
     "max_turn_usd": "--max-turn-usd", "max_task_usd": "--max-task-usd",
     "max_wall_minutes": "--max-wall-minutes", "input_usd_per_mtok": "--input-usd-per-mtok",
     "output_usd_per_mtok": "--output-usd-per-mtok",
+    "cached_input_usd_per_mtok": "--cached-input-usd-per-mtok",
 }
 
 
@@ -136,6 +137,7 @@ class Config:
     submodule_paths: tuple[str, ...] = ()
     mesh_checkout_fence: bool = False
     gitlab_publish: bool = False
+    cached_input_usd_per_mtok: float | None = None
 
     def __post_init__(self):
         if type(self.mesh_checkout_fence) is not bool:
@@ -186,14 +188,22 @@ class Config:
         for field in _LIMITS:
             maximum = 1440 if field == "max_wall_minutes" else 1e6
             value = getattr(self, field)
+            if field == "cached_input_usd_per_mtok":
+                if value is not None and (type(value) not in (int, float)
+                                          or not 0 <= value <= self.input_usd_per_mtok):
+                    raise ValueError(f"ACP {field} must be between zero and input_usd_per_mtok")
+                continue
             if type(value) not in (int, float) or not 0 < value <= maximum:
                 raise ValueError(f"ACP {field} must be a positive number within the sidecar limit")
 
     def argv(self, binary: str, workdir: Path, session_id: str) -> list[str]:
         argv = [binary, "headless", "--harness", "acp", "--workdir", str(workdir),
                 "--acp-session", session_id, "--acp-result-json"]
-        for field, flag in (_TEXT_FIELDS | _LIMITS).items():
+        for field, flag in _TEXT_FIELDS.items():
             if value := getattr(self, field):
+                argv.extend((flag, str(value)))
+        for field, flag in _LIMITS.items():
+            if (value := getattr(self, field)) is not None:
                 argv.extend((flag, str(value)))
         for path in self.submodule_paths:
             argv.extend(("--acp-submodule", path))

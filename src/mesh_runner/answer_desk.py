@@ -51,8 +51,9 @@ card with ``ask_agent``, which files the request card). The refusal is retried u
 ``answer_desk_ask`` of the asking lane). The card read itself (back from the newest comment to the turn's start,
 however long the card's history) is owed from the turn's
 start (mark ``answer_desk_scan``): one that fails, or that a crash cut off, is read again until it succeeds or the
-card is gone. A routed question no desk takes has no asker to file its card, so it is refused the same way once its
-lane has no desk, or when it is still unanswered ``FALLBACK_SECONDS`` after its first delivered turn. Measured: a QA lane asked an operator lane
+card is gone or Mesh confirms the lane is outside its project. A routed question no desk takes has no asker to
+file its card, so it is refused the same way once its lane has no desk, or when it is still unanswered
+``FALLBACK_SECONDS`` after its first delivered turn. Measured: a QA lane asked an operator lane
 from a desk turn and the question sat unseen for two days, its asker sure it was being answered.
 
 Known interaction: the chat service's start sweep (``ChatHost._stop_orphans``) kills every ``chat-*`` window of
@@ -102,7 +103,8 @@ ASK_SLACK_SECONDS = 60.0             # an ask comment stamped this much before t
 REFUSE_RETRY_SECONDS = 60.0          # a refusal Mesh did not take, or a card read that failed, is retried after this
 SCAN_MARK = "answer_desk_scan"       # store mark: agent = asking desk lane, task_id = "_desk:<desk request id>": the
                                      # asking card still to read for the questions its desk turn asked; written when
-                                     # the turn starts, emptied once the card is read (or is gone); never pruned
+                                     # the turn starts, emptied once the read succeeds or access is lost; never pruned
+SCAN_NONMEMBER_MARK = "answer_desk_scan_nonmember"  # lane and source task, shared by its owed reads
 SCAN_RETRY_MAX_SECONDS = 3600.0      # a card read failing again and again is retried at least this often
 # The comment Mesh writes for ``ask_agent`` (evc-mesh ``AskAgent``): the addressee's directory name and the request.
 ASKED = re.compile(r"Question to (?P<to>.+?)\*\* · request `(?P<rid>[0-9a-fA-F-]{36})`")
@@ -794,9 +796,9 @@ class AnswerDesk:
         self._scan_set(lane, rid, None)
 
     def _scan_close(self, ar, rid: str) -> bool:
-        """Read the card a desk turn of lane ``ar`` owes and deliver its questions; a read that fails stays owed,
-        however long it keeps failing, and is retried after ``REFUSE_RETRY_SECONDS``, doubled per failure up to
-        ``SCAN_RETRY_MAX_SECONDS``. True when the read is done."""
+        """Read the card a desk turn of lane ``ar`` owes and deliver its questions.
+        Retry transient failures after ``REFUSE_RETRY_SECONDS``, doubled per failure up to
+        ``SCAN_RETRY_MAX_SECONDS``. True when the read succeeds or cannot be delivered."""
         name = ar.agent.name
         record = self._scan_get(name, rid)
         if not record:
@@ -849,10 +851,20 @@ class AnswerDesk:
         me = str((getattr(ar, "me", None) or {}).get("id") or "")
         if not task_id or not me:
             return True
+        with self.lock:
+            if self.store.mark(name, task_id, SCAN_NONMEMBER_MARK):
+                return True
         try:
             start = dt.datetime.fromtimestamp(since - ASK_SLACK_SECONDS, dt.timezone.utc).isoformat()
             comments = ar.mesh.comments_since(task_id, start)   # back from the newest: a busy card may bury the ask
         except MeshError as e:
+            if e.status == 403 and str(e).startswith("HTTP 403: agent is not a member of this project"):
+                with self.lock:
+                    first = self.store.add_mark(name, task_id, SCAN_NONMEMBER_MARK, "1")
+                if first:
+                    log.warning("%s: answer desk: stopping comment reads on #%s: agent is not a member of its project",
+                                name, task_id[:8])
+                return True
             if e.status == 404:                           # the card is gone: nothing left to deliver on it
                 log.warning("%s: answer desk: #%s is gone; questions asked in its turn are not delivered", name,
                             task_id[:8])
@@ -1150,7 +1162,7 @@ class AnswerDesk:
                         and now - _since(record.get("at") or "") > KEEP_DAYS * 86400):
                     with self.lock:
                         self.store.mark(name, key, ASK_MARK, "")
-        # an owed card read (SCAN_MARK) is never pruned: it stays until the read succeeds or the card is gone
+        # An owed card read stays until success or a definitive denial.
 
     # ------------------------------------------------------------------ status
     def status(self, name: str) -> dict:

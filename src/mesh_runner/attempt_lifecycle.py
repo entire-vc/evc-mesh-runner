@@ -1997,7 +1997,8 @@ class AttemptLifecycle:
         if ((outcome is None or outcome.kind == "unparsed")
                 and adapters_registry.is_neurohub_work(a.harness)
                 and a.id in rules
-                and result.finished and not result.is_error and result.final_text):
+                and result.finished and not result.is_error and result.final_text
+                and not neurohub.no_provider_answer(result)):
             # The CLI has delivered a billable answer. A missing Mesh command is
             # an operator acceptance step, never another model request.
             receipt = runner.cfg.state_dir / f"neurohub-result-{a.id}-{a.turns}.json"
@@ -2015,13 +2016,14 @@ class AttemptLifecycle:
             self._call("_release_gate", self._gate_coord().release_gate, a, "neurohub-result")
             self._call("_release_checkout", self._ws_coord().release_checkout, a)
             runner.life.to_waiting(a, wait={"kind": "neurohub-result", "since": store_mod.iso(),
-                                         "receipt": str(receipt)}, wake_text="", no_outcome=0)
+                                         "receipt": str(receipt), "answer_checked": True}, wake_text="", no_outcome=0)
             runner.store.event(a.id, "neurohub_result", str(receipt))
             requests = ", ".join(calls) or "not reported"
             runner._comment(a.task_id,
                 f"NeuroHub answer awaits operator acceptance. Attempt `{a.id}`, turn {a.turns}, "
                 f"model `{result.model}`, request(s): `{requests}`. "
-                f"Full answer and usage receipt: `{receipt}`. No automatic paid continuation.\n\n"
+                f"Full answer and usage receipt: `{receipt}`. Close the card to accept it, or put a reason in "
+                f"`resolve.d/{a.id}` on the Runner host to resume.\n\n"
                 + result.final_text[:12000], key=f"neurohub-result|{a.id}|{a.turns}")
             return
         # Mesh already asked: the agent through a decision request (`ask_agent`), or the person through
@@ -4008,6 +4010,15 @@ class AttemptLifecycle:
                 if read is not None:
                     self._call("settle", self.settle, a, read)
                     return False
+        if not ack and resolution == runner_messages.NEUROHUB_DELIVERY_UNKNOWN:
+            try:
+                task = r._task(a.task_id)
+                closed = bool(task) and r.cats.category(task) in ("done", "cancelled")
+            except MeshError:
+                closed = False
+            if closed:
+                self.end_neurohub_on_closed_card(a, intent, resolution)
+                return False
         if not ack and (self._call("_end_after_own_lock_stop", self.end_after_own_lock_stop, a, intent, resolution)
                         or self._call("_end_after_own_cut", self.end_after_own_cut, a, intent, resolution)):
             return False
@@ -4039,6 +4050,26 @@ class AttemptLifecycle:
                 log.warning("%s #%s turn %s: mandatory delivery pending: %s; native evidence or owner resolution required",
                             r.agent.name, a.task8, intent.get("turn"), resolution)
         return False
+
+    def end_neurohub_on_closed_card(self, a: Attempt, intent: dict, resolution: str) -> None:
+        """A terminal card needs no writer. Preserve the uncertain delivery for accounting and audit."""
+        r = self.runner
+        result = r.adapter_for(a.harness).parse(Path(intent["log_path"]))
+        if result.usage or result.cost_usd is not None:
+            self._call("_report_spend", self.report_spend, a, result)
+        wait = {key: value for key, value in a.wait.items() if key != "interactive_prompt_intent"}
+        wait["closed_neurohub_cleanup"] = True
+        record = json.dumps({"intent": intent, "observed": resolution, "at": store_mod.iso()})
+        if not r.store.update_with_marks(a, {"closed_card_intent:" + a.id: record}, expect=a.state,
+                                         expect_wait=a.wait, wait=wait):
+            return
+        a = r.store.get(a.id)
+        r.store.event(a.id, "prompt_ended_on_closed_card", resolution)
+        self.finish_closed_neurohub(a)
+
+    def finish_closed_neurohub(self, a: Attempt) -> None:
+        self._call("_finish", self.finish, a, "completed", "card closed during uncertain NeuroHub delivery",
+                   lock_lost=True)
 
     def end_after_own_lock_stop(self, a: Attempt, intent: dict, resolution: str) -> bool:
         """Settle a turn the Runner stopped on checkout loss and keep unresolved delivery fenced.
@@ -4403,6 +4434,9 @@ class AttemptLifecycle:
         """Settle one active attempt if its turn is over (the body of ``settle_finished``)."""
         r = self.runner
         if self._call("_settle_rendezvous", self.settle_rendezvous, a):
+            return
+        if a.wait.get("closed_neurohub_cleanup"):
+            self._call("_guard", self._gate_coord().guard, a, "closed-neurohub", self.finish_closed_neurohub)
             return
         if a.state == "unknown" and delivery_resolution.operator_cleanup_pending(a):
             self._call("_guard", self._gate_coord().guard, a, "operator-resolution", getattr(r, "_operator_resolution", self.operator_resolution))

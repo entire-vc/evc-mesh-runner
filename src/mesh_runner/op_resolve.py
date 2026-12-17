@@ -9,9 +9,9 @@ The operator ends it with one file:
 
 The runner that owns the attempt reads the token on its next pass, ends the attempt the ordinary way
 (checkout, gate and worktrees released), records the reason on the attempt and on the card, keeps the
-unconsumed intent in a mark and removes the token. The card then starts in a new attempt. A token never
-ends an attempt whose process group is still alive, and never one that is not in ``unknown``: there it
-stays until it applies or the operator removes it.
+unconsumed intent in a mark and removes the token. The card then starts in a new attempt. A token
+also lets the operator resume an ended turn on a paid ``neurohub-result`` wait. A live process group
+must end before the token can apply.
 """
 from __future__ import annotations
 

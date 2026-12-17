@@ -16,8 +16,8 @@ import tomllib
 from .adapters.base import Launch, group_alive
 from .config import read_env_file
 from . import hostmem
-from .ops_prechange import (Refused, actor, available, canonical, check, client, digest,
-                            reserve_refusal_settled, result_body, uuid)
+from .ops_prechange import (Refused, actor, authorize_server_capacity, available, canonical, check,
+                            client, digest, reserve_refusal_settled, result_body, uuid)
 from .runner_env import ENV_PASSTHROUGH, make_adapter, make_alt_adapter
 
 MAX_SECONDS = 1800
@@ -339,12 +339,12 @@ def runtime_binding(adapter, row, argv, env):
             "environment_sha256": digest(env)}
 
 
-def run(cfg, config_path, ledger, row):
+def run(cfg, config_path, ledger, row, *, owner_mesh=None):
     with ledger.worker_lock(row["id"]), ledger.lane_lock(row["assignment"]["lane"]):
-        return _run(cfg, config_path, ledger, ledger.get(row["id"]))
+        return _run(cfg, config_path, ledger, ledger.get(row["id"]), owner_mesh=owner_mesh)
 
 
-def _run(cfg, config_path, ledger, row):
+def _run(cfg, config_path, ledger, row, *, owner_mesh=None):
     matches = [a for a in cfg.agents if a.name == row["assignment"]["lane"]]
     if len(matches) != 1:
         raise Refused("selected-reviewer-not-configured")
@@ -367,9 +367,11 @@ def _run(cfg, config_path, ledger, row):
                          "reviewer": row["assignment"], "subject": row["unit"]["subject"],
                          "criteria_sha256": digest(row["unit"]["criteria"])}),
                          key="ops-prechange-assignment:" + row["id"])
-        gate(config_path, ledger, row, "reserve")
+        native = gate(config_path, ledger, row, "reserve")
         env = fresh_env(agent, row["source"]["id"])
         adapter = native_adapter(agent, row["assignment"], env)
+        if native["gate"].get("RES_BACKEND") == "server":
+            authorize_server_capacity(ledger, row, owner_mesh)
         gate(config_path, ledger, row, "admit")
         # Re-read after admission; a route/env movement cannot silently pick a new account.
         fresh = fresh_env(agent, row["source"]["id"])

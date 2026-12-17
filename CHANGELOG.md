@@ -1,3 +1,11 @@
+## 0.2.250 — 2026-12-16
+
+- ACP lanes can set a cached input token rate for sidecar budget accounting, including zero. The sidecar uses the full input rate by default.
+- **Release closed cards after an uncertain NeuroHub turn.** The Runner retains the delivery evidence and settles the attempt once the card is done or cancelled.
+- **Recover NeuroHub result waits.** Zero-token replies and invalid-argument banners skip operator acceptance. Operators can accept a paid answer by closing the card or resume the session via `resolve.d`.
+- **Keep review dispatch and answer desk scans moving.** Operator resolution notes bypass the review submission cooldown. Answer desks stop scanning a card once Mesh confirms the lane is outside its project.
+- Support server capacity for native pre-change reviews with an owner-issued permit and a compatible account gate.
+
 ## 0.2.249 — 2026-12-16
 
 - **Keep ACP bridge tests portable in CI.** The socket fixtures use short Unix

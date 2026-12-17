@@ -187,7 +187,7 @@ Selection and all owner, stage, scope, capacity and account gates run again.
 If a Codex turn started and the native account gate then refused execution, use
 the identical dispatch with `--retry-interrupted-native REQUEST_SHA256` once
 the original process group has stopped and its lease is released. The failed
-request must still have its consumed local reservation bound to that lease and
+request must still have its consumed reservation bound to that lease and
 its selected subscription profile. It must have no saved session, verdict or
 comment. The private JSONL must contain exactly a complete `thread.started`
 record with its thread UUID and a complete `turn.started` record. Stderr must
@@ -203,18 +203,23 @@ retry starts its own model session.
 ## Admission and execution boundaries
 
 The selected lane must be configured and unpaused, authenticate as the selected
-reviewer in the source workspace, and have a local subscription profile. A paid
-backend, route/profile drift, changed source context, owner, stage or file bytes
-refuses execution or publication. Selection uses the author's actual runtime
-family. A same-family selection retains the selector's explicit fallback reason.
+reviewer in the source workspace, and have a subscription profile. Route or
+profile drift, changed source context, owner, stage or file bytes refuse execution
+or publication. Selection uses the author's actual runtime family. A same-family
+selection retains the selector's explicit fallback reason.
 
 The one-shot worker uses the lane's configured Python start/end gate pair. The
 gate implementation is pinned for the request, and the gate's loaded identity and
 API must match the configured reviewer. Existing maintenance, account routing,
-provenance and fresh account-capacity fences still run. Its independent native
-lease is the reservation writer; the owner's checkout generation is never reused.
-For the bounded source assessment only, the gate uses its existing source-review
-hold policy. It neither clears nor executes the owner's human/completion gates.
+provenance and fresh account-capacity fences still run. Local capacity binds the
+reservation to the independent native lease. For server capacity, the source
+owner authorizes the selected reviewer, profile and native request in Mesh. The
+configured gate uses the resulting generation for consumption, renewal and
+release. This route uses a subscription and requires a gate with support for the
+independent server permit. A missing renewal confirmation stops the native
+process. Release must be confirmed before a verdict is recorded. The configured
+gate applies its existing source-review hold policy and preserves the owner's
+checkout, human gate and completion stage.
 
 Before reservation and immediately before spawn, the worker checks fresh host
 memory/load, a runner status snapshot no older than 120 seconds, published host
@@ -299,6 +304,14 @@ hashes, exact executable and help output. Check an existing receipt (when one is
 available) through that executable. Keep the existing daemon executable, service
 and configuration in place. Publish the exact absolute command for the source
 owner only after these installed checks pass.
+
+For a protected Codex profile, submit the exact absolute `bin/mesh-runner`
+dispatch command as data to the profile's installed `PreToolUse` hook before
+executing it. Use the same checkout and literal dispatch arguments as the owner.
+Record the installed hook manifest and executable hashes, the allow decision and
+the denial for a dispatch that supplies a synthetic protected container through
+`--config`, including with a substituted executable. Use the admitted absolute
+entrypoint for the control dispatch.
 
 Rollback means stop using the isolated executable and use the prior recorded
 executable for future invocations. Keep the shared journal and any unresolved

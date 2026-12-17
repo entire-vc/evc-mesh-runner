@@ -1063,14 +1063,14 @@ class AskedFromTheDesk(Desk):
         self.assertEqual(len(self.refusals(t)), 1)
         self.assertEqual(desk._asked("lead", OTHER)["state"], "refused")
 
-    def failing_reads(self, lane, status, times):
+    def failing_reads(self, lane, status, times, message="unavailable"):
         real, failed = lane.mesh.comments_since, []
 
         def comments_since(tid, since, **kw):
             # The failure belongs to the owed post-turn scan, after any pre-turn snapshot.
             if self.turns and len(failed) < times:
                 failed.append(status)
-                raise MeshError(status, "unavailable")
+                raise MeshError(status, message)
             return real(tid, since, **kw)
         lane.mesh.comments_since = comments_since
         return failed
@@ -1111,6 +1111,32 @@ class AskedFromTheDesk(Desk):
         desk.step()
         self.assertEqual(desk._get("expert", OTHER).get("via"), "desk")
         self.assertEqual(desk._scan_get("lead", REQUEST), {})
+
+    def test_nonmember_card_is_skipped_for_later_scans(self):
+        t, r, lead, expert, desk, a = self.lanes()
+        failed = self.failing_reads(lead, 403, 100, "agent is not a member of this project")
+        with self.assertLogs("mesh_runner", "WARNING") as logs:
+            desk.step()
+        self.assertEqual(desk._scan_get("lead", REQUEST), {})
+        self.assertEqual(len([line for line in logs.output if t["id"][:8] in line]), 1)
+
+        # A later owed read of the same card observes the durable per-lane marker.
+        desk._scan_open(lead, {"id": OTHER, "task_id": t["id"]}, self.clock())
+        self.assertTrue(desk._scan_close(lead, OTHER))
+        self.clock.advance(61)
+        desk.step()
+        self.assertEqual(failed, [403])
+
+    def test_other_forbidden_card_reads_stay_owed(self):
+        t, r, lead, expert, desk, a = self.lanes()
+        failed = self.failing_reads(lead, 403, 1, "token cannot read comments")
+        with self.assertLogs("mesh_runner", "WARNING"):
+            desk.step()
+        self.assertEqual(desk._scan_get("lead", REQUEST)["state"], "retry")
+        self.clock.advance(2)
+        desk.step()
+        self.assertEqual(failed, [403])
+        self.assertEqual(desk._get("expert", OTHER).get("via"), "desk")
 
     def test_the_pause_between_failing_card_reads_doubles_up_to_an_hour(self):
         t, r, lead, expert, desk, a = self.lanes()

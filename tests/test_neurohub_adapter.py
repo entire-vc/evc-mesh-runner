@@ -19,7 +19,7 @@ import fakes
 
 from fakes import FakeMesh, task
 from mesh_runner import (auth, delivery_requests, host_bridge_admission, interactive, lane_write_policy,
-                         neurohub_work, spend_attribution, start_hold)
+                         neurohub_work, op_resolve, spend_attribution, start_hold)
 from mesh_runner.adapters import base as adapters_base, neurohub
 from mesh_runner.adapters.base import LaunchProbeDenied
 from mesh_runner.execution_observations import launch_route
@@ -91,6 +91,13 @@ if path := os.environ.get("_MESH_RUNNER_SPEND_JOURNAL"):
     writer.observe_response(operation, [str(uuid4())])
     writer.complete_dispatch(operation)
     writer.close(1)
+if status == "invalid_argument":
+    print(json.dumps({"type": "model_call", "request_id": "call-1", "model": "gemini-4-neon",
+                      "usage": {"input_tokens": 0, "output_tokens": 0}, "cost_usd": 0}))
+    print(json.dumps({"type": "assistant", "text":
+          "⚠ INVALID_ARGUMENT (code 400): parameters.properties[labels].items: missing field."}))
+    print(json.dumps({"type": "result", "status": "ok"}))
+    sys.exit(0)
 usage = {"input_tokens": 140, "output_tokens": 9, "cached_input_tokens": 120, "reasoning_output_tokens": 2}
 model = (os.environ.get("FIXTURE_MODEL")
          or ("deepseek-v4-pro" if os.environ.get("MESH_RUNNER_NEUROHUB_ACCOUNT") == "deepseek/neurohub" else "qwen4-max"))
@@ -98,7 +105,11 @@ receipt = {"type": "model_call", "request_id": "call-1", "model": model,
            "usage": usage, "cost_usd": 0.0015}
 print(json.dumps(receipt))
 print(json.dumps(receipt))
-if status == "post_delivery_unknown":
+if status in ("post_delivery_unknown", "renew_conflict"):
+    if status == "renew_conflict":
+        print(json.dumps({"type": "diagnostic", "stage": "transport",
+                          "code": "neurohub_payment_capacity_renew_unknown",
+                          "status": "delivery_unknown", "http_status": 409}))
     print(json.dumps({"type": "result", "status": "delivery_unknown"}))
     sys.exit(1)
 print(json.dumps({"type": "assistant", "text": "No quota change"}))
@@ -852,6 +863,67 @@ raise SystemExit(spawn_gate.main([gate, *sys.argv[1:]]))
         self.assertEqual((settled.state, settled.no_outcome, settled.turns), ("completed", 0, 1))
         self.assertEqual(len(self.mesh.reports), 1)
 
+    def test_pi_delivery_unknown_after_finish_task_releases_attempt(self):
+        self.agent.inline_env["FIXTURE_STATUS"] = "renew_conflict"
+        card, running = self.start_working_bridge()
+        row, wait = fakes.turn_rows(fakes.finish(to="done"))
+        fakes.OUTCOME_SINK.write_text(json.dumps({"task8": card["id"][:8], "row": row, "wait": wait}) + "\n")
+        self.r.settle_finished()
+
+        settled = self.r.store.get(running.id)
+        self.assertEqual(self.r.cats.category(self.r._task(card["id"])), "done")
+        self.assertEqual(settled.state, "completed")
+        self.assertNotIn("interactive_prompt_intent", settled.wait)
+        self.assertFalse(any(key.startswith("unknown|") for key in getattr(self.mesh, "comment_keys", [])))
+        self.assertEqual(len(self.mesh.reports), 1)
+
+    def test_closed_card_ends_a_preexisting_pi_unknown(self):
+        self.agent.inline_env["FIXTURE_STATUS"] = "renew_conflict"
+        card, running = self.start_working_bridge()
+        self.r.settle_finished()
+        unknown = self.r.store.get(running.id)
+        self.assertEqual(unknown.state, "unknown")
+        self.mesh.move(card["id"], fakes.CAT_TO_STATUS["done"])
+
+        # A restart can interrupt resource cleanup after the intent has been archived.
+        with patch.object(self.r, "_finish") as finish:
+            self.r.settle_finished()
+        finish.assert_called_once()
+        self.assertNotIn("interactive_prompt_intent", self.r.store.get(running.id).wait)
+        self.r.settle_finished()
+
+        settled = self.r.store.get(running.id)
+        self.assertEqual(settled.state, "completed")
+        self.assertEqual(settled.note, "card closed during uncertain NeuroHub delivery")
+        self.assertNotIn("interactive_prompt_intent", settled.wait)
+        archive, _ = self.r.store.mark(self.agent.name, card["id"], "closed_card_intent:" + settled.id)
+        self.assertEqual(json.loads(archive)["intent"], unknown.wait["interactive_prompt_intent"])
+        self.assertEqual(len(self.mesh.reports), 1)
+
+    def test_pi_zero_token_invalid_argument_never_waits_for_acceptance(self):
+        self.agent.inline_env["FIXTURE_STATUS"] = "invalid_argument"
+        card, running = self.start_working_bridge()
+        self.r.settle_finished()
+
+        settled = self.r.store.get(running.id)
+        self.assertEqual(settled.state, "ready")
+        self.assertNotEqual(settled.wait.get("kind"), "neurohub-result")
+        self.assertFalse(list(self.cfg.state_dir.glob("neurohub-result-*.json")))
+        self.assertFalse(any(key.startswith("neurohub-result|") for key in getattr(self.mesh, "comment_keys", [])))
+
+    def test_legacy_zero_token_result_wait_becomes_ready(self):
+        self.agent.inline_env["FIXTURE_STATUS"] = "invalid_argument"
+        card, running = self.start_working_bridge()
+        old_wait = {"kind": "neurohub-result", "receipt": str(self.root / "receipt.json")}
+        self.r.store.update(running, state="waiting", wait=old_wait)
+
+        self.r._wake_one(self.r.store.get(running.id))
+
+        ready = self.r.store.get(running.id)
+        self.assertEqual(ready.state, "ready")
+        self.assertIn("returned no answer", ready.wake_text)
+        self.assertFalse(ready.wait)
+
     def test_external_bridge_settles_wait_for(self):
         card, running = self.start_working_bridge()
         target = task(996)
@@ -939,6 +1011,23 @@ raise SystemExit(spawn_gate.main([gate, *sys.argv[1:]]))
         for _ in range(3):
             self.r.tick()
         self.assertEqual(len((self.root / "sessions.jsonl").read_text().splitlines()), 1)
+        self.assertEqual(len(self.mesh.reports), 1)
+
+    def test_operator_can_resume_a_paid_answer_wait(self):
+        self.auto_rule()
+        self.run_turn()
+        waiting = self.current()
+        self.assertEqual(waiting.wait.get("kind"), "neurohub-result")
+        decision = op_resolve.path(self.cfg.state_dir, waiting.id)
+        decision.parent.mkdir(exist_ok=True)
+        decision.write_text("operator requested a follow-up\n")
+
+        self.r._wake_one(waiting)
+
+        ready = self.current()
+        self.assertEqual(ready.state, "ready")
+        self.assertIn("operator requested a follow-up", ready.wake_text)
+        self.assertFalse(decision.exists())
         self.assertEqual(len(self.mesh.reports), 1)
 
     def test_text_pilot_refuses_required_repo_before_lease_or_native(self):

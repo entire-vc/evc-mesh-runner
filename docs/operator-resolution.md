@@ -69,11 +69,18 @@ Use the same config, lane, attempt and request ID with `--receipt` to read the r
 request expires before application, a new request ID needs its own approval line. After a successful
 receipt, check the installed Runner's pending classifications and the preserved attempt history.
 
+## Resuming a paid NeuroHub answer
+
+When a NeuroHub turn returns an answer without a Mesh outcome, the Runner posts the answer
+and its receipt and enters the `neurohub-result` wait. Close the card to accept the result.
+To request a follow-up, write a reason in the same `resolve.d/<attempt id>` file. The Runner
+consumes it and makes the existing session ready with that reason.
+
 ## When a token applies
 
 - The file must be a regular file with a reason on its first line.
 - The process group must have ended before the Runner consumes the token.
-- The token applies to an attempt in `unknown` or to a terminal interactive attempt whose unresolved delivery
-  still blocks admission. A terminal attempt needs verified evidence that its native writer stopped.
+- The token applies to an attempt in `unknown`, a `neurohub-result` wait, or a terminal interactive attempt
+  whose unresolved delivery still blocks admission. A terminal attempt needs verified evidence that its native writer stopped.
 - If an interactive Claude delivery journal is unavailable, the Runner verifies writer absence using the launch
   UUID stored in the prompt intent. A conflicting journal identity leaves the hold in place.
