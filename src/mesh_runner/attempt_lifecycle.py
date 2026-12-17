@@ -77,7 +77,7 @@ from . import shared_result_wait
 from . import single_start
 from . import source_review
 from . import spend
-from . import host_bridge_admission, lane_writer_lock, launch_guard, protected_pi_review, spend_attribution
+from . import host_bridge_admission, lane_writer_lock, launch_guard, ops_review, protected_pi_review, spend_attribution
 from . import stall_wait
 from . import start_gate as start_gate_mod
 from . import start_hold
@@ -90,6 +90,7 @@ from . import wake as wake_mod
 from . import watchdog
 from . import workspace_scope
 from .adapters import acp as adapters_acp
+from .adapters import agy as adapters_agy
 from .adapters import base as adapters_base
 from .adapters import neurohub
 from .adapters import registry as adapters_registry
@@ -679,10 +680,14 @@ class AttemptLifecycle:
         gate = self._call("_gate_of", self._gate_coord().gate_of, a)
         protected_review = None
         host_bridge = None
+        if launch_harness == "agy":
+            authorize_review, review_unverified = ops_review.authorize_subscription, ops_review.AGY_UNVERIFIED
+        else:
+            authorize_review, review_unverified = protected_pi_review.authorize, protected_pi_review.UNVERIFIED
         if protected_pi_review.required(gate, task_id=a.task_id, lane=r.agent.name):
-            protected_review = protected_pi_review.authorize(r, a, launch_harness, env, gate, write_policy)
+            protected_review = authorize_review(r, a, launch_harness, env, gate, write_policy)
             if protected_review is None or metadata:
-                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, protected_pi_review.UNVERIFIED, expect)
+                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, review_unverified, expect)
                 return False
         elif write_policy is not None and not adapters_registry.allows_write_policy(launch_harness, pinned_routes):
             host_bridge = host_bridge_admission.admitted(r.cfg, r.agent.name, launch_harness)
@@ -704,11 +709,12 @@ class AttemptLifecycle:
             return False
         fresh_gate = self._call("_gate_of", self._gate_coord().gate_of, a)
         if protected_review is not None or protected_pi_review.required(fresh_gate, task_id=a.task_id, lane=r.agent.name):
-            observed = protected_pi_review.authorize(r, a, launch_harness, env, fresh_gate, write_policy)
+            observed = authorize_review(r, a, launch_harness, env, fresh_gate, write_policy)
             if protected_review is None or observed != protected_review:
-                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, protected_pi_review.UNVERIFIED, expect)
+                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, review_unverified, expect)
                 return False
             gate = fresh_gate
+        subscription_review = protected_review is not None and launch_harness == "agy"
         try:
             local_canon.validate_paths(r, a)
             issued = [r.pool.issue(a.id, p) for p in a.workspaces]
@@ -827,8 +833,10 @@ class AttemptLifecycle:
             a = r.store.get(a.id) or a
         adapter = r.adapter_for(a.harness)
         interactive_driver = isinstance(adapter, interactive.InteractiveAdapter)
-        if protected_review is not None and not isinstance(adapter, neurohub.NeuroHubAdapter):
-            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, protected_pi_review.UNVERIFIED, expect)
+        if protected_review is not None and (
+                (subscription_review and (api_route or not isinstance(adapter, adapters_agy.AgyAdapter)))
+                or (not subscription_review and not isinstance(adapter, neurohub.NeuroHubAdapter))):
+            self._call("_hold_task_env", self._gate_coord().hold_task_env, a, review_unverified, expect)
             return False
         if write_policy is not None and interactive_driver and (
                 adapter.write_policy != write_policy or adapter.tmux_socket != r._lane_tmux_socket):
@@ -1200,7 +1208,7 @@ class AttemptLifecycle:
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, exc.reason)
             argv = api_mode.with_budget(argv, min(self._call("_api_cfg", self._gate_coord().api_cfg).pools[p].run for p in api_route.pools))
             api_attempt = f"{a.id}:turn{intent['turn']}"
-        protected_bridge = protected_review is not None or (host_bridge is not None and launch_harness == "pi")
+        protected_bridge = launch_harness == "pi" and (protected_review is not None or host_bridge is not None)
         native_policy = None if interactive_driver or protected_bridge else write_policy
         if not interactive_driver and adapters_registry.has_headless_acceptance_hook(a.harness):
             directory = interactive.agent_dir(r.cfg.state_dir, r.agent.name)
@@ -1302,13 +1310,19 @@ class AttemptLifecycle:
             if protected_review is not None:
                 try:
                     current_gate = self._call("_gate_of", self._gate_coord().gate_of, a)
-                    current = protected_pi_review.authorize(r, a, routed, env, current_gate, write_policy)
+                    current = authorize_review(r, a, routed, launch_env if subscription_review else env,
+                                               current_gate, write_policy)
                     if current != protected_review or wrapper_pin is not None:
-                        raise ValueError(protected_pi_review.UNVERIFIED)
-                    argv, proof = protected_pi_review.launch_argv(current, argv, write_policy)
-                    launch_env = protected_pi_review.launch_environment(launch_env, proof)
-                except (OSError, ValueError):
-                    return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, protected_pi_review.UNVERIFIED,
+                        raise ValueError(review_unverified)
+                    if subscription_review:
+                        if native_policy is None:
+                            raise ValueError(review_unverified)
+                        ops_review.check_author_provenance(r.mesh, r.store, current)
+                    else:
+                        argv, proof = protected_pi_review.launch_argv(current, argv, write_policy)
+                        launch_env = protected_pi_review.launch_environment(launch_env, proof)
+                except (OSError, ValueError, MeshError, sqlite3.Error):
+                    return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, review_unverified,
                                              before_spawn if reserved else None)
             if neurohub.account_ref(routed, env) == "neurohub/gemini":
                 # Drop the incoming values. Only the admitted Runner can place

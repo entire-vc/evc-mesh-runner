@@ -3,10 +3,11 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from mesh_runner import ops_review
+from mesh_runner import ops_review, protected_pi_review
 from mesh_runner.store import Store
 from fakes import FakeMesh
 from test_runner import Bench
@@ -54,6 +55,86 @@ class OpsReviewTest(unittest.TestCase):
         context = dict(task_id=self.task, agent_id=self.reviewer, lane="test-lane",
                        mode="review", now=self.now)
         return ops_review.check_gate(gate, **{**context, **overrides})
+
+    def test_subscription_gate_requires_the_operator_bound_subject(self):
+        profile = "google/review-fixture/subscription"
+        binding = {**self.binding, "task_id": protected_pi_review.TASK,
+                   "lane": protected_pi_review.LANE, "profile": profile}
+        receipt = {**self.receipt, **binding}
+        gate = {**self.gate, "RES_PROFILE": profile, "RES_TASK_ROUTE": profile,
+                "RES_TASK_ROUTE_GENERATION": "1234.5", "RES_OPS_REVIEW": json.dumps(receipt)}
+        context = dict(task_id=binding["task_id"], lane=binding["lane"])
+        with patch.object(ops_review.launch_guard, "read_root_projection",
+                          return_value=json.dumps({"version": 1, "agy_home": "/test/agy", **binding}).encode()) as read:
+            self.assertEqual(self.validate(gate, **context), receipt)
+            self.assertEqual(read.call_args.args[0].name, "agy-review.json")
+            for drift in ({"result_id": str(uuid4())}, {"author_attempt_id": str(uuid4())},
+                          {"author_family": "google"}, {"lane": "another-reviewer"},
+                          {"task_id": str(uuid4())}, {"profile": "google/other/subscription"}):
+                changed = {**receipt, **drift}
+                changed_gate = {**gate, "RES_OPS_REVIEW": json.dumps(changed),
+                                "RES_SPEND_HEAD": "ops-result:" + changed["result_id"],
+                                "RES_PROFILE": changed["profile"], "RES_TASK_ROUTE": changed["profile"]}
+                with self.subTest(drift=drift), self.assertRaises(ops_review.Refused):
+                    self.validate(changed_gate, task_id=changed["task_id"], lane=changed["lane"])
+        with patch.object(ops_review.launch_guard, "read_root_projection", side_effect=FileNotFoundError):
+            with self.assertRaises(ops_review.Refused):
+                self.validate(gate, **context)
+
+    def test_subscription_admit_rechecks_route_and_launch_needs_the_boundary(self):
+        profile = "google/review-fixture/subscription"
+        task_id, lane = protected_pi_review.TASK, protected_pi_review.LANE
+        binding = {**self.binding, "task_id": task_id, "lane": lane, "profile": profile}
+        now = datetime.now(timezone.utc)
+        receipt = {**binding, "checked_at": (now - timedelta(seconds=2)).isoformat(),
+                   "expires_at": (now + timedelta(minutes=5)).isoformat()}
+        route = {"RES_PROFILE": profile, "RES_TASK_ROUTE": profile, "RES_TASK_ROUTE_GENERATION": "1234.5"}
+        reserve = {**route, "RES_SPEND_HEAD": "ops-result:" + self.result,
+                   "RES_OPS_REVIEW": json.dumps(receipt)}
+        admit = {**route, "RES_ADMITTED": "1", "RES_OPS_REVIEW": json.dumps(
+            {**receipt, "checked_at": now.isoformat()})}
+        author = {key: binding[key] for key in ("task_id", "result_id", "author_id",
+                                                "author_family", "author_attempt_id")}
+        context = dict(task_id=task_id, agent_id=self.reviewer, lane=lane, mode="review")
+        runner = SimpleNamespace(agent=SimpleNamespace(name=lane), agent_id=self.reviewer,
+                                 cfg=SimpleNamespace(guarded_reload=object()))
+        attempt = SimpleNamespace(task_id=task_id, mode="review")
+        agy_home = str(Path(self.enterContext(tempfile.TemporaryDirectory())).resolve())
+        projection = {"version": 1, "agy_home": agy_home, **binding}
+        env = {"MESH_RUNNER_OPS_REVIEW_PROFILE": profile,
+               "MESH_RUNNER_TASK_ROUTE_GENERATION": "1234.5", "AGY_HOME": agy_home}
+        policy = object()
+
+        with (patch.object(ops_review.launch_guard, "read_root_projection",
+                           return_value=json.dumps(projection).encode()),
+              patch.object(ops_review, "preflight", return_value=author) as preflight):
+            ops_review.check_phase(None, None, "reserve", {}, reserve, **context)
+            ops_review.check_phase(None, None, "admit", reserve, admit, **context)
+            self.assertEqual(preflight.call_count, 2)
+            for drift in ({"RES_TASK_ROUTE_GENERATION": "1234.6"}, {"RES_ADMITTED": "0"},
+                          {"RES_TASK_ROUTE": ""}, {"RES_OPS_REVIEW": reserve["RES_OPS_REVIEW"]}):
+                with self.subTest(drift=drift), self.assertRaises(ops_review.Refused):
+                    ops_review.check_phase(None, None, "admit", reserve, {**admit, **drift}, **context)
+            preflight.return_value = {**author, "author_attempt_id": str(uuid4())}
+            with self.assertRaisesRegex(ops_review.Refused, "author provenance differs"):
+                ops_review.check_phase(None, None, "admit", reserve, admit, **context)
+            accepted = {**reserve, **admit}
+            self.assertEqual(ops_review.authorize_subscription(runner, attempt, "agy", env, accepted, policy),
+                             binding)
+            for harness, candidate, gate, boundary in (
+                ("pi", env, accepted, policy), ("agy", env, accepted, None), ("agy", env, reserve, policy),
+                ("agy", {**env, "MESH_RUNNER_OPS_REVIEW_PROFILE": "google/other/subscription"}, accepted, policy),
+                ("agy", {**env, "MESH_RUNNER_TASK_ROUTE_GENERATION": "1234.6"}, accepted, policy),
+                ("agy", {**env, "AGY_HOME": "/other/agy"}, accepted, policy),
+                ("agy", {**env, "AGY_HOME": ""}, accepted, policy),
+                ("agy", {"MESH_RUNNER_TASK_PROFILE": profile, "AGY_HOME": agy_home,
+                         "MESH_RUNNER_TASK_ROUTE_GENERATION": "1234.5"}, accepted, policy),
+            ):
+                with self.subTest(harness=harness, candidate=candidate, gate=gate, boundary=boundary):
+                    self.assertIsNone(ops_review.authorize_subscription(runner, attempt, harness,
+                                                                        candidate, gate, boundary))
+            runner.cfg.guarded_reload = None
+            self.assertIsNone(ops_review.authorize_subscription(runner, attempt, "agy", env, accepted, policy))
 
     def test_preflight_binds_result_to_its_exact_author_attempt_and_turn(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory())) / "runner.sqlite"

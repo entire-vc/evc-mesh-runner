@@ -18,8 +18,8 @@ from .spend_attribution import GATE_HEAD, OPS_RESULT_PREFIX
 PROJECTION = Path("/private/var/db/mesh-runner/pi-review.json")
 HANDOFF = "_MESH_RUNNER_PROTECTED_PI_REVIEW"
 UNVERIFIED = "lane-write-boundary-pi-review-unverified"
-TASK = "7fa4756f-96a5-4fbd-a749-50ffa083a64a"
-LANE = "relay-reviewer-claude"
+TASK = ops_review.PROTECTED_TASK
+LANE = ops_review.PROTECTED_LANE
 SUBJECT = ("task_id", "result_id", "lane", "reviewer_id", "profile", "reviewer_family")
 BRIDGE_BOOTSTRAP = (
     "import runpy,sys; p=sys.argv[1]; sys.argv=sys.argv[1:]; "
