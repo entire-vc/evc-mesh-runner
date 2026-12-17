@@ -1,9 +1,8 @@
 """Private execution bridge for the configured Python account gate.
 
 This process runs the existing gate's entry point, including its maintenance,
-pause, transport, routing and account checks. Only the capacity writer identity
-is specialized: a local native execution lease is never a Mesh checkout. Server
-and paid reservations require a different authority and are not admitted here.
+pause, transport, routing and account checks. The native execution lease is
+independent of Mesh checkout. Server capacity uses an owner-issued permit.
 """
 from __future__ import annotations
 
@@ -21,13 +20,15 @@ import subprocess
 import sys
 import time
 
-from .ops_prechange import Ledger, MODE, Refused, actor, available, check, client, digest, uuid
+from .ops_prechange import (Ledger, MODE, Refused, actor, available, check, client, digest,
+                            native_generation, server_binding, uuid)
 
 
 OUTPUT_KEYS = frozenset({
     "RES_ID", "RES_PROFILE", "RES_BACKEND", "RES_TASK_ROUTE", "RES_TASK_ROUTE_GENERATION",
     "RES_ADMITTED", "RES_CONSUMED", "RES_GENERATION", "ACCOUNT_CAPACITY_READY",
     "RES_RENEWED_WALL", "RES_RENEW_OK_WALL", "RES_RENEW_FAILS", "RELEASE_CONFIRMED",
+    "RES_OPS_PRECHANGE_BINDING", "RES_OPS_PRECHANGE_RESOURCE_WORKSPACE", "RES_OPS_PRECHANGE_RENEWED",
 })
 
 
@@ -256,7 +257,12 @@ def execute(cfg, ledger, request_id, phase):
         MESH_RUNNER_EXPECTED_API=cfg.mesh_url,
         MESH_RUNNER_EXPECTED_KEY_SHA256=hashlib.sha256(reviewer.key.encode("utf-8")).hexdigest(),
     )
-    env.update({"MESH_RUNNER_GATE_" + k: v for k, v in native["gate"].items()})
+    env.update({"MESH_RUNNER_GATE_" + k: v for k, v in native["gate"].items()
+                if k in OUTPUT_KEYS and k not in {"RELEASE_CONFIRMED", "RES_OPS_PRECHANGE_RENEWED"}})
+    if native["gate"].get("RES_BACKEND") == "server" and native_generation(native):
+        env.update(MESH_RUNNER_OPS_PRECHANGE_REQUEST=native["lease_id"],
+                   MESH_RUNNER_OPS_PRECHANGE_GENERATION=native_generation(native),
+                   MESH_RUNNER_OPS_PRECHANGE_OWNER=row["source"]["assignee_id"])
     stdout_text = ""
     values, ok = {}, False
     try:
@@ -276,24 +282,30 @@ def execute(cfg, ledger, request_id, phase):
         ok = proc.returncode == 0
         if phase in {"reserve", "admit"}:
             merged = dict(native["gate"], **values)
+            backend = merged.get("RES_BACKEND", "local")
             ok = (ok and merged.get("ACCOUNT_CAPACITY_READY") == "1"
                   and merged.get("RES_PROFILE") == row["assignment"]["profile_id"]
-                  and merged.get("RES_BACKEND", "local") == "local" and bool(merged.get("RES_ID")))
+                  and backend in {"local", "server"} and bool(merged.get("RES_ID")))
+            if ok and backend == "server":
+                server_binding(merged)
             if phase == "admit":
                 ok = (ok and values.get("RES_CONSUMED") == "1"
-                      and values.get("RES_GENERATION") == native["lease_id"])
+                      and values.get("RES_GENERATION") == native_generation(native)
+                      and (backend == "local" or values.get("RES_ADMITTED") == "1"))
         if phase == "renew":
-            # Local consumed reservations do not expire and emit no renewal keys.
-            ok = ok and values.get("RES_RENEW_FAILS", "0") == "0"
-        if phase == "end":
-            ok = ok and values.get("RELEASE_CONFIRMED") == "1"
+            # Server renew must confirm a fresh extension. Local renew emits no receipt.
+            ok = (ok and values.get("RES_RENEW_FAILS", "0") == "0"
+                  and (native["gate"].get("RES_BACKEND", "local") == "local"
+                       or values.get("RES_OPS_PRECHANGE_RENEWED") == "1"))
+        else:
+            values.pop("RES_OPS_PRECHANGE_RENEWED", None)
     except subprocess.TimeoutExpired as exc:
         if isinstance(exc.stdout, bytes):
             stdout_text = exc.stdout.decode("utf-8", "replace")
         elif isinstance(exc.stdout, str):
             stdout_text = exc.stdout
         ok = False
-    except OSError:
+    except (OSError, Refused):
         ok = False
     finally:
         # An interrupted external side effect remains uncertain, never reusable.
@@ -304,8 +316,8 @@ def execute(cfg, ledger, request_id, phase):
                 values = outputs(stdout_text)
             except Refused:
                 pass
-        ledger.gate_receipt(request_id, phase, values, ok)
-    if not ok:
+        receipt = ledger.gate_receipt(request_id, phase, values, ok)
+    if receipt["phase"] != phase + "-done":
         raise Refused("native-account-gate-refused")
 
 

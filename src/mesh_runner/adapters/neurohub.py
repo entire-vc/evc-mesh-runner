@@ -123,6 +123,16 @@ def _call(event: dict) -> tuple[dict, float | None]:
     return usage, _cost(event.get("cost_usd"))
 
 
+_INVALID_ARGUMENT_BANNER = re.compile(r"^\s*(?:⚠\ufe0f?\s*)?INVALID_ARGUMENT \(code 400\):")
+
+
+def no_provider_answer(result: TurnResult) -> bool:
+    """The bridge can mark a provider error banner as a successful turn."""
+    return (bool(_INVALID_ARGUMENT_BANNER.match(result.final_text))
+            or (result.usage.get("input_tokens") == result.usage.get("output_tokens") == 0
+                and not any(result.usage.values())))
+
+
 class NeuroHubAdapter(Adapter):
     def __init__(self, harness: str, binary: str, extra_args: list[str] | None = None):
         super().__init__(binary, extra_args)

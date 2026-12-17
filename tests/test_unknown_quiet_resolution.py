@@ -220,6 +220,7 @@ class ReviewUnknownAfterNext(UnknownAfterPaste):
         return self.r.hold_reason(dict(self.mesh.tasks[self.t["id"]], _mode="review"), "review")
 
     def test_review_with_next_is_fed_again_after_operator_resolution(self):
+        self.r.refresh_me()
         self.r.store.event(self.a.id, "readable_outcome", "next")       # what settle writes for turn 1's NEXT
         self.r.store.mark(self.agent.name, self.t["id"], "review_fed", self.a.id)
         self.r.settle_finished()
@@ -229,7 +230,12 @@ class ReviewUnknownAfterNext(UnknownAfterPaste):
         decision.parent.mkdir(exist_ok=True)
         decision.write_text("operator checked this review turn\n")
         self.r.settle_finished()
+        # Approximate Mesh's card timestamp immediately after it accepted the runner note.
+        self.mesh.tasks[self.t["id"]]["updated_at"] = self.mesh.comment_log[self.t["id"]][-1]["created_at"]
         self.assertEqual(self.review_hold(), "")
+
+        self.mesh.add_comment(self.t["id"], "Sent to review")
+        self.assertEqual(self.review_hold(), "review: just sent by this agent")
 
     def test_a_review_whose_last_word_decided_still_holds(self):
         # positive control: the turn decided (a hand-off) and the attempt ended on it, not on a failure

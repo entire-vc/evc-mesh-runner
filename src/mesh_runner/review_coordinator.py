@@ -10,8 +10,9 @@ import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import prechange_verdict, review_cap, source_review
+from .delivery_resolution import OPERATOR_RESOLUTION_PREFIX
 from .gitlab_reads import GitLabDown, GitLabReads, TargetUnreadable
-from .mesh import MeshError, automation_comment
+from .mesh import RUNNER_NOTE_PREFIX, MeshError, automation_comment
 from .outcome import Outcome, from_typed
 from .selection import parse_time
 from .wake import (
@@ -456,7 +457,9 @@ class ReviewCoordinator:
         updated = parse_time(task.get("updated_at"))
         last = comments[-1] if comments else {}
         last_author = last.get("author_id") or (last.get("author") or {}).get("id")
-        if updated and store_mod.now() - updated < runner_env.REVIEW_MIN_AGE and last_author == r.agent_id:
+        last_body = str(last.get("body") or "").lstrip().removeprefix(RUNNER_NOTE_PREFIX).lstrip()
+        if (updated and store_mod.now() - updated < runner_env.REVIEW_MIN_AGE
+                and last_author == r.agent_id and not last_body.startswith(OPERATOR_RESOLUTION_PREFIX)):
             return "review: just sent by this agent"
         mark_store = self._marks()
         fed = mark_store.get_entry(REVIEW_FED, task["id"])

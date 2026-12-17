@@ -7,6 +7,7 @@ from . import delivery_recovery, interactive, lifecycle, op_resolve
 from .store import OPEN, Attempt, Store, iso
 
 log = logging.getLogger(__name__)
+OPERATOR_RESOLUTION_PREFIX = "OPERATOR RESOLUTION:"
 
 
 def needs_codex_resolution(attempt: Attempt, intent: dict) -> bool:
@@ -84,7 +85,7 @@ def operator_resolution(runner, attempt: Attempt) -> None:
         runner._finish(attempt, "completed", "operator resolution: " + reason)
     elif not runner._end_unknown(attempt, reason, "operator_resolution", "operator resolution: " + reason):
         return  # The attempt moved; read the token again next pass.
-    runner._comment(attempt.task_id, "OPERATOR RESOLUTION: the attempt whose prompt delivery could not be proven is "
+    runner._comment(attempt.task_id, f"{OPERATOR_RESOLUTION_PREFIX} the attempt whose prompt delivery could not be proven is "
                     f"ended ({reason}). Its pending prompt was not replayed; the card starts in a new attempt.",
                     key=f"operator-resolution|{attempt.id}")
     op_resolve.consume(runner.cfg.state_dir, attempt.id)

@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 import hashlib
 from http.client import HTTPException
@@ -21,7 +21,7 @@ import sqlite3
 import stat
 import subprocess
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 
 from . import coalesced_http, op_pause, reviewer_merge
@@ -35,6 +35,7 @@ MAX_DIGEST_BYTES = 16 * 1024 * 1024
 MAX_EVIDENCE_REFS = 16
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
+BINDING_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
 LAUNCHED_RETRY_KEYS = ("config_refusal", "interrupted_native")
 
 
@@ -48,6 +49,29 @@ def reserve_refusal_settled(native):
             and set(native["gate"]) == {"RESERVE_REFUSAL_PROOF"}
             and isinstance(native["gate"]["RESERVE_REFUSAL_PROOF"], str)
             and HEX64.fullmatch(native["gate"]["RESERVE_REFUSAL_PROOF"]) is not None)
+
+
+def native_generation(native):
+    if native["gate"].get("RES_BACKEND") == "server":
+        return native["gate"].get("OPS_PRECHANGE_GENERATION", "")
+    return native["lease_id"]
+
+
+def native_consumed(native):
+    gate = native["gate"]
+    generation = native_generation(native)
+    return (bool(generation) and gate.get("RES_CONSUMED") == "1"
+            and gate.get("RES_GENERATION") == generation
+            and (gate.get("RES_BACKEND", "local") == "local"
+                 or (gate.get("RES_BACKEND") == "server" and gate.get("RES_ADMITTED") == "1")))
+
+
+def server_binding(gate):
+    ref = gate.get("RES_OPS_PRECHANGE_BINDING", "")
+    workspace_id = gate.get("RES_OPS_PRECHANGE_RESOURCE_WORKSPACE")
+    if not BINDING_REF.fullmatch(ref):
+        raise Refused("native-server-binding-missing")
+    return ref, uuid(workspace_id)
 
 
 def canonical(value):
@@ -644,8 +668,7 @@ class Ledger:
             output, error = values
             if key == "interrupted_native":
                 gate = native["gate"]
-                if (gate.get("RES_BACKEND") != "local" or gate.get("RES_CONSUMED") != "1"
-                        or gate.get("RES_GENERATION") != native["lease_id"]
+                if (gate.get("RES_BACKEND") not in {"local", "server"} or not native_consumed(native)
                         or gate.get("RES_PROFILE") != previous["assignment"]["profile_id"]
                         or gate.get("ACCOUNT_CAPACITY_READY") != "1" or not gate.get("RES_ID")):
                     raise Refused("retry-native-admission-unproven")
@@ -762,6 +785,19 @@ class Ledger:
                             (canonical(runtime), request_id))
         return self.native(request_id)
 
+    def bind_server_permit(self, request_id, reserved, generation):
+        with self.transaction():
+            native = self.native(request_id)
+            gate = native["gate"]
+            if (native["phase"] != "reserve-done" or gate != reserved["gate"]
+                    or native["lease_id"] != reserved["lease_id"]
+                    or gate.get("RES_BACKEND") != "server"
+                    or gate.get("OPS_PRECHANGE_GENERATION") not in (None, generation)):
+                raise Refused("native-capacity-binding-mismatch")
+            gate["OPS_PRECHANGE_GENERATION"] = generation
+            self.db.execute("UPDATE native_leases SET gate=? WHERE request_id=?",
+                            (canonical(gate), request_id))
+
     def gate_intent(self, request_id, phase, gate_sha256):
         """Never repeat an uncertain reserve/admit. Release remains recoverable."""
         with self.transaction():
@@ -784,7 +820,8 @@ class Ledger:
                 raise Refused("native-phase-already-consumed")
             if phase in {"admit", "renew"}:
                 gate = native["gate"]
-                if (gate.get("RES_BACKEND", "local") != "local"
+                backend = gate.get("RES_BACKEND", "local")
+                if (backend not in {"local", "server"} or not native_generation(native)
                         or gate.get("RES_PROFILE") != row["assignment"]["profile_id"]
                         or not gate.get("RES_ID") or gate.get("ACCOUNT_CAPACITY_READY") != "1"):
                     raise Refused("native-capacity-binding-mismatch")
@@ -797,8 +834,26 @@ class Ledger:
             native = self.native(request_id)
             if native["phase"] != phase + "-intent":
                 raise Refused("native-phase-receipt-mismatch")
-            gate = dict(native["gate"], **values)
-            released = phase == "end" and ok and gate.get("RELEASE_CONFIRMED") == "1"
+            # Keep the original reservation pointer available for release after any refusal.
+            previous = native["gate"]
+            binding = {"RES_ID", "RES_BACKEND", "RES_PROFILE", "ACCOUNT_CAPACITY_READY",
+                       "RES_TASK_ROUTE", "RES_TASK_ROUTE_GENERATION", "RES_OPS_PRECHANGE_BINDING",
+                       "RES_OPS_PRECHANGE_RESOURCE_WORKSPACE"}
+            if phase in {"renew", "end"}:
+                binding.update({"RES_ADMITTED", "RES_CONSUMED", "RES_GENERATION"})
+            if phase != "reserve" and any(
+                values[key] != previous.get(key, "local" if key == "RES_BACKEND" else None)
+                for key in binding & values.keys()
+            ):
+                values, ok = {}, False
+            released = phase == "end" and ok and values.get("RELEASE_CONFIRMED") == "1"
+            if phase == "end":
+                ok = released
+            gate = dict(previous, **values)
+            if phase == "reserve" or (phase == "renew" and not ok):
+                gate.pop("RES_OPS_PRECHANGE_RENEWED", None)
+            if not released:
+                gate.pop("RELEASE_CONFIRMED", None)
             self.db.execute("UPDATE native_leases SET phase=?,gate=?,released=? WHERE request_id=?",
                             (phase + ("-done" if ok else "-uncertain"), canonical(gate),
                              int(released), request_id))
@@ -821,8 +876,7 @@ class Ledger:
         with self.transaction():
             native = self.native(request_id)
             if (native["phase"] != "admit-done" or native["pid"] is not None
-                    or native["gate"].get("RES_CONSUMED") != "1"
-                    or native["gate"].get("RES_GENERATION") != native["lease_id"]
+                    or not native_consumed(native)
                     or not isinstance(pid, int) or pid <= 0):
                 raise Refused("native-launch-without-admission")
             self.db.execute("UPDATE native_leases SET pid=? WHERE request_id=?", (pid, request_id))
@@ -849,8 +903,7 @@ class Ledger:
                 raise Refused("result-without-launch")
             native = self.native(request_id)
             if (not native["pid"] or not native["runtime"] or not native["released"]
-                    or native["gate"].get("RES_CONSUMED") != "1"
-                    or native["gate"].get("RES_GENERATION") != native["lease_id"]):
+                    or not native_consumed(native)):
                 raise Refused("result-without-native-receipt")
             self.db.execute("UPDATE requests SET state='result-ready',session_id=?,verdict=? WHERE id=?",
                             (session_id, verdict, request_id))
@@ -904,6 +957,44 @@ def check(cfg, mesh, row):
     if pins != expected:
         raise Refused("subject-changed")
     return contents, diff
+
+
+def authorize_server_capacity(ledger, row, owner_mesh):
+    native = ledger.native(row["id"])
+    if native["phase"] != "reserve-done" or native["gate"].get("RES_BACKEND") != "server":
+        raise Refused("native-capacity-binding-mismatch")
+    if owner_mesh is None:
+        raise Refused("source-owner-required")
+    baseline = row["source"]
+    me = actor(owner_mesh)
+    if me["id"] != baseline["assignee_id"] or me["workspace_id"] != baseline["workspace_id"]:
+        raise Refused("source-owner-required")
+    if observe(owner_mesh, owner_mesh.task(baseline["id"]), me["workspace_id"]) != baseline:
+        raise Refused("source-changed")
+    binding, resource_workspace = server_binding(native["gate"])
+    request = dict(task_id=baseline["id"], reviewer_id=row["assignment"]["agent_id"],
+                   profile_id=row["assignment"]["profile_id"], request_id=native["lease_id"])
+    prefix = f"/workspaces/{me['workspace_id']}/runtime/bindings/{quote(binding, safe='')}"
+    try:
+        permit = owner_mesh.request(
+            "POST", prefix + "/ops-prechange-assignments", request,
+            query={"resource_owner_workspace_id": resource_workspace},
+            idem_key="ops-prechange-permit:" + native["lease_id"], max_bytes=16 * 1024,
+        )
+    except MeshError:
+        raise Refused("native-server-permit-refused") from None
+    expected = dict(request, owner_id=me["id"])
+    if not isinstance(permit, dict) or any(permit.get(key) != value for key, value in expected.items()):
+        raise Refused("native-server-permit-mismatch")
+    generation = permit.get("generation")
+    try:
+        expiry = datetime.fromisoformat(permit.get("expires_at", "").replace("Z", "+00:00"))
+        valid_expiry = expiry > datetime.now(timezone.utc)
+    except (AttributeError, TypeError, ValueError):
+        valid_expiry = False
+    if type(generation) is not int or not 0 < generation < 2**63 or not valid_expiry:
+        raise Refused("native-server-permit-mismatch")
+    ledger.bind_server_permit(row["id"], native, str(generation))
 
 
 def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, retry_request=None,
@@ -1032,7 +1123,7 @@ def command(argv=None):
                            base_commit=args.base_commit, evidence_digest=args.evidence_digest,
                            retry_blocked_decision=args.retry_blocked_decision)
             from .ops_prechange_worker import run
-            row = run(cfg, Path(args.config).expanduser().resolve(), ledger, row)
+            row = run(cfg, Path(args.config).expanduser().resolve(), ledger, row, owner_mesh=mesh)
         receipt = dict(row)
         if ledger.db.execute("SELECT 1 FROM native_leases WHERE request_id=?", (row["id"],)).fetchone():
             receipt["native"] = ledger.native(row["id"])

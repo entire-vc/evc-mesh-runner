@@ -391,7 +391,7 @@ class ACPConfigTests(unittest.TestCase):
 
     def config(self, *, backend="docker", mode="build", launch="headless", extra="", harness="acp",
                provider="neurohub", pilot_files=False, submodules="[]", mesh_fence="false", checkout_fence="true",
-               gitlab_publish="false", reviewers="[]"):
+               gitlab_publish="false", reviewers="[]", cached_rate=""):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             key = root / "key"
@@ -430,6 +430,7 @@ max_turn_usd = 1.0
 max_task_usd = 2.0
 max_wall_minutes = 2.0
 input_usd_per_mtok = 1.0
+{cached_rate}
 output_usd_per_mtok = 1.0
 submodule_paths = {submodules}
 routing_reviewer_ids = {reviewers}
@@ -438,6 +439,21 @@ gitlab_publish = {gitlab_publish}
 {pilot}
 """)
             return load(path).agents[0]
+
+    def test_optional_cached_input_rate_reaches_the_cli(self):
+        for rate in ("", "0", "0.3", "1.0"):
+            with self.subTest(rate=rate):
+                setting = f"cached_input_usd_per_mtok = {rate}" if rate else ""
+                adapter = make_adapter(self.config(cached_rate=setting))
+                argv = adapter.start_argv(SESSION, Path("/private/profile"), [Path("/private/leased-slot")])
+                flag = "--cached-input-usd-per-mtok"
+                if rate:
+                    self.assertEqual(argv[argv.index(flag) + 1], rate)
+                else:
+                    self.assertNotIn(flag, argv)
+        for rate in ("-0.1", "1.1", "nan", "inf", "true", '"0.3"'):
+            with self.subTest(rate=rate), self.assertRaisesRegex(ConfigError, "cached_input_usd_per_mtok"):
+                self.config(cached_rate=f"cached_input_usd_per_mtok = {rate}")
 
     def test_only_approved_relative_submodule_paths_reach_the_cli(self):
         agent = self.config(submodules='["design/brandkit", "vendor/ui"]')

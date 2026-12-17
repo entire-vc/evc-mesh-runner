@@ -1,5 +1,6 @@
 """Real Git and SQLite tests for the owner-preserving request boundary."""
 import copy
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -364,6 +365,32 @@ class LedgerTests(Repository):
         with self.assertRaisesRegex(review.Refused, "lease-released"):
             ledger.gate_intent(rid, "reserve", "f" * 64)
 
+    def test_changed_admit_pointer_cannot_replace_the_reservation_to_release(self):
+        ledger = self.ledger()
+        rid = ledger.assign(self.unit(), assignment())["id"]
+        ledger.claim(rid)
+        native = ledger.gate_intent(rid, "reserve", "f" * 64)
+        ledger.gate_receipt(rid, "reserve", dict(RES_ID="original", RES_BACKEND="local",
+                            RES_PROFILE=assignment()["profile_id"], ACCOUNT_CAPACITY_READY="1"), True)
+        ledger.gate_intent(rid, "admit", "f" * 64)
+        result = ledger.gate_receipt(rid, "admit", dict(RES_ID="different", RES_CONSUMED="1",
+                                     RES_GENERATION=native["lease_id"]), True)
+        self.assertEqual(result["phase"], "admit-uncertain")
+        self.assertEqual(result["gate"]["RES_ID"], "original")
+        with self.assertRaisesRegex(review.Refused, "without-admission"):
+            ledger.spawned(rid, 10)
+        ledger.gate_intent(rid, "end", "f" * 64)
+        for output in ({}, {"RES_ID": "different", "RELEASE_CONFIRMED": "1"}):
+            result = ledger.gate_receipt(rid, "end", output, True)
+            self.assertEqual(result["phase"], "end-uncertain")
+            self.assertEqual(result["gate"]["RES_ID"], "original")
+            self.assertNotIn("RELEASE_CONFIRMED", result["gate"])
+            self.assertFalse(result["released"])
+            ledger.gate_intent(rid, "end", "f" * 64)
+        result = ledger.gate_receipt(rid, "end", {"RELEASE_CONFIRMED": "1"}, True)
+        self.assertEqual(result["phase"], "end-done")
+        self.assertTrue(result["released"])
+
     def test_only_exact_local_profile_and_native_lease_can_launch(self):
         ledger = self.ledger()
         for backend, profile in (("server", assignment()["profile_id"]),
@@ -543,6 +570,8 @@ class HTTPRepository(Repository):
         self.comment_keys = set()
         self.artifact = None
         self.artifact_bytes = b""
+        self.permits = []
+        self.permit_override = {}
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -603,6 +632,24 @@ class HTTPRepository(Repository):
 
             def do_POST(self):
                 fixture.calls.append(("POST", self.path))
+                permit_path = (f"/api/v1/workspaces/{WORKSPACE}/runtime/bindings/reviewer/"
+                               f"ops-prechange-assignments?resource_owner_workspace_id={WORKSPACE}")
+                if self.path == permit_path:
+                    if self.headers.get("X-Agent-Key") != "fixture-owner-key":
+                        self.send_error(403)
+                        return
+                    data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    fixture.permits.append(data)
+                    expiry = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
+                    result = dict(data, owner_id=OWNER, generation=5, expires_at=expiry)
+                    result.update(fixture.permit_override)
+                    payload = json.dumps(result).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 if self.path != f"/api/v1/tasks/{TASK}/comments":
                     self.send_error(405)
                     return
@@ -1513,6 +1560,74 @@ class NativeGateSubprocessTests(HTTPRepository):
         self.assertEqual(native["gate"]["RES_ID"], "res-1")
         self.assertEqual(native["gate"]["RES_CONSUMED"], "1")
         self.assertTrue(native["released"])
+
+    def test_server_permit_and_capacity_receipts_are_bound_to_the_native_review(self):
+        gate_script = self.root / "server_gate.py"
+        gate_script.write_text(f"""
+import json, os
+phase = os.environ["MESH_RUNNER_PHASE"]
+lease = os.environ["MESH_RUNNER_ATTEMPT"]
+assert "MESH_RUNNER_CHECKOUT_GENERATION" not in os.environ
+assert "MESH_RUNNER_CHECKOUT_REQUEST" not in os.environ
+if phase == "reserve":
+    assert "MESH_RUNNER_OPS_PRECHANGE_REQUEST" not in os.environ
+    output = dict(RES_ID="server-intent", RES_PROFILE="claude/subscription",
+                  RES_BACKEND="server", ACCOUNT_CAPACITY_READY="1",
+                  RES_OPS_PRECHANGE_BINDING="reviewer", RES_OPS_PRECHANGE_RESOURCE_WORKSPACE={WORKSPACE!r})
+else:
+    assert os.environ["MESH_RUNNER_OPS_PRECHANGE_REQUEST"] == lease
+    assert os.environ["MESH_RUNNER_OPS_PRECHANGE_GENERATION"] == "5"
+    assert os.environ["MESH_RUNNER_OPS_PRECHANGE_OWNER"] == {OWNER!r}
+    assert os.environ["MESH_RUNNER_GATE_RES_ID"] == "server-intent"
+    if phase == "admit":
+        output = dict(RES_ADMITTED="1", RES_CONSUMED="1", RES_GENERATION="5")
+    elif phase == "renew":
+        output = {{}} if os.environ.get("TEST_NO_RENEW_RECEIPT") else dict(RES_OPS_PRECHANGE_RENEWED="1")
+    elif phase == "end":
+        output = {{}} if os.environ.get("TEST_NO_RELEASE_RECEIPT") else dict(RELEASE_CONFIRMED="1")
+print(json.dumps(output))
+""")
+        gate_script.chmod(0o700)
+        command = [sys.executable, str(gate_script)]
+        self.reviewer.start_gate_command = self.reviewer.turn_end_command = command
+        row = self.dispatch()
+        rid = row["id"]
+        self.ledger.claim(rid)
+        native = self.ledger.native(rid)
+        with patch.dict(os.environ, {"MESH_RUNNER_OPS_PRECHANGE_REQUEST": SESSION,
+                                     "MESH_RUNNER_CHECKOUT_REQUEST": SESSION,
+                                     "MESH_RUNNER_CHECKOUT_GENERATION": "999"}):
+            admission.execute(self.cfg, self.ledger, rid, "reserve")
+            with self.assertRaisesRegex(review.Refused, "native-capacity-binding-mismatch"):
+                admission.execute(self.cfg, self.ledger, rid, "admit")
+            with self.assertRaisesRegex(review.Refused, "source-owner-required"):
+                review.authorize_server_capacity(self.ledger, row, review.client(self.cfg, self.reviewer))
+            self.assertEqual(self.permits, [])
+            for wrong in ({"reviewer_id": OWNER}, {"profile_id": "foreign"}, {"request_id": SESSION},
+                          {"generation": True}, {"owner_id": REVIEWER}):
+                with self.subTest(wrong=wrong):
+                    self.permit_override = wrong
+                    with self.assertRaisesRegex(review.Refused, "native-server-permit-mismatch"):
+                        review.authorize_server_capacity(self.ledger, row, self.mesh)
+            self.permit_override = {}
+            review.authorize_server_capacity(self.ledger, row, self.mesh)
+            self.assertEqual(self.permits[-1], dict(task_id=TASK, reviewer_id=REVIEWER,
+                             profile_id="claude/subscription", request_id=native["lease_id"]))
+            admission.execute(self.cfg, self.ledger, rid, "admit")
+            self.ledger.bind_runtime(rid, dict(family="claude", profile_id="claude/subscription"))
+            self.ledger.spawned(rid, 10)
+            admission.execute(self.cfg, self.ledger, rid, "renew")
+            with patch.dict(os.environ, {"TEST_NO_RENEW_RECEIPT": "1"}):
+                with self.assertRaisesRegex(review.Refused, "native-account-gate-refused"):
+                    admission.execute(self.cfg, self.ledger, rid, "renew")
+            self.assertEqual(self.ledger.native(rid)["phase"], "renew-uncertain")
+            with patch.dict(os.environ, {"TEST_NO_RELEASE_RECEIPT": "1"}):
+                with self.assertRaisesRegex(review.Refused, "native-account-gate-refused"):
+                    admission.execute(self.cfg, self.ledger, rid, "end")
+            self.assertFalse(self.ledger.native(rid)["released"])
+            admission.execute(self.cfg, self.ledger, rid, "end")
+            self.assertTrue(self.ledger.native(rid)["released"])
+            self.ledger.save_result(rid, REVIEWER, SESSION, "SHIP")
 
     def test_execute_records_partial_output_when_subprocess_fails(self):
         gate_script = self.root / "native_gate_fail.py"
