@@ -1531,6 +1531,33 @@ if "FIXTURE_DISPATCH" in os.environ:
         self.assert_verified_peer_query(env, endpoint, trace, routes, command=command)
         self.assertEqual(json.loads((self.state / guard.MARKER).read_text())[guard.DISPATCH_PLAN_SHA256], 'a' * 64)
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'real Darwin peer query listener')
+    def test_guarded_interactive_lane_with_headless_task_route_requires_reviewed_pins(self):
+        env, endpoint, trace, wrapper, pins = self.guarded_headless_config()
+        raw = self.config.read_text()
+        raw = raw.replace('harness = "zcode"', 'harness = "claude"')
+        raw = raw.replace('launch_mode = "headless"', 'launch_mode = "interactive"')
+        raw = raw.replace(f'binary = {json.dumps(str(wrapper))}', 'binary = "/usr/bin/true"')
+        raw = raw.replace('[[agents]]', f"""
+[runner.artifact_peer_admission.headless_task_routes.review]
+binary = {json.dumps(str(wrapper))}
+task_ids = ["00000000-0000-4000-8000-000000000001"]
+[[agents]]""")
+        raw += '\n[agents.alt.codex]\nbinary = "/usr/bin/true"\n'
+        self.config.write_text(raw)
+        routes = {'codex': json.loads(pins.read_text())['review']['routes']['zcode']}
+        original_pins = json.dumps({'review': {'routes': routes}})
+        pins.write_text(original_pins)
+        command, binding, _ = self.guarded_headless_dispatch(env)
+        self.assertEqual(binding['verified_headless_routes'], {'review': routes})
+        pins.write_text('{}')
+        refused = subprocess.run([*command, '--check'], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn('headless-enrollment-unverified', refused.stderr)
+        self.assertFalse(endpoint.exists())
+        pins.write_text(original_pins)
+        self.assert_verified_peer_query(env, endpoint, trace, routes, command=command)
+
     def assert_headless_selector_inputs(self, config, status, signed_binding, expected_sha):
         with patch.dict(os.environ, {'FIXTURE_MESH_KEY': 'fixture'}):
             cfg = load(config)

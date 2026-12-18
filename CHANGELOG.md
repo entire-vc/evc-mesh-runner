@@ -1,3 +1,7 @@
+## 0.2.254 — 2026-12-18
+
+- Allow specific tasks on a guarded interactive lane to use a pinned headless Codex route for artifact peer admission. See `docs/artifact-peer-admission-v1.md`.
+
 ## 0.2.253 — 2026-12-18
 
 - Fixed one-time FINAL recovery when the source owner also leads the project.

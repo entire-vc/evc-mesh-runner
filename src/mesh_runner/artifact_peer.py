@@ -13,10 +13,15 @@ import sys
 import threading
 import time
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+if __package__:
+    from . import headless_enrollment
+else:
+    import headless_enrollment
 
 if TYPE_CHECKING:
     from .lane_write_policy import BoundarySettings, LaneWritePolicy
@@ -36,13 +41,15 @@ class Settings:
     socket: Path
     broker_sockets: dict[str, Path]
     headless_lanes: frozenset[str] = frozenset()
+    headless_task_routes: dict[str, headless_enrollment.TaskRoute] = field(default_factory=dict)
 
 
-def parse_settings(raw, modes: dict[str, str], *, boundary: BoundarySettings | None = None,
+def parse_settings(raw, agents: list[dict], *, boundary: BoundarySettings | None = None,
                    state: Path | None = None) -> Settings | None:
     if raw is None:
         return None
-    if not isinstance(raw, dict) or raw.keys() != {"socket", "broker_sockets"}:
+    required = {"socket", "broker_sockets"}
+    if not isinstance(raw, dict) or not required <= raw.keys() <= required | {"headless_task_routes"}:
         raise ValueError("artifact_peer_admission requires socket and broker_sockets")
 
     def path(value):
@@ -54,10 +61,13 @@ def parse_settings(raw, modes: dict[str, str], *, boundary: BoundarySettings | N
     brokers = raw["broker_sockets"]
     if not isinstance(brokers, dict) or not brokers:
         raise ValueError("artifact_peer_admission requires named broker sockets")
+    modes = {agent["name"]: agent.get("launch_mode", "") for agent in agents}
+    task_routes = headless_enrollment.parse_task_routes(raw, agents, guarded=boundary is not None)
     if boundary is None and any(modes.get(name) != "headless" for name in brokers):
         raise ValueError("artifact_peer_admission broker_sockets must name explicitly headless lanes")
+    headless_lanes = frozenset(name for name in brokers if modes.get(name) == "headless")
     settings = Settings(path(raw["socket"]), {name: path(value) for name, value in brokers.items()},
-                        frozenset(name for name in brokers if modes.get(name) == "headless"))
+                        headless_lanes.union(task_routes), task_routes)
     if len({settings.socket, *settings.broker_sockets.values()}) != len(brokers) + 1:
         raise ValueError("artifact_peer_admission socket paths must be distinct")
     if boundary is not None:

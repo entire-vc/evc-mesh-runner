@@ -17,6 +17,7 @@ state it was decided from.
 from __future__ import annotations
 
 import collections
+from copy import copy
 import datetime as dt
 import fcntl
 import json
@@ -494,7 +495,8 @@ class AgentRunner:
         admission = self.cfg.artifact_peer_admission
         isolated = self.cfg.isolated_operation
         fresh_pane = self._lane_write_policy is not None and (
-            (admission is not None and self.agent.name in admission.broker_sockets)
+            (admission is not None and self.agent.name in admission.broker_sockets
+             and self.agent.name not in admission.headless_task_routes)
             or (isolated is not None and self.agent.name == isolated.lane)
         )
         return interactive.wrap(base, self.agent.name, self.launch_mode, self.cfg.state_dir,
@@ -518,6 +520,20 @@ class AgentRunner:
             return
         for window, reason in closed:
             log.info("%s: interactive session %s closed: %s", self.agent.name, window[:8], reason)
+
+    def headless_task_route(self, task_id: str):
+        admission = self.cfg.artifact_peer_admission
+        route = admission.headless_task_routes.get(self.agent.name) if admission else None
+        return route if route is not None and task_id in route.task_ids else None
+
+    def task_adapter(self, harness: str, task_id: str) -> Adapter:
+        adapter = self.adapter_for(harness)
+        route = self.headless_task_route(task_id) if harness == "codex" else None
+        if route is None:
+            return adapter
+        native = copy(adapter.base if isinstance(adapter, interactive.InteractiveAdapter) else adapter)
+        native.binary = route.binary
+        return native
 
     def adapter_for(self, harness: str) -> Adapter:
         if harness == self.agent.harness:

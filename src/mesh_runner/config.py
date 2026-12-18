@@ -1369,7 +1369,7 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
     try:
         peer_admission = artifact_peer.parse_settings(
             r.get("artifact_peer_admission"),
-            {agent.name: agent.launch_mode for agent in agents},
+            raw.get("agents", []),
             boundary=lane_boundary,
             state=physical_state,
         )

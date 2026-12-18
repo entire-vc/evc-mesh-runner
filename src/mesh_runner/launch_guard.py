@@ -285,7 +285,7 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
             pool_root = runner.get("workspace_pool_root")
             if not isinstance(pool_root, str) or Path(pool_root).as_posix() != pool_root:
                 raise ValueError("lane write boundary requires explicit workspace_pool_root")
-            modes, owners = {}, {}
+            agents, owners = [], {}
             admission = runner.get("artifact_peer_admission")
             if settings.workspace_pool_aliases or settings.lane_unix_sockets or admission is not None or isolated is not None:
                 agents = raw.get("agents", [])
@@ -293,10 +293,9 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
                     isinstance(agent, dict) and isinstance(agent.get("name"), str) for agent in agents
                 ):
                     raise ValueError("lane write boundary lane inventory is invalid")
-                modes = {agent["name"]: agent.get("launch_mode", "") for agent in agents}
                 owners = {agent["name"]: bool(agent.get("repos")) for agent in agents}
             state = Path(binding["state"])
-            artifact = artifact_peer.parse_settings(admission, modes, boundary=settings, state=state)
+            artifact = artifact_peer.parse_settings(admission, agents, boundary=settings, state=state)
             operation = isolated_operation.parse_settings(isolated, raw.get("agents", []), settings,
                                                           artifact=artifact, state=state)
             if operation is not None:

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -51,12 +52,48 @@ class LeaseMesh(FakeMesh):
 
 class SettingsTest(unittest.TestCase):
     def test_opt_in_and_explicit_headless_route(self):
-        self.assertIsNone(artifact_peer.parse_settings(None, {}))
+        self.assertIsNone(artifact_peer.parse_settings(None, []))
         raw = {"socket": "/p/runner.sock", "broker_sockets": {"builder": "/p/broker.sock"}}
         with self.assertRaises(ValueError):
-            artifact_peer.parse_settings(raw, {"builder": "interactive"})
-        config = artifact_peer.parse_settings(raw, {"builder": "headless"})
+            artifact_peer.parse_settings(raw, [{"name": "builder", "launch_mode": "interactive"}])
+        config = artifact_peer.parse_settings(raw, [{"name": "builder", "launch_mode": "headless"}])
         self.assertEqual(config.broker_sockets, {"builder": Path("/p/broker.sock")})
+
+    def test_guarded_task_route_enrolls_only_codex(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = root / "runner.toml"
+            wrapper = root / "headless-codex"
+            wrapper.write_bytes(b"#!/bin/sh\nexit 0\n")
+            wrapper.chmod(0o700)
+            pin = {"path": str(wrapper), "sha256": hashlib.sha256(wrapper.read_bytes()).hexdigest(),
+                   "confinement": "supervisor"}
+            pins = config.with_name(config.name + headless_enrollment.PINS_SUFFIX)
+            pins.write_text(json.dumps({"builder": {"routes": {"codex": pin}}}))
+            raw = f"""
+[runner.lane_write_boundary]
+[runner.artifact_peer_admission.broker_sockets]
+builder = "/private/var/run/builder.sock"
+[runner.artifact_peer_admission.headless_task_routes.builder]
+binary = {json.dumps(str(wrapper))}
+task_ids = ["00000000-0000-4000-8000-000000000001"]
+[[agents]]
+name = "builder"
+harness = "claude"
+launch_mode = "interactive"
+[agents.alt.codex]
+binary = "/usr/bin/true"
+[agents.alt.agy]
+[agents.alt.kimi]
+[agents.alt.pi]
+""".encode()
+            self.assertEqual(headless_enrollment.verify_enrollment(raw, config),
+                             (hashlib.sha256(raw).hexdigest(), {"builder": {"codex": pin}}))
+            with self.assertRaisesRegex(ValueError, "headless-task-route-invalid"):
+                headless_enrollment.verify_enrollment(raw.replace(b"[runner.lane_write_boundary]", b""), config)
+            wrapper.write_bytes(b"#!/bin/sh\nexit 1\n")
+            with self.assertRaisesRegex(ValueError, "headless-wrapper-mismatch"):
+                headless_enrollment.verify_enrollment(raw, config)
 
     def test_snapshot_executes_verified_bytes_after_source_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -269,7 +306,7 @@ class PeerFixture(Bench):
         self.runner.store.update(attempt, mode="work")
         self.assert_denied(conn, "binding_inactive")
 
-    def route_review(self, harness, *, outside=None, guarded=False):
+    def route_review(self, harness, *, outside=None, guarded=False, task_only=False):
         root = self.root.resolve()
         native = root / "review.py"
         native.write_text("""
@@ -342,6 +379,15 @@ launch_mode = "headless"
 binary = {json.dumps(str(codex))}
 """
         routes = {"codex": codex}
+        if task_only:
+            raw = raw.replace('[[agents]]', f"""
+[runner.artifact_peer_admission.headless_task_routes.builder]
+binary = {json.dumps(str(wrapper))}
+task_ids = [{json.dumps(self.card["id"])}]
+[[agents]]""")
+            raw = raw.replace('harness = "codex"', 'harness = "claude"')
+            raw = raw.replace('launch_mode = "headless"', 'launch_mode = "interactive"')
+            raw += '\n[agents.alt.codex]\nbinary = "/usr/bin/true"\n'
         if harness == "zcode":
             raw += f"""
 [agents.alt.zcode]
@@ -356,15 +402,30 @@ binary = {json.dumps(str(wrapper))}
         config.with_name(config.name + headless_enrollment.PINS_SUFFIX).write_text(
             json.dumps({"builder": {"routes": pins}}))
         _, self.cfg.headless_route_pins = headless_enrollment.verify_enrollment(raw.encode(), config)
-        self.agent.harness = "codex"
+        if task_only:
+            parsed = tomllib.loads(raw)
+            task_routes = headless_enrollment.parse_task_routes(
+                parsed["runner"]["artifact_peer_admission"], parsed["agents"], guarded=True)
+            self.cfg.artifact_peer_admission = replace(
+                self.producer.settings, headless_lanes=frozenset({"builder"}), headless_task_routes=task_routes)
+            self.agent.harness = "claude"
+            self.agent.launch_mode = self.runner.launch_mode = "interactive"
+            self.runner._lane_tmux_socket = self.cfg.state_dir / "tmux"
+            self.runner.adapter = self.runner._launch(ClaudeAdapter("/usr/bin/true"))
+            for name in ("agy", "codex", "kimi", "pi"):
+                self.runner.alt_adapters[name] = self.runner._launch(
+                    make_alt_adapter(name, {"binary": "/usr/bin/true", "profile": "fixture"}))
+        else:
+            self.agent.harness = "codex"
         if harness == "zcode":
             self.agent.env_command = [sys.executable, "-c", 'print("MESH_RUNNER_HARNESS=zcode")']
             self.agent.start_gate_command = [sys.executable, "-c", 'print("ORIGINAL_REVIEW_CROSS_FAMILY=glm")']
             self.runner.alt_adapters["zcode"] = make_alt_adapter("zcode", {"binary": str(wrapper)})
-        else:
+        elif not task_only:
             self.runner.adapter = make_alt_adapter("codex", {"binary": str(wrapper)})
-        self.agent.feed_review = True
-        self.mesh.set_category(self.card["id"], "review")
+        if not task_only:
+            self.agent.feed_review = True
+            self.mesh.set_category(self.card["id"], "review")
         return wrapper
 
     def test_pinned_cross_family_review_admits_own_checkout(self):
@@ -374,11 +435,11 @@ binary = {json.dumps(str(wrapper))}
         self.assertEqual((attempt.mode, attempt.harness), ("review", "zcode"))
         self.assert_admitted(attempt, self.accept("builder"))
 
-    def assert_review_refuses_foreign_checkout(self, harness, *, guarded=False):
+    def assert_review_refuses_foreign_checkout(self, harness, *, guarded=False, task_only=False):
         foreign = self.root / "foreign-checkout"
         subprocess.run(["git", "-C", str(self.agent.repos[0].base), "worktree", "add",
                         "--detach", str(foreign)], check=True, capture_output=True, timeout=10)
-        self.route_review(harness, outside=foreign, guarded=guarded)
+        self.route_review(harness, outside=foreign, guarded=guarded, task_only=task_only)
         self.runner.tick()
         self.assert_denied(self.accept("builder"), "cwd_outside_checkout")
 
@@ -395,6 +456,42 @@ binary = {json.dumps(str(wrapper))}
 
     def test_guarded_pinned_zcode_refuses_foreign_checkout(self):
         self.assert_review_refuses_foreign_checkout("zcode", guarded=True)
+
+    def test_guarded_task_route_admits_only_current_checkout(self):
+        wrapper = self.route_review("codex", guarded=True, task_only=True)
+        for harness in ("claude", "agy", "codex", "kimi", "pi"):
+            adapter = self.runner.task_adapter(harness, task(2)["id"])
+            self.assertIs(adapter, self.runner.adapter_for(harness))
+            if isinstance(adapter, interactive.InteractiveAdapter):
+                self.assertFalse(adapter.fresh_pane)
+        self.assertIsInstance(self.runner.adapter_for("codex"), interactive.InteractiveAdapter)
+        self.runner.tick()
+        [attempt] = self.runner.store.by_state("builder", ("running",))
+        self.assertEqual((attempt.harness, attempt.wait["interactive_prompt_intent"]["kind"]), ("codex", "headless"))
+        mode = next(json.loads(detail)["launch_mode"] for _, kind, detail in self.runner.store.events(attempt.id)
+                    if kind == "launch")
+        self.assertEqual(mode, "headless")
+        events = [json.loads(row) for row in (self.cfg.state_dir / "events.jsonl").read_text().splitlines()]
+        [receipt] = [row for row in events if row["kind"] == "headless_task_route"]
+        self.assertEqual(receipt["profile"], "fixture")
+        self.assertEqual(receipt["confinement"], "supervisor")
+        self.assertEqual(receipt["wrapper_sha256"], hashlib.sha256(wrapper.read_bytes()).hexdigest())
+        conn = self.accept("builder")
+        self.assert_admitted(attempt, conn)
+        self.runner.store.update(attempt, checkout={**attempt.checkout, "expires_at": "2000-01-01T00:00:00Z"})
+        self.assert_denied(conn, "binding_inactive")
+        self.runner.store.update(attempt, checkout={})
+        self.assert_denied(conn, "binding_inactive")
+
+    def test_guarded_task_route_refuses_foreign_checkout(self):
+        self.assert_review_refuses_foreign_checkout("codex", guarded=True, task_only=True)
+
+    def test_guarded_task_route_holds_without_pins(self):
+        self.route_review("codex", guarded=True, task_only=True)
+        self.cfg.headless_route_pins = {}
+        self.runner.tick()
+        self.assertFalse(self.runner.procs)
+        self.assertFalse(self.producer._snapshot())
 
     def test_pinned_codex_review_admits_own_checkout(self):
         self.route_review("codex")
