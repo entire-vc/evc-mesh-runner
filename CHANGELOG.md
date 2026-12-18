@@ -1,3 +1,13 @@
+## 0.2.252 — 2026-12-18
+
+- **Recover a native FINAL PRE-CHANGE after its ordinary retry.** One typed lead
+  approval, two verified historical releases, and a live canary tied to the
+  installed Launch Gate permit one fresh independent native review.
+- **Allow a final operations pre-change review.** An authenticated lead can approve one final review after a native preliminary SHIP on the same subject.
+- **Recover an interrupted final PRE-CHANGE review.** A settled server reservation
+  permits one explicit retry after Codex startup, with the authenticated preliminary
+  SHIP and lead decision preserved in the receipt.
+
 ## 0.2.251 — 2026-12-17
 
 - Admit a root-pinned Google AGY subscription for the protected operational review under the lane write boundary. Reserve, admit and launch verify the original Result and its recorded author attempt.

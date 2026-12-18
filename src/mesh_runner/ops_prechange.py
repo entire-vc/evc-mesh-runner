@@ -420,13 +420,24 @@ def changed_evidence(unit, previous):
             and old != unit.get("evidence"))
 
 
-def decision_ref(value):
+def decision_ref(value, reason="invalid-blocked-retry-decision"):
     if not isinstance(value, str) or not value.startswith("comment:"):
-        raise Refused("invalid-blocked-retry-decision")
+        raise Refused(reason)
     try:
         return uuid(value.removeprefix("comment:"))
     except Refused:
-        raise Refused("invalid-blocked-retry-decision") from None
+        raise Refused(reason) from None
+
+
+def project_leads(cfg, mesh, workspace_id):
+    roster = {a["id"]: a["name"] for a in mesh.workspace_agents(workspace_id)}
+    leads = {}
+    for project, lead in cfg.project_leads.items():
+        matches = [lead] if lead in roster else [key for key, name in roster.items()
+                                                 if name.casefold() == lead.casefold()]
+        if len(matches) == 1:
+            leads[project] = matches[0]
+    return roster, leads
 
 
 def approved_retry(body, request_id, subject):
@@ -476,14 +487,7 @@ def mesh_blocked_decision(cfg, mesh, baseline, comment_id, previous):
                 or previous["id"] not in question["body"]
                 or not approved_retry(body, request_id, review_subject(previous["unit"]))):
             raise Refused("blocked-retry-decision-unverified")
-        agents = mesh.workspace_agents(baseline["workspace_id"])
-        roster = {a["id"]: a["name"] for a in agents}
-        leads = {}
-        for project, lead in cfg.project_leads.items():
-            matches = [lead] if lead in roster else [key for key, name in roster.items()
-                                                     if name.casefold() == lead.casefold()]
-            if len(matches) == 1:
-                leads[project] = matches[0]
+        roster, leads = project_leads(cfg, mesh, baseline["workspace_id"])
         source_lead = leads.get(baseline["project_id"])
         expected_question = f"❔ **Question to {roster[author_id]}** · request `{request_id}`"
         # A lead can approve directly. For a cross-project decision the
@@ -497,6 +501,77 @@ def mesh_blocked_decision(cfg, mesh, baseline, comment_id, previous):
         raise Refused("blocked-retry-decision-unverified") from None
     return dict(observed, id=comment_id, decision_request_id=request_id, question_id=uuid(question["id"]),
                 previous_request_id=previous["id"], sha256=hashlib.sha256(body.encode("utf-8")).hexdigest())
+
+
+def assignment_body(row):
+    return "[runner] PRE-CHANGE assignment " + canonical({
+        "request_id": row["id"], "reviewer": row["assignment"], "subject": row["unit"]["subject"],
+        "criteria_sha256": digest(row["unit"]["criteria"]),
+    })
+
+
+def final_review_binding(unit, previous):
+    return {
+        "task_id": unit["source"]["id"],
+        "preliminary_request_id": previous["id"],
+        "preliminary_criteria_sha256": digest(previous["unit"]["criteria"]),
+        "final_criteria_sha256": digest(unit["criteria"]),
+        "subject_sha256": digest(review_subject(unit)),
+    }
+
+
+def mesh_final_review(cfg, mesh, unit, decision_id, previous):
+    """Verify the original native assignment, SHIP and a scoped Mesh decision."""
+    baseline = unit["source"]
+    binding = final_review_binding(unit, previous)
+    payload = canonical(binding)
+    reviewer_id = previous["assignment"]["agent_id"]
+    try:
+        rows = [c for c in mesh.comments_all(baseline["id"], page_size=20, max_bytes=4 * MAX_EVIDENCE_BYTES)
+                if isinstance(c, dict) and c.get("task_id") == baseline["id"]]
+        expected_assignment = assignment_body(previous)
+        assigned, = [c for c in rows if c.get("body") == expected_assignment and c.get("author_id") == reviewer_id]
+        shipped, = [c for c in rows if c.get("id") == previous["comment_id"]]
+        decision, = [c for c in rows if c.get("id") == decision_id]
+        meta = decision["metadata"]
+        request = uuid(meta.get("answers"))
+        question, = [c for c in rows if (c.get("metadata") or {}).get("command") == "ask_agent"
+                     and c["metadata"].get("decision_request_id") == request]
+        stamps = []
+        for comment in (assigned, shipped, question, decision):
+            stamp = datetime.fromisoformat(comment["created_at"])
+            if (not stamp.tzinfo or comment.get("updated_at") != comment["created_at"]
+                    or comment.get("author_type") != "agent"):
+                raise Refused("final-review-proof-unverified")
+            stamps.append(stamp)
+        roster, leads = project_leads(cfg, mesh, baseline["workspace_id"])
+        lead_id = uuid(decision.get("author_id"))
+        lead_name = roster[lead_id]
+        source_lead = leads.get(baseline["project_id"])
+        asker = question.get("author_id")
+        if (not source_lead or lead_id in {baseline["assignee_id"], reviewer_id}
+                or not ((asker == baseline["assignee_id"] and lead_id == source_lead)
+                        or (asker == source_lead and lead_id in leads.values()))
+                or decision.get("author_name") != lead_name
+                or question["body"] != (f"❔ **Question to {lead_name}** · request `{request}`\n\n"
+                                        f"Finalize ops-prechange {payload}")
+                or meta.get("command") != "answer_decision"
+                or assigned.get("metadata", {}).get("source") != "mesh-runner"
+                or shipped.get("author_id") != reviewer_id
+                or shipped["body"] != result_body(previous)
+                or not stamps[0] < stamps[1] < stamps[2] < stamps[3]):
+            raise Refused("final-review-proof-unverified")
+        header, _, body = decision["body"].partition("\n\n")
+        answer = "\n".join(line for line in body.splitlines() if not line.startswith(">")).strip()
+        if (header != f"💬 **Answer to question** `{request}`"
+                or answer != f"Approve ops-prechange FINAL {payload}"):
+            raise Refused("final-review-proof-unverified")
+        return dict(binding, assignment_comment_id=uuid(assigned["id"]), ship_comment_id=uuid(shipped["id"]),
+                    question_comment_id=uuid(question["id"]), decision_comment_id=decision_id,
+                    decision_request_id=request, decision_author_id=lead_id,
+                    decision_sha256=hashlib.sha256(decision["body"].encode()).hexdigest())
+    except (MeshError, KeyError, TypeError, ValueError, AttributeError):
+        raise Refused("final-review-proof-unverified") from None
 
 
 def selection(plan, author_id, reviewer, lane):
@@ -603,6 +678,8 @@ class Ledger:
         if "retry_of" not in unit:
             return
         previous = self.get(unit["retry_of"])
+        if "final_recovery" in previous["unit"]:
+            raise Refused("final-recovery-cannot-retry")
         native = self.native(previous["id"])
         retry_keys = {"retry_of", *LAUNCHED_RETRY_KEYS}
         original = {k: v for k, v in previous["unit"].items() if k not in retry_keys}
@@ -616,6 +693,10 @@ class Ledger:
         evidence_keys = [key for key in LAUNCHED_RETRY_KEYS if key in unit]
         if len(evidence_keys) > 1:
             raise Refused("retry-only-one-recovery-kind")
+        if "final_review" in unit and (evidence_keys != ["interrupted_native"]
+                                       or "retry_of" in previous["unit"]
+                                       or native["gate"].get("RES_BACKEND") != "server"):
+            raise Refused("final-review-retry-requires-original-server-interruption")
         if evidence_keys:
             key = evidence_keys[0]
             if unit[key] != self.launched_refusal_evidence(previous, key):
@@ -688,19 +769,60 @@ class Ledger:
                     "stdout_sha256": hashlib.sha256(output).hexdigest(),
                     "stderr_sha256": hashlib.sha256(error).hexdigest()}
 
-    def assign(self, unit, assignment):
+    def recovery_existing(self, unit, decision_id):
+        from .ops_prechange_recovery import request_unit
+
+        used = self.db.execute("SELECT id FROM requests WHERE "
+                               "json_extract(unit,'$.final_recovery.decision_comment_id')=?",
+                               (decision_id,)).fetchone()
+        if not used:
+            return None
+        prior = self.get(used["id"])
+        if request_unit(prior["unit"]) != unit:
+            raise Refused("final-recovery-decision-used")
+        return prior
+
+    def check_recovery_use(self, proof):
+        answer = proof["decision_comment_id"]
+        request = proof["decision_request_id"]
+        if self.db.execute(
+                "SELECT 1 FROM requests WHERE json_extract(unit,'$.final_recovery.decision_request_id')=? "
+                "OR json_extract(unit,'$.final_review.decision_request_id')=? "
+                "OR json_extract(unit,'$.blocked_retry.decision_request_id')=? "
+                "OR json_extract(unit,'$.final_review.decision_comment_id')=? "
+                "OR json_extract(unit,'$.blocked_retry.id')=?", (request, request, request, answer, answer)).fetchone():
+            raise Refused("final-recovery-decision-used")
+        if self.db.execute("SELECT 1 FROM requests WHERE "
+                           "json_extract(unit,'$.final_recovery.binding.original_request_id')=?",
+                           (proof["binding"]["original_request_id"],)).fetchone():
+            raise Refused("final-recovery-lineage-used")
+
+    def assign(self, unit, assignment, *, recovery_decision=None, cfg=None, mesh=None):
         with self.transaction():
-            self.validate_retry(unit)
-            prior = self.existing(unit)
-            if prior and "blocked_retry" not in unit:
+            if "final_recovery" in unit or (recovery_decision is not None
+                                           and {"retry_of", "blocked_retry", "final_review"} & unit.keys()):
+                raise Refused("invalid-final-recovery-decision")
+            if recovery_decision is not None and (prior := self.recovery_existing(unit, recovery_decision)):
                 return prior
+            self.validate_retry(unit)
+            if recovery_decision is None and "blocked_retry" not in unit and (
+                    "final_review" not in unit or "retry_of" in unit):
+                if prior := self.existing(unit):
+                    return prior
             # Check history and insert under the same writer lock. Repository path is not a subject pin.
             history = self.history(unit["source"]["id"])
-            if decision := unit.get("blocked_retry"):
+            if final := unit.get("final_review"):
+                previous = self.final_review_previous(unit, final["decision_comment_id"], history,
+                                                      retry_of=unit.get("retry_of"))
+                if (any(final.get(k) != v for k, v in final_review_binding(unit, previous).items())
+                        or final["ship_comment_id"] != previous["comment_id"]
+                        or assignment["agent_id"] == final["decision_author_id"]):
+                    raise Refused("final-review-proof-changed")
+            elif decision := unit.get("blocked_retry"):
                 previous = self.blocked_retry_previous(unit, decision["id"], history)
                 if decision["previous_request_id"] != previous["id"]:
                     raise Refused("blocked-retry-previous-changed")
-            else:
+            elif recovery_decision is None:
                 self.validate_blocked_retry(unit, history)
             # One active request per source. A changed subject never overwrites a launch.
             for previous in history:
@@ -711,6 +833,13 @@ class Ledger:
                         or (native and not native["released"] and not reserve_refusal_settled(native)
                             and (native["phase"] != "claimed" or native["gate"].get("RES_ID")))):
                     raise Refused("source-request-already-active")
+                if recovery_decision is not None and native and native["pid"] is not None:
+                    from .adapters.base import group_alive
+                    if group_alive(native["pid"]):
+                        raise Refused("source-request-already-active")
+            if recovery_decision is not None:
+                from .ops_prechange_recovery import verify
+                unit = verify(cfg, mesh, self, unit, assignment, recovery_decision)
             self.db.execute("INSERT INTO requests(id,source,unit,assignment,state,created) "
                             "VALUES (?,?,?,?,'assigned',?)", (digest(unit), canonical(unit["source"]),
                             canonical(unit), canonical(assignment), time.time()))
@@ -720,11 +849,41 @@ class Ledger:
         return [self.get(row["id"]) for row in self.db.execute(
             "SELECT id FROM requests WHERE json_extract(source,'$.id')=? ORDER BY rowid", (task_id,))]
 
+    def final_review_previous(self, unit, decision_id, history, *, retry_of=None):
+        # assign passes only the original request whose interruption validate_retry proved.
+        same_subject = [row for row in history if row["id"] != retry_of
+                        and review_subject(row["unit"]) == review_subject(unit)]
+        if (any("final_review" in row["unit"] for row in same_subject)
+                or self.db.execute("SELECT 1 FROM requests "
+                                   "WHERE json_extract(unit,'$.final_review.decision_comment_id')=? AND id IS NOT ?",
+                                   (decision_id, retry_of)).fetchone()):
+            raise Refused("final-review-already-used")
+        previous = next((row for row in reversed(same_subject) if row["state"] == "completed"), None)
+        self.verify_final_preliminary(unit, previous)
+        return previous
+
+    def verify_final_preliminary(self, unit, previous):
+        if (previous is None or previous["state"] != "completed" or previous["source"] != unit["source"]
+                or review_subject(previous["unit"]) != review_subject(unit)
+                or not previous["verdict"] or previous["verdict"].splitlines()[0] != "SHIP"
+                or previous["unit"]["criteria"] == unit["criteria"]):
+            raise Refused("final-review-preliminary-required")
+        native = self.native(previous["id"])
+        gate, runtime = native["gate"], native["runtime"] or {}
+        if (previous["assignment"]["agent_id"] == previous["source"]["assignee_id"]
+                or native["phase"] != "end-done" or not native["released"] or not native["pid"]
+                or gate.get("RES_BACKEND") != "server" or gate.get("RELEASE_CONFIRMED") != "1"
+                or not native_consumed(native)
+                or any(runtime.get(k) != previous["assignment"][k] for k in ("family", "profile_id"))):
+            raise Refused("final-review-preliminary-unverified")
+
     def blocked_retry_previous(self, unit, comment_id, history):
         if self.db.execute("SELECT 1 FROM requests WHERE json_extract(unit,'$.blocked_retry.id')=?",
                            (comment_id,)).fetchone():
             raise Refused("blocked-retry-decision-used")
         same_subject = [row for row in history if review_subject(row["unit"]) == review_subject(unit)]
+        if any("final_review" in row["unit"] for row in same_subject):
+            raise Refused("final-review-already-used")
         previous = next((row for row in reversed(same_subject) if row["state"] == "completed"), None)
         if previous is None or previous["verdict"].splitlines()[0] != "BLOCKED":
             raise Refused("subject-already-reviewed")
@@ -903,7 +1062,8 @@ class Ledger:
                 raise Refused("result-without-launch")
             native = self.native(request_id)
             if (not native["pid"] or not native["runtime"] or not native["released"]
-                    or not native_consumed(native)):
+                    or not native_consumed(native)
+                    or ("final_review" in row["unit"] and native["gate"].get("RES_BACKEND") != "server")):
                 raise Refused("result-without-native-receipt")
             self.db.execute("UPDATE requests SET state='result-ready',session_id=?,verdict=? WHERE id=?",
                             (session_id, verdict, request_id))
@@ -999,11 +1159,14 @@ def authorize_server_capacity(ledger, row, owner_mesh):
 
 def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, retry_request=None,
              retry_config_refusal=False, retry_interrupted_native=False, evidence=None, *,
-             base_commit=None, evidence_digest=(), retry_blocked_decision=None):
+             base_commit=None, evidence_digest=(), retry_blocked_decision=None, final_review_decision=None,
+             final_recovery_decision=None):
     available(cfg, caller)
     me = actor(mesh)
     task = unwrap(mesh.task(uuid(task_id)), "task")
     baseline = observe(mesh, task, me["workspace_id"])
+    if baseline["id"] != task_id:
+        raise Refused("source-task-mismatch")
     if me["id"] != baseline["assignee_id"] or me["workspace_id"] != baseline["workspace_id"]:
         raise Refused("source-owner-required")
     if not isinstance(criteria, str) or not 1 <= len(criteria.strip()) <= 16000:
@@ -1015,6 +1178,20 @@ def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, 
         items = mesh_evidence(mesh, baseline, refs)
         unit.update(evidence=items, criteria_sha256=digest(criteria),
                     evidence_sha256=digest([{k: v for k, v in item.items() if k != "content"} for item in items]))
+    recovery_id = None
+    if final_recovery_decision is not None:
+        if any((final_review_decision is not None, retry_blocked_decision is not None,
+                retry_request is not None, retry_config_refusal, retry_interrupted_native)):
+            raise Refused("retry-only-one-recovery-kind")
+        recovery_id = decision_ref(final_recovery_decision, "invalid-final-recovery-decision")
+        if prior := ledger.recovery_existing(unit, recovery_id):
+            return prior
+    if final_review_decision is not None:
+        if retry_blocked_decision is not None or retry_request is not None or retry_config_refusal or retry_interrupted_native:
+            raise Refused("retry-only-one-recovery-kind")
+        decision_id = decision_ref(final_review_decision, "invalid-final-review-decision")
+        previous = ledger.final_review_previous(unit, decision_id, ledger.history(baseline["id"]))
+        unit["final_review"] = mesh_final_review(cfg, mesh, unit, decision_id, previous)
     if retry_blocked_decision is not None:
         if retry_request is not None or retry_config_refusal or retry_interrupted_native:
             raise Refused("retry-only-one-recovery-kind")
@@ -1023,15 +1200,23 @@ def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, 
         unit["blocked_retry"] = mesh_blocked_decision(cfg, mesh, baseline, comment_id, previous)
     if retry_request is not None:
         unit["retry_of"] = retry_request
+        previous = ledger.get(retry_request)
+        if "final_recovery" in previous["unit"]:
+            raise Refused("final-recovery-cannot-retry")
         if retry_config_refusal and retry_interrupted_native:
             raise Refused("retry-only-one-recovery-kind")
         if retry_config_refusal:
-            unit["config_refusal"] = ledger.launched_refusal_evidence(ledger.get(retry_request), "config_refusal")
+            unit["config_refusal"] = ledger.launched_refusal_evidence(previous, "config_refusal")
         if retry_interrupted_native:
-            unit["interrupted_native"] = ledger.launched_refusal_evidence(
-                ledger.get(retry_request), "interrupted_native")
+            unit["interrupted_native"] = ledger.launched_refusal_evidence(previous, "interrupted_native")
+            if final := previous["unit"].get("final_review"):
+                unit["final_review"] = final
         ledger.validate_retry(unit)
-    if retry_blocked_decision is None:
+        if final := unit.get("final_review"):
+            preliminary = ledger.get(final["preliminary_request_id"])
+            if mesh_final_review(cfg, mesh, unit, final["decision_comment_id"], preliminary) != final:
+                raise Refused("final-review-proof-changed")
+    if retry_blocked_decision is None and final_review_decision is None and recovery_id is None:
         if prior := ledger.existing(unit):
             return prior
     # The supported selector can inspect actual author-attempt family for this card.
@@ -1048,7 +1233,7 @@ def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, 
     assignment = selection(picked, me["id"], fresh, reviewer.name)
     if observe(mesh, mesh.task(task_id), me["workspace_id"]) != baseline:
         raise Refused("source-changed")
-    return ledger.assign(unit, assignment)
+    return ledger.assign(unit, assignment, recovery_decision=recovery_id, cfg=cfg, mesh=mesh)
 
 
 def command(argv=None):
@@ -1076,6 +1261,10 @@ def command(argv=None):
     retry.add_argument("--retry-interrupted-native", help="explicit new request after a released Codex turn with only startup events")
     retry.add_argument("--retry-blocked-decision", metavar="comment:UUID",
                        help="explicit one-time retry after a confirmed lead approval and new evidence")
+    retry.add_argument("--final-review-decision", metavar="comment:UUID",
+                       help="explicit one-time final review after a native preliminary SHIP and a confirmed lead approval")
+    retry.add_argument("--final-recovery-decision", metavar="comment:UUID",
+                       help="explicit one-time FINAL recovery after the original and its ordinary retry are released")
     args = p.parse_args(argv)
     retry_request = args.retry_request or args.retry_config_refusal or args.retry_interrupted_native
     if args.evidence and args.action != "dispatch":
@@ -1084,8 +1273,10 @@ def command(argv=None):
         p.error("--evidence-digest requires dispatch")
     if args.base_commit is not None and args.action != "dispatch":
         p.error("--base-commit requires dispatch")
-    if (retry_request or args.retry_blocked_decision is not None) and args.action != "dispatch":
-        p.error("retry flags require dispatch")
+    if args.action != "dispatch" and (retry_request or args.retry_blocked_decision is not None
+                                      or args.final_review_decision is not None
+                                      or args.final_recovery_decision is not None):
+        p.error("retry and final review flags require dispatch")
     if args.historical_gate is not None and args.action != "release":
         p.error("--historical-gate requires release")
     ledger = None
@@ -1121,9 +1312,12 @@ def command(argv=None):
                            retry_request=retry_request, retry_config_refusal=bool(args.retry_config_refusal),
                            retry_interrupted_native=bool(args.retry_interrupted_native), evidence=args.evidence,
                            base_commit=args.base_commit, evidence_digest=args.evidence_digest,
-                           retry_blocked_decision=args.retry_blocked_decision)
+                           retry_blocked_decision=args.retry_blocked_decision,
+                           final_review_decision=args.final_review_decision,
+                           final_recovery_decision=args.final_recovery_decision)
             from .ops_prechange_worker import run
-            row = run(cfg, Path(args.config).expanduser().resolve(), ledger, row, owner_mesh=mesh)
+            if "final_recovery" not in row["unit"] or row["state"] not in {"completed", "refused"}:
+                row = run(cfg, Path(args.config).expanduser().resolve(), ledger, row, owner_mesh=mesh)
         receipt = dict(row)
         if ledger.db.execute("SELECT 1 FROM native_leases WHERE request_id=?", (row["id"],)).fetchone():
             receipt["native"] = ledger.native(row["id"])
