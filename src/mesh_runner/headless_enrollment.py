@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 import tempfile
 import tomllib
+from uuid import UUID
 
 
 PINS_SUFFIX = '.headless-wrapper-pins.json'
@@ -21,6 +23,47 @@ SUPERVISOR = 'supervisor'
 
 class EnrollmentRefused(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class TaskRoute:
+    binary: str
+    task_ids: frozenset[str]
+
+
+def parse_task_routes(admission: dict, agents: list[dict], *, guarded: bool) -> dict[str, TaskRoute]:
+    if 'headless_task_routes' not in admission:
+        return {}
+    raw = admission['headless_task_routes']
+    brokers = admission.get('broker_sockets')
+    reason = 'headless-task-route-invalid'
+    if not guarded or not isinstance(raw, dict) or not raw or not isinstance(brokers, dict):
+        raise EnrollmentRefused(reason)
+    routes = {}
+    for name, spec in raw.items():
+        matching = [lane for lane in agents if lane.get('name') == name]
+        if (name not in brokers or len(matching) != 1
+                or not isinstance(spec, dict) or spec.keys() != {'binary', 'task_ids'}):
+            raise EnrollmentRefused(reason)
+        lane = matching[0]
+        if lane.get('launch_mode', '') not in ('', 'interactive'):
+            raise EnrollmentRefused(reason)
+        alt = lane.get('alt', {})
+        if lane.get('harness') != 'codex' and (not isinstance(alt, dict) or not isinstance(alt.get('codex'), dict)):
+            raise EnrollmentRefused(reason)
+        binary, task_ids = spec['binary'], spec['task_ids']
+        if (not isinstance(binary, str) or not Path(binary).is_absolute()
+                or not isinstance(task_ids, list) or not task_ids):
+            raise EnrollmentRefused(reason)
+        try:
+            if any(not isinstance(task_id, str) or str(UUID(task_id)) != task_id for task_id in task_ids):
+                raise ValueError()
+        except ValueError:
+            raise EnrollmentRefused(reason) from None
+        if len(set(task_ids)) != len(task_ids):
+            raise EnrollmentRefused(reason)
+        routes[name] = TaskRoute(binary, frozenset(task_ids))
+    return routes
 
 
 def verify(config_raw: bytes, config_path: Path) -> str | None:
@@ -43,8 +86,12 @@ def verify_enrollment(config_raw: bytes, config_path: Path) -> tuple[str, dict] 
     if not isinstance(agents, list) or any(not isinstance(lane, dict) for lane in agents):
         raise EnrollmentRefused('headless-enrollment-invalid')
     guarded = 'lane_write_boundary' in runner
+    task_only = parse_task_routes(admission, agents, guarded=guarded)
     lanes = {}
     for name in brokers:
+        if name in task_only:
+            lanes[name] = {'harness': 'codex', 'binary': task_only[name].binary}
+            continue
         matching = [lane for lane in agents if lane.get('name') == name]
         if len(matching) != 1:
             raise EnrollmentRefused('headless-route-mismatch')

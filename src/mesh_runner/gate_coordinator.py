@@ -285,6 +285,8 @@ class GateCoordinator:
         only a harness the agent lists in ``task_route_harnesses`` AND configures under ``alt`` is honoured;
         the lane's global route (env command, pins) is untouched for every other card. Unknown/unlisted -> ''."""
         r = self.runner
+        if r.headless_task_route(task_id) is not None:
+            return "codex"
         refused = self._call("_refusal_route", self.refusal_route, task_id)
         if refused:
             return refused
@@ -635,7 +637,7 @@ class GateCoordinator:
     def launch_ready(self, a: Attempt, env: dict[str, str], expect: tuple[str, ...]) -> bool:
         """Filesystem observation only; no child, provider call or new attempt on a hold."""
         r = self.runner
-        adapter = r.adapter_for(r._routed_harness)
+        adapter = r.task_adapter(r._routed_harness, a.task_id)
         binary = adapter.binary
         additional_binaries = ()
         required_files = (Path(__file__).with_name("spawn_gate.py"),)
@@ -1352,7 +1354,7 @@ class GateCoordinator:
         model/effort marks, the native tail of an interactive wrapper; the same on every lane that
         launches the same flags and model."""
         r = self.runner
-        adapter = r.adapter_for(harness)
+        adapter = r.task_adapter(harness, task_id)
         try:
             argv = adapter.start_config_argv()
             argv = self._call("_with_override_marks", self._life_coord().with_override_marks, adapter, argv, task_id, harness)
@@ -2613,6 +2615,8 @@ class GateCoordinator:
             if adapter is None:
                 r._launch_obs.pop(task_id, None)
                 return None
+            if r.headless_task_route(task_id) is not None:
+                adapter = r.task_adapter(harness, task_id)
             sid = attempt.session_id if attempt else ""
             use_resume = bool(attempt and sid and attempt.harness == harness)
             argv = (adapter.resume_argv if use_resume else adapter.start_argv)(

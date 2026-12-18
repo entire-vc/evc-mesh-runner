@@ -9,8 +9,8 @@ roots, identities or operations.
 ## Host configuration and trust
 
 Opt in at supervisor startup. Each key in `broker_sockets` is an exact `[[agents]]`
-name whose stanza sets `launch_mode = "headless"`. Values are the same filesystem
-socket paths the host broker binds for those lanes.
+name. Values are the filesystem socket paths the host broker binds for those lanes.
+A lane can enroll as headless or use the supervisor write boundary for its broker route.
 
 ```toml
 [runner.artifact_peer_admission]
@@ -85,6 +85,31 @@ enrolled lane its exact broker socket through `lane_unix_sockets` and place the
 Runner query socket in private state. Include the inspected route pins and policy
 digests in the reviewed dispatch binding. The broker proof for a guarded
 headless process also requires kernel confirmation of the lane write boundary.
+
+### Headless Codex for specific tasks on an interactive lane
+
+Keep the existing lane stanza and Codex harness configuration. With the verified
+`lane_write_boundary` and an exact broker grant for the lane, add the following
+table. Use the full Mesh task UUIDs that may run through the headless route.
+
+```toml
+[runner.artifact_peer_admission.headless_task_routes.Builder]
+binary = "/opt/example/codex-headless"
+task_ids = ["00000000-0000-4000-8000-000000000001"]
+```
+
+The pin file entry for this lane uses `routes.codex` with that exact dispatcher
+path, the dispatcher's SHA-256, and `"confinement": "supervisor"`. The dispatcher
+execs the reviewed native Codex entrypoint inside the supervisor's boundary.
+Protect the dispatcher and its native target under the signed host plan.
+
+Enrolled work and review tasks use the configured Codex profile and the ordinary
+headless turn and peer protocols. Other tasks keep their normal harness and mode.
+Peer registration on this broker route is limited to the configured task UUIDs.
+The broker must still enforce the physical checkout and object allowlists, and
+the artifact read must use the lane's own Mesh identity. The Runner event
+`headless_task_route` records the selected profile, confinement and wrapper digest.
+Changing the task list or pin requires a newly admitted startup.
 
 Keep the signed release's usual `ProgramArguments`. With peer admission enabled,
 the release preflight (`launch_guard.py --check`) and ordinary launch verify the

@@ -244,7 +244,8 @@ class AttemptLifecycle:
             "workspace_id": (r.me or {}).get("workspace_id") or "",
             "observed_assignee": holder,
             "classification": "owned" if holder and holder == r.agent_id else "unknown",
-            "launch_mode": r.launch_mode, "source": "runner_admission"}))
+            "launch_mode": "headless" if r.headless_task_route(a.task_id) else r.launch_mode,
+            "source": "runner_admission"}))
         if previous:
             reason += f" after {previous['previous_state']}" + (f": {previous['previous_note'][:80]}"
                                                                  if previous["previous_note"] else "")
@@ -677,6 +678,17 @@ class AttemptLifecycle:
         launch_harness = routed if rebind_harness else a.harness
         write_policy = getattr(r, "_lane_write_policy", None)
         pinned_routes = r.cfg.headless_route_pins.get(r.agent.name)
+        admission = r.cfg.artifact_peer_admission
+        task_only = admission is not None and r.agent.name in admission.headless_task_routes
+        task_route = r.headless_task_route(a.task_id)
+        if task_only:
+            if task_route is None:
+                pinned_routes = None
+            elif (routed != "codex" or launch_harness != "codex" or a.mode not in ("work", "review")
+                  or metadata or write_policy is None or not pinned_routes
+                  or self._call("_artifact_peer_producer", self.artifact_peer_producer) is None):
+                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "headless-task-route-unverified", expect)
+                return False
         gate = self._call("_gate_of", self._gate_coord().gate_of, a)
         protected_review = None
         host_bridge = None
@@ -831,7 +843,7 @@ class AttemptLifecycle:
             else:
                 r.store.update(a, harness=routed)
             a = r.store.get(a.id) or a
-        adapter = r.adapter_for(a.harness)
+        adapter = r.task_adapter(a.harness, a.task_id)
         interactive_driver = isinstance(adapter, interactive.InteractiveAdapter)
         if protected_review is not None and (
                 (subscription_review and (api_route or not isinstance(adapter, adapters_agy.AgyAdapter)))
@@ -1120,7 +1132,9 @@ class AttemptLifecycle:
                 adapters_base.interrupt_group(proc.pid, signal.SIGTERM)
                 r.procs.pop(a.id, None)
                 raise RuntimeError("attempt state changed while starting; session stopped")
-            producer = self._call("_artifact_peer_producer", self.artifact_peer_producer)
+            producer = None
+            if not task_only or task_route is not None:
+                producer = self._call("_artifact_peer_producer", self.artifact_peer_producer)
             isolated = getattr(r, "isolated_operation", None)
             if interactive_driver and adapter.fresh_pane and (producer is not None or isolated is not None):
                 pane = artifact_peer.PaneDelivery(
@@ -1404,6 +1418,9 @@ class AttemptLifecycle:
         reason = self._call("_record_launch", self.record_launch, a, resume, intent["token"])
         # ``delivery`` pairs this start with an unsent end of the same launch (prompt_unsent_reconciled)
         r.emit("resume" if resume else "start", a, title=a.title[:120], session=sid, delivery=intent["token"])
+        if task_route is not None:
+            r.emit("headless_task_route", a, harness=a.harness, profile=adapter.profile,
+                   wrapper_sha256=pinned_routes[a.harness]["sha256"], confinement="supervisor")
         self._call("_keep_launch_home", self.keep_launch_home, a, env)
         r._lane_route[a.id] = lane_route
         if r.observations is not None:
@@ -1611,7 +1628,7 @@ class AttemptLifecycle:
                                    float(report.get("progress_at") or started), bool(report.get("external_wait")),
                                    float(report.get("updated") or 0), bool(report.get("held")),
                                    float(report.get("released_at") or 0))
-        if isinstance(r.adapter_for(a.harness), interactive.InteractiveAdapter):
+        if isinstance(r.task_adapter(a.harness, a.task_id), interactive.InteractiveAdapter):
             if started < r._boot:
                 return None                  # a driver of an older runner reports nothing: cannot be judged
             return watchdog.Signal("driver", "launcher", started)
@@ -1643,7 +1660,7 @@ class AttemptLifecycle:
         r.store.event(a.id, "watchdog", reason)
         r.store.event(a.id, "kill", f"turn watchdog: {reason}")
         self._call("_kill", self.kill, a)                        # the driver first: no process may type into the session after this
-        if isinstance(r.adapter_for(a.harness), interactive.InteractiveAdapter):
+        if isinstance(r.task_adapter(a.harness, a.task_id), interactive.InteractiveAdapter):
             self._call("_close_window", self.close_window, a)
 
     def watchdog_recorded(self, a: Attempt) -> bool:
