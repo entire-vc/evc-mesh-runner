@@ -57,14 +57,18 @@ def decision(cfg, mesh, source, answer_id):
     asked, answered = immutable(question), immutable(answer)
     roster, leads = project_leads(cfg, mesh, source["workspace_id"])
     lead = answer["author_id"]
+    owner = source["assignee_id"]
+    source_lead = leads.get(source["project_id"])
+    # The recovery question must come from the owner. If the owner is also
+    # the source lead, the ordinary FINAL contract allows another configured lead.
+    eligible_lead = lead == source_lead or (owner == source_lead and lead in leads.values())
     header, _, body = answer["body"].partition("\n\n")
     approval = "\n".join(line for line in body.splitlines() if not line.startswith(">")).strip()
     prefix = "Approve ops-prechange FINAL recovery "
     if (header != f"💬 **Answer to question** `{request_id}`" or not approval.startswith(prefix)
             or answer["metadata"]["command"] != "answer_decision" or answered <= asked
-            or lead != leads.get(source["project_id"]) or lead == source["assignee_id"]
-            or roster[lead] != answer["author_name"]
-            or question["author_id"] != source["assignee_id"]):
+            or not eligible_lead or lead == owner or roster[lead] != answer["author_name"]
+            or question["author_id"] != owner):
         raise Refused("final-recovery-decision-unverified")
     raw = approval.removeprefix(prefix)
     binding = shaped(json.loads(raw), "version", "task_id", "owner_id", "original_request_id",
