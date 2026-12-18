@@ -35,6 +35,8 @@ COMMENT = "00000003-1111-4111-8111-111111111111"
 EVIDENCE_TASK = "00000004-1111-4111-8111-111111111111"
 EVIDENCE_PROJECT = "00000005-1111-4111-8111-111111111111"
 LEAD = "00000006-1111-4111-8111-111111111111"
+CODEX_STARTUP = (f'{{"type":"thread.started","thread_id":"{SESSION}"}}\n'
+                 '{"type":"turn.started"}\n').encode()
 
 
 def card():
@@ -567,7 +569,11 @@ class HTTPRepository(Repository):
         self.comments = []
         self.other_comments = []
         self.other_workspace = WORKSPACE
+        self.extra_tasks = {}
+        self.extra_comments = {}
+        self.reservations = {}
         self.comment_keys = set()
+        self.post_stamps = None
         self.artifact = None
         self.artifact_bytes = b""
         self.permits = []
@@ -581,6 +587,11 @@ class HTTPRepository(Repository):
             def do_GET(self):
                 fixture.calls.append(("GET", self.path))
                 path = urlsplit(self.path).path
+                task_read = next((task for tid, task in fixture.extra_tasks.items()
+                                  if path == f"/api/v1/tasks/{tid}"), None)
+                comments = next((rows for tid, rows in fixture.extra_comments.items()
+                                 if path == f"/api/v1/tasks/{tid}/comments"), None)
+                reservation = fixture.reservations.get(path)
                 if path != "/storage" and self.headers.get("X-Agent-Key") not in {
                     "fixture-owner-key", "fixture-reviewer-key",
                 }:
@@ -604,6 +615,16 @@ class HTTPRepository(Repository):
                     data = dict(items=fixture.comments, total_pages=1)
                 elif path == f"/api/v1/tasks/{EVIDENCE_TASK}/comments":
                     data = dict(items=fixture.other_comments, total_pages=1)
+                elif task_read is not None:
+                    data = task_read
+                elif comments is not None:
+                    data = dict(items=comments, total_pages=1)
+                elif reservation is not None:
+                    if (self.headers["X-Agent-Key"] != "fixture-reviewer-key"
+                            or urlsplit(self.path).query != f"resource_owner_workspace_id={WORKSPACE}"):
+                        self.send_error(403)
+                        return
+                    data = reservation
                 elif fixture.artifact and path == f"/api/v1/artifacts/{fixture.artifact['id']}":
                     data = dict(artifact=fixture.artifact)
                 elif fixture.artifact and path == f"/api/v1/artifacts/{fixture.artifact['id']}/download":
@@ -611,7 +632,8 @@ class HTTPRepository(Repository):
                 elif path == f"/api/v1/workspaces/{WORKSPACE}/team":
                     data = dict(agents=[dict(id=REVIEWER, name="reviewer")], humans=[])
                 elif path == f"/api/v1/workspaces/{WORKSPACE}/agents":
-                    data = dict(items=[dict(id=LEAD, name="lead"), dict(id=OWNER, name="owner")])
+                    data = dict(items=[dict(id=LEAD, name="lead"), dict(id=OWNER, name="owner"),
+                                       dict(id=REVIEWER, name="reviewer")])
                 elif path == "/storage":
                     if self.headers.get("X-Agent-Key") or self.headers.get("Authorization"):
                         self.send_error(400)
@@ -650,17 +672,23 @@ class HTTPRepository(Repository):
                     self.end_headers()
                     self.wfile.write(payload)
                     return
-                if self.path != f"/api/v1/tasks/{TASK}/comments":
+                task_id = self.path.removeprefix("/api/v1/tasks/").removesuffix("/comments")
+                if self.path != f"/api/v1/tasks/{task_id}/comments" or (
+                        task_id != TASK and task_id not in fixture.extra_comments):
                     self.send_error(405)
                     return
+                rows = fixture.comments if task_id == TASK else fixture.extra_comments[task_id]
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 key = self.headers.get("Idempotency-Key")
                 if key not in fixture.comment_keys:
                     fixture.comment_keys.add(key)
-                    fixture.comments.append(dict(id=str(uuid4()), task_id=TASK, body=data["body"],
-                        created_at="2026-01-01T00:01:00Z",
-                        author_id=OWNER if self.headers.get("X-Agent-Key") == "fixture-owner-key" else fixture.reviewer_id))
-                payload = json.dumps(fixture.comments[-1] if fixture.comments else {"idempotent_reused": True}).encode()
+                    owner = self.headers.get("X-Agent-Key") == "fixture-owner-key"
+                    stamp = next(fixture.post_stamps) if fixture.post_stamps else "2026-01-01T00:01:00Z"
+                    rows.append(dict(id=str(uuid4()), task_id=task_id, body=data["body"],
+                        created_at=stamp, updated_at=stamp, metadata=data.get("metadata", {}),
+                        author_type="agent", author_name="owner" if owner else "reviewer",
+                        author_id=OWNER if owner else fixture.reviewer_id))
+                payload = json.dumps(rows[-1] if rows else {"idempotent_reused": True}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
@@ -719,6 +747,31 @@ class HTTPRepository(Repository):
                              f"Diff SHA256: {pins['diff_sha256']}")
         self.comments.append(decision)
         return decision
+
+    def comment(self, body, author_id, author_name, minute, **metadata):
+        created = f"2026-01-01T00:{minute:02}:00Z"
+        row = dict(id=str(uuid4()), task_id=TASK, body=body, author_id=author_id,
+                   author_type="agent", author_name=author_name, created_at=created,
+                   updated_at=created, metadata=metadata)
+        self.comments.append(row)
+        return row
+
+    def approve_final(self, previous, criteria, **changes):
+        request = str(uuid4())
+        binding = dict(task_id=TASK, preliminary_request_id=previous["id"],
+                       preliminary_criteria_sha256=review.digest(previous["unit"]["criteria"]),
+                       final_criteria_sha256=review.digest(criteria),
+                       subject_sha256=review.digest(review.review_subject(previous["unit"])))
+        binding.update(changes)
+        payload = review.canonical(binding)
+        question = self.comment(
+            f"❔ **Question to lead** · request `{request}`\n\nFinalize ops-prechange {payload}",
+            OWNER, "owner", 3, command="ask_agent", decision_request_id=request)
+        answer = self.comment(
+            f"💬 **Answer to question** `{request}`\n\n> Finalize ops-prechange …\n\n"
+            f"Approve ops-prechange FINAL {payload}",
+            LEAD, "lead", 4, command="answer_decision", answers=request)
+        return question, answer
 
     def dispatch(self, **kwargs):
         return review.dispatch(self.cfg, self.owner, self.mesh, self.ledger, TASK,
@@ -891,10 +944,277 @@ class BlockedDecisionTests(HTTPRepository):
                     self.dispatch(evidence=refs, retry_blocked_decision=f"comment:{COMMENT}")
 
 
+class FinalReviewTests(HTTPRepository):
+    def test_final_recovery_flag_reaches_dispatch_validation(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with patch("mesh_runner.config.load", return_value=self.cfg), redirect_stdout(StringIO()) as out:
+            status = review.command([
+                "dispatch", "--config", "config.toml", "--agent", "owner", "--task", TASK,
+                "--repository", str(self.repo), "--commit", self.commit,
+                "--criteria", "Check final controls.", "--file", f"install.py={self.files['install.py']}",
+                "--final-recovery-decision", "invalid",
+            ])
+        self.assertEqual(status, 3)
+        self.assertEqual(json.loads(out.getvalue())["reason"], "invalid-final-recovery-decision")
+
+    final_criteria = "Review the complete package before installation."
+
+    def preliminary(self, verdict="SHIP", **kwargs):
+        row = self.dispatch(**kwargs)
+        rid = row["id"]
+        self.ledger.claim(rid)
+        self.ledger.gate_intent(rid, "reserve", "f" * 64)
+        self.ledger.gate_receipt(rid, "reserve", dict(
+            RES_BACKEND="server", RES_ID="fixture", RES_PROFILE=assignment()["profile_id"],
+            RES_OPS_PRECHANGE_BINDING="reviewer", RES_OPS_PRECHANGE_RESOURCE_WORKSPACE=WORKSPACE,
+            ACCOUNT_CAPACITY_READY="1"), True)
+        self.ledger.bind_server_permit(rid, self.ledger.native(rid), "5")
+        self.ledger.gate_intent(rid, "admit", "f" * 64)
+        self.ledger.gate_receipt(rid, "admit", dict(
+            RES_CONSUMED="1", RES_GENERATION="5", RES_ADMITTED="1"), True)
+        self.ledger.bind_runtime(rid, dict(family="claude", profile_id="claude/subscription"))
+        self.ledger.spawned(rid, 10)
+        self.ledger.gate_intent(rid, "end", "f" * 64)
+        self.ledger.gate_receipt(rid, "end", {"RELEASE_CONFIRMED": "1"}, True)
+        row = self.ledger.save_result(rid, REVIEWER, SESSION, verdict)
+        assigned = self.comment("[runner] PRE-CHANGE assignment " + review.canonical(dict(
+            request_id=rid, reviewer=row["assignment"], subject=row["unit"]["subject"],
+            criteria_sha256=review.digest(row["unit"]["criteria"]))), REVIEWER, "reviewer", 1,
+            source="mesh-runner")
+        shipped = self.comment(review.result_body(row), REVIEWER, "reviewer", 2)
+        return self.ledger.delivered(rid, shipped), assigned, shipped
+
+    def final(self, decision=None, *, ledger=None, files=None, **changes):
+        if decision:
+            changes["final_review_decision"] = "comment:" + decision["id"]
+        return review.dispatch(self.cfg, self.owner, self.mesh, ledger or self.ledger,
+                               TASK, self.repo, self.commit, self.files if files is None else files, self.final_criteria,
+                               **changes)
+
+    def assign_final_codex(self, **dispatch_args):
+        previous, _, _ = self.preliminary(base_commit=dispatch_args.get("base_commit"))
+        _, decision = self.approve_final(previous, self.final_criteria)
+        self.selector.write_text(self.selector.read_text().replace(
+            "'author_family': 'codex'", "'author_family': 'claude'").replace(
+            "'family': 'claude', 'profile_id': 'claude/subscription'",
+            "'family': 'codex', 'profile_id': 'codex/subscription'"))
+        return self.final(decision, **dispatch_args), decision
+
+    def interrupt_final(self, final, *, backend="server", released=True):
+        rid = final["id"]
+        self.ledger.claim(rid)
+        self.ledger.gate_intent(rid, "reserve", "f" * 64)
+        self.ledger.gate_receipt(rid, "reserve", dict(
+            RES_BACKEND=backend, RES_ID="fixture", RES_PROFILE=final["assignment"]["profile_id"],
+            RES_OPS_PRECHANGE_BINDING="reviewer", RES_OPS_PRECHANGE_RESOURCE_WORKSPACE=WORKSPACE,
+            ACCOUNT_CAPACITY_READY="1"), True)
+        if backend == "server":
+            self.ledger.bind_server_permit(rid, self.ledger.native(rid), "5")
+        self.ledger.gate_intent(rid, "admit", "f" * 64)
+        self.ledger.gate_receipt(rid, "admit", dict(
+            RES_CONSUMED="1", RES_GENERATION=review.native_generation(self.ledger.native(rid)),
+            RES_ADMITTED="1"), True)
+        self.ledger.bind_runtime(rid, dict(family="codex", profile_id="codex/subscription"))
+        log = self.root / "logs" / ("ops-prechange-" + rid + ".jsonl")
+        log.parent.mkdir(exist_ok=True)
+        for path in (log, log.with_suffix(".stderr")):
+            path.touch(mode=0o600)
+        # mock: external Codex boundary producing only startup events before refusing.
+        with log.open("wb") as out:
+            proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdout.buffer.write("
+                                     + repr(CODEX_STARTUP) + "); sys.exit(1)"],
+                                    stdout=out, start_new_session=True)
+            self.ledger.spawned(rid, proc.pid)
+            self.assertEqual(proc.wait(timeout=10), 1)
+        self.ledger.gate_intent(rid, "end", "f" * 64)
+        if released:
+            self.ledger.gate_receipt(rid, "end", {"RELEASE_CONFIRMED": "1"}, True)
+        self.ledger.fail(rid, "native-execution-refused")
+        return self.ledger.get(rid)
+
+    def retry_final(self, row, **changes):
+        return self.final(retry_request=row["id"], retry_interrupted_native=True, **changes)
+
+    def test_interrupted_final_reuses_authenticated_proof_and_gets_a_new_lease(self):
+        base = self.merge_candidate()
+        kwargs = dict(base_commit=base, evidence=self.set_evidence())
+        assigned, decision = self.assign_final_codex(**kwargs)
+        original = self.interrupt_final(assigned)
+        native_before = self.ledger.native(original["id"])
+
+        retry = self.retry_final(original, **kwargs)
+        self.assertNotEqual(retry["id"], original["id"])
+        self.assertEqual(retry["id"], review.digest(retry["unit"]))
+        self.assertEqual(retry["unit"]["retry_of"], original["id"])
+        self.assertEqual(retry["unit"]["interrupted_native"]["classification"], "codex-startup-only-v1")
+        self.assertEqual({key: value for key, value in retry["unit"].items()
+                          if key not in {"retry_of", "interrupted_native"}}, original["unit"])
+        self.ledger.claim(retry["id"])
+        self.assertNotEqual(self.ledger.native(retry["id"])["lease_id"], native_before["lease_id"])
+        self.selector.unlink()
+        self.assertEqual(self.retry_final(original, **kwargs), self.ledger.get(retry["id"]))
+        self.assertEqual(self.ledger.get(original["id"]), original)
+        self.assertEqual(self.ledger.native(original["id"]), native_before)
+        with self.assertRaisesRegex(review.Refused, "final-review-already-used"):
+            self.final(decision, **kwargs)
+
+    def test_interrupted_final_refuses_unsettled_reservation_and_saved_results(self):
+        assigned, _ = self.assign_final_codex()
+        original = self.interrupt_final(assigned, released=False)
+        with self.assertRaisesRegex(review.Refused, "retry-requires-settled-codex-interruption"):
+            self.retry_final(original)
+        self.ledger.gate_receipt(original["id"], "end", {"RELEASE_CONFIRMED": "1"}, True)
+        for field in ("session_id", "verdict", "comment_id"):
+            with self.subTest(field=field):
+                self.ledger.db.execute(f"UPDATE requests SET {field}=? WHERE id=?", (SESSION, original["id"]))
+                with self.assertRaisesRegex(review.Refused, "retry-requires-settled-codex-interruption"):
+                    self.retry_final(original)
+                self.ledger.db.execute(f"UPDATE requests SET {field}=NULL WHERE id=?", (original["id"],))
+        self.assertEqual(len(self.ledger.history(TASK)), 2)
+
+    def test_interrupted_final_refuses_local_reservation(self):
+        assigned, _ = self.assign_final_codex()
+        original = self.interrupt_final(assigned, backend="local")
+        with self.assertRaisesRegex(review.Refused, "final-review-retry-requires-original-server-interruption"):
+            self.retry_final(original)
+
+    def test_interrupted_final_refuses_changed_proof_pins_and_evidence(self):
+        base = self.merge_candidate()
+        refs = self.set_evidence()
+        kwargs = dict(base_commit=base, evidence=refs)
+        assigned, decision = self.assign_final_codex(**kwargs)
+        original = self.interrupt_final(assigned)
+        extra_pin = hashlib.sha256((self.repo / "side.txt").read_bytes()).hexdigest()
+        for changed in (dict(files=self.files | {"side.txt": extra_pin}),
+                        dict(base_commit=None), dict(evidence=refs[:1])):
+            with self.subTest(changed=changed), self.assertRaisesRegex(review.Refused, "released-unlaunched"):
+                self.retry_final(original, **(kwargs | changed))
+        decision["body"] += "\nChanged scope."
+        with self.assertRaisesRegex(review.Refused, "final-review-proof-unverified"):
+            self.retry_final(original, **kwargs)
+        self.assertEqual(len(self.ledger.history(TASK)), 2)
+
+    def test_interrupted_final_race_assigns_once_and_retry_cannot_be_retried(self):
+        assigned, _ = self.assign_final_codex()
+        original = self.interrupt_final(assigned)
+        unit = dict(original["unit"], retry_of=original["id"], interrupted_native=
+                    self.ledger.launched_refusal_evidence(original, "interrupted_native"))
+        barrier = threading.Barrier(2)
+
+        def assign():
+            ledger = review.Ledger(self.ledger.path)
+            try:
+                barrier.wait(timeout=10)
+                return ledger.assign(unit, original["assignment"])
+            finally:
+                ledger.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = list(pool.map(lambda _: assign(), range(2)))
+        self.assertEqual(first, second)
+        self.assertEqual(len(self.ledger.history(TASK)), 3)
+        self.assertEqual(self.retry_final(original), first)
+        interrupted_retry = self.interrupt_final(first)
+        with self.assertRaisesRegex(review.Refused, "final-review-retry-requires-original-server-interruption"):
+            self.retry_final(interrupted_retry)
+        self.assertEqual(self.retry_final(original), interrupted_retry)
+        self.assertEqual(len(self.ledger.history(TASK)), 3)
+
+    def test_final_review_binds_verified_predecessor_and_refuses_reuse(self):
+        previous, assigned, shipped = self.preliminary()
+        with self.assertRaisesRegex(review.Refused, "subject-already-reviewed"):
+            self.final()
+        _, decision = self.approve_final(previous, self.final_criteria)
+        final = self.final(decision)
+        self.assertEqual(final["state"], "assigned")
+        self.assertEqual(final["source"], previous["source"])
+        self.assertEqual(final["unit"]["subject"], previous["unit"]["subject"])
+        binding = final["unit"]["final_review"]
+        self.assertEqual(binding["preliminary_request_id"], previous["id"])
+        self.assertEqual(binding["preliminary_criteria_sha256"], review.digest(previous["unit"]["criteria"]))
+        self.assertEqual(binding["final_criteria_sha256"], review.digest(self.final_criteria))
+        self.assertEqual(binding["assignment_comment_id"], assigned["id"])
+        self.assertEqual(binding["ship_comment_id"], shipped["id"])
+        self.assertEqual(binding["decision_comment_id"], decision["id"])
+        self.assertEqual(final["id"], review.digest(final["unit"]))
+        with self.assertRaisesRegex(review.Refused, "final-review-already-used"):
+            self.final(decision)
+
+    def test_altered_mesh_proof_cannot_authorize_final_review(self):
+        previous, assigned, shipped = self.preliminary()
+        question, decision = self.approve_final(previous, self.final_criteria)
+        for item, changes in (
+            (assigned, {"author_id": OWNER}), (assigned, {"body": assigned["body"] + " "}),
+            (shipped, {"author_id": OWNER}), (shipped, {"body": shipped["body"] + " "}),
+            (shipped, {"task_id": EVIDENCE_TASK}), (question, {"author_id": REVIEWER}),
+            (decision, {"author_type": "user"}), (decision, {"author_id": REVIEWER}),
+            (decision, {"task_id": EVIDENCE_TASK}), (decision, {"metadata": {}}),
+            (decision, {"updated_at": "2026-01-01T00:05:00Z"}),
+            (decision, {"body": decision["body"].replace(" FINAL ", " BLOCKED retry ")}),
+        ):
+            with self.subTest(item=item["id"], changes=changes), patch.dict(item, changes):
+                with self.assertRaisesRegex(review.Refused, "final-review-proof-unverified"):
+                    self.final(decision)
+        self.assertEqual(len(self.ledger.history(TASK)), 1)
+        self.assertEqual(self.final(decision)["state"], "assigned")
+
+    def test_decision_must_pin_the_source_request_both_criteria_and_whole_subject(self):
+        base = self.merge_candidate()
+        self.files["side.txt"] = hashlib.sha256((self.repo / "side.txt").read_bytes()).hexdigest()
+        previous, _, _ = self.preliminary(base_commit=base)
+        head, base, diff, files = review.review_subject(previous["unit"])
+        cases = [
+            {"task_id": EVIDENCE_TASK}, {"preliminary_request_id": "0" * 64},
+            {"preliminary_criteria_sha256": "0" * 64}, {"final_criteria_sha256": "0" * 64},
+        ]
+        for pins in [(head, "0" * 40, diff, files), (head, base, "0" * 64, files),
+                     *((head, base, diff, dict(files, **{path: "0" * 64})) for path in files)]:
+            cases.append({"subject_sha256": review.digest(pins)})
+        for changed in cases:
+            with self.subTest(changed=changed):
+                _, decision = self.approve_final(previous, self.final_criteria, **changed)
+                with self.assertRaisesRegex(review.Refused, "final-review-proof-unverified"):
+                    self.final(decision, base_commit=base)
+        _, decision = self.approve_final(previous, self.final_criteria)
+        with self.assertRaisesRegex(review.Refused, "final-review-preliminary-required"):
+            self.final(decision)
+        with patch.dict(self.source, id=EVIDENCE_TASK):
+            with self.assertRaisesRegex(review.Refused, "source-task-mismatch"):
+                self.final(decision, base_commit=base)
+        self.assertEqual(self.final(decision, base_commit=base)["state"], "assigned")
+
+    def test_final_review_requires_ship_even_with_exact_lead_decision(self):
+        previous, _, _ = self.preliminary(verdict="BLOCKED")
+        _, decision = self.approve_final(previous, self.final_criteria)
+        with self.assertRaisesRegex(review.Refused, "final-review-preliminary-required"):
+            self.final(decision)
+
+    def test_concurrent_distinct_approvals_consume_one_final_slot(self):
+        self.cfg.project_leads = {PROJECT: OWNER, EVIDENCE_PROJECT: "lead"}
+        previous, _, _ = self.preliminary()
+        decisions = [self.approve_final(previous, self.final_criteria)[1] for _ in range(2)]
+        barrier = threading.Barrier(2)
+
+        def submit(decision):
+            ledger = review.Ledger(self.ledger.path)
+            try:
+                barrier.wait(timeout=10)
+                return self.final(decision, ledger=ledger)["state"]
+            except review.Refused as exc:
+                return str(exc)
+            finally:
+                ledger.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(list(pool.map(submit, decisions)), ["assigned", "final-review-already-used"])
+        self.assertEqual(len(self.ledger.history(TASK)), 2)
+
+
 class ConfigRefusalRecoveryTests(HTTPRepository):
     ERROR = b'Error loading config.toml: invalid transport\nin `mcp_servers."cua_repl"`\n\n'
-    STARTUP = (f'{{"type":"thread.started","thread_id":"{SESSION}"}}\n'
-               '{"type":"turn.started"}\n').encode()
+    STARTUP = CODEX_STARTUP
 
     def failed_native(self):
         unit = self.unit()

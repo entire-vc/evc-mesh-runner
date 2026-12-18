@@ -232,6 +232,8 @@ def execute(cfg, ledger, request_id, phase):
     path, _, code_sha = configured_gate(reviewer)
     # Release is still available after source changes, pauses or a worker crash.
     if phase != "end":
+        if (recovery := row["unit"].get("final_recovery")) and code_sha != recovery["binding"]["gate"]["sha256"]:
+            raise Refused("final-recovery-gate-changed")
         available(cfg, reviewer)
         mesh = client(cfg, reviewer)
         me = actor(mesh)

@@ -1,5 +1,7 @@
 """Native CLI and HTTP boundary tests, using real adapters, Git and SQLite."""
+from concurrent.futures import ThreadPoolExecutor
 import copy
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -12,6 +14,7 @@ import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from mesh_runner import ops_prechange as review
 from mesh_runner import ops_prechange_worker as worker
@@ -84,7 +87,8 @@ class HostAdmissionTests(Repository):
 
 
 class DeliveryTests(HTTPRepository):
-    def interrupted_native(self, is_error=False, environment=None, heartbeat=False, *, assign=True):
+    def interrupted_native(self, is_error=False, environment=None, heartbeat=False, *, assign=True,
+                           server=False):
         family = "codex" if heartbeat else "claude"
         if heartbeat:
             selector = self.selector.read_text()
@@ -120,7 +124,7 @@ sid=sys.argv[sys.argv.index('--session-id')+1]
         external = self.root / "account-gate.py"
         # mock: external boundary — configured account-gate process only.
         # The worker, bridge, HTTP client, adapters and SQLite journal execute unchanged.
-        external.write_text('''
+        external.write_text(f"SERVER = {server!r}\nWORKSPACE = {fixtures.WORKSPACE!r}\n" + '''
 import os
 from pathlib import Path
 class Gate:
@@ -139,9 +143,17 @@ def main():
     assert 'generation' not in writer
     phase=os.environ['MESH_RUNNER_PHASE']
     if phase=='reserve':
-        print('RES_ID='+writer['session_id']+'\\nRES_BACKEND=local\\nRES_PROFILE=FAMILY/subscription\\nACCOUNT_CAPACITY_READY=1')
+        backend='server' if SERVER else 'local'
+        print('RES_ID='+writer['session_id']+'\\nRES_BACKEND='+backend+'\\nRES_PROFILE=FAMILY/subscription\\nACCOUNT_CAPACITY_READY=1')
+        if SERVER:
+            print('RES_OPS_PRECHANGE_BINDING=reviewer\\nRES_OPS_PRECHANGE_RESOURCE_WORKSPACE='+WORKSPACE)
     elif phase=='admit':
-        print('RES_CONSUMED=1\\nRES_GENERATION='+writer['session_id'])
+        if SERVER:
+            assert os.environ['MESH_RUNNER_OPS_PRECHANGE_REQUEST']==writer['session_id']
+            assert os.environ['MESH_RUNNER_OPS_PRECHANGE_GENERATION']=='5'
+            print('RES_ADMITTED=1\\nRES_CONSUMED=1\\nRES_GENERATION=5')
+        else:
+            print('RES_CONSUMED=1\\nRES_GENERATION='+writer['session_id'])
     elif phase=='renew':
         counter=Path(__file__).with_suffix('.renews')
         count=int(counter.read_text())+1 if counter.exists() else 1
@@ -193,6 +205,278 @@ if __name__=='__main__':
 
     def test_cli_lead_retry_with_cross_task_digest(self):
         self.test_cli_blocked_retry_receipt_and_readback(base_commit=self.merge_candidate(), lead_retry=True)
+
+    def test_cli_final_review_uses_server_reservation_and_existing_receipt_format(self):
+        self.cli_final_review()
+
+    def test_cli_interrupted_final_review_uses_a_fresh_server_reservation(self):
+        self.cli_final_review(interrupted=True)
+
+    def test_cli_final_recovery_issues_and_launches_once(self):
+        self.cli_final_review(interrupted=True, recover=True)
+
+    def cli_final_review(self, read_only=None, *, interrupted=False, recover=False):
+        base = self.merge_candidate()
+        _, config, _ = self.interrupted_native(assign=False, server=True, heartbeat=interrupted)
+        if interrupted:
+            # mock: external Codex CLI, with a refusal on the first final launch only.
+            (self.root / "provider").write_text(f"#!{sys.executable}\n" + '''
+import json, sys, time
+from pathlib import Path
+sys.stdin.read()
+counter = Path(__file__).with_suffix('.calls')
+count = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(count))
+''' + f"sys.stdout.write({fixtures.CODEX_STARTUP.decode()!r})\n" + '''
+if count == 2 or (RECOVER and count == 3):
+    sys.exit(1)
+if RECOVER and count == 4:
+    renewed = Path(__file__).with_name('account-gate.renewed')
+    deadline = time.monotonic() + 45
+    while not renewed.exists() and time.monotonic() < deadline:
+        time.sleep(.05)
+    assert renewed.exists()
+print(json.dumps(dict(type='item.completed', item=dict(type='agent_message',
+    text='SHIP\\nRecovered native assessment.'))))
+print(json.dumps(dict(type='turn.completed')))
+'''.replace("RECOVER", repr(recover)))
+        owner_key = self.root / "owner.key"
+        owner_key.write_text("fixture-owner-key")
+        owner_key.chmod(0o600)
+        config.write_text(f'project_leads = {{ "{fixtures.PROJECT}" = "{fixtures.LEAD}" }}\n'
+            + config.read_text().replace("[[agents]]", "reviewer_select_command="
+            + json.dumps(self.cfg.reviewer_select_command) + "\n[[agents]]", 1)
+            + '\n[[agents]]\nname="owner"\nharness="codex"\nkey_file=' + json.dumps(str(owner_key))
+            + "\nprofile_dir=" + json.dumps(str(self.root)))
+        (self.root / "account-gate.ends").write_text("1")
+        stamps = (1, 2, 5, 6, 7) if interrupted else (1, 2, 5, 6)
+        self.post_stamps = iter(f"2026-01-01T00:{minute:02}:00Z" for minute in stamps)
+        cli = [sys.executable, "-m", "mesh_runner.cli", "ops-prechange"]
+        auth = ["--config", str(config), "--agent", "owner"]
+        pins = ["--task", fixtures.TASK, "--repository", str(self.repo), "--commit", self.commit,
+                "--base-commit", base]
+        for path, digest in self.files.items():
+            pins.extend(("--file", f"{path}={digest}"))
+
+        def call(action, *args, expected=0):
+            proc = subprocess.run([*cli, action, *auth, *args], capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)
+
+        preliminary = call("dispatch", *pins, "--criteria", "Check existing evidence.")
+        final_criteria = "Check the complete installation package."
+        _, decision = self.approve_final(preliminary, final_criteria)
+        final_args = [*pins, "--criteria", final_criteria]
+        self.assertEqual(call("dispatch", *final_args, expected=3)["reason"], "subject-already-reviewed")
+        primary_args = [*final_args, "--final-review-decision", f"comment:{decision['id']}"]
+        if interrupted:
+            self.assertEqual(call("dispatch", *primary_args, expected=3)["reason"], "native-review-failed")
+            original = self.ledger.history(fixtures.TASK)[-1]
+            original_receipt = call("receipt", "--request", original["id"])
+            retry_args = [*final_args, "--retry-interrupted-native", original["id"]]
+            if recover:
+                self.assertEqual(call("dispatch", *retry_args, expected=3)["reason"], "native-review-failed")
+                retry = self.ledger.history(fixtures.TASK)[-1]
+                self.post_stamps = None
+                self.check_final_recovery(call, cli, auth, pins, final_args, original_receipt,
+                                          call("receipt", "--request", retry["id"]))
+                return
+            final = call("dispatch", *retry_args)
+            self.assertEqual(final["unit"]["retry_of"], original["id"])
+            self.assertEqual(final["unit"]["final_review"], original["unit"]["final_review"])
+            self.assertEqual(call("dispatch", *retry_args), final)
+            self.assertEqual(call("receipt", "--request", original["id"]), original_receipt)
+        else:
+            final = call("dispatch", *primary_args)
+        self.assertNotEqual(final["id"], preliminary["id"])
+        self.assertEqual(final["unit"]["final_review"]["preliminary_request_id"], preliminary["id"])
+        permits = [row["native"]["lease_id"] for row in
+                   ([preliminary, original_receipt, final] if interrupted else [preliminary, final])]
+        self.assertEqual(len(set(permits)), len(permits))
+        self.assertEqual([permit["request_id"] for permit in self.permits], permits)
+        self.assertEqual(final["native"]["gate"]["RES_BACKEND"], "server")
+        self.assertTrue(review.native_consumed(final["native"]))
+        self.assertEqual(final["native"]["phase"], "end-done")
+        self.assertEqual(self.comments[-2]["body"], review.assignment_body(final))
+        self.assertEqual(self.comments[-1]["body"], review.result_body(final))
+        self.assertEqual(self.comments[-1]["author_id"], REVIEWER)
+        self.assertEqual(call("dispatch", *primary_args, expected=3)["reason"], "final-review-already-used")
+        self.assertEqual(call("receipt", "--request", final["id"]), final)
+        self.assertEqual((self.root / "provider.calls").read_text(), "3" if interrupted else "2")
+        if read_only:
+            self.assertEqual(read_only(config, final["id"], self.comments[-1]["body"]), final)
+
+    def check_final_recovery(self, call, cli, auth, pins, final_args, original, retry):
+        gate_task, canary_task = str(uuid4()), str(uuid4())
+        self.extra_tasks = {task: dict(self.source, id=task) for task in (gate_task, canary_task)}
+        self.extra_comments = {gate_task: [], canary_task: []}
+        self.selector.write_text(self.selector.read_text().replace(
+            repr(fixtures.TASK) + "]", f"sys.argv[4]]\nassert sys.argv[4] in {(fixtures.TASK, canary_task)!r}"))
+        gate = self.root / "account-gate.py"
+        old_gate = gate.read_text()
+        gate.write_text(old_gate.replace("if count==1:\n            return 75\n        Path",
+                                         "print('RES_OPS_PRECHANGE_RENEWED=1')\n        Path", 1))
+        gate_sha = hashlib.sha256(gate.read_bytes()).hexdigest()
+        shipped = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        ship = dict(id=str(uuid4()), task_id=gate_task, author_id=REVIEWER, author_name="reviewer",
+                    author_type="agent", created_at=shipped, updated_at=shipped,
+                    body=f"Verify: SHIP @{self.commit}\n\nQualify ops-prechange Gate SHA256 {gate_sha}")
+        self.extra_comments[gate_task].append(ship)
+        canary = call("dispatch", *[canary_task if item == fixtures.TASK else item for item in pins],
+                      "--criteria", "Qualify server renew and release.")
+        canary_start = datetime.fromtimestamp(canary["created"], timezone.utc)
+
+        def event(offset, expiry, state="consumed"):
+            return dict(http_status=200, state=state,
+                        observed_at=(canary_start + timedelta(seconds=offset)).isoformat(),
+                        expires_at=(canary_start + timedelta(seconds=expiry)).isoformat())
+
+        def readback(row, expires=None):
+            server_id = str(uuid4())
+            native = row["native"]
+            payload = dict(reservation_id=server_id, task_id=row["source"]["id"], profile_id="codex/subscription",
+                           workspace_id=fixtures.WORKSPACE, resource_owner_workspace_id=fixtures.WORKSPACE,
+                           binding_ref="reviewer", checkout_request_id=native["lease_id"], checkout_generation=5,
+                           ops_prechange_owner_id=fixtures.OWNER, agent_id=REVIEWER, state="released", fence=1,
+                           consume_receipt=dict(receipt_id=str(uuid4())), release_receipt=dict(release_id=str(uuid4())),
+                           expires_at=expires)
+            path = f"/api/v1/workspaces/{fixtures.WORKSPACE}/runtime/bindings/reviewer/reservations/{server_id}"
+            self.reservations[path] = payload
+            return payload
+
+        old_release = readback(original)
+        retry_release = readback(retry)
+        final_get = event(4, 3601, "released")
+        live_release = readback(canary, final_get["expires_at"])
+        receipt = dict(version=1, gate_commit=self.commit, gate_sha256=gate_sha, task_id=canary_task,
+                       request_id=canary["id"], reservation_id=live_release["reservation_id"],
+                       consume=event(1, 3600), renewals=[event(2, 3601)], final_get=final_get)
+        artifact_id = str(uuid4())
+        self.artifact = dict(id=artifact_id, task_id=gate_task, uploaded_by=fixtures.OWNER,
+                             uploaded_by_type="agent", mime_type="application/json",
+                             created_at=event(5, 0)["observed_at"])
+
+        def upload():
+            self.artifact_bytes = review.canonical(receipt).encode()
+            checksum = hashlib.sha256(self.artifact_bytes).hexdigest()
+            self.artifact.update(size_bytes=len(self.artifact_bytes), checksum_sha256=checksum)
+            return checksum
+
+        final = original["unit"]["final_review"]
+        pins_data = original["unit"]["subject"]
+        binding = dict(version=1, task_id=fixtures.TASK, owner_id=fixtures.OWNER,
+                       original_request_id=original["id"], retry_request_id=retry["id"],
+                       original_reservation_id=old_release["reservation_id"],
+                       retry_reservation_id=retry_release["reservation_id"],
+                       subject_sha256=final["subject_sha256"], final_criteria_sha256=final["final_criteria_sha256"],
+                       preliminary_request_id=final["preliminary_request_id"],
+                       preliminary_ship_comment_id=final["ship_comment_id"],
+                       original_final_decision_comment_id=final["decision_comment_id"],
+                       pins={k: pins_data[k] for k in ("commit", "base_commit", "diff_sha256", "files")},
+                       gate=dict(task_id=gate_task, ship_comment_id=ship["id"], commit=self.commit, sha256=gate_sha),
+                       canary=dict(artifact_id=artifact_id, sha256=upload()))
+
+        def decide(payload, *, existing=None, request=None):
+            request_id = request or str(uuid4())
+            if existing is None:
+                question = self.comment("", fixtures.OWNER, "owner", 9, command="ask_agent",
+                                        decision_request_id=request_id)
+                answer = self.comment("", fixtures.LEAD, "lead", 10, command="answer_decision",
+                                      answers=request_id)
+                for row, offset in ((question, 6), (answer, 7)):
+                    row["created_at"] = row["updated_at"] = event(offset, 0)["observed_at"]
+            else:
+                question, answer = existing
+                request_id = answer["metadata"]["answers"]
+            raw = review.canonical(payload)
+            question["body"] = f"❔ **Question to lead** · request `{request_id}`\n\nRecover ops-prechange FINAL {raw}"
+            answer["body"] = f"💬 **Answer to question** `{request_id}`\n\nApprove ops-prechange FINAL recovery {raw}"
+            return question, answer
+
+        pair = decide(binding)
+        question, answer = pair
+        args = [*final_args, "--final-recovery-decision", f"comment:{answer['id']}"]
+
+        def refused(reason, *dispatch_args):
+            result = call("dispatch", *(dispatch_args or args), expected=3)
+            self.assertEqual(result["reason"], reason)
+            self.assertEqual(self.ledger.history(fixtures.TASK)[-2:], [
+                {k: v for k, v in row.items() if k != "native"} for row in (original, retry)])
+            self.assertEqual((self.root / "provider.calls").read_text(), "4")
+
+        for key in ("subject_sha256", "final_criteria_sha256"):
+            decide(dict(binding, **{key: "0" * 64}), existing=pair)
+            refused("final-recovery-pins-mismatch")
+        decide(dict(binding, pins=dict(binding["pins"], files={})), existing=pair)
+        refused("final-recovery-pins-mismatch")
+        decide(binding, existing=pair)
+        for row, key, wrong, reason in (
+                (question, "author_id", REVIEWER, "final-recovery-decision-unverified"),
+                (answer, "author_id", REVIEWER, "final-recovery-decision-unverified"),
+                (question, "updated_at", answer["created_at"], "final-recovery-edited-proof"),
+                (answer, "updated_at", question["created_at"], "final-recovery-edited-proof"),
+                (old_release, "state", "expired", "final-recovery-release-unverified"),
+                (retry_release, "checkout_request_id", original["native"]["lease_id"], "final-recovery-release-unverified"),
+                (self.artifact, "uploaded_by", REVIEWER, "final-recovery-canary-source-unverified"),
+                (live_release, "expires_at", event(1, 3600)["expires_at"], "final-recovery-canary-release-unverified"),
+        ):
+            original_value = row[key]
+            row[key] = wrong
+            refused(reason)
+            row[key] = original_value
+        self.artifact_bytes = self.artifact_bytes.replace(b'"http_status":200', b'"http_status":201', 1)
+        refused("evidence-integrity")
+        receipt["renewals"][0]["expires_at"] = receipt["consume"]["expires_at"]
+        decide(dict(binding, canary=dict(artifact_id=artifact_id, sha256=upload())), existing=pair)
+        refused("final-recovery-canary-renewal-unverified")
+        receipt["renewals"][0] = event(2, 3601)
+        self.assertEqual(upload(), binding["canary"]["sha256"])
+        decide(binding, existing=pair)
+        installed = gate.read_text()
+        gate.write_text(old_gate)
+        refused("final-recovery-gate-changed")
+        gate.write_text(installed)
+        with self.ledger.worker_lock(original["id"]):
+            refused("native-worker-active")
+        other_subject, _, _ = review.subject(self.repo, self.commit, self.files)
+        busy_unit = {k: v for k, v in original["unit"].items() if k != "final_review"}
+        busy = self.ledger.assign(dict(busy_unit, subject=other_subject), original["assignment"])
+        self.assertEqual(call("dispatch", *args, expected=3)["reason"], "source-request-already-active")
+        self.ledger.fail(busy["id"], "fixture-refused")
+
+        argv = [*cli, "dispatch", *auth, *args]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: subprocess.run(argv, capture_output=True, text=True, timeout=30), range(2)))
+        completed = [json.loads(result.stdout) for result in results if result.returncode == 0]
+        self.assertTrue(completed, [result.stdout + result.stderr for result in results])
+        recovered = completed[0]
+        self.assertTrue(all(result == recovered for result in completed))
+        for result in results:
+            if result.returncode != 0:
+                self.assertEqual(json.loads(result.stdout)["reason"], "native-worker-active")
+        self.assertEqual(recovered["state"], "completed")
+        self.assertEqual(recovered["unit"]["final_recovery"]["binding"], binding)
+        self.assertEqual(recovered["unit"]["final_review"], final)
+        self.assertEqual(recovered["native"]["gate_sha256"], gate_sha)
+        self.assertEqual(recovered["native"]["gate"]["RES_BACKEND"], "server")
+        self.assertTrue(recovered["native"]["released"])
+        self.assertEqual(call("dispatch", *args), recovered)
+        self.assertEqual(len(self.permits), 5)
+        self.assertEqual(len({permit["request_id"] for permit in self.permits}), 5)
+        self.assertEqual((self.root / "provider.calls").read_text(), "5")
+        for row in (original, retry):
+            self.assertEqual(call("receipt", "--request", row["id"]), row)
+        _, second = decide(binding)
+        self.assertEqual(call("dispatch", *final_args, "--final-recovery-decision",
+                              f"comment:{second['id']}", expected=3)["reason"], "final-recovery-lineage-used")
+        self.assertEqual(call("dispatch", *final_args, "--retry-interrupted-native",
+                              recovered["id"], expected=3)["reason"], "final-recovery-cannot-retry")
+        self.assertEqual(call("dispatch", *args, "--criteria", "Different criteria.",
+                              expected=3)["reason"], "final-recovery-decision-used")
+        copied_answer = dict(answer, id=str(uuid4()))
+        self.comments.append(copied_answer)
+        self.assertEqual(call("dispatch", *final_args, "--final-recovery-decision",
+                              f"comment:{copied_answer['id']}", expected=3)["reason"], "final-recovery-decision-used")
 
     def test_cli_blocked_retry_receipt_and_readback(self, cli=None, read_only=None, *,
                                                     base_commit=None, lead_retry=False):

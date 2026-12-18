@@ -139,6 +139,101 @@ original metadata and SHA-256 to the prior request ID in `unit.blocked_retry`.
 The assignment transaction consumes the decision UUID and the additional
 review slot together. Read an existing receipt with `receipt --request`.
 
+### Final review after a preliminary SHIP
+
+The source owner can use `--final-review-decision comment:COMMENT_UUID` on
+`dispatch` to request one final review with different criteria on the same
+active source card. Pass the original commit, base, and every file pin. Runner
+recomputes the diff and reads the preliminary request from the shared journal.
+The preliminary review must have a completed, released server reservation,
+an authenticated assignment comment, and a matching native SHIP on that card.
+
+After the SHIP, use a Mesh decision question on the source card with the exact
+text `Finalize ops-prechange JSON`. The independent configured project lead
+answers with the exact text `Approve ops-prechange FINAL JSON`. The source
+project lead can also ask another configured project lead to approve. Replace
+`JSON` in both messages with the same canonical JSON object.
+
+| Key | Value |
+| --- | --- |
+| `task_id` | Original active source card UUID |
+| `preliminary_request_id` | Completed preliminary request ID |
+| `preliminary_criteria_sha256` | Canonical criteria SHA-256 from the preliminary assignment |
+| `final_criteria_sha256` | SHA-256 of the UTF-8 canonical JSON string containing the final criteria |
+| `subject_sha256` | SHA-256 of the UTF-8 canonical JSON array `[commit, base_or_null, diff_sha256, files]`, using the full file-to-SHA-256 mapping |
+
+Use sorted object keys, no separator whitespace, and literal Unicode
+(`json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)`).
+Use the decision answer comment's UUID in the flag. Runner records the
+authorization and links the preliminary assignment and verdict in
+`unit.final_review`. The enclosing receipt gives the new request ID and the
+full subject. Assignment consumes the approval and the final slot in one
+transaction. The final request uses the normal reviewer selection, requires a
+server reservation, and publishes the usual assignment and verdict comment
+formats. Inspect the same request with `receipt --request` and recover any
+native result or reservation with the documented collect/release commands.
+
+### One-time recovery after the ordinary FINAL retry
+
+After both the original FINAL and its one ordinary retry have reached terminal
+refusal, the current source owner can request one recovery on the same active
+card. The configured project lead approves that request through Mesh. The
+question must be `Recover ops-prechange FINAL JSON` and the answer must be
+`Approve ops-prechange FINAL recovery JSON`. Use the same canonical JSON in both
+messages and keep the original messages intact.
+
+| Key | Value |
+| --- | --- |
+| `version` | Integer `1` |
+| `task_id`, `owner_id` | Source card and its current agent owner's UUIDs |
+| `original_request_id`, `retry_request_id` | Request SHA-256 values for the original FINAL and its ordinary retry |
+| `original_reservation_id`, `retry_reservation_id` | Server reservation UUIDs whose authenticated records identify the two native leases |
+| `subject_sha256`, `final_criteria_sha256` | Canonical hashes as in the original FINAL decision |
+| `preliminary_request_id`, `preliminary_ship_comment_id`, `original_final_decision_comment_id` | Original preliminary request hash, SHIP comment UUID, and FINAL decision answer comment UUID |
+| `pins` | Object with `commit`, `base_commit` (commit or `null`), `diff_sha256`, and the complete `files` path-to-SHA-256 object |
+| `gate` | Object with the Gate card `task_id`, Gate source `commit`, installed Gate file `sha256`, and independent `ship_comment_id` |
+| `canary` | Object with the verified canary `artifact_id` and the receipt file `sha256` |
+
+The immutable Gate review on the Gate card begins with `Verify: SHIP @COMMIT`,
+one blank line, and `Qualify ops-prechange Gate SHA256 SHA256`. The reviewer
+must be independent of that card's owner and creator. Verify the approved
+Gate file against the installed file on the same host. After the SHIP, run
+the canary on a separate card in the same workspace through the installed
+CLI and shared journal. Use the same Gate digest for a completed native
+canary, and record its consume, successful renewal with increased expiry,
+and final GET reporting `released`. Runner verifies the renewal marker in
+the native journal and compares the reported final expiry with the server.
+
+The Gate card owner uploads the verified receipt to that card as
+`application/json`. The canonical object has `version` (integer `1`),
+`gate_commit`, `gate_sha256`, canary `task_id`, `request_id`, server
+`reservation_id`, `consume`, `renewals` (nonempty array), and `final_get`.
+Each event carries integer `http_status` (`200`), `state`, `observed_at` and
+`expires_at` (RFC 3339 timestamps). Consume and renewals report `consumed`,
+with strictly increasing observation times and expiry. `final_get` reports
+`released` and the last renewed expiry. Hash the exact uploaded bytes. Runner
+also reads back the server records of the canary and both historical releases.
+
+Submit the exact original FINAL pins, criteria and evidence flags. Replace the
+original decision flag with the new decision answer comment UUID.
+
+```sh
+/path/to/installed/bin/mesh-runner ops-prechange dispatch \
+  --config /path/to/runner.toml --agent owner-lane \
+  --task SOURCE_TASK_UUID --repository /absolute/canonical/repository \
+  --commit ORIGINAL_COMMIT --base-commit ORIGINAL_BASE_COMMIT \
+  --file scripts/change.py=ORIGINAL_FILE_SHA256 \
+  --criteria "$original_final_criteria" \
+  --final-recovery-decision comment:RECOVERY_ANSWER_COMMENT_UUID
+```
+
+Omit `--base-commit` if the original command omitted it. Include every original
+`--file` and evidence flag. The assignment preserves both earlier receipts and
+stores the new decision and evidence in `unit.final_recovery`. It consumes the
+decision and lineage once and requests a fresh server reservation. An exact
+replay returns the same request without launching another native process. The
+recovery request has no retry. Read its receipt with `receipt --request`.
+
 ### Recovery from an environment failure
 
 If an environment failure prevented native launch, first repair its cause. Repeat
@@ -193,6 +288,14 @@ comment. The private JSONL must contain exactly a complete `thread.started`
 record with its thread UUID and a complete `turn.started` record. Stderr must
 be empty. Extra events, including partial output or terminal events, prevent
 this recovery.
+
+For an interrupted final review, replace `--final-review-decision` with
+`--retry-interrupted-native` and the interrupted final request ID. Pass the
+same repository, commit, base, file pins, criteria and evidence. The final
+request must have a confirmed server reservation release. Runner verifies
+the original preliminary SHIP and lead decision again and carries the same
+`unit.final_review` into the retry receipt. The approval allows one such
+retry of the original final request.
 
 The retry records `retry_of` and `interrupted_native` evidence hashes, selects an
 independent reviewer again and runs all admission checks under a fresh lease.
