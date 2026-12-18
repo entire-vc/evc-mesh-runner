@@ -177,8 +177,11 @@ native result or reservation with the documented collect/release commands.
 
 After both the original FINAL and its one ordinary retry have reached terminal
 refusal, the current source owner can request one recovery on the same active
-card. The configured project lead approves that request through Mesh. The
-question must be `Recover ops-prechange FINAL JSON` and the answer must be
+card. The configured source project lead approves that request through Mesh.
+If the owner is also the source project lead, the owner asks another configured
+project lead in the same workspace to approve. The recovery reviewer must be
+independent of the source owner and both FINAL decision authors. The question
+must be `Recover ops-prechange FINAL JSON` and the answer must be
 `Approve ops-prechange FINAL recovery JSON`. Use the same canonical JSON in both
 messages and keep the original messages intact.
 

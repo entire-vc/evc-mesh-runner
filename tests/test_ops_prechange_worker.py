@@ -215,7 +215,10 @@ if __name__=='__main__':
     def test_cli_final_recovery_issues_and_launches_once(self):
         self.cli_final_review(interrupted=True, recover=True)
 
-    def cli_final_review(self, read_only=None, *, interrupted=False, recover=False):
+    def test_cli_final_recovery_when_owner_is_project_lead(self):
+        self.cli_final_review(interrupted=True, recover=True, owner_is_lead=True)
+
+    def cli_final_review(self, read_only=None, *, interrupted=False, recover=False, owner_is_lead=False):
         base = self.merge_candidate()
         _, config, _ = self.interrupted_native(assign=False, server=True, heartbeat=interrupted)
         if interrupted:
@@ -243,7 +246,13 @@ print(json.dumps(dict(type='turn.completed')))
         owner_key = self.root / "owner.key"
         owner_key.write_text("fixture-owner-key")
         owner_key.chmod(0o600)
-        config.write_text(f'project_leads = {{ "{fixtures.PROJECT}" = "{fixtures.LEAD}" }}\n'
+        leads = {fixtures.PROJECT: fixtures.OWNER if owner_is_lead else fixtures.LEAD}
+        if recover:
+            leads[str(uuid4())] = REVIEWER
+        if owner_is_lead:
+            leads[fixtures.EVIDENCE_PROJECT] = fixtures.LEAD
+        lead_config = ", ".join(f'"{project}" = "{lead}"' for project, lead in leads.items())
+        config.write_text(f'project_leads = {{ {lead_config} }}\n'
             + config.read_text().replace("[[agents]]", "reviewer_select_command="
             + json.dumps(self.cfg.reviewer_select_command) + "\n[[agents]]", 1)
             + '\n[[agents]]\nname="owner"\nharness="codex"\nkey_file=' + json.dumps(str(owner_key))
@@ -376,20 +385,22 @@ print(json.dumps(dict(type='turn.completed')))
                        gate=dict(task_id=gate_task, ship_comment_id=ship["id"], commit=self.commit, sha256=gate_sha),
                        canary=dict(artifact_id=artifact_id, sha256=upload()))
 
-        def decide(payload, *, existing=None, request=None):
+        def decide(payload, *, existing=None, request=None, responder=(fixtures.LEAD, "lead")):
             request_id = request or str(uuid4())
             if existing is None:
                 question = self.comment("", fixtures.OWNER, "owner", 9, command="ask_agent",
                                         decision_request_id=request_id)
-                answer = self.comment("", fixtures.LEAD, "lead", 10, command="answer_decision",
+                answer = self.comment("", *responder, 10, command="answer_decision",
                                       answers=request_id)
                 for row, offset in ((question, 6), (answer, 7)):
                     row["created_at"] = row["updated_at"] = event(offset, 0)["observed_at"]
             else:
                 question, answer = existing
                 request_id = answer["metadata"]["answers"]
+                answer["author_id"], answer["author_name"] = responder
             raw = review.canonical(payload)
-            question["body"] = f"❔ **Question to lead** · request `{request_id}`\n\nRecover ops-prechange FINAL {raw}"
+            question["body"] = (f"❔ **Question to {responder[1]}** · request `{request_id}`\n\n"
+                                f"Recover ops-prechange FINAL {raw}")
             answer["body"] = f"💬 **Answer to question** `{request_id}`\n\nApprove ops-prechange FINAL recovery {raw}"
             return question, answer
 
@@ -402,6 +413,7 @@ print(json.dumps(dict(type='turn.completed')))
             self.assertEqual(result["reason"], reason)
             self.assertEqual(self.ledger.history(fixtures.TASK)[-2:], [
                 {k: v for k, v in row.items() if k != "native"} for row in (original, retry)])
+            self.assertEqual(len(self.permits), 4)
             self.assertEqual((self.root / "provider.calls").read_text(), "4")
 
         for key in ("subject_sha256", "final_criteria_sha256"):
@@ -409,10 +421,16 @@ print(json.dumps(dict(type='turn.completed')))
             refused("final-recovery-pins-mismatch")
         decide(dict(binding, pins=dict(binding["pins"], files={})), existing=pair)
         refused("final-recovery-pins-mismatch")
+        for responder in ((fixtures.OWNER, "owner"), (REVIEWER, "reviewer"),
+                          (fixtures.UNCONFIGURED_AGENT, "unconfigured"), (str(uuid4()), "unknown")):
+            with self.subTest(responder=responder[1]):
+                decide(binding, existing=pair, responder=responder)
+                refused("final-recovery-decision-unverified")
         decide(binding, existing=pair)
         for row, key, wrong, reason in (
                 (question, "author_id", REVIEWER, "final-recovery-decision-unverified"),
-                (answer, "author_id", REVIEWER, "final-recovery-decision-unverified"),
+                (question, "body", question["body"] + " ", "final-recovery-decision-unverified"),
+                (answer, "author_name", "owner", "final-recovery-decision-unverified"),
                 (question, "updated_at", answer["created_at"], "final-recovery-edited-proof"),
                 (answer, "updated_at", question["created_at"], "final-recovery-edited-proof"),
                 (old_release, "state", "expired", "final-recovery-release-unverified"),

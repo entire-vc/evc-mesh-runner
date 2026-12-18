@@ -35,6 +35,7 @@ COMMENT = "00000003-1111-4111-8111-111111111111"
 EVIDENCE_TASK = "00000004-1111-4111-8111-111111111111"
 EVIDENCE_PROJECT = "00000005-1111-4111-8111-111111111111"
 LEAD = "00000006-1111-4111-8111-111111111111"
+UNCONFIGURED_AGENT = "00000007-1111-4111-8111-111111111111"
 CODEX_STARTUP = (f'{{"type":"thread.started","thread_id":"{SESSION}"}}\n'
                  '{"type":"turn.started"}\n').encode()
 
@@ -633,7 +634,8 @@ class HTTPRepository(Repository):
                     data = dict(agents=[dict(id=REVIEWER, name="reviewer")], humans=[])
                 elif path == f"/api/v1/workspaces/{WORKSPACE}/agents":
                     data = dict(items=[dict(id=LEAD, name="lead"), dict(id=OWNER, name="owner"),
-                                       dict(id=REVIEWER, name="reviewer")])
+                                       dict(id=REVIEWER, name="reviewer"),
+                                       dict(id=UNCONFIGURED_AGENT, name="unconfigured")])
                 elif path == "/storage":
                     if self.headers.get("X-Agent-Key") or self.headers.get("Authorization"):
                         self.send_error(400)

@@ -1,3 +1,8 @@
+## 0.2.253 — 2026-12-18
+
+- Fixed one-time FINAL recovery when the source owner also leads the project.
+  The owner can ask another configured project lead in the same workspace for approval.
+
 ## 0.2.252 — 2026-12-18
 
 - **Recover a native FINAL PRE-CHANGE after its ordinary retry.** One typed lead
