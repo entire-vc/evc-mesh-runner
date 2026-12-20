@@ -286,6 +286,7 @@ class Settle(TypedTurn):
         self.assertEqual(a.state, "waiting")
         self.assertEqual((a.wait["kind"], a.wait["target"], a.wait["note"]), ("card", other["id"][:8], "needs its API"))
         self.assertIn(("typed_outcome", "wait:o-1"), [(k, d) for _, k, d in r.store.events(a.id)])
+        self.assertEqual(self.events(r, a, "outcome"), ["wait"])
         self.assertFalse(any("without a readable outcome" in c["body"] for c in mesh.comment_log.get(t["id"], [])))
         self.assertEqual(len(calls(self.calls)), 1)                  # no correction turn was spent
         self.assertEqual(mesh.typed_reads, 2)                        # the outcome row and its wait
@@ -300,6 +301,7 @@ class Settle(TypedTurn):
         a = self.finish_turn(r)
         self.assertEqual(a.state, "ready")
         self.assertIn("you asked to continue (continue_next)", a.wake_text)
+        self.assertEqual(self.events(r, a, "outcome"), ["next"])
         self.assertEqual(mesh.typed_reads, 1)
 
     def test_a_marker_comment_does_not_compete_with_the_typed_outcome(self):

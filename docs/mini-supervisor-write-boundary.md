@@ -47,13 +47,14 @@ plan, and host admission. Keep registration disabled through that admission.
 | ACP read-only chat | The selected adapter must have the owning lane's bound profile and dedicated tmux endpoint. ACP additionally requests a read-only harness mode. | Require refusal for an unbound adapter before driver launch. Verify both kernel write denial and usable read-only start and resume on each exact harness. The Codex inner sandbox needs separate compatibility proof. |
 | Container ACP task start and resume | Signed dispatch names the lane's ACP host bridge, images, Colima endpoint and existing journal root. The host command inherits Seatbelt with a Colima grant and journal writes. The agent runs in its two containers. | Start a disposable session and resume the same ID. Verify journal continuity, Colima access by the host CLI and Unix broker denial from the CLI and containers. |
 | AGY task start and resume | Admission commands, workspace MCP preparation, and the native launch use the lane's Seatbelt profile. Configure TCP loopback for a local egress proxy. | Exercise a fresh turn and a resume of the same conversation. Check that read-only settings retain the Mesh server and that the native process cannot connect to another lane's Unix socket. |
-| Pi task start and resume | Signed dispatch names the installed Pi bridge manifest. The bridge applies one combined Runner and workspace Seatbelt profile to Pi and its MCP descendants. | Check a new session and a resume with the same MCP configuration. Require Unix broker and protected write denial from Pi and stdio MCP. Change an installed pin and confirm a refusal before native dispatch. |
+| Pi task start and resume | Signed dispatch names the installed Pi bridge manifest. The bridge applies a combined Runner and workspace Seatbelt profile to Pi and its MCP descendants. A v2 bridge also receives the lane's exact delegated Unix endpoints. | Check a new session and a resume with the same MCP configuration. Verify that only the delegated sockets are reachable and that protected writes are denied from Pi and stdio MCP. Change an installed pin and confirm a refusal before native dispatch. |
 | One-shot Ops PRE-CHANGE native reviewer | The worker refuses in boundary mode before claiming the native lease. | Verify `native-lane-write-boundary-unverified` and an unchanged assigned receipt. |
 | Answer Desk | The interactive driver uses the pinned pane route. The native branch refuses in boundary mode. | Exercise the configured interactive route and require a typed refusal before native dispatch. |
 | Pinned headless artifact enrollment | The dispatch binding names the verified headless routes and their exact wrapper pins. The trusted launch gate executes the pinned wrapper inside the lane's confirmed Seatbelt profile. | Use a wrapper reviewed for supervisor confinement. Confirm broker admission from the leased checkout, denial from a foreign checkout, and refusal after changing the wrapper or its pin. |
 | Metadata rendezvous | The Unix join requires an exception to the closed local Unix transport. | New requests receive `rejected_lane_write_boundary`; an already armed request preserves the business wait and starts no native process. |
 | Workspace readiness producer | The shipped config loader fixes `workspace_readiness_v1` at false. | A config that supplies the retired key receives a warning and leaves the producer disabled. |
-| Standalone non-integrated chat and unsupported harnesses | Refuse boundary mode on these paths. | Check the refusal before a launch or fallback. |
+| Standalone Mesh Chat | The guarded supervisor starts Chat from the admitted release and passes its held instance lock for startup verification. Chat uses the same dedicated tmux endpoint and lane policies as integrated Chat. | Send a message through a configured lane and check the reply. A direct service start without the inherited admission refuses before claiming turns. |
+| Unsupported harnesses | Refuse boundary mode before native dispatch. | Check the refusal before a launch or fallback. |
 
 ### Delegated services and launch inputs
 
@@ -96,11 +97,17 @@ journal = "/physical/runner-state/logs/example"
 glab = { path = "/physical/glab/bin/glab", sha256 = "<digest>" }
 ```
 
-The inspection checks the root-owned Pi package against its manifest and
+The inspection checks the root-owned NeuroHub package against its manifest and
 verifies its Python and sandbox executables. The per-attempt handoff includes
-the signed paths, workspace registry anchors and loopback setting. Pi and its
-MCP descendants have no outbound Unix grants. Keep the framework and its
-dependencies under the protected paths if installed under the service UID.
+the signed paths, workspace registry anchors and loopback setting. A v1
+manifest admits Pi on lanes without Unix grants. The
+`neurohub-lane-boundary-v2` manifest also admits Pi with that lane's exact
+delegated Unix sockets and supports DeepSeek and Qwen without Unix grants.
+Pi without Unix grants uses the v1 invocation with either package, preserving
+OpenCode profiles and existing sessions.
+Runner control sockets and the system resolver socket are excluded from
+the handoff. Keep the framework and its dependencies under the protected
+paths if installed under the service UID.
 
 For ACP, the bridge binary must match the configured headless lane. The
 inspection copies both image digests from its `[agents.acp]` table into the
@@ -116,6 +123,54 @@ Host executable paths must be root-owned or covered by a protected tree.
 The guard checks the signed inputs again before native exec. An unavailable
 or changed pin refuses the affected route. The inspection and signed
 projection include `lane_write_boundary_host_bridges` when configured.
+
+### Native Kimi and ZCode
+
+With `loopback_tcp = true`, list the physical launchers for each enrolled
+harness under `[runner.native_cli_admission.<harness>]`. Use the same binary
+as the primary or alternate route in `agents`. Pin the CLI files loaded by
+these launchers in `assets` and keep their installation trees root-owned or
+under `protected_paths`. ZCode also pins the launcher invoked by `glm-zcode`.
+
+```toml
+[runner.native_cli_admission.kimi]
+commands = [{ path = "/physical/kimi/kimi", sha256 = "<digest>" }]
+assets = [{ path = "/physical/kimi/lib/main.mjs", sha256 = "<digest>" }]
+egress = { path = "/private/var/db/mesh-runner/egress/kimi.json", sha256 = "<digest>" }
+
+[runner.native_cli_admission.zcode]
+commands = [{ path = "/physical/bin/glm-zcode", sha256 = "<digest>" }]
+assets = [{ path = "/physical/zcode/dist/zcode.cjs", sha256 = "<digest>" }]
+native_binary = { path = "/physical/zcode/zcode", sha256 = "<digest>" }
+egress = { path = "/private/var/db/mesh-runner/egress/zcode.json", sha256 = "<digest>" }
+```
+
+Each `egress` pin names a root-owned mode-0444 JSON file. Its `proxy` is the
+physical Mini loopback HTTP proxy URL. List the exact outbound `host:port`
+destinations permitted by that listener in `destinations`, sorted without
+duplicates. List the other required localhost TCP ports in `local_tcp_ports`,
+sorted without duplicates. Verify the running listener's destination policy
+and the inventory of other admitted listeners in the host plan. The proxy
+enforces destination names and Seatbelt enforces the TCP ports.
+
+```json
+{
+  "version": 1,
+  "proxy": "http://127.0.0.1:1081",
+  "destinations": ["api.example.test:443"],
+  "local_tcp_ports": []
+}
+```
+
+The guard records each lane's native profile digest under
+`lane_write_boundary_native_cli`. It checks the signed route, its executable
+and egress pins before each launch. Both harnesses receive the admitted proxy
+environment and use their existing data homes and authentication. The native
+profiles allow TCP to the signed localhost ports and keep direct external TCP
+and UDP denied. The Kimi profile permits the single Mach lookup
+`com.apple.FSEvents` for `fs.watch`.
+
+### Workspace registry
 
 A workspace registry inside private state requires a pinned `checkpoints`
 alias and aliases for configured lanes with repositories, Unix grants, or

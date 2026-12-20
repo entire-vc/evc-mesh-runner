@@ -29,7 +29,7 @@ import signal
 import sys
 import threading
 
-from . import config as config_mod
+from . import config as config_mod, launch_guard
 from .service_supervisor import (
     BACKOFF_CAP as BACKOFF_CAP,
     BACKOFF_FIRST as BACKOFF_FIRST,
@@ -120,6 +120,12 @@ def run_chat(cfg, stop: threading.Event) -> int:
     return EXIT_OK
 
 
+def _watch_supervisor(parent: int, stop: threading.Event) -> None:
+    while os.getppid() == parent and not stop.wait(1):
+        pass
+    stop.set()
+
+
 RUN = {"chat": run_chat, "gmail": run_gmail}
 
 
@@ -139,9 +145,18 @@ def command(argv: list[str]) -> int:
         # unlisted, the runner serves it in-process: a second copy would claim the same turns or jobs
         print(f"service {args.name}: not listed in service_processes of {args.config}", file=sys.stderr)
         return EXIT_CONFIG
-    if args.name == "chat" and cfg.lane_write_boundary is not None:
-        print("lane-write-boundary-standalone-chat-unverified", file=sys.stderr)
-        return EXIT_CONFIG
+    parent = None
+    if args.name == 'chat' and (cfg.lane_write_boundary is not None or launch_guard.HANDOFF in os.environ):
+        try:
+            parent = os.getppid()
+            if parent <= 1 or cfg.lane_write_boundary is None:
+                raise launch_guard.GuardRefused('invalid chat supervisor')
+            with launch_guard.inherited_lock(cfg, require_if_enrolled=True):
+                if os.getppid() != parent:
+                    raise launch_guard.GuardRefused('chat supervisor exited')
+        except launch_guard.GuardRefused:
+            print('lane-write-boundary-standalone-chat-unverified', file=sys.stderr)
+            return EXIT_CONFIG
     os.umask(0o077)                          # chat files, logs and tokens: the runner's own mode
     cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = InstanceLock(cfg.state_dir, args.name)
@@ -149,6 +164,8 @@ def command(argv: list[str]) -> int:
         print(f"service {args.name}: already running (pid {lock.read_pid().get('pid', '?')})", file=sys.stderr)
         return EXIT_RUNNING
     stop = threading.Event()
+    if parent is not None:
+        threading.Thread(target=_watch_supervisor, args=(parent, stop), daemon=True).start()
     for sig in (signal.SIGTERM, signal.SIGINT):
         # set from a helper thread: Event.set() inside a handler can deadlock on the Event's own lock
         signal.signal(sig, lambda *_: threading.Thread(target=stop.set, daemon=True).start())

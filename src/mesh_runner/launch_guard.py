@@ -29,7 +29,7 @@ from pathlib import Path
 
 if __package__:
     from . import (artifact_peer, config_reload_admission, headless_enrollment, host_bridge_admission, isolated_operation,
-                   lane_write_policy, lane_writer_lock, limit_router_activation, runtime_identity)
+                   lane_write_policy, lane_writer_lock, limit_router_activation, native_cli_admission, runtime_identity)
 else:  # the installed launcher is invoked by its absolute script path
     import artifact_peer
     import config_reload_admission
@@ -39,6 +39,7 @@ else:  # the installed launcher is invoked by its absolute script path
     import lane_write_policy
     import lane_writer_lock
     import limit_router_activation
+    import native_cli_admission
     import runtime_identity
 
 CAPABILITY = 1
@@ -279,15 +280,19 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
         if settings is None and isolated is not None:
             isolated_operation.parse_settings(isolated, raw.get("agents", []), None)
         bridge_settings = runner.get("host_bridge_admission")
+        native_settings = runner.get("native_cli_admission")
         if bridge_settings is not None and settings is None:
             raise ValueError(host_bridge_admission.UNVERIFIED)
+        if native_settings is not None and settings is None:
+            raise ValueError(native_cli_admission.UNVERIFIED)
         if settings is not None:
             pool_root = runner.get("workspace_pool_root")
             if not isinstance(pool_root, str) or Path(pool_root).as_posix() != pool_root:
                 raise ValueError("lane write boundary requires explicit workspace_pool_root")
             agents, owners = [], {}
             admission = runner.get("artifact_peer_admission")
-            if settings.workspace_pool_aliases or settings.lane_unix_sockets or admission is not None or isolated is not None:
+            if (settings.workspace_pool_aliases or settings.lane_unix_sockets or admission is not None
+                    or isolated is not None or native_settings is not None):
                 agents = raw.get("agents", [])
                 if not isinstance(agents, list) or not all(
                     isinstance(agent, dict) and isinstance(agent.get("name"), str) for agent in agents
@@ -307,6 +312,10 @@ def verify_activation_inputs(release: Path, config: Path, binding: dict) -> byte
                 unique_pairs=_unique_pairs)
             if bridge_proof is not None:
                 binding[host_bridge_admission.PROOF] = bridge_proof
+            native_proof = native_cli_admission.verify_inputs(
+                native_settings, agents, settings, binding, Path(pool_root), owners)
+            if native_proof is not None:
+                binding[native_cli_admission.PROOF] = native_proof
         verified = headless_enrollment.verify_enrollment(snapshot, config)
         if verified is not None:
             binding[headless_enrollment.VERIFIED_CONFIG], binding[headless_enrollment.VERIFIED_ROUTES] = verified
@@ -499,6 +508,18 @@ def prepare(release: Path, config: Path, *, bind: bool = True, previous_config: 
         if isinstance(exc, BlockingIOError):
             raise GuardRefused('runner-already-owns-state') from None
         raise
+
+
+def service_handoff(cfg, lock) -> tuple[int, str]:
+    """Pass an admitted Runner's lock to a service for its startup verification."""
+    guarded = cfg.guarded_reload
+    if guarded is None or lock is None:
+        raise GuardRefused('lane-write-boundary-standalone-chat-unverified')
+    binding = json.loads(guarded.startup_binding)
+    fd = lock.fileno()
+    info = os.fstat(fd)
+    return fd, json.dumps({**binding, 'fd': fd, 'device': info.st_dev, 'inode': info.st_ino,
+                           LOADED_CONFIG_SHA256: guarded.loaded_sha256})
 
 
 def inherited_lock(cfg, *, require_if_enrolled: bool = False):

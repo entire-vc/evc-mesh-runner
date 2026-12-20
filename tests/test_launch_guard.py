@@ -8,6 +8,7 @@ import py_compile
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -16,6 +17,8 @@ import threading
 import time
 import tomllib
 import unittest
+import urllib.error
+import urllib.request
 import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -23,10 +26,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fake_chat_mesh import FakeChatMesh
 from mesh_runner import config_receipt, headless_enrollment, launch_guard as guard
 from mesh_runner import supervisor_provenance as provenance
 from mesh_runner.config import ConfigError, load
 from mesh_runner.store import Store
+from test_interactive import FAKE_HARNESS
+from tmux_support import check_tmux
 
 SOURCE = Path(guard.__file__).resolve().parents[2]
 
@@ -707,7 +713,7 @@ def build_limit_router(config_path, lane):
         )))
 
     def start_operator_fixture(self, tweak=None, *, python_optimize=None, operator_uid=None,
-                               dispatch_admission=None, reload_admission=None, inventory=""):
+                               dispatch_admission=None, reload_admission=None, inventory="", tls_cert=None):
         def artifact(path):
             path = path.resolve()
             return {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -776,6 +782,8 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
         child_env = {'PATH': os.defpath, 'HOME': str(self.root)}
         if python_optimize is not None:
             child_env['PYTHONOPTIMIZE'] = python_optimize
+        if tls_cert is not None:
+            child_env['SSL_CERT_FILE'] = str(tls_cert)
         argv0 = subprocess.check_output(
             [interpreter['path'], '-B', '-c', 'import sys; print(sys.orig_argv[0])'],
             cwd=self.release, env=child_env, text=True, timeout=5).strip()
@@ -882,15 +890,33 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
         self.assertEqual(marker['config_sha256'], guard.digest(legacy_config))
         self.assertFalse(endpoint.exists())
 
-    def fixture_mesh_url(self):
+    def fixture_mesh_url(self, *, tls_cert=None, chat=None):
         class NoWork(BaseHTTPRequestHandler):
             def do_GET(self):
-                reply = ({'agent': {'id': 'fixture', 'name': 'fixture'}}
-                         if self.path.endswith('/agents/me') else {'items': []})
-                self.send_response(200)
+                status = 200
+                if chat is not None and '/runner/chat/' in self.path:
+                    body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                    headers = dict(self.headers)
+                    if self.headers.get('X-Agent-Key') in chat.agents:
+                        headers['X-Agent-Key'] = 'secret'
+                    req = urllib.request.Request('https://fixture' + self.path, data=body or None,
+                                                 headers=headers, method=self.command)
+                    try:
+                        with chat(req) as response:
+                            raw = response.read()
+                        if not raw:
+                            status = 204
+                    except urllib.error.HTTPError as error:
+                        status, raw = error.code, error.read()
+                elif self.path.endswith('/agents/me'):
+                    name = self.headers.get('X-Agent-Key') if chat is not None else 'fixture'
+                    raw = json.dumps({'id': name, 'name': name}).encode()
+                else:
+                    raw = b'{"items":[]}'
+                self.send_response(status)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
-                self.wfile.write(json.dumps(reply).encode())
+                self.wfile.write(raw)
 
             do_POST = do_GET
 
@@ -898,12 +924,79 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
                 pass
 
         server = HTTPServer(('127.0.0.1', 0), NoWork)
+        if tls_cert is not None:
+            tls_key = self.root / 'https-key.pem'
+            openssl = self.root / 'openssl.cnf'
+            openssl.write_text('[req]\ndistinguished_name=subject\nx509_extensions=extensions\n'
+                               '[subject]\n[extensions]\nsubjectAltName=IP:127.0.0.1\n')
+            subprocess.run(['openssl', 'req', '-new', '-x509', '-nodes', '-days', '1',
+                            '-newkey', 'rsa:2048', '-subj', '/CN=127.0.0.1', '-config', str(openssl),
+                            '-out', str(tls_cert), '-keyout', str(tls_key)],
+                           check=True, capture_output=True, timeout=10)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(tls_cert, tls_key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         self.addCleanup(server.server_close)
         self.addCleanup(worker.join)
         self.addCleanup(server.shutdown)
-        return f'http://{server.server_address[0]}:{server.server_port}'
+        scheme = 'http' if tls_cert is None else 'https'
+        return f'{scheme}://{server.server_address[0]}:{server.server_port}'
+
+    @unittest.skipIf(0 in (os.getuid(), os.geteuid()), 'requires a non-root service UID')
+    def test_guarded_supervisor_serves_standalone_chat(self):
+        tmux = check_tmux(self)
+        names = tuple(os.environ.get("STAGE1_CHAT_LANES", "operator,owner,support").split(","))
+        mesh = FakeChatMesh(agents=names)
+        turns = {name: mesh.queue_turn(agent=name, thread=f'thread-{name}') for name in names}
+        cert = self.root / 'https-cert.pem'
+        mesh_url = self.fixture_mesh_url(tls_cert=cert, chat=mesh)
+        dispatch = self.root / 'dispatch-admission.json'
+        config = self.config.read_text().replace('http://invalid.local', mesh_url).replace(
+            '[runner]\n', f'[runner]\ntmux_binary={json.dumps(tmux)}\n')
+        self.config.write_text('service_processes = ["chat"]\n' + config)
+        native = self.root.resolve() / 'claude'
+        harness = FAKE_HARNESS.replace(' + f" [{prompt}]"', '').replace('for n in (1, 2):', 'for n in (1,):')
+        native.write_text(f'#!{sys.executable}\n' + harness)
+        native.chmod(0o700)
+        inventory = (f'\n[chat]\nenabled=true\nagents={json.dumps(names)}\nchat_workspace="lane"\n'
+                     f'credential_file="{self.root.resolve() / names[0] / "agent.key"}"\n')
+        for name in names:
+            profile = self.root.resolve() / name
+            profile.mkdir()
+            key = profile / 'agent.key'
+            key.write_text(name)
+            key.chmod(0o600)
+            inventory += (f'\n[[agents]]\nname="{name}"\nharness="claude"\nlaunch_mode="interactive"\n'
+                          f'binary="{native}"\nprofile_dir="{profile}"\nkey_file="{key}"\npaused=true\n'
+                          f'[agents.env]\nCLAUDE_CONFIG_DIR="{profile}"\nFAKE_ROOT="{profile}"\n'
+                          f'FAKE_KIND="claude"\nFAKE_REPLY="reply from {name}"\n')
+        child, _, _, _, _ = self.start_operator_fixture(
+            operator_uid=0, dispatch_admission=dispatch, tls_cert=cert, inventory=inventory)
+        self.addCleanup(subprocess.run, [tmux, '-S', str(self.state / 'tmux'), 'kill-server'],
+                        capture_output=True, timeout=5)
+        log_path = self.state / 'services/chat.log'
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and child.poll() is None:
+            if all(turn['state'] in {'done', 'failed'} for turn in turns.values()):
+                break
+            time.sleep(.05)
+        log = log_path.read_text() if log_path.is_file() else ''
+        self.assertIn('chat serving ' + ', '.join(sorted(names)), log)
+        self.assertEqual({name: (t['state'], t['text'].strip()) for name, t in turns.items()},
+                         {name: ('done', f'reply from {name}') for name in names}, log)
+        child.terminate()
+        child.wait(timeout=20)
+        self.assertFalse((self.state / 'services/chat.pid').exists())
+        denied = subprocess.run(
+            [sys.executable, '-B', '-X', 'pycache_prefix=/dev/null',
+             '-m', 'mesh_runner.cli', 'service', 'chat', '--config', str(self.config)],
+            env={'PATH': os.defpath, 'PYTHONPATH': str(self.release / 'src')},
+            text=True, capture_output=True, timeout=5,
+        )
+        self.assertEqual(denied.returncode, 2, denied.stderr)
+        self.assertIn('lane-write-boundary-standalone-chat-unverified', denied.stderr)
 
     @unittest.skipIf(0 in (os.getuid(), os.geteuid()), 'requires a non-root service UID')
     def test_guarded_live_config_reload_and_reverse_cas(self):

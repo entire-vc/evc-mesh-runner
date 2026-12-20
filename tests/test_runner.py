@@ -1218,26 +1218,77 @@ class TypedTurnCommands(Bench):
         self.assertEqual((second["resume"], second["sid"]), (True, first["sid"]))
         self.assertEqual(mesh.category(mesh.tasks[t["id"]]), "done")
 
-    def test_finish_task_done_and_review_end_the_attempt_without_another_turn(self):
-        for to, cat in (("done", "done"), ("review", "review")):
-            with self.subTest(to=to):
-                t = task(1 if to == "done" else 2)
-                mesh = FakeMesh([t], max_concurrent=1)
-                write_replies(self.replies, {t["id"][:8]: finish(to=to)})
-                before = len(calls(self.calls))
-                r = self.runner(mesh)
-                r.tick()
-                a = r.store.by_state("builder", ("running",))[0]
-                self.settle_all(r)
-                self.assertEqual(mesh.category(mesh.tasks[t["id"]]), cat)
-                self.assertEqual(r.store.get(a.id).state, "completed")
-                self.assertEqual(mesh.checkouts, {})
-                if to == "review":
-                    mesh.tasks[t["id"]]["assignee_id"] = "agent-lead"    # the reviewer the board assigns
-                for _ in range(3):
-                    r.tick()
-                self.assertEqual(len(calls(self.calls)) - before, 1)
-                r.store.db.close()
+    def assert_finish_task_outcome(self, to):
+        t = task(1)
+        mesh = FakeMesh([t], max_concurrent=1)
+        write_replies(self.replies, {t["id"][:8]: finish(to=to)})
+        r = self.runner(mesh)
+        r.tick()
+        a = self.finish_turn(r)
+        self.assertEqual(mesh.category(mesh.tasks[t["id"]]), to)
+        self.assertEqual(a.state, "completed")
+        self.assertEqual(mesh.checkouts, {})
+        self.assertEqual([d for _, k, d in r.store.events(a.id) if k == "outcome"], [to])
+
+        if to == "review":
+            mesh.tasks[t["id"]]["assignee_id"] = "agent-lead"
+        for _ in range(3):
+            r.tick()
+        self.assertEqual(len(calls(self.calls)), 1)
+        self.assertEqual([d for _, k, d in r.store.events(a.id) if k == "outcome"], [to])
+
+    def test_finish_task_done_counts_one_outcome_and_ends_the_attempt(self):
+        self.assert_finish_task_outcome("done")
+
+    def test_finish_task_review_counts_one_outcome_and_ends_the_attempt(self):
+        self.assert_finish_task_outcome("review")
+
+    def test_finish_task_outcome_is_not_counted_again_after_interrupted_settle(self):
+        t = task(1)
+        mesh = FakeMesh([t], max_concurrent=1)
+        write_replies(self.replies, {t["id"][:8]: finish()})
+        r = self.runner(mesh)
+        r.tick()
+        r.store.db.execute("""
+            CREATE TEMP TRIGGER interrupt_completion BEFORE UPDATE OF state ON attempts
+            WHEN NEW.state = 'completed'
+            BEGIN SELECT RAISE(ABORT, 'interrupted completion'); END
+        """)
+        a = self.finish_turn(r)
+        self.assertEqual(a.state, "running")
+        self.assertEqual([d for _, k, d in r.store.events(a.id) if k == "outcome"], ["done"])
+
+        r.store.db.execute("DROP TRIGGER interrupt_completion")
+        r.settle_finished()
+        self.assertEqual(r.store.get(a.id).state, "completed")
+        self.assertEqual([d for _, k, d in r.store.events(a.id) if k == "outcome"], ["done"])
+        self.assertEqual(len(calls(self.calls)), 1)
+
+    def test_external_closure_without_this_turn_outcome_stops_the_attempt(self):
+        t = task(1)
+        mesh = FakeMesh([t], max_concurrent=1)
+        r = self.runner(mesh)
+        r.tick()
+        row, _ = turn_rows(finish())
+        mesh.outcomes = {t["id"]: [row | {"agent_id": "agent-lead"}]}
+        mesh.move(t["id"], "s-done")
+        a = self.finish_turn(r)
+        self.assertEqual(a.state, "completed")
+        self.assertEqual([k for _, k, _ in r.store.events(a.id) if k in ("outcome", "ownership_loss")],
+                         ["ownership_loss"])
+        self.assertEqual(len(calls(self.calls)), 1)
+
+    def test_external_reassignment_without_an_outcome_stops_the_attempt(self):
+        t = task(1)
+        mesh = FakeMesh([t], max_concurrent=1)
+        r = self.runner(mesh)
+        r.tick()
+        mesh.tasks[t["id"]]["assignee_id"] = "agent-lead"
+        a = self.finish_turn(r)
+        self.assertEqual(a.state, "completed")
+        self.assertEqual([k for _, k, _ in r.store.events(a.id) if k in ("outcome", "ownership_loss")],
+                         ["ownership_loss"])
+        self.assertEqual(len(calls(self.calls)), 1)
 
     def test_hand_off_gives_the_card_away_and_the_lane_stops_working_it(self):
         t = task(1)

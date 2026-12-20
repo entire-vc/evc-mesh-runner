@@ -493,6 +493,14 @@ class Store:
         if owned and getattr(self.db, "in_transaction", False):
             self.db.execute("COMMIT")
 
+    def finish_outcome(self, a: Attempt, kind: str) -> None:
+        """Count the closing receipt once, even if ending the attempt has to be retried."""
+        self.db.execute(
+            "INSERT INTO events SELECT ?,?,?,? WHERE NOT EXISTS ("
+            "SELECT 1 FROM events WHERE attempt=? AND kind='outcome' AND detail IN ('done','review'))",
+            (iso(), a.id, "outcome", kind, a.id),
+        )
+
     def idle_waits_today(self, agent: str, task_id: str) -> int:
         """Today's idle waits after the last verified CI step, over all attempts."""
         midnight = iso(now().replace(hour=0, minute=0, second=0, microsecond=0))
