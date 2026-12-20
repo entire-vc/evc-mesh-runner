@@ -20,7 +20,7 @@ from mesh_runner import prechange_verdict
 from mesh_runner import runner as runner_mod
 from mesh_runner import turn_usage
 from mesh_runner.config import RunnerConfig
-from mesh_runner.store import Store
+from mesh_runner.store import Attempt, Store
 from mesh_runner.adapters.base import proc_stamp
 from mesh_runner.adapters.codex import CodexAdapter
 from mesh_runner.adapters.zcode import ZCodeAdapter
@@ -240,6 +240,7 @@ class ZCodeModelAttestationTests(unittest.TestCase):
 
         ar.store = FakeStore()
         ar.me = {"id": AGENT}
+        ar.mesh = FakeMesh([])
         ar._turn_wall_start = lambda a: TURN_START_ISO
         ar._note_context_overheat = lambda a, r: None
         ar._report_spend = lambda a, r: None
@@ -262,9 +263,9 @@ class ZCodeModelAttestationTests(unittest.TestCase):
             return 0, "", ""
 
         ar._run_hook = fake_run_hook
-        attempt = SimpleNamespace(
-            id="att-1", task_id=TASK, task8=TASK[:8], harness="zcode", mode="review",
-            agent=ar.agent.name, wait={}, turns=1, log_path=str(log), session_id="sess_z_1", checkout={},
+        attempt = Attempt(
+            id="att-1", agent=ar.agent.name, task_id=TASK, harness="zcode", state="running",
+            mode="review", turns=1, log_path=str(log), session_id="sess_z_1", turn_started_at=TURN_START_ISO,
         )
         # Early release must wait for settle when PRE-CHANGE gate is armed
         self.assertFalse(ar._settles_on_its_ack(attempt))
@@ -325,6 +326,7 @@ class ZCodeModelAttestationTests(unittest.TestCase):
 
         ar.store = FakeStore()
         ar.me = {"id": AGENT}
+        ar.mesh = FakeMesh([])
         ar._turn_wall_start = lambda a: TURN_START_ISO
         ar._note_context_overheat = lambda a, r: None
         ar._report_spend = lambda a, r: None
@@ -343,9 +345,9 @@ class ZCodeModelAttestationTests(unittest.TestCase):
         ar._drop_pending = lambda *a, **k: None
         ar._run_hook = lambda cmd, env, timeout=60: captured_hook_envs.append(dict(env)) or (0, "", "")
 
-        attempt = SimpleNamespace(
-            id="att-r", task_id=TASK, task8=TASK[:8], harness="zcode", mode="review",
-            turns=2, log_path=str(log), session_id="sess_old", checkout={},
+        attempt = Attempt(
+            id="att-r", agent=ar.agent.name, task_id=TASK, harness="zcode", state="running",
+            mode="review", turns=2, log_path=str(log), session_id="sess_old", turn_started_at=TURN_START_ISO,
         )
         ar._settle(attempt)
         self.assertEqual(len(captured_hook_envs), 1)

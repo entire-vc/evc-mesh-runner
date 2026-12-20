@@ -2988,7 +2988,7 @@ class Runner:
             self.answer_desk.start(stop)
         services.start_meta_receiver(self, stop)
         service = self._start_extension(stop)
-        self.supervisor = Supervisor(self.cfg)       # services listed in service_processes; none = nothing runs
+        self.supervisor = Supervisor(self.cfg, startup_lock=self._lock)
         self.supervisor.start()
         try:
             self._await_first_rows(stop)

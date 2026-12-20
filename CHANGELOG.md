@@ -1,3 +1,22 @@
+## 0.2.257 — 2026-12-20
+
+- Count successful `finish_task` commands to Done and Review in Runner's turn-outcome metrics.
+
+## 0.2.256 — 2026-12-18
+
+- **Protected launch validation.** Keep Unix socket paths short in native CLI admission tests so release validation also runs with a long `TMPDIR`.
+
+## 0.2.255 — 2026-12-18
+
+- **Protected Runner supports supervised standalone Chat.** The service verifies
+  the supervisor's launch admission before it claims turns, then uses the
+  configured lane's write policy and dedicated tmux endpoint.
+- **Protected Runner supports the NeuroHub v2 bridge.** Pi receives its lane's
+  exact delegated Unix sockets. DeepSeek and Qwen use the verified bridge on
+  lanes without Unix grants. Ordinary Pi routes keep their existing bridge protocol.
+- **Protected Runner supports pinned Kimi and ZCode routes.** Their launchers use
+  the approved loopback proxy. Kimi receives its signed FSEvents allowance.
+
 ## 0.2.254 — 2026-12-18
 
 - Allow specific tasks on a guarded interactive lane to use a pinned headless Codex route for artifact peer admission. See `docs/artifact-peer-admission-v1.md`.

@@ -1,6 +1,7 @@
 import errno
 import hashlib
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -69,14 +70,14 @@ class HostBridgeAdmissionTests(unittest.TestCase):
             with patch.object(bridges, "_verify_dispatch", return_value=binding):
                 actual, env = bridges.prepare(config, "acp", proof, argv,
                                               {"DOCKER_CONTEXT": "untrusted", "DYLD_INSERT_LIBRARIES": "/tmp/input"},
-                                              "attempt", SimpleNamespace())
+                                              "attempt", SimpleNamespace(), lane="builder")
                 self.assertEqual(actual, argv)
                 self.assertEqual(env["DOCKER_HOST"], f"unix://{endpoint}")
                 self.assertNotIn("DOCKER_CONTEXT", env)
                 self.assertNotIn("DYLD_INSERT_LIBRARIES", env)
                 with self.assertRaisesRegex(ValueError, bridges.UNVERIFIED):
                     bridges.prepare(config, "acp", proof, argv + ["--acp-state-dir", "/tmp/input"],
-                                    {}, "attempt", SimpleNamespace())
+                                    {}, "attempt", SimpleNamespace(), lane="builder")
             with self.assertRaisesRegex(ValueError, bridges.UNVERIFIED):
                 inspect({**pin, "journal": str(self.state)})
             with self.assertRaisesRegex(ValueError, bridges.UNVERIFIED):
@@ -94,13 +95,13 @@ class HostBridgeAdmissionTests(unittest.TestCase):
         python = Path(sys.executable).resolve()
         adapter = SimpleNamespace(binary="/configured/neurohub-cli")
         with (patch.object(bridges, "_verify_dispatch", return_value=binding),
-              patch.object(bridges, "_pi_assets", return_value=(python, bridge))):
+              patch.object(bridges, "_pi_assets", return_value=(python, bridge, 1))):
             for flag in ("--session-id", "--resume"):
                 with self.subTest(flag=flag):
                     argv, env = bridges.prepare(
                         config, "pi", {}, [adapter.binary, flag, "session"],
                         {"MESH_RUNNER_ATTEMPT": "attempt", bridges.HANDOFF: "stale",
-                         "DYLD_INSERT_LIBRARIES": "/tmp/input"}, "attempt", adapter)
+                         "DYLD_INSERT_LIBRARIES": "/tmp/input"}, "attempt", adapter, lane="ordinary")
                     self.assertEqual(argv, [str(python), "-I", "-S", "-B", "-c", bridges.BOOTSTRAP,
                                             str(bridge), flag, "session", "--runner-pi-boundary-v1"])
                     proof = json.loads(env[bridges.HANDOFF])
@@ -112,7 +113,55 @@ class HostBridgeAdmissionTests(unittest.TestCase):
                     self.assertNotIn("DYLD_INSERT_LIBRARIES", env)
             with self.assertRaisesRegex(ValueError, bridges.UNVERIFIED):
                 bridges.prepare(config, "pi", {}, [adapter.binary, "--resume", "session"],
-                                {"MESH_RUNNER_ATTEMPT": "different"}, "attempt", adapter)
+                                {"MESH_RUNNER_ATTEMPT": "different"}, "attempt", adapter, lane="ordinary")
+
+    def test_v2_bridge_admits_each_configured_pi_lane_with_its_own_sockets(self):
+        lanes = os.environ.get(
+            "STAGE1_PI_LANES", "builder,operator,owner,reviewer,search,support").split(",")
+        routes = [(lane, (self.protected / f"{lane}.sock",)) for lane in lanes]
+        routes[0] = (lanes[0], (*routes[0][1], self.protected / "postgres.sock"))
+        for _, sockets in routes:
+            for endpoint in sockets:
+                with socket.socket(socket.AF_UNIX) as server:
+                    server.bind(str(endpoint))
+        boundary = replace(self.boundary, lane_unix_sockets=tuple(routes))
+        binding = {"state": str(self.state), "release": str(self.root), "config": str(self.config)}
+        pin = {"manifest": str(self.protected / "manifest.json"), "manifest_sha256": "a" * 64}
+        v2 = {**pin, "contract": "neurohub-lane-boundary-v2"}
+        config = SimpleNamespace(lane_write_boundary=boundary, pool_root=self.root,
+                                 guarded_reload=SimpleNamespace(startup_binding=""))
+        python, entry = Path(sys.executable), self.protected / "neurohub-cli"
+        adapter = SimpleNamespace(binary="/configured/neurohub-cli")
+        for admitted_pin in (None, pin, v2):
+            binding[bridges.PROOF] = {} if admitted_pin is None else {"pi": admitted_pin}
+            config.guarded_reload.startup_binding = json.dumps(binding)
+            for lane, sockets in (*routes, ("ordinary", ())):
+                for harness in ("pi", "deepseek", "qwen"):
+                    with self.subTest(lane=lane, harness=harness, pin=admitted_pin):
+                        expected = (v2 if admitted_pin == v2 and (harness == "pi" or not sockets)
+                                    else pin if admitted_pin == pin and harness == "pi" and not sockets
+                                    else None)
+                        route = bridges.admitted(config, lane, harness)
+                        self.assertEqual(route, expected)
+                        if route != v2:
+                            continue
+                        with (patch.object(bridges, "_verify_dispatch", return_value=binding),
+                              patch.object(bridges, "_pi_assets", return_value=(python, entry, 2))):
+                            argv, env = bridges.prepare(
+                                config, harness, route, [adapter.binary, "--resume", "session"],
+                                {"MESH_RUNNER_ATTEMPT": "attempt"}, "attempt", adapter, lane=lane)
+                        proof = json.loads(env[bridges.HANDOFF])
+                        if harness == "pi" and not sockets:
+                            self.assertEqual(argv[-1], "--runner-pi-boundary-v1")
+                            self.assertEqual(proof["version"], 1)
+                            self.assertNotIn("harness", proof)
+                            self.assertNotIn("unix_sockets", proof)
+                            continue
+                        self.assertEqual(argv[-1], "--runner-lane-boundary-v2")
+                        self.assertEqual(proof["version"], 2)
+                        self.assertEqual(proof["harness"], harness)
+                        self.assertEqual(proof["unix_sockets"], sorted(map(str, sockets)))
+                        self.assertTrue(set(proof["unix_sockets"]) <= set(proof["protected_entries"]))
 
     @unittest.skipUnless(sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(), "Darwin Seatbelt")
     def test_acp_host_policy_connects_to_colima_and_denies_the_other_broker(self):

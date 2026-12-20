@@ -26,11 +26,11 @@ MAIN = "https://mesh.entire.host"
 KEY = "agent-key-under-test"
 
 
-def _cert(d):
+def _cert(d, host="mesh.entire.host"):
     crt, key = os.path.join(d, "c.pem"), os.path.join(d, "k.pem")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt,
-                    "-days", "1", "-subj", "/CN=mesh.entire.host",
-                    "-addext", "subjectAltName=DNS:mesh.entire.host,DNS:localhost,IP:127.0.0.1"],
+                    "-days", "1", "-subj", f"/CN={host}",
+                    "-addext", f"subjectAltName=DNS:{host},DNS:localhost,IP:127.0.0.1"],
                    check=True, capture_output=True)
     return crt, key
 

@@ -12,6 +12,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import launch_guard
+
 log = logging.getLogger("mesh_runner")
 
 EXIT_OK, EXIT_CONFIG, EXIT_RUNNING = 0, 2, 3
@@ -110,8 +112,9 @@ class Supervisor:
     operator runs it under its own job) is watched, not started again and not stopped: it outlives runner
     restarts by design. ``snapshot()`` is what ``status.json`` shows; nothing here is ever waited on by a tick."""
 
-    def __init__(self, cfg, *, argv=None, poll: float = 1.0, clock=time.monotonic):
+    def __init__(self, cfg, *, argv=None, poll: float = 1.0, clock=time.monotonic, startup_lock=None):
         self.cfg, self.poll, self.clock = cfg, poll, clock
+        self.startup_lock = startup_lock
         self.argv = argv or (lambda name: [sys.executable, "-m", "mesh_runner.cli", "service", name,
                                            "--config", str(cfg.config_path)])
         self.services = {name: _Service(name) for name in getattr(cfg, "service_processes", ())}
@@ -196,6 +199,10 @@ class Supervisor:
             self._spawn(svc)
 
     def _adopt(self, svc: _Service) -> None:
+        if self._guarded_chat(svc):
+            log.warning('service chat: existing process has no admission from this supervisor')
+            self._exited(svc, EXIT_CONFIG)
+            return
         got = InstanceLock(self.cfg.state_dir, svc.name).read_pid()
         pid = int(got.get("pid") or 0)
         if pid <= 0:
@@ -206,6 +213,9 @@ class Supervisor:
         svc.started_at = float(got.get("started_at") or 0) or None
         log.info("service %s already runs (pid %s): watched, not started", svc.name, got.get("pid", "?"))
 
+    def _guarded_chat(self, svc: _Service) -> bool:
+        return svc.name == 'chat' and getattr(self.cfg, 'lane_write_boundary', None) is not None
+
     def _spawn(self, svc: _Service) -> None:
         path = service_dir(self.cfg.state_dir) / f"{svc.name}.log"
         try:
@@ -214,12 +224,22 @@ class Supervisor:
         except OSError:
             pass
         env = dict(os.environ)
+        env.pop(launch_guard.HANDOFF, None)
         # the child imports this very release, whatever the runner was started with
         src = str(Path(__file__).resolve().parents[1])
         env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        argv = self.argv(svc.name)
+        pass_fds = ()
+        if self._guarded_chat(svc):
+            fd, env[launch_guard.HANDOFF] = launch_guard.service_handoff(self.cfg, self.startup_lock)
+            pass_fds = (fd,)
+            # Use only the admitted release source, including for imports before command dispatch.
+            entry = "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module('mesh_runner.cli',run_name='__main__')"
+            argv = [sys.executable, '-I', '-S', '-B', '-X', 'pycache_prefix=/dev/null',
+                    '-c', entry, src, 'service', svc.name, '--config', str(self.cfg.config_path)]
         with open(path, "ab") as out:
-            svc.proc = subprocess.Popen(self.argv(svc.name), stdin=subprocess.DEVNULL, stdout=out,
-                                        stderr=subprocess.STDOUT, env=env, start_new_session=True, close_fds=True)
+            svc.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                        env=env, start_new_session=True, pass_fds=pass_fds)
         svc.started_at = time.time()
         svc.spawned_mono = self.clock()
         log.info("service %s started (pid %d)", svc.name, svc.proc.pid)

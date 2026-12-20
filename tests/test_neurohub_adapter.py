@@ -1643,7 +1643,8 @@ raise SystemExit(spawn_gate.main([gate, *sys.argv[1:]]))
             self.cfg.guarded_reload = SimpleNamespace(startup_binding=json.dumps(binding))
             self.enterContext(patch.object(host_bridge_admission, "_verify_dispatch", return_value=binding))
             self.enterContext(patch.object(host_bridge_admission, "_pi_assets",
-                                           return_value=(Path(sys.executable).resolve(), Path(self.agent.binary).resolve())))
+                                           return_value=(Path(sys.executable).resolve(),
+                                                         Path(self.agent.binary).resolve(), 1)))
         self.r.refresh_me()
 
         _, initial = self.run_turn()

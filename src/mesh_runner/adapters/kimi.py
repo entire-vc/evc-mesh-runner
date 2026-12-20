@@ -188,8 +188,12 @@ class KimiAdapter(Adapter):
         super().__init__(binary, extra_args)
         self.shell = shell
 
+    @property
+    def wrapper_prefix(self) -> list[str]:
+        return [self.shell, "-c", _SHELL, self.binary]
+
     def _argv(self, add_dirs: list[Path], session: str = "") -> list[str]:
-        argv = [self.shell, "-c", _SHELL, self.binary, "--output-format", "stream-json"]
+        argv = [*self.wrapper_prefix, "--output-format", "stream-json"]
         for d in add_dirs:
             argv += ["--add-dir", str(d)]
         if session:

@@ -9,12 +9,15 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from fakes import FakeMesh, task
 from mesh_runner.adapters.base import group_alive, interrupt_group, proc_stamp, read_events
-from mesh_runner import interactive, spawn_gate
+from mesh_runner import interactive, lane_write_policy, launch_guard, native_cli_admission, spawn_gate
 from mesh_runner.adapters.claude import ClaudeAdapter
 from mesh_runner.adapters.codex import CodexAdapter
+from mesh_runner.adapters.kimi import KimiAdapter
 from test_runner import Bench
 
 NATIVE = r'''
@@ -262,6 +265,72 @@ class HeadlessSpawnGate(HeadlessFixture):
     @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
     def test_runner_supplies_policy_to_headless_native_exec(self):
         self.protected_resume('codex')
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_interactive_lane_accepts_only_the_signed_kimi_alternate(self):
+        self.configure("claude")
+        self.agent.launch_mode = "interactive"
+        root = self.root.resolve()
+        state = self.cfg.state_dir = root / "state"
+        state.mkdir(mode=0o700, exist_ok=True)
+        self.cfg.workspace_pool_root = root / "pool"
+        self.cfg.workspace_pool_root.mkdir()
+        assets = root / "assets"
+        assets.mkdir()
+        binary = assets / "kimi"
+        binary.write_bytes(self.native.read_bytes())
+        binary.chmod(0o500)
+        self.agent.alt = {"kimi": {"binary": str(binary)}}
+        config = root / "runner.toml"
+        config.touch()
+        self.cfg.config_path = str(config)
+        self.cfg.lane_write_boundary = lane_write_policy.BoundarySettings(
+            (assets,), state / "tmux", state / "operator", loopback_tcp=True)
+        tasks = [task(n, cat="in_progress") for n in (951, 952, 953)]
+        r = self.runner(FakeMesh(tasks))
+        r._routed_harness = "kimi"
+        r.alt_adapters["kimi"] = KimiAdapter(str(binary))
+        binding = {"release": str(Path(launch_guard.__file__).resolve().parents[2]),
+                   "config": str(config), "state": str(state)}
+        egress = assets / "egress.json"
+        egress.write_text(json.dumps({"version": 1, "proxy": "http://127.0.0.1:1081",
+                                     "destinations": ["api.example.test:443"], "local_tcp_ports": []}))
+        egress.chmod(0o444)
+
+        def pin(path):
+            return {"path": str(path), "sha256": launch_guard.digest(path.read_bytes())}
+
+        def start(source):
+            attempt = self.prepare(r, source)
+            r.store.update(attempt, harness="kimi")
+            env = dict(self.agent.inline_env, MESH_RUNNER_HARNESS="kimi")
+            started = r._spawn(r.store.get(attempt.id), self.mandatory, resume=True, expect=("ready",), env=env)
+            return attempt, started
+
+        with (patch.object(launch_guard, "read_root_projection", side_effect=Path.read_bytes),
+              patch.object(native_cli_admission, "_verify_dispatch", return_value=binding)):
+            r.cfg.guarded_reload = SimpleNamespace(startup_binding=json.dumps(binding))
+            absent, started = start(tasks[0])
+            self.assertFalse(started)
+            self.assertEqual(r.store.get(absent.id).note, "lane-write-boundary-unsupported-route")
+            binding[native_cli_admission.PROOF] = native_cli_admission.verify_inputs(
+                {"kimi": {"commands": [pin(binary)], "assets": [], "egress": pin(egress)}},
+                [{"name": self.agent.name, "harness": "claude", "alt": self.agent.alt}],
+                self.cfg.lane_write_boundary, binding, self.cfg.pool_root, {self.agent.name: True})
+            r.cfg.guarded_reload.startup_binding = json.dumps(binding)
+            accepted, started = start(tasks[1])
+            self.assertTrue(started, r.store.get(accepted.id).note)
+            self.wait_for(lambda: self.records("starts"))
+            self.assertTrue(r._lane_write_policy.confirms(self.records("starts")[0]["pid"]))
+            self.assertEqual(r.procs[accepted.id].wait(timeout=10), 0)
+            binary.chmod(0o700)
+            with binary.open("a") as out:
+                out.write("\n# drift\n")
+            changed, started = start(tasks[2])
+            self.assertFalse(started)
+            self.assertEqual(r.store.get(changed.id).note,
+                             f"launch observation refused native exec: {native_cli_admission.UNVERIFIED}")
+            self.assertEqual(len(self.records("starts")), 1)
 
     @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
     def test_confined_claude_records_native_acceptance(self):

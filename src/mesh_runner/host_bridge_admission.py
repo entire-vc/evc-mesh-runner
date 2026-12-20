@@ -1,4 +1,4 @@
-"""Signed dispatch inputs for the ACP and Pi host bridges."""
+"""Signed dispatch inputs for the ACP and NeuroHub host bridges."""
 from __future__ import annotations
 
 import hashlib
@@ -18,6 +18,9 @@ else:  # imported by the absolute-path launch guard
 
 PROOF = "lane_write_boundary_host_bridges"
 HANDOFF = "MESH_RUNNER_NEUROHUB_PI_BOUNDARY"
+NEUROHUB_V2 = "neurohub-lane-boundary-v2"
+NEUROHUB_HARNESSES = frozenset({"pi", "deepseek", "qwen"})
+NEUROHUB_FLAGS = {1: "--runner-pi-boundary-v1", 2: "--runner-lane-boundary-v2"}
 UNVERIFIED = "lane-write-boundary-host-bridge-unverified"
 BOOTSTRAP = (
     "import runpy,sys; p=sys.argv[1]; sys.argv=sys.argv[1:]; "
@@ -54,7 +57,7 @@ def _path(raw, *, future_entry=False):
     return lane_write_policy._physical(path, socket_path=future_entry)
 
 
-def _file_pin(pin, protected=()):
+def _file_pin(pin, protected=(), *, executable=True):
     _fields(pin, "path sha256")
     path = _path(pin["path"])
     protected_path = any(path.is_relative_to(root) for root in protected)
@@ -72,7 +75,7 @@ def _file_pin(pin, protected=()):
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or info.st_mode & 0o022 or not info.st_mode & 0o111
+                or info.st_mode & 0o022 or executable and not info.st_mode & 0o111
                 or not protected_path and info.st_uid != 0
                 or hashlib.file_digest(stream, "sha256").hexdigest() != _sha(pin["sha256"])):
             raise ValueError(UNVERIFIED)
@@ -93,8 +96,9 @@ def _pi_assets(pin, protected, read_projection, unique_pairs):
     _fields(package, "contract entry files host pyyaml_wheel source_commit version")
     entry = "scripts/neurohub-cli"
     files = package["files"]
+    contract = package["contract"]
     if (type(package["version"]) is not int or package["version"] != 1
-            or package["contract"] != "neurohub-pi-boundary-v1" or package["entry"] != entry
+            or contract not in ("neurohub-pi-boundary-v1", NEUROHUB_V2) or package["entry"] != entry
             or not isinstance(files, dict) or entry not in files or "manifest.json" in files):
         raise ValueError(UNVERIFIED)
     directories = set()
@@ -115,7 +119,8 @@ def _pi_assets(pin, protected, read_projection, unique_pairs):
     _fields(host, "python sandbox_exec")
     if _file_pin(host["sandbox_exec"]) != Path("/usr/bin/sandbox-exec"):
         raise ValueError(UNVERIFIED)
-    return _file_pin(host["python"], protected), root / entry
+    version = 2 if contract == NEUROHUB_V2 else 1
+    return _file_pin(host["python"], protected), root / entry, version
 
 
 def _acp_assets(pin, protected):
@@ -157,9 +162,16 @@ def verify_inputs(raw, agents, boundary, state, *, binding, pool_root, read_proj
     controls.update(endpoint for endpoints in grants.values() for endpoint in endpoints)
     proof = {}
     if "pi" in raw:
-        _pi_assets(raw["pi"], protected, read_projection, unique_pairs)
-        _pi_handoff(binding, boundary, pool_root, "00000000-0000-0000-0000-000000000000")
-        proof["pi"] = raw["pi"]
+        _, _, version = _pi_assets(raw["pi"], protected, read_projection, unique_pairs)
+        attempt = "00000000-0000-0000-0000-000000000000"
+        _neurohub_handoff(binding, boundary, pool_root, attempt, 1, "pi", ())
+        if version == 2:
+            _neurohub_handoff(binding, boundary, pool_root, attempt, 2, "deepseek", ())
+            for agent in agents:
+                sockets = grants.get(agent.get("name"))
+                if sockets and (agent.get("harness") == "pi" or "pi" in (agent.get("alt") or {})):
+                    _neurohub_handoff(binding, boundary, pool_root, attempt, version, "pi", sockets)
+        proof["pi"] = {**raw["pi"], "contract": NEUROHUB_V2} if version == 2 else raw["pi"]
     if "acp" in raw:
         acp = raw["acp"]
         if not isinstance(acp, dict) or not acp:
@@ -193,14 +205,23 @@ def verify_inputs(raw, agents, boundary, state, *, binding, pool_root, read_proj
 
 def admitted(cfg, lane, harness):
     guarded = cfg.guarded_reload
-    if guarded is None or harness not in {"acp", "pi"}:
+    if guarded is None:
         return None
-    binding = json.loads(guarded.startup_binding)
-    if harness == "pi":
-        if lane in dict(cfg.lane_write_boundary.lane_unix_sockets):
-            return None
-        return binding.get(PROOF, {}).get("pi")
-    return binding.get(PROOF, {}).get("acp", {}).get(lane)
+    proofs = json.loads(guarded.startup_binding).get(PROOF, {})
+    if harness == "acp":
+        return proofs.get("acp", {}).get(lane)
+    if harness in NEUROHUB_HARNESSES:
+        pin = proofs.get("pi")
+        sockets = dict(cfg.lane_write_boundary.lane_unix_sockets).get(lane, ())
+        if pin is not None and _neurohub_route_allowed(pin, harness, sockets):
+            return pin
+    return None
+
+
+def _neurohub_route_allowed(pin, harness, sockets):
+    if pin.get("contract") == NEUROHUB_V2:
+        return harness == "pi" or not sockets
+    return harness == "pi" and not sockets
 
 
 def _verify_dispatch(cfg):
@@ -218,7 +239,7 @@ def _verify_dispatch(cfg):
     return binding
 
 
-def _pi_handoff(binding, boundary, pool_root, attempt_id):
+def _neurohub_handoff(binding, boundary, pool_root, attempt_id, version, harness, unix_sockets):
     sockets = [boundary.tmux_socket, boundary.provenance_socket, boundary.runner_ingress,
                boundary.executor_socket, boundary.readback_socket]
     sockets.extend(endpoint for _, endpoints in boundary.lane_unix_sockets for endpoint in endpoints)
@@ -229,31 +250,46 @@ def _pi_handoff(binding, boundary, pool_root, attempt_id):
     for path in boundary.protected_paths:
         path = _path(str(path))
         (trees if path.is_dir() else entries).add(path)
-    payload = json.dumps({
-        "version": 1, "attempt_id": attempt_id, "release": binding["release"], "state": binding["state"],
+    data = {
+        "version": version, "attempt_id": attempt_id, "release": binding["release"], "state": binding["state"],
         "config": binding["config"], "protected_trees": sorted(map(str, trees)),
         "protected_entries": sorted(map(str, entries)), "loopback_tcp": boundary.loopback_tcp,
-    }, ensure_ascii=False)
+    }
+    if version == 2:
+        allowed = {_path(str(path), future_entry=path == boundary.runner_ingress) for path in unix_sockets}
+        controls = {boundary.tmux_socket, boundary.provenance_socket, boundary.runner_ingress,
+                    boundary.executor_socket, boundary.readback_socket, lane_write_policy.SYSTEM_RESOLVER_SOCKET}
+        if allowed & controls or not allowed <= entries:
+            raise ValueError(UNVERIFIED)
+        data.update(harness=harness, unix_sockets=sorted(map(str, allowed)))
+    payload = json.dumps(data, ensure_ascii=False)
     if (not attempt_id or trees & entries or len(trees) > 128 or len(entries) > 128
             or len(payload.encode()) > 32768):
         raise ValueError(UNVERIFIED)
     return payload
 
 
-def prepare(cfg, harness, pin, argv, env, attempt_id, adapter):
+def prepare(cfg, harness, pin, argv, env, attempt_id, adapter, *, lane):
     binding = _verify_dispatch(cfg)
     boundary = cfg.lane_write_boundary
     protected = (*boundary.protected_paths, Path(binding["state"]), Path(binding["release"]))
     clean = {key: value for key, value in env.items() if not key.startswith(("DYLD_", "LD_"))}
-    if harness == "pi":
+    if harness in NEUROHUB_HARNESSES:
+        sockets = dict(boundary.lane_unix_sockets).get(lane, ())
         guard = _guard()
-        python, entry = _pi_assets(pin, protected, guard.read_root_projection, guard._unique_pairs)
-        if (argv[0] != adapter.binary or "--runner-pi-boundary-v1" in argv
+        version = 2 if pin.get("contract") == NEUROHUB_V2 else 1
+        manifest = {key: value for key, value in pin.items() if key != "contract"}
+        python, entry, observed_version = _pi_assets(
+            manifest, protected, guard.read_root_projection, guard._unique_pairs)
+        if (version != observed_version or not _neurohub_route_allowed(pin, harness, sockets)
+                or not argv or argv[0] != adapter.binary or any(flag in argv for flag in NEUROHUB_FLAGS.values())
                 or env.get("MESH_RUNNER_ATTEMPT") != attempt_id):
             raise ValueError(UNVERIFIED)
-        clean[HANDOFF] = _pi_handoff(binding, boundary, cfg.pool_root, attempt_id)
+        # The v1 invocation retains OpenCode routing and session continuity on ordinary Pi lanes.
+        protocol = 1 if harness == "pi" and not sockets else 2
+        clean[HANDOFF] = _neurohub_handoff(binding, boundary, cfg.pool_root, attempt_id, protocol, harness, sockets)
         return [str(python), "-I", "-S", "-B", "-c", BOOTSTRAP, str(entry),
-                *argv[1:], "--runner-pi-boundary-v1"], clean
+                *argv[1:], NEUROHUB_FLAGS[protocol]], clean
 
     binary, docker, socket = _acp_assets(pin, protected)
     for flag, value in (("--acp-state-dir", str(_path(pin["journal"]))),

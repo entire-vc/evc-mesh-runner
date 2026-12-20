@@ -77,7 +77,8 @@ from . import shared_result_wait
 from . import single_start
 from . import source_review
 from . import spend
-from . import host_bridge_admission, lane_writer_lock, launch_guard, ops_review, protected_pi_review, spend_attribution
+from . import (host_bridge_admission, lane_writer_lock, launch_guard, native_cli_admission,
+               ops_review, protected_pi_review, spend_attribution)
 from . import stall_wait
 from . import start_gate as start_gate_mod
 from . import start_hold
@@ -692,6 +693,7 @@ class AttemptLifecycle:
         gate = self._call("_gate_of", self._gate_coord().gate_of, a)
         protected_review = None
         host_bridge = None
+        native_route = None
         if launch_harness == "agy":
             authorize_review, review_unverified = ops_review.authorize_subscription, ops_review.AGY_UNVERIFIED
         else:
@@ -702,8 +704,10 @@ class AttemptLifecycle:
                 self._call("_hold_task_env", self._gate_coord().hold_task_env, a, review_unverified, expect)
                 return False
         elif write_policy is not None and not adapters_registry.allows_write_policy(launch_harness, pinned_routes):
-            host_bridge = host_bridge_admission.admitted(r.cfg, r.agent.name, launch_harness)
-            if host_bridge is None or metadata:
+            native_route = native_cli_admission.admitted(r.cfg, r.agent.name, launch_harness)
+            if native_route is None:
+                host_bridge = host_bridge_admission.admitted(r.cfg, r.agent.name, launch_harness)
+            if native_route is None and (host_bridge is None or metadata):
                 self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "lane-write-boundary-unsupported-route", expect)
                 return False
         expected_review_family = gate.get("ORIGINAL_REVIEW_CROSS_FAMILY")
@@ -1222,7 +1226,10 @@ class AttemptLifecycle:
                 return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait, exc.reason)
             argv = api_mode.with_budget(argv, min(self._call("_api_cfg", self._gate_coord().api_cfg).pools[p].run for p in api_route.pools))
             api_attempt = f"{a.id}:turn{intent['turn']}"
-        protected_bridge = launch_harness == "pi" and (protected_review is not None or host_bridge is not None)
+        protected_bridge = (
+            (launch_harness == "pi" and protected_review is not None)
+            or (launch_harness in host_bridge_admission.NEUROHUB_HARNESSES and host_bridge is not None)
+        )
         native_policy = None if interactive_driver or protected_bridge else write_policy
         if not interactive_driver and adapters_registry.has_headless_acceptance_hook(a.harness):
             directory = interactive.agent_dir(r.cfg.state_dir, r.agent.name)
@@ -1359,12 +1366,21 @@ class AttemptLifecycle:
                     if wrapper_pin is not None or rendezvous_spec is not None:
                         raise ValueError(host_bridge_admission.UNVERIFIED)
                     argv, launch_env = host_bridge_admission.prepare(
-                        r.cfg, launch_harness, host_bridge, argv, launch_env, a.id, adapter)
+                        r.cfg, launch_harness, host_bridge, argv, launch_env, a.id, adapter, lane=r.agent.name)
                     if launch_harness == "acp":
                         native_policy = host_bridge_admission.acp_policy(write_policy, host_bridge)
                 except (OSError, ValueError, launch_guard.GuardRefused, lane_writer_lock.Refused):
                     return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait,
                                       host_bridge_admission.UNVERIFIED, before_spawn if reserved else None)
+            if native_route is not None:
+                try:
+                    if native_policy is None or wrapper_pin is not None:
+                        raise ValueError(native_cli_admission.UNVERIFIED)
+                    launch_env, native_policy = native_cli_admission.prepare(
+                        r.cfg, r.agent.name, launch_harness, native_route, adapter, argv, launch_env, native_policy)
+                except (OSError, ValueError, launch_guard.GuardRefused, lane_writer_lock.Refused):
+                    return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait,
+                                      native_cli_admission.UNVERIFIED, before_spawn if reserved else None)
             ops_guard = (config_ops_start.runner_phase(r, recovery, a.task_id, fresh_task=True)
                          if recovery and "directory" in recovery else nullcontext())
             with ops_guard:
@@ -1846,9 +1862,26 @@ class AttemptLifecycle:
             # changed before settle. Record it before releasing this attempt.
             auth_profile = self._call("_record_authentication_failure", self._gate_coord().record_authentication_failure, a, result.auth_only, result.verification_required)
         if not r._still_ours(task, a.mode):
+            category = r.cats.category(task) if task else ""
+            if category in ("done", "review"):
+                # finish_task moves the card before the runner settles the turn. Use
+                # its Mesh receipt to count the outcome, then keep the usual handoff.
+                if read is None:
+                    read = self._call("_read_outcome", self.read_outcome, a, result, [])
+                if read.deferred:
+                    self._call("_defer_outcome_read", self.defer_outcome_read, a)
+                    return
+                started = selection_mod.parse_time(a.turn_started_at)
+                recorded = selection_mod.parse_time(read.at)
+                receipt = (read.outcome.typed or {}) if read.outcome is not None else {}
+                if (receipt.get("kind") == category and receipt.get("id")
+                        and started is not None and recorded is not None and recorded > started):
+                    r.store.finish_outcome(a, category)
+                    self._call("_forget_lease_mesh_released", self._ws_coord().forget_lease_mesh_released,
+                               a, read.outcome)
             if auth_profile is None and self._call("_handed_back", self.handed_back, task):
                 self._call("_keep_handback_wait", self.keep_handback_wait, a, result)
-            done = bool(task) and r.cats.category(task) in ("done", "review", "cancelled")
+            done = category in ("done", "review", "cancelled")
             if auth_profile is None:
                 self._call("_note_ownership_loss", self._ws_coord().note_ownership_loss, a, task)
             # A terminal auth failure is operational evidence, not completion

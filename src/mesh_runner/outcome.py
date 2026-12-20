@@ -616,8 +616,8 @@ def _typed_wait(row: dict, wait: dict | None, now: dt.datetime, task8: str) -> O
     return build(row, wait, now, task8)
 
 
-# Mesh turn-outcome kind -> builder. done/review/handoff/cancelled end the attempt by moving the card,
-# which the runner sees before it reads an outcome; on a card that is still the agent's they are refused.
+# Typed outcomes that drive a turn while the card is still in the attempt's working statuses.
+# The terminal status path uses the raw kind of a finish_task receipt.
 TYPED_OUTCOMES = {
     "next": _typed_next,
     "wait": _typed_wait,
