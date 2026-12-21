@@ -208,15 +208,26 @@ class AccessKeeper:
                 "repositories": [str(i) for i in sorted(self.current.repositories)]}
 
 
+def matches_legacy_clone(registered, spec, env=None) -> bool:
+    """Verify that an inventory entry describes the clone already pinned by a legacy spec."""
+    if (registered.project != () or not spec.project
+            or (registered.base, registered.remote, registered.branch) != (spec.base, spec.remote, spec.branch)):
+        return False
+    from .checkpoint_admission import clone_identity
+
+    return clone_identity(registered, env) == spec.project
+
+
 def sync_pool_inventory(pool, inventory: list, allowed: list) -> None:
     with_rows = {row["pool"].split("/", 1)[1] for row in pool.rows()}
     for spec in inventory:
         if spec not in allowed and spec.name not in with_rows:
             continue
         registered = pool.registered_repo(spec.name)
-        # A slot pins its clone, while a capacity change only limits further allocation.
+        # A slot pins its clone. Capacity and verified project metadata can change in place.
         if (registered is None or spec.name not in with_rows
-                or replace(registered, max_slots=spec.max_slots) == spec):
+                or replace(registered, max_slots=spec.max_slots) == spec
+                or matches_legacy_clone(registered, spec, pool.env)):
             pool.repos[spec.name] = spec
         else:
             log.warning("%s: inventory repository %s differs from the registered one while it has "

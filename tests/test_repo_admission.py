@@ -2200,6 +2200,62 @@ if phase == 'admit':
         self.assertEqual(r.pool.leased_to(other), [str(app_path)])
         self.assertEqual((app_path / "README").read_text(), "another task's edit\n")
 
+    def test_native_merge_reuses_a_legacy_slot_after_mesh_access_migration(self):
+        import shlex
+
+        from mesh_runner.workspace import git
+
+        legacy = replace(self.extra, project=(), max_slots=2)
+        self.agent.repos.append(legacy)
+        self.revision = None
+        card = task(1)
+        r, mesh = self.setup_runner(card)
+        origin = legacy.base.parent / "origin.git"
+        git(legacy.base, "remote", "set-url", legacy.remote, "ssh://git@git.example/g/extra.git")
+        # Route external SSH transport to the real local fixture repository.
+        upload_pack = f"exec git-upload-pack {shlex.quote(str(origin))}"
+        r.pool.env = {**(r.pool.env or os.environ), "GIT_SSH_VARIANT": "ssh",
+                      "GIT_SSH_COMMAND": f"sh -c {shlex.quote(upload_pack)}"}
+        earlier = r.store.create(r.agent.name, task(90)["id"], r.agent.harness)
+        slot = r.pool.lease(earlier.id, legacy.name)
+        self.assertEqual(r.pool.release(earlier.id), [])
+        self.assertEqual([(row["path"], row["state"]) for row in r.pool.rows()], [(str(slot), "free")])
+        self.assertEqual(r.pool.repos[legacy.name], legacy)
+        waiting = self.merge_waiting(r, mesh, card)
+
+        self.revision = 1
+        r.refresh_me()
+        r._wake_budgeted(r.store.get(waiting.id))
+        self.assertEqual(r.store.get(waiting.id).state, "ready")
+        write_replies(self.replies, {card["id"][:8]: "SLEEP:30:done"})
+        r.resume_ready(1)
+
+        resumed = r.store.get(waiting.id)
+        self.assertEqual(resumed.state, "running", r._resume_hold_reason.get(waiting.id))
+        self.assertEqual(resumed.workspaces, [str(slot)])
+        self.assertEqual(r.pool.leased_to(resumed.id), [str(slot)])
+        self.assertEqual(r.pool.repos[legacy.name], self.extra)
+
+    def test_mesh_access_keeps_slots_pinned_to_a_different_project(self):
+        from mesh_runner.workspace import git
+
+        legacy = replace(self.extra, project=())
+        self.agent.repos.append(legacy)
+        self.revision = None
+        r, _ = self.setup_runner()
+        earlier = r.store.create(r.agent.name, task(90)["id"], r.agent.harness)
+        slot = r.pool.lease(earlier.id, legacy.name)
+        git(legacy.base, "remote", "set-url", legacy.remote, "ssh://git@git.example/g/other.git")
+
+        self.revision = 1
+        with self.assertLogs("mesh_runner.repo_access", "WARNING") as messages:
+            r.refresh_me()
+
+        self.assertIn("the registered clone stays", messages.output[0])
+        self.assertIn(self.extra, r.lane_repos)
+        self.assertEqual(r.pool.repos[legacy.name], legacy)
+        self.assertEqual(r.pool.leased_to(earlier.id), [str(slot)])
+
     def add_extra_alias(self):
         alias = replace(self.extra, name="extra-alias", base=make_repo(self.root / "alias-src"),
                         pool_alias_of=self.extra.name)

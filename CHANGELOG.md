@@ -1,3 +1,7 @@
+## 0.2.258 — 2026-12-21
+
+- Preserve existing worktree slots with a verified repository identity when a lane moves to Mesh repository access, so post-merge checkout can reuse them.
+
 ## 0.2.257 — 2026-12-20
 
 - Count successful `finish_task` commands to Done and Review in Runner's turn-outcome metrics.
