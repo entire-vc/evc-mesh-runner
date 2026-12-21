@@ -2,8 +2,11 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
+from mesh_runner import repo_access
+from mesh_runner.lane_write_policy import BoundarySettings
 from mesh_runner.store import Store
 from mesh_runner.workspace import RepoSpec, WorkspaceError, WorkspacePool, git
 
@@ -40,6 +43,30 @@ class Pool(unittest.TestCase):
         self.assertNotEqual(a, b)
         self.assertEqual(git(a, "config", "user.name"), "Agent")
         self.assertEqual(git(self.base, "config", "user.name"), "t")   # operator clone untouched
+
+    def test_project_identity_is_persisted_when_pinning_a_guarded_legacy_pool(self):
+        root = self.base.parent.resolve()
+        release, config, state, pool_root = (root / name for name in ("release", "config", "state", "pool"))
+        for directory in (release, state, pool_root):
+            directory.mkdir()
+        config.touch()
+        policy = BoundarySettings((), state / "tmux", state / "provenance").bind(release, config, state, pool_root)
+        legacy = self.pool.repos["app"]
+        guarded = WorkspacePool(self.store, pool_root, [legacy], owner="agent", write_policy=policy)
+        guarded._pin_repo(legacy)
+        slot = self.pool.lease("earlier", legacy.name)
+        self.assertEqual(self.pool.release("earlier"), [])
+        git(self.base, "remote", "set-url", legacy.remote, "ssh://git@git.example/g/app.git")
+        spec = replace(legacy, project=repo_access.identity("gitlab", "git.example", "g/app"), max_slots=1)
+
+        repo_access.sync_pool_inventory(guarded, [spec], [spec])
+        self.assertEqual(guarded.repos[spec.name], spec)
+        self.assertEqual(guarded.registered_repo(spec.name), legacy)
+        guarded._pin_repo(spec)
+
+        reopened = WorkspacePool(self.store, pool_root, [legacy], owner="agent", write_policy=policy)
+        self.assertEqual(reopened.registered_repo(spec.name), spec)
+        self.assertEqual([(row["path"], row["state"]) for row in reopened.rows()], [(str(slot), "free")])
 
     # each lease fetched its base over the network; a lane with twelve repositories paid
     # twelve fetches per start and the next start in the same tick paid them again

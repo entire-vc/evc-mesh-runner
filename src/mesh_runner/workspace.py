@@ -55,6 +55,7 @@ from urllib.parse import urlsplit
 
 from . import progress
 from . import lane_transfer
+from . import repo_access
 from .lane_write_policy import LaneWritePolicy, PolicyNotApplied
 from .platform_boundary import PlatformBoundary, UnsupportedPlatformError, default_platform
 from .store import OPEN, Attempt, Store, iso
@@ -771,16 +772,19 @@ class WorkspacePool:
 
     def _pin_repo(self, repo: RepoSpec) -> None:
         registered = self.registered_repo(repo.name)
+        promote_legacy = False
         if registered is not None and replace(registered, max_slots=repo.max_slots) != repo:
-            raise WorkspaceError("existing slots pin a different repository binding")
+            promote_legacy = repo_access.matches_legacy_clone(registered, repo, self.env)
+            if not promote_legacy:
+                raise WorkspaceError("existing slots pin a different repository binding")
         # Record the clone before leasing. A binding without slots can be replaced after a failed
-        # lease or after the last slot is removed. An inverse config CAS can then retire the repo.
+        # lease or after the last slot is removed. A verified legacy clone can gain its project identity.
         binding = {**asdict(repo), "base": str(repo.base)}
         del binding["fetch_url_overrides"]  # cleanup never fetches through a child transport override
         self.store.db.execute(
             "INSERT INTO pool_bindings.bindings(pool,repo) VALUES(?,?) ON CONFLICT(pool) DO UPDATE "
-            "SET repo=excluded.repo WHERE NOT EXISTS (SELECT 1 FROM main.slots WHERE pool=excluded.pool)",
-            (self._pool(repo.name), json.dumps(binding)))
+            "SET repo=excluded.repo WHERE ? OR NOT EXISTS (SELECT 1 FROM main.slots WHERE pool=excluded.pool)",
+            (self._pool(repo.name), json.dumps(binding), promote_legacy))
 
     # -- inspection ------------------------------------------------------------------
     def unsafe_reason(self, path: Path, repo: RepoSpec) -> str:
