@@ -1918,6 +1918,7 @@ for restriction in ('approval_policy="never"', 'web_search="disabled"', 'feature
     assert restriction in sys.argv
 session = "00000002-1111-4111-8111-111111111111"
 if "exec" in sys.argv:
+    assert sys.argv[sys.argv.index("--profile") + 1] == "reviewer"
     prompt = sys.stdin.read()
     assert len(prompt) > 1048576
     print(json.dumps({"type": "thread.started", "thread_id": session}, separators=(",", ":")))
@@ -1927,6 +1928,11 @@ if "exec" in sys.argv:
     sys.exit(1)
 
 assert "app-server" in sys.argv and "stdio://" in sys.argv
+assert "--profile" not in sys.argv and "-p" not in sys.argv
+assert 'model="test-review-model"' in sys.argv
+assert 'model_reasoning_effort="high"' in sys.argv
+assert "model_auto_compact_token_limit=250000" in sys.argv
+assert "features.hooks=false" in sys.argv and "notify=[]" in sys.argv
 def request(method):
     msg = json.loads(sys.stdin.readline())
     assert msg["method"] == method
@@ -1991,6 +1997,11 @@ elif phase == "end":
             key = self.root / (name + ".key")
             key.write_text(f"fixture-{name}-key")
             key.chmod(0o600)
+        codex_home = self.root / ".codex"
+        codex_home.mkdir()
+        (codex_home / "reviewer.config.toml").write_text(
+            'model = "test-review-model"\nmodel_reasoning_effort = "high"\n'
+            'model_auto_compact_token_limit = 250000\n')
         cfg = self.root / "runner.toml"
         cfg.write_text(f'''
 [runner]
@@ -2012,6 +2023,7 @@ max_parallel=1
 key_file={json.dumps(str(self.root / "reviewer.key"))}
 profile_dir={json.dumps(str(self.root))}
 binary={json.dumps(str(provider))}
+codex_profile="reviewer"
 start_gate_command={json.dumps([sys.executable, str(gate)])}
 turn_end_command={json.dumps([sys.executable, str(gate)])}
 [agents.env]

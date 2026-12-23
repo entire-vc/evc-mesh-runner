@@ -161,6 +161,27 @@ def without_flags(argv, valued, switches=()):
     return result
 
 
+def codex_app_server_profile(base, profile, name):
+    """Translate a selected profile for the tool-free, headless review."""
+    strings = {"model", "model_provider", "model_reasoning_effort", "model_reasoning_summary",
+               "model_verbosity", "service_tier"}
+    integers = {"model_context_window", "model_auto_compact_token_limit", "tool_output_token_limit"}
+    # Presentation and trust settings are irrelevant to the state-directory
+    # worker. Approval, sandbox and tool settings are set below by the review.
+    ignored = {"approval_policy", "sandbox_mode", "web_search", "mcp_servers", "plugins", "hooks",
+               "notify", "projects", "notice", "tui", "check_for_update_on_startup"}
+    if base.get("profile") or name in (base.get("profiles") or {}):
+        raise Refused("native-app-server-profile-unsupported")
+    if profile.keys() - strings - integers - ignored:
+        raise Refused("native-app-server-profile-unsupported")
+    if any(type(profile[key]) is not str for key in profile.keys() & strings):
+        raise Refused("native-app-server-profile-unsupported")
+    if any(type(profile[key]) is not int for key in profile.keys() & integers):
+        raise Refused("native-app-server-profile-unsupported")
+    return [f"{key}={json.dumps(profile[key], ensure_ascii=False)}"
+            for key in sorted(profile.keys() & (strings | integers))]
+
+
 def review_argv(adapter, family, lease_id, cwd, env, *, injected_input=False):
     argv = adapter.app_server_argv(cwd) if injected_input else adapter.start_argv(lease_id, cwd, [])
     if family == "codex" and any(a.startswith(("-c", "--config", "--enable", "--disable")) for a in argv[1:]):
@@ -171,16 +192,17 @@ def review_argv(adapter, family, lease_id, cwd, env, *, injected_input=False):
         return argv + ["--tools", "", "--mcp-config", '{"mcpServers":{}}',
                        "--strict-mcp-config", "--disable-slash-commands"]
     # Union tool names across base and profile layers; never export their auth configuration.
-    home = Path(env.get("CODEX_HOME") or Path(env.get("HOME") or Path.home()) / ".codex")
-    names = ([f"{adapter.profile}.config.toml"] if adapter.profile else []) + ["config.toml"]
+    paths = codex_config_paths(adapter, env)
+    configs = []
     servers, plugins = set(), set()
-    for name in names:
+    for path in paths:
         try:
-            data = tomllib.loads((home / name).read_text())
+            data = tomllib.loads(path.read_text())
         except FileNotFoundError:
-            continue
+            data = {}
         except (OSError, ValueError):
             raise Refused("native-tool-config-unreadable") from None
+        configs.append(data)
         servers.update((data.get("mcp_servers") or {}).keys())
         plugins.update((data.get("plugins") or {}).keys())
         profile = (data.get("profiles") or {}).get(adapter.profile, {})
@@ -190,6 +212,10 @@ def review_argv(adapter, family, lease_id, cwd, env, *, injected_input=False):
                  "features.apps=false", "features.multi_agent=false", "features.shell_tool=false",
                  "features.apply_patch_freeform=false", "features.remote_plugin=false",
                  "features.code_mode.enabled=false"]
+    if injected_input:
+        overrides += ["features.hooks=false", "notify=[]"]
+        if adapter.profile:
+            overrides += codex_app_server_profile(*configs, adapter.profile)
     # Codex splits dotted override paths literally: JSON-quoting a path component
     # creates a different server whose name includes the quotes, with no valid
     # transport. Quote keys inside a TOML value instead. This also handles dots

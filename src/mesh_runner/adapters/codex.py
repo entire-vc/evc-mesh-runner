@@ -60,7 +60,9 @@ class CodexAdapter(Adapter):
         return [*self._root(cwd, add_dirs), "exec", *self.EXEC_OPTS, *self.extra_args, "-"]
 
     def app_server_argv(self, cwd: Path) -> list[str]:
-        return [*self._root(cwd, []), *self.extra_args, "app-server", "--listen", "stdio://"]
+        # The app-server subcommand rejects --profile. Its caller supplies
+        # the selected profile's settings as config overrides.
+        return [self.binary, "-C", str(cwd), *self.extra_args, "app-server", "--listen", "stdio://"]
 
     def resume_argv(self, session_id: str, cwd: Path, add_dirs: list[Path]) -> list[str]:
         return [*self._root(cwd, add_dirs), "exec", "resume", session_id, *self.EXEC_OPTS, *self.extra_args, "-"]
