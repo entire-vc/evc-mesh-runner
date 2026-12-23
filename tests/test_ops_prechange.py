@@ -1904,7 +1904,7 @@ class FullCodexInputTests(HTTPRepository):
                                  .replace("claude/subscription", "codex/subscription"))
         provider = self.root / "provider"
         provider.write_text(f"#!{sys.executable}\n" + r'''
-import hashlib, json, os, sys
+import hashlib, json, os, sys, tomllib
 from pathlib import Path
 
 root = Path(__file__).parent
@@ -1914,11 +1914,13 @@ assert not any(k.startswith("MESH_") for k in os.environ)
 assert "SSH_AUTH_SOCK" not in os.environ
 assert "--sandbox" in sys.argv and sys.argv[sys.argv.index("--sandbox") + 1] == "read-only"
 for restriction in ('approval_policy="never"', 'web_search="disabled"', 'features.shell_tool=false',
-                    'features.apps=false', 'features.multi_agent=false', 'mcp_servers={}'):
+                    'features.apps=false', 'features.multi_agent=false'):
     assert restriction in sys.argv
 session = "00000002-1111-4111-8111-111111111111"
 if "exec" in sys.argv:
     assert sys.argv[sys.argv.index("--profile") + 1] == "reviewer"
+    disabled = tomllib.loads(next(arg for arg in sys.argv if arg.startswith("mcp_servers=")))["mcp_servers"]
+    assert disabled == {name: {"enabled": False} for name in ("base-server", "base.http", "profile-only")}
     prompt = sys.stdin.read()
     assert len(prompt) > 1048576
     print(json.dumps({"type": "thread.started", "thread_id": session}, separators=(",", ":")))
@@ -1929,6 +1931,11 @@ if "exec" in sys.argv:
 
 assert "app-server" in sys.argv and "stdio://" in sys.argv
 assert "--profile" not in sys.argv and "-p" not in sys.argv
+disabled = tomllib.loads(next(arg for arg in sys.argv if arg.startswith("mcp_servers=")))["mcp_servers"]
+assert disabled == {"base-server": {"enabled": False, "command": "false"},
+                   "base.http": {"enabled": False, "url": "http://127.0.0.1:0"}}
+assert all("reviewer-private" not in arg for arg in sys.argv)
+assert 'plugins={"_default"={enabled=false},"base-plugin"={enabled=false}}' in sys.argv
 assert 'model="test-review-model"' in sys.argv
 assert 'model_reasoning_effort="high"' in sys.argv
 assert "model_auto_compact_token_limit=250000" in sys.argv
@@ -1999,9 +2006,15 @@ elif phase == "end":
             key.chmod(0o600)
         codex_home = self.root / ".codex"
         codex_home.mkdir()
+        (codex_home / "config.toml").write_text(
+            '[mcp_servers.base-server]\ncommand = "/reviewer-private/bin/tool"\n'
+            '[mcp_servers."base.http"]\nurl = "https://example.invalid/reviewer-private"\n'
+            '[plugins.base-plugin]\nenabled = true\n')
         (codex_home / "reviewer.config.toml").write_text(
             'model = "test-review-model"\nmodel_reasoning_effort = "high"\n'
-            'model_auto_compact_token_limit = 250000\n')
+            'model_auto_compact_token_limit = 250000\n'
+            '[mcp_servers.profile-only]\ncommand = "/usr/bin/false"\n'
+            '[plugins.profile-plugin]\nenabled = true\n')
         cfg = self.root / "runner.toml"
         cfg.write_text(f'''
 [runner]
