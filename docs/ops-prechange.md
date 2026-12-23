@@ -87,6 +87,14 @@ never HTTP bodies, provider diagnostics or credential values. Repeating the exac
 dispatch returns the existing assignment and cannot create another native launch.
 Changing criteria alone cannot obtain a second verdict for an already reviewed subject.
 
+Large Codex reviews use app-server with the selected account's Codex home. The
+app-server command does not accept `--profile`, so Runner applies the selected
+profile's model, reasoning, service tier and token limits as configuration
+overrides. Account and provider configuration must already be available in the
+selected home. Unsupported profile overrides return
+`native-app-server-profile-unsupported`. The app-server review disables hooks
+and completion notifications along with the normal review tool restrictions.
+
 ### Protected Mesh completion
 
 Use `--protected-completion` for a fresh dispatch in a host-enrolled one-shot

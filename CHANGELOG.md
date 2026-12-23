@@ -1,3 +1,7 @@
+## 0.2.260 — 2026-12-23
+
+- **Large PRE-CHANGE reviews use the selected Codex profile.** App-server receives the assigned profile's model settings and token limits.
+
 ## 0.2.259 — 2026-12-23
 
 - **Send the full PRE-CHANGE package to native Codex.** Large packages use
