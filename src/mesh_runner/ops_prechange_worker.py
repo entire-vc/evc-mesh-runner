@@ -191,11 +191,12 @@ def review_argv(adapter, family, lease_id, cwd, env, *, injected_input=False):
         argv = without_flags(argv, {"--mcp-config", "--tools", "--add-dir"}, {"--chrome", "--strict-mcp-config"})
         return argv + ["--tools", "", "--mcp-config", '{"mcpServers":{}}',
                        "--strict-mcp-config", "--disable-slash-commands"]
-    # Union tool names across base and profile layers; never export their auth configuration.
+    # Disable tools from the layers Codex actually loads. App-server uses the
+    # base config plus the selected model overrides, without the profile's tools.
     paths = codex_config_paths(adapter, env)
     configs = []
-    servers, plugins = set(), set()
-    for path in paths:
+    servers, plugins = {}, set()
+    for index, path in enumerate(paths):
         try:
             data = tomllib.loads(path.read_text())
         except FileNotFoundError:
@@ -203,11 +204,14 @@ def review_argv(adapter, family, lease_id, cwd, env, *, injected_input=False):
         except (OSError, ValueError):
             raise Refused("native-tool-config-unreadable") from None
         configs.append(data)
-        servers.update((data.get("mcp_servers") or {}).keys())
+        if injected_input and index > 0:
+            continue
+        servers.update(data.get("mcp_servers") or {})
         plugins.update((data.get("plugins") or {}).keys())
-        profile = (data.get("profiles") or {}).get(adapter.profile, {})
-        servers.update((profile.get("mcp_servers") or {}).keys())
-        plugins.update((profile.get("plugins") or {}).keys())
+        if not injected_input:
+            profile = (data.get("profiles") or {}).get(adapter.profile, {})
+            servers.update(profile.get("mcp_servers") or {})
+            plugins.update((profile.get("plugins") or {}).keys())
     overrides = ["approval_policy=\"never\"", "web_search=\"disabled\"", "project_doc_max_bytes=0",
                  "features.apps=false", "features.multi_agent=false", "features.shell_tool=false",
                  "features.apply_patch_freeform=false", "features.remote_plugin=false",
@@ -216,15 +220,21 @@ def review_argv(adapter, family, lease_id, cwd, env, *, injected_input=False):
         overrides += ["features.hooks=false", "notify=[]"]
         if adapter.profile:
             overrides += codex_app_server_profile(*configs, adapter.profile)
-    # Codex splits dotted override paths literally: JSON-quoting a path component
-    # creates a different server whose name includes the quotes, with no valid
-    # transport. Quote keys inside a TOML value instead. This also handles dots
-    # in names and preserves existing HTTP/stdio transports without exporting
-    # configuration commands, URLs or auth into argv.
-    def disabled_table(names):
-        return "{" + ",".join(json.dumps(name) + "={enabled=false}" for name in sorted(names)) + "}"
-    overrides += ["mcp_servers=" + disabled_table(servers),
-                  "plugins=" + disabled_table(plugins | {"_default"})]
+    # App-server can validate an MCP override independently of the base config.
+    # Supply an inert transport of the same kind so the entry also stays valid
+    # if Codex merges it with the original. Keep transport settings out of argv.
+    disabled_servers = []
+    for name, config in sorted(servers.items()):
+        transport = ""
+        if injected_input:
+            if not isinstance(config, dict) or ("command" in config) == ("url" in config):
+                raise Refused("native-tool-config-unreadable")
+            transport = ',url="http://127.0.0.1:0"' if "url" in config else ',command="false"'
+        disabled_servers.append(f"{json.dumps(name)}={{enabled=false{transport}}}")
+    # Quote names inside TOML tables so names with dots remain literal keys.
+    disabled_plugins = [f"{json.dumps(name)}={{enabled=false}}" for name in sorted(plugins | {"_default"})]
+    overrides += ["mcp_servers={" + ",".join(disabled_servers) + "}",
+                  "plugins={" + ",".join(disabled_plugins) + "}"]
     return [argv[0], *[part for value in overrides for part in ("-c", value)], *argv[1:]]
 
 

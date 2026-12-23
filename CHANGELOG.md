@@ -1,3 +1,7 @@
+## 0.2.261 — 2026-12-23
+
+- Keep MCP servers disabled during large Codex PRE-CHANGE reviews with transport-valid app-server overrides that omit private commands, URLs, and credentials.
+
 ## 0.2.260 — 2026-12-23
 
 - **Large PRE-CHANGE reviews use the selected Codex profile.** App-server receives the assigned profile's model settings and token limits.
