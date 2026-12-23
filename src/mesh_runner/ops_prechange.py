@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from functools import partial
 import hashlib
@@ -20,6 +20,7 @@ import selectors
 import sqlite3
 import stat
 import subprocess
+import sys
 import time
 from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
@@ -30,13 +31,21 @@ from .mesh import MeshClient, MeshError
 MODE = "ops-prechange"
 MAX_FILE_BYTES = 512 * 1024
 MAX_SUBJECT_BYTES = 576 * 1024
+MAX_EXPLICIT_BASE_SUBJECT_BYTES = 1152 * 1024
 MAX_EVIDENCE_BYTES = 256 * 1024
 MAX_DIGEST_BYTES = 16 * 1024 * 1024
 MAX_EVIDENCE_REFS = 16
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 BINDING_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
-LAUNCHED_RETRY_KEYS = ("config_refusal", "interrupted_native")
+CODEX_TURN_INPUT_LIMIT = 1_048_576
+CODEX_THREAD_STARTED = (rb'\{"type":"thread\.started",'
+                        rb'"thread_id":"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"\}\n')
+CODEX_INPUT_LIMIT_ERROR = re.compile(
+    rb'Error: turn/start: turn/start failed: Input exceeds the maximum length of (\d+) characters\. '
+    rb'\(code -32602\), data: \{"input_error_code":"input_too_large","max_chars":(\d+),'
+    rb'"actual_chars":(\d+)\}\n')
+LAUNCHED_RETRY_KEYS = ("config_refusal", "interrupted_native", "input_limit")
 
 
 class Refused(ValueError):
@@ -145,12 +154,17 @@ def same_source(expected, task, statuses):
         raise Refused("source-changed")
 
 
-def _git(repo, *args, limit=MAX_FILE_BYTES, immutable=False, overflow="git-input-unavailable"):
+def _git(repo, *args, limit=MAX_FILE_BYTES, immutable=False, overflow="git-input-unavailable",
+         protected=False):
     command = ["git", "--literal-pathspecs", "-C", str(repo)]
     env = None
     if immutable:
         command.extend(("--no-replace-objects", "-c", "core.quotePath=true", "-c", "diff.suppressBlankEmpty=false"))
         env = dict(os.environ, LC_ALL="C")
+    if protected:
+        command[0] = "/usr/bin/git"
+        env = {"LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+               "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
     deadline = time.monotonic() + 30
     with subprocess.Popen([*command, *args], stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=env) as proc:
@@ -176,14 +190,14 @@ def _git(repo, *args, limit=MAX_FILE_BYTES, immutable=False, overflow="git-input
                 proc.kill()
 
 
-def subject(repo, commit, files, *, base_commit=None):
+def subject(repo, commit, files, *, base_commit=None, protected=False):
     """Pin immutable objects AND the relevant current bytes; unrelated commits are allowed."""
     if not isinstance(repo, (str, Path)) or not isinstance(commit, str):
         raise Refused("invalid-repository-or-commit")
     repo = Path(repo)
     if not repo.is_absolute() or str(repo.resolve(strict=True)) != str(repo) or not HEX40.fullmatch(commit):
         raise Refused("invalid-repository-or-commit")
-    git = partial(_git, repo, immutable=base_commit is not None)
+    git = partial(_git, repo, immutable=base_commit is not None, protected=protected)
     if git("rev-parse", "--show-toplevel").decode().strip() != str(repo):
         raise Refused("repository-root-required")
     if git("cat-file", "-t", commit).strip() != b"commit":
@@ -200,6 +214,7 @@ def subject(repo, commit, files, *, base_commit=None):
             raise Refused("base-ancestor-commit-required") from None
     if not isinstance(files, dict) or not 1 <= len(files) <= 16:
         raise Refused("invalid-file-pins")
+    subject_limit = MAX_SUBJECT_BYTES if base_commit is None else MAX_EXPLICIT_BASE_SUBJECT_BYTES
     contents, pins = {}, {}
     source_bytes = 0
     for name, sha in sorted(files.items()):
@@ -219,7 +234,7 @@ def subject(repo, commit, files, *, base_commit=None):
             raise Refused("regular-git-file-required")
         blob = git("show", f"{commit}:{name}")
         source_bytes += len(blob)
-        if source_bytes > MAX_SUBJECT_BYTES:
+        if source_bytes > subject_limit:
             raise Refused("subject-too-large")
         head = git("show", f"HEAD:{name}")
         indexed = git("show", f":{name}")
@@ -232,7 +247,7 @@ def subject(repo, commit, files, *, base_commit=None):
             raise Refused("text-subject-required") from None
         pins[name] = sha
     subject_pins = {"repository": str(repo), "commit": commit, "files": pins}
-    diff_limit = MAX_SUBJECT_BYTES - source_bytes
+    diff_limit = subject_limit - source_bytes
     if base_commit is None:
         diff = git("show", "--format=fuller", "--no-ext-diff", "--no-textconv", commit, "--", *pins,
                    limit=diff_limit, overflow="subject-too-large")
@@ -278,7 +293,7 @@ def evidence_refs(values, digests=()):
     return refs
 
 
-def artifact_evidence(mesh, path, row, expected, remaining, digest_only):
+def artifact_evidence(mesh, path, row, expected, remaining, digest_only, *, protected=False):
     size = row.get("size_bytes")
     if type(size) is not int or size < 1:
         raise Refused("evidence-integrity")
@@ -302,7 +317,12 @@ def artifact_evidence(mesh, path, row, expected, remaining, digest_only):
     content = None if digest_only else bytearray()
     count = 0
     deadline = time.monotonic() + mesh.timeout
-    with coalesced_http.safe_urlopen(url, timeout=mesh.timeout) as response:
+    if protected:
+        from .ops_prechange_completion import open_https_artifact
+        open_url = open_https_artifact
+    else:
+        open_url = coalesced_http.safe_urlopen
+    with open_url(url, timeout=mesh.timeout) as response:
         while chunk := response.read1(min(64 * 1024, size + 1 - count)):
             count += len(chunk)
             if count > size:
@@ -327,7 +347,7 @@ def provenance(row, author_id, author_name):
             "author_name": author_name, "created_at": created_at}
 
 
-def mesh_evidence(mesh, baseline, refs):
+def mesh_evidence(mesh, baseline, refs, *, protected=False):
     workspace_id = baseline["workspace_id"]
     checked_tasks = {baseline["id"]}
     comments = {}
@@ -385,7 +405,8 @@ def mesh_evidence(mesh, baseline, refs):
                     author_name = team.get(author_id)
                 item.update(provenance(row, author_id, author_name))
                 data, item["sha256"] = artifact_evidence(
-                    mesh, path, row, expected, MAX_DIGEST_BYTES if digest_only else remaining, digest_only)
+                    mesh, path, row, expected, MAX_DIGEST_BYTES if digest_only else remaining, digest_only,
+                    protected=protected)
             if digest_only:
                 item.update(content_mode="digest-only", size_bytes=row["size_bytes"])
             else:
@@ -615,6 +636,11 @@ class Ledger:
         self.db.execute("CREATE TABLE IF NOT EXISTS native_leases (request_id TEXT PRIMARY KEY, "
                         "lease_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, gate TEXT NOT NULL, "
                         "gate_sha256 TEXT, pid INTEGER, runtime TEXT, released INTEGER NOT NULL DEFAULT 0)")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS protected_ship_intents (
+            request_id TEXT PRIMARY KEY, publication TEXT NOT NULL, rejected INTEGER NOT NULL DEFAULT 0
+        )""")
+        self.db.execute("CREATE TABLE IF NOT EXISTS protected_native_results "
+                        "(request_id TEXT PRIMARY KEY, result_sha256 TEXT NOT NULL)")
 
     def close(self):
         self.db.close()
@@ -628,8 +654,12 @@ class Ledger:
     def lane_lock(self, lane):
         return self._lock("lane-" + digest(lane))
 
+    def input_limit_retry_lock(self, request_id):
+        self.get(request_id)
+        return self._lock("input-limit-" + request_id, wait=True)
+
     @contextmanager
-    def _lock(self, key):
+    def _lock(self, key, *, wait=False):
         path = self.path.parent / ("ops-prechange-" + key + ".lock")
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
@@ -638,7 +668,7 @@ class Ledger:
                     or info.st_mode & 0o077 or info.st_nlink != 1):
                 raise Refused("unsafe-worker-lock")
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Refused("native-worker-active") from None
             yield
@@ -684,6 +714,8 @@ class Ledger:
         retry_keys = {"retry_of", *LAUNCHED_RETRY_KEYS}
         original = {k: v for k, v in previous["unit"].items() if k not in retry_keys}
         current = {k: v for k, v in unit.items() if k not in retry_keys}
+        if "input_limit" in unit and original != current:
+            raise Refused("retry-input-limit-pins-mismatch")
         if (original != current or previous["state"] != "refused"
                 or any(previous[k] is not None for k in ("session_id", "verdict", "comment_id"))
                 or not (reserve_refusal_settled(native) or (
@@ -706,7 +738,8 @@ class Ledger:
 
     @staticmethod
     def retry_evidence_error(key, reason):
-        prefix = "retry-config-evidence" if key == "config_refusal" else "retry-native-evidence"
+        prefix = {"config_refusal": "retry-config-evidence", "interrupted_native": "retry-native-evidence",
+                  "input_limit": "retry-input-limit-evidence"}[key]
         return f"{prefix}-{reason}"
 
     def launched_refusal_evidence(self, previous, key):
@@ -722,7 +755,8 @@ class Ledger:
                     or native["runtime"].get("profile_id") != previous["assignment"]["profile_id"]
                     or native["phase"] != "end-done" or not native["released"]
                     or native["gate"].get("RELEASE_CONFIRMED") != "1"):
-                reason = "config-refusal" if key == "config_refusal" else "interruption"
+                reason = {"config_refusal": "config-refusal", "interrupted_native": "interruption",
+                          "input_limit": "input-limit"}[key]
                 raise Refused(f"retry-requires-settled-codex-{reason}")
             log = self.path.parent / "logs" / ("ops-prechange-" + previous["id"] + ".jsonl")
             values = []
@@ -747,17 +781,28 @@ class Ledger:
                 except OSError:
                     raise Refused(self.retry_evidence_error(key, "unavailable")) from None
             output, error = values
-            if key == "interrupted_native":
+            details = {}
+            if key in {"interrupted_native", "input_limit"}:
                 gate = native["gate"]
                 if (gate.get("RES_BACKEND") not in {"local", "server"} or not native_consumed(native)
                         or gate.get("RES_PROFILE") != previous["assignment"]["profile_id"]
                         or gate.get("ACCOUNT_CAPACITY_READY") != "1" or not gate.get("RES_ID")):
                     raise Refused("retry-native-admission-unproven")
-                if error or not re.fullmatch(
-                        rb'\{"type":"thread\.started","thread_id":"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}'
-                        rb'-[0-9a-f]{12}"\}\n\{"type":"turn\.started"\}\n', output):
+            if key == "interrupted_native":
+                if error or not re.fullmatch(CODEX_THREAD_STARTED + rb'\{"type":"turn\.started"\}\n', output):
                     raise Refused("retry-native-interruption-not-proven")
                 classification = "codex-startup-only-v1"
+            elif key == "input_limit":
+                match = CODEX_INPUT_LIMIT_ERROR.fullmatch(error)
+                if (not match or not re.fullmatch(CODEX_THREAD_STARTED, output)
+                        or "input_transport" in native["runtime"]):
+                    raise Refused("retry-input-limit-not-proven")
+                stated, maximum, actual = map(int, match.groups())
+                if stated != maximum or maximum != CODEX_TURN_INPUT_LIMIT or actual <= maximum:
+                    raise Refused("retry-input-limit-not-proven")
+                classification = "codex-turn-start-input-too-large-v1"
+                details = {"max_chars": maximum, "actual_chars": actual, "lease_id": native["lease_id"],
+                           "reservation_id": gate["RES_ID"]}
             else:
                 if output or not re.fullmatch(
                         rb'Error(?: loading config\.toml)?: invalid transport\s+'
@@ -767,7 +812,7 @@ class Ledger:
             return {"classification": classification, "pid": native["pid"],
                     "runtime_sha256": digest(native["runtime"]),
                     "stdout_sha256": hashlib.sha256(output).hexdigest(),
-                    "stderr_sha256": hashlib.sha256(error).hexdigest()}
+                    "stderr_sha256": hashlib.sha256(error).hexdigest(), **details}
 
     def recovery_existing(self, unit, decision_id):
         from .ops_prechange_recovery import request_unit
@@ -811,6 +856,10 @@ class Ledger:
                     return prior
             # Check history and insert under the same writer lock. Repository path is not a subject pin.
             history = self.history(unit["source"]["id"])
+            if "input_limit" in unit and any(
+                    row["unit"].get("retry_of") == unit["retry_of"] and "input_limit" in row["unit"]
+                    for row in history):
+                raise Refused("retry-input-limit-already-used")
             if final := unit.get("final_review"):
                 previous = self.final_review_previous(unit, final["decision_comment_id"], history,
                                                       retry_of=unit.get("retry_of"))
@@ -1045,6 +1094,17 @@ class Ledger:
         self.db.execute("UPDATE requests SET state='refused',error=? "
                         "WHERE id=? AND state IN ('assigned','launch-intent')", (reason, request_id))
 
+    def confirm_protected_native_result(self, request_id, session_id, verdict):
+        """Record the worker's observation of a zero exit and a valid native result."""
+        with self.transaction():
+            row, native = self.get(request_id), self.native(request_id)
+            if (not row["unit"].get("protected_completion") or row["state"] != "launch-intent"
+                    or not native["pid"] or not native["runtime"] or not native_consumed(native)
+                    or native["phase"] not in {"admit-done", "renew-done"}):
+                raise Refused("protected-native-result-unconfirmed")
+            self.db.execute("INSERT INTO protected_native_results VALUES (?, ?)",
+                            (request_id, digest([uuid(session_id), verdict])))
+
     def save_result(self, request_id, reviewer_id, session_id, verdict):
         uuid(session_id)
         if (not isinstance(verdict, str) or not 1 <= len(verdict) <= 24000
@@ -1054,6 +1114,11 @@ class Ledger:
             row = self.get(request_id)
             if row["assignment"]["agent_id"] != reviewer_id or reviewer_id == row["source"]["assignee_id"]:
                 raise Refused("result-reviewer-mismatch")
+            if row["unit"].get("protected_completion"):
+                proof = self.db.execute("SELECT result_sha256 FROM protected_native_results WHERE request_id=?",
+                                        (request_id,)).fetchone()
+                if proof is None or proof[0] != digest([session_id, verdict]):
+                    raise Refused("protected-native-result-unconfirmed")
             if row["state"] in {"result-ready", "completed"}:
                 if row["session_id"] != session_id or row["verdict"] != verdict:
                     raise Refused("result-already-recorded")
@@ -1069,6 +1134,54 @@ class Ledger:
                             (session_id, verdict, request_id))
         return self.get(request_id)
 
+    def begin_protected_ship_publication(self, request_id, publication):
+        frozen = canonical(publication)
+        with self.transaction():
+            row = self.get(request_id)
+            if (not row["unit"].get("protected_completion") or row["state"] not in {"result-ready", "completed"}
+                    or row["verdict"].splitlines()[0] != "SHIP"):
+                raise Refused("result-comment-mismatch")
+            intent = self.db.execute("SELECT publication, rejected FROM protected_ship_intents WHERE request_id=?",
+                                     (request_id,)).fetchone()
+            if intent is None:
+                if row["comment_id"] is not None:
+                    raise Refused("native-verdict-publication-unbound")
+                self.db.execute("INSERT INTO protected_ship_intents (request_id, publication) VALUES (?, ?)",
+                                (request_id, frozen))
+            elif intent[0] != frozen:
+                raise Refused("native-verdict-publication-changed")
+            elif intent[1]:
+                raise Refused("native-verdict-publication-rejected")
+        return row, json.loads(frozen)
+
+    def reject_protected_ship_publication(self, request_id):
+        with self.transaction():
+            self.db.execute("UPDATE protected_ship_intents SET rejected=1 WHERE request_id=?", (request_id,))
+
+    def confirm_protected_ship_publication(self, request_id, comment_id):
+        comment_id = uuid(comment_id)
+        with self.transaction():
+            row = self.get(request_id)
+            self.require_protected_ship_intent(request_id)
+            if row["state"] != "result-ready" or row["comment_id"] not in (None, comment_id):
+                raise Refused("native-verdict-publication-unbound")
+            self.db.execute("UPDATE requests SET comment_id=? WHERE id=?", (comment_id, request_id))
+
+    def require_protected_ship_intent(self, request_id):
+        intent = self.db.execute("SELECT 1 FROM protected_ship_intents WHERE request_id=? AND rejected=0",
+                                 (request_id,)).fetchone()
+        if intent is None:
+            raise Refused("native-verdict-publication-unbound")
+
+    def complete_protected_ship(self, request_id, comment_id):
+        with self.transaction():
+            row = self.get(request_id)
+            self.require_protected_ship_intent(request_id)
+            if row["state"] not in {"result-ready", "completed"} or row["comment_id"] != uuid(comment_id):
+                raise Refused("result-comment-mismatch")
+            self.db.execute("UPDATE requests SET state='completed' WHERE id=?", (request_id,))
+        return self.get(request_id)
+
     def delivered(self, request_id, comment):
         with self.transaction():
             row = self.get(request_id)
@@ -1077,6 +1190,8 @@ class Ledger:
                     or comment.get("body") != result_body(row)
                     or row["comment_id"] not in (None, comment.get("id"))):
                 raise Refused("result-comment-mismatch")
+            if row["unit"].get("protected_completion") and row["verdict"].splitlines()[0] == "SHIP":
+                raise Refused("native-verdict-publication-unbound")
             self.db.execute("UPDATE requests SET state='completed',comment_id=? WHERE id=?",
                             (uuid(comment["id"]), request_id))
         return self.get(request_id)
@@ -1095,10 +1210,11 @@ def result_body(row):
             + "\n".join(row["verdict"].splitlines()[1:]))
 
 
-def client(cfg, agent):
-    mesh = MeshClient(cfg.mesh_url, agent.key, basic_auth=cfg.mesh_basic_auth, bearer=cfg.extension_token)
-    mesh.idempotency_keys = True
-    return mesh
+def client(cfg, agent, *, protected=False):
+    if protected:
+        from .ops_prechange_completion import https_client
+        return https_client(cfg.mesh_url, agent.key)
+    return MeshClient(cfg.mesh_url, agent.key, basic_auth=cfg.mesh_basic_auth, bearer=cfg.extension_token)
 
 
 def available(cfg, agent):
@@ -1107,13 +1223,18 @@ def available(cfg, agent):
         raise Refused("configured-lane-paused")
 
 
-def check(cfg, mesh, row):
+def check(cfg, mesh, row, *, supervisor=None):
     unit = row["unit"]
     if observe(mesh, mesh.task(row["source"]["id"]), row["source"]["workspace_id"]) != row["source"]:
         raise Refused("source-changed")
     expected = unit["subject"]
+    protected = unit.get("protected_completion") is True
+    if protected:
+        if supervisor is None:
+            raise Refused("protected-completion-mode-mismatch")
+        supervisor.repository(expected["repository"])
     pins, contents, diff = subject(expected["repository"], expected["commit"], expected["files"],
-                                   base_commit=expected.get("base_commit"))
+                                   base_commit=expected.get("base_commit"), protected=protected)
     if pins != expected:
         raise Refused("subject-changed")
     return contents, diff
@@ -1159,8 +1280,8 @@ def authorize_server_capacity(ledger, row, owner_mesh):
 
 def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, retry_request=None,
              retry_config_refusal=False, retry_interrupted_native=False, evidence=None, *,
-             base_commit=None, evidence_digest=(), retry_blocked_decision=None, final_review_decision=None,
-             final_recovery_decision=None):
+             retry_input_limit=False, base_commit=None, evidence_digest=(), retry_blocked_decision=None, final_review_decision=None,
+             final_recovery_decision=None, supervisor=None):
     available(cfg, caller)
     me = actor(mesh)
     task = unwrap(mesh.task(uuid(task_id)), "task")
@@ -1171,29 +1292,39 @@ def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, 
         raise Refused("source-owner-required")
     if not isinstance(criteria, str) or not 1 <= len(criteria.strip()) <= 16000:
         raise Refused("criteria-required")
-    pins, _, _ = subject(repo, commit, files, base_commit=base_commit)
+    if supervisor is not None:
+        supervisor.repository(repo)
+    pins, _, _ = subject(repo, commit, files, base_commit=base_commit, protected=supervisor is not None)
     unit = {"version": 1, "type": MODE, "source": baseline, "subject": pins, "criteria": criteria}
+    if supervisor is not None:
+        unit["protected_completion"] = True
     refs = evidence_refs([] if evidence is None else evidence, evidence_digest)
     if refs:
-        items = mesh_evidence(mesh, baseline, refs)
+        items = mesh_evidence(mesh, baseline, refs, protected=supervisor is not None)
         unit.update(evidence=items, criteria_sha256=digest(criteria),
                     evidence_sha256=digest([{k: v for k, v in item.items() if k != "content"} for item in items]))
+    launched_retries = [kind for kind, requested in (
+        ("config_refusal", retry_config_refusal), ("interrupted_native", retry_interrupted_native),
+        ("input_limit", retry_input_limit),
+    ) if requested]
+    if len(launched_retries) > 1 or (launched_retries and retry_request is None):
+        raise Refused("retry-only-one-recovery-kind")
     recovery_id = None
     if final_recovery_decision is not None:
         if any((final_review_decision is not None, retry_blocked_decision is not None,
-                retry_request is not None, retry_config_refusal, retry_interrupted_native)):
+                retry_request is not None)):
             raise Refused("retry-only-one-recovery-kind")
         recovery_id = decision_ref(final_recovery_decision, "invalid-final-recovery-decision")
         if prior := ledger.recovery_existing(unit, recovery_id):
             return prior
     if final_review_decision is not None:
-        if retry_blocked_decision is not None or retry_request is not None or retry_config_refusal or retry_interrupted_native:
+        if retry_blocked_decision is not None or retry_request is not None:
             raise Refused("retry-only-one-recovery-kind")
         decision_id = decision_ref(final_review_decision, "invalid-final-review-decision")
         previous = ledger.final_review_previous(unit, decision_id, ledger.history(baseline["id"]))
         unit["final_review"] = mesh_final_review(cfg, mesh, unit, decision_id, previous)
     if retry_blocked_decision is not None:
-        if retry_request is not None or retry_config_refusal or retry_interrupted_native:
+        if retry_request is not None:
             raise Refused("retry-only-one-recovery-kind")
         comment_id = decision_ref(retry_blocked_decision)
         previous = ledger.blocked_retry_previous(unit, comment_id, ledger.history(baseline["id"]))
@@ -1203,12 +1334,10 @@ def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, 
         previous = ledger.get(retry_request)
         if "final_recovery" in previous["unit"]:
             raise Refused("final-recovery-cannot-retry")
-        if retry_config_refusal and retry_interrupted_native:
-            raise Refused("retry-only-one-recovery-kind")
-        if retry_config_refusal:
-            unit["config_refusal"] = ledger.launched_refusal_evidence(previous, "config_refusal")
+        if launched_retries:
+            key = launched_retries[0]
+            unit[key] = ledger.launched_refusal_evidence(previous, key)
         if retry_interrupted_native:
-            unit["interrupted_native"] = ledger.launched_refusal_evidence(previous, "interrupted_native")
             if final := previous["unit"].get("final_review"):
                 unit["final_review"] = final
         ledger.validate_retry(unit)
@@ -1220,14 +1349,22 @@ def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, 
         if prior := ledger.existing(unit):
             return prior
     # The supported selector can inspect actual author-attempt family for this card.
-    command = [*cfg.reviewer_select_command, "--task-id", task_id]
-    picked = reviewer_merge.run_selector(command, project_id=baseline["project_id"], author=caller.name)
+    selector = cfg.reviewer_select_command
+    options = {"env": None}
+    if supervisor is not None:
+        if not selector:
+            raise Refused("reviewer-select-command-not-configured")
+        options = {"env": supervisor.gate_environment(Path(selector[0])),
+                   "wrap": supervisor.reviewer_command}
+    command = [*selector, "--task-id", task_id]
+    picked = reviewer_merge.run_selector(command, project_id=baseline["project_id"], author=caller.name,
+                                         **options)
     matches = [a for a in cfg.agents if a.name == picked.get("lane")]
     if len(matches) != 1:
         raise Refused("selected-reviewer-not-configured")
     reviewer = matches[0]
     available(cfg, reviewer)
-    fresh = actor(client(cfg, reviewer))
+    fresh = actor(client(cfg, reviewer, protected=supervisor is not None))
     if fresh["workspace_id"] != baseline["workspace_id"]:
         raise Refused("reviewer-workspace-mismatch")
     assignment = selection(picked, me["id"], fresh, reviewer.name)
@@ -1237,10 +1374,18 @@ def dispatch(cfg, caller, mesh, ledger, task_id, repo, commit, files, criteria, 
 
 
 def command(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "verify-completion":
+        from .ops_prechange_completion import command as verify_completion
+        return verify_completion(argv[1:])
     from .config import load
-    p = argparse.ArgumentParser(prog="mesh-runner ops-prechange", description=__doc__)
+    p = argparse.ArgumentParser(prog="mesh-runner ops-prechange", description=__doc__,
+                                epilog="Use 'mesh-runner ops-prechange verify-completion --help' for Mesh read-back.")
     p.add_argument("action", choices=("dispatch", "receipt", "collect", "release"))
     p.add_argument("--config", required=True)
+    p.add_argument("--protected-completion", action="store_true",
+                   help="require the host-enrolled supervisor and a Mesh completion receipt for SHIP")
     p.add_argument("--agent", required=True, help="authenticated source owner; never a reviewer override")
     p.add_argument("--task")
     p.add_argument("--repository", type=Path)
@@ -1259,6 +1404,8 @@ def command(argv=None):
     retry.add_argument("--retry-request", help="explicit new request after a settled refusal before native launch")
     retry.add_argument("--retry-config-refusal", help="explicit new request after a proven, released Codex transport config refusal")
     retry.add_argument("--retry-interrupted-native", help="explicit new request after a released Codex turn with only startup events")
+    retry.add_argument("--retry-input-too-large", metavar="REQUEST_SHA256",
+                       help="continue a released Codex request with a proven turn/start input limit refusal")
     retry.add_argument("--retry-blocked-decision", metavar="comment:UUID",
                        help="explicit one-time retry after a confirmed lead approval and new evidence")
     retry.add_argument("--final-review-decision", metavar="comment:UUID",
@@ -1266,7 +1413,8 @@ def command(argv=None):
     retry.add_argument("--final-recovery-decision", metavar="comment:UUID",
                        help="explicit one-time FINAL recovery after the original and its ordinary retry are released")
     args = p.parse_args(argv)
-    retry_request = args.retry_request or args.retry_config_refusal or args.retry_interrupted_native
+    retry_request = (args.retry_request or args.retry_config_refusal
+                     or args.retry_interrupted_native or args.retry_input_too_large)
     if args.evidence and args.action != "dispatch":
         p.error("--evidence requires dispatch")
     if args.evidence_digest and args.action != "dispatch":
@@ -1277,19 +1425,33 @@ def command(argv=None):
                                       or args.final_review_decision is not None
                                       or args.final_recovery_decision is not None):
         p.error("retry and final review flags require dispatch")
+    if args.protected_completion and any((retry_request, args.retry_blocked_decision,
+                                          args.final_review_decision, args.final_recovery_decision,
+                                          args.historical_gate)):
+        p.error("--protected-completion requires a fresh request or recovery of that same request")
     if args.historical_gate is not None and args.action != "release":
         p.error("--historical-gate requires release")
     ledger = None
     try:
-        cfg = load(args.config)
+        supervisor = None
+        if args.protected_completion:
+            from .ops_prechange_supervisor import enrolled
+            supervisor, raw = enrolled(args.config)
+            cfg = load(args.config, source_raw=raw)
+            if cfg.state_dir != supervisor.state:
+                raise Refused("protected-completion-state-mismatch")
+        else:
+            cfg = load(args.config)
         agents = [a for a in cfg.agents if a.name == args.agent]
         if len(agents) != 1:
             raise Refused("caller-not-configured")
         caller = agents[0]
-        mesh = client(cfg, caller)
+        mesh = client(cfg, caller, protected=args.protected_completion)
         ledger = Ledger(cfg.state_dir / "ops-prechange.sqlite3")
         if args.action != "dispatch":
             row = ledger.get(args.request)
+            if bool(row["unit"].get("protected_completion")) != args.protected_completion:
+                raise Refused("protected-completion-mode-mismatch")
             me = actor(mesh)
             if (me["workspace_id"] != row["source"]["workspace_id"]
                     or me["id"] not in {row["source"]["assignee_id"], row["assignment"]["agent_id"]}):
@@ -1299,7 +1461,8 @@ def command(argv=None):
                     raise Refused("source-owner-required")
                 from .ops_prechange_worker import collect
                 row = collect(cfg, Path(args.config).expanduser().resolve(), ledger, row,
-                              release_only=args.action == "release", historical_gate=args.historical_gate)
+                              release_only=args.action == "release", historical_gate=args.historical_gate,
+                              supervisor=supervisor)
         else:
             files = {}
             for pin in args.file:
@@ -1307,17 +1470,22 @@ def command(argv=None):
                 if not separator or name in files:
                     raise Refused("invalid-file-pins")
                 files[name] = sha
-            row = dispatch(cfg, caller, mesh, ledger, args.task, args.repository,
-                           args.commit, files, args.criteria,
-                           retry_request=retry_request, retry_config_refusal=bool(args.retry_config_refusal),
-                           retry_interrupted_native=bool(args.retry_interrupted_native), evidence=args.evidence,
-                           base_commit=args.base_commit, evidence_digest=args.evidence_digest,
-                           retry_blocked_decision=args.retry_blocked_decision,
-                           final_review_decision=args.final_review_decision,
-                           final_recovery_decision=args.final_recovery_decision)
             from .ops_prechange_worker import run
-            if "final_recovery" not in row["unit"] or row["state"] not in {"completed", "refused"}:
-                row = run(cfg, Path(args.config).expanduser().resolve(), ledger, row, owner_mesh=mesh)
+            lock = (ledger.input_limit_retry_lock(retry_request) if args.retry_input_too_large else nullcontext())
+            with lock:
+                row = dispatch(cfg, caller, mesh, ledger, args.task, args.repository,
+                               args.commit, files, args.criteria,
+                               retry_request=retry_request, retry_config_refusal=bool(args.retry_config_refusal),
+                               retry_interrupted_native=bool(args.retry_interrupted_native),
+                               retry_input_limit=bool(args.retry_input_too_large), evidence=args.evidence,
+                               base_commit=args.base_commit, evidence_digest=args.evidence_digest,
+                               retry_blocked_decision=args.retry_blocked_decision,
+                               final_review_decision=args.final_review_decision,
+                               final_recovery_decision=args.final_recovery_decision,
+                               supervisor=supervisor)
+                if "final_recovery" not in row["unit"] or row["state"] not in {"completed", "refused"}:
+                    row = run(cfg, Path(args.config).expanduser().resolve(), ledger, row,
+                              owner_mesh=mesh, supervisor=supervisor)
         receipt = dict(row)
         if ledger.db.execute("SELECT 1 FROM native_leases WHERE request_id=?", (row["id"],)).fetchone():
             receipt["native"] = ledger.native(row["id"])

@@ -112,7 +112,7 @@ def released_reservation(cfg, row, native, reservation_id):
     """Read the exact server reservation using its configured binding identity."""
     baseline, assignment = row["source"], row["assignment"]
     reviewer, = [agent for agent in cfg.agents if agent.name == assignment["lane"]]
-    mesh = client(cfg, reviewer)
+    mesh = client(cfg, reviewer, protected=row["unit"].get("protected_completion") is True)
     me = unwrap(mesh.me(), "agent")
     binding, resource = server_binding(native["gate"])
     if me.get("id") != assignment["agent_id"] or me.get("workspace_id") != baseline["workspace_id"]:

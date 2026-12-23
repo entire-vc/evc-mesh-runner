@@ -223,27 +223,36 @@ def pre_reserve_refusal_proof(cfg, row, native, *, historical_gate=None):
                    "refused_at": refused_at})
 
 
-def execute(cfg, ledger, request_id, phase):
+def execute(cfg, ledger, request_id, phase, *, supervisor=None):
     row = ledger.get(request_id)
+    if bool(row["unit"].get("protected_completion")) != (supervisor is not None):
+        raise Refused("protected-completion-mode-mismatch")
     matches = [a for a in cfg.agents if a.name == row["assignment"]["lane"]]
     if len(matches) != 1:
         raise Refused("selected-reviewer-not-configured")
     reviewer = matches[0]
     path, _, code_sha = configured_gate(reviewer)
+    interpreter = Path(reviewer.start_gate_command[0])
+    command = reviewer.start_gate_command
+    if supervisor is not None:
+        from .ops_prechange_supervisor import isolated_python
+        code_sha = supervisor.gate_digest(interpreter, path, reviewer)
+        command = supervisor.control_policy().command(isolated_python(interpreter, path, []))
     # Release is still available after source changes, pauses or a worker crash.
     if phase != "end":
         if (recovery := row["unit"].get("final_recovery")) and code_sha != recovery["binding"]["gate"]["sha256"]:
             raise Refused("final-recovery-gate-changed")
         available(cfg, reviewer)
-        mesh = client(cfg, reviewer)
+        mesh = client(cfg, reviewer, protected=supervisor is not None)
         me = actor(mesh)
         if (me["id"] != row["assignment"]["agent_id"]
                 or me["workspace_id"] != row["source"]["workspace_id"]):
             raise Refused("native-reviewer-identity-changed")
-        check(cfg, mesh, row)
+        check(cfg, mesh, row, supervisor=supervisor)
     native = ledger.gate_intent(request_id, phase, code_sha)
     # Inherited card identity and prior admission pointers cannot cross this boundary.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("MESH_RUNNER_")}
+    env = (supervisor.gate_environment(interpreter) if supervisor is not None
+           else {k: v for k, v in os.environ.items() if not k.startswith("MESH_RUNNER_")})
     env.update(
         MESH_RUNNER_AGENT=reviewer.name,
         MESH_RUNNER_LANE=reviewer.name,
@@ -269,11 +278,14 @@ def execute(cfg, ledger, request_id, phase):
     values, ok = {}, False
     try:
         verified_path, _, current_sha = configured_gate(reviewer)
+        if supervisor is not None:
+            current_sha = supervisor.gate_digest(interpreter, verified_path, reviewer)
         if verified_path != path or current_sha != code_sha:
             raise Refused("native-gate-changed")
         proc = subprocess.run(
-            [reviewer.start_gate_command[0], str(path)],
+            command,
             env=env,
+            cwd=supervisor.state if supervisor is not None else None,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -329,12 +341,28 @@ def main(argv=None):
     p.add_argument("--config", required=True)
     p.add_argument("--request", required=True)
     p.add_argument("--phase", required=True, choices=("reserve", "admit", "renew", "end"))
+    p.add_argument("--protected-completion", action="store_true")
+    p.add_argument("--config-sha256")
+    p.add_argument("--runner-sha256")
+    p.add_argument("--python-sha256")
     args = p.parse_args(argv)
     ledger = None
     try:
-        cfg = load(args.config)
+        supervisor = None
+        if args.protected_completion:
+            from .ops_prechange_supervisor import enrolled, executable_digest
+            supervisor, raw = enrolled(args.config)
+            if (supervisor.config_sha256 != args.config_sha256
+                    or supervisor.runner_sha256 != args.runner_sha256
+                    or executable_digest(Path(sys.executable), native=True) != args.python_sha256):
+                raise Refused("protected-completion-config-changed")
+            cfg = load(args.config, source_raw=raw)
+            if cfg.state_dir != supervisor.state:
+                raise Refused("protected-completion-state-mismatch")
+        else:
+            cfg = load(args.config)
         ledger = Ledger(cfg.state_dir / "ops-prechange.sqlite3")
-        execute(cfg, ledger, args.request, args.phase)
+        execute(cfg, ledger, args.request, args.phase, supervisor=supervisor)
         return 0
     except Exception:
         # Hook stderr/native output/config errors can contain private values.

@@ -134,6 +134,7 @@ class Launch:
     rendezvous: dict | None = None
     wrapper_pin: tuple[int, dict[str, str]] | None = None
     write_policy: LaneWritePolicy | None = None
+    one_shot_policy: LaneWritePolicy | None = None
     isolate_driver: bool = False
     protected_bridge: bool = False
     # For supervisors/drivers that require a complete prompt before native work.
@@ -323,10 +324,14 @@ class Adapter:
             validate(spec['binding'])
             # Validate serialization before opening logs or pipes.
             rendezvous_spec = json.dumps(spec, separators=(',', ':'))
+        if launch.one_shot_policy is not None and (launch.gate_path is not None or launch.isolate_driver
+                                                  or launch.protected_bridge or launch.write_policy is not None):
+            raise LaunchProbeDenied("one-shot-policy-conflicting-launch")
         if launch.protected_bridge and (launch.gate_path is None or launch.write_policy is not None
                                         or launch.rendezvous is not None or launch.wrapper_pin is not None):
             raise LaunchProbeDenied("protected_bridge_requires_supervisor")
-        protected_output = launch.write_policy is not None or launch.isolate_driver or launch.protected_bridge
+        protected_output = (launch.write_policy is not None or launch.one_shot_policy is not None
+                            or launch.isolate_driver or launch.protected_bridge)
         out = None
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -389,7 +394,10 @@ class Adapter:
                         argv = [sys.executable, '-I', '-S', *gate_args,
                                 *boundary_args, str(env_fd), '--', *argv]
                         env = {}
-                if launch.isolate_driver:
+                if launch.one_shot_policy is not None:
+                    proc = launch.one_shot_policy.spawn(argv, env, cwd=launch.cwd, stdin=subprocess.PIPE,
+                                                        stdout=out, stderr=err, start_new_session=True)
+                elif launch.isolate_driver:
                     from mesh_runner.lane_write_policy import spawn_driver
                     proc = spawn_driver(argv, launch.cwd, env, stdout=out, stderr=err)
                 else:

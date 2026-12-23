@@ -59,6 +59,9 @@ class CodexAdapter(Adapter):
     def start_argv(self, session_id: str, cwd: Path, add_dirs: list[Path]) -> list[str]:
         return [*self._root(cwd, add_dirs), "exec", *self.EXEC_OPTS, *self.extra_args, "-"]
 
+    def app_server_argv(self, cwd: Path) -> list[str]:
+        return [*self._root(cwd, []), *self.extra_args, "app-server", "--listen", "stdio://"]
+
     def resume_argv(self, session_id: str, cwd: Path, add_dirs: list[Path]) -> list[str]:
         return [*self._root(cwd, add_dirs), "exec", "resume", session_id, *self.EXEC_OPTS, *self.extra_args, "-"]
 
@@ -157,7 +160,7 @@ class CodexAdapter(Adapter):
             out.append(argv[j])
             j += 1
         # headless: before ``exec``; the interactive TUI has no subcommand (or ``resume``)
-        i = next((k for k, a in enumerate(out) if a in ("exec", "resume")), len(out))
+        i = next((k for k, a in enumerate(out) if a in ("exec", "resume", "app-server")), len(out))
         return out[:i] + ["--sandbox", mode] + out[i:]
 
     def with_instructions(self, argv: list[str], text: str) -> list[str]:

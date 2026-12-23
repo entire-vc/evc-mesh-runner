@@ -1,10 +1,12 @@
 """One-shot native review; no scheduler, card checkout or delivery-owner turn."""
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sqlite3
 import stat
@@ -16,8 +18,10 @@ import tomllib
 from .adapters.base import Launch, group_alive
 from .config import read_env_file
 from . import hostmem
-from .ops_prechange import (Refused, actor, assignment_body, authorize_server_capacity, available,
-                            canonical, check, client, digest, reserve_refusal_settled, result_body, uuid)
+from .ops_prechange import (CODEX_TURN_INPUT_LIMIT, Refused, actor, assignment_body,
+                            authorize_server_capacity, available, canonical, check, client, digest,
+                            reserve_refusal_settled, result_body, uuid)
+from .ops_prechange_supervisor import executable_digest, inspect_entry, isolated_runner
 from .runner_env import ENV_PASSTHROUGH, make_adapter, make_alt_adapter
 
 MAX_SECONDS = 1800
@@ -71,12 +75,27 @@ def base_env():
     return {k: v for k, v in os.environ.items() if k in ENV_PASSTHROUGH or k.startswith("LC_")}
 
 
-def fresh_env(agent, task_id):
+def fresh_env(agent, task_id, *, supervisor=None):
+    base = base_env()
+    if supervisor is not None:
+        # Account configuration is read by the supervisor. The native process
+        # receives a separate, physically confined home and temporary directory.
+        base.pop("HOME", None)
+        base.pop("TMPDIR", None)
+        if agent.env_file:
+            supervisor.private_input(agent.env_file)
     env = read_env_file(agent.env_file)
+    reported = {}
     if agent.env_command:
-        control = dict(base_env(), MESH_RUNNER_TASK=task_id, MESH_RUNNER_LANE=agent.name,
+        helper = Path(agent.env_command[0])
+        command = agent.env_command
+        if supervisor is not None:
+            command, _ = supervisor.env_command(command)
+        control_base = supervisor.gate_environment(helper) if supervisor is not None else base
+        control = dict(control_base, MESH_RUNNER_TASK=task_id, MESH_RUNNER_LANE=agent.name,
                        MESH_RUNNER_ENV_REASON="start")
-        result = subprocess.run(agent.env_command, env=control, stdin=subprocess.DEVNULL,
+        result = subprocess.run(command, env=control, stdin=subprocess.DEVNULL,
+                                cwd=supervisor.state if supervisor is not None else None,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60)
         if result.returncode or len(result.stdout) > 65536:
             raise Refused("native-environment-refused")
@@ -95,15 +114,23 @@ def fresh_env(agent, task_id):
                     raise Refused("invalid-native-environment")
                 value = value[1:-1]
             env[key] = value
+            reported[key] = value
     env.update(agent.inline_env)
-    return dict(base_env(), **env)
+    env = dict(base, **env)
+    if supervisor is not None:
+        identity = ("MESH_RUNNER_TASK_PROFILE", "MESH_RUNNER_HARNESS", "MESH_RUNNER_PROFILE",
+                    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME")
+        if not reported.get("MESH_RUNNER_TASK_PROFILE") or any(env.get(k) != reported.get(k) for k in identity):
+            raise Refused("native-profile-unavailable")
+    return supervisor.native_environment(env) if supervisor is not None else env
 
 
-def native_adapter(agent, assignment, env):
+def native_adapter(agent, assignment, env, *, protected=False):
     family = assignment["family"]
+    profile = assignment["profile_id"]
+    selected_profile = env.get("MESH_RUNNER_TASK_PROFILE", None if protected else profile)
     if (env.get("MESH_RUNNER_HARNESS", agent.harness) != family
-            or not assignment["profile_id"].endswith("/subscription")
-            or env.get("MESH_RUNNER_TASK_PROFILE", assignment["profile_id"]) != assignment["profile_id"]):
+            or not profile.endswith("/subscription") or selected_profile != profile):
         raise Refused("native-runtime-drift")
     if family == agent.harness:
         adapter = make_adapter(agent)
@@ -134,8 +161,8 @@ def without_flags(argv, valued, switches=()):
     return result
 
 
-def review_argv(adapter, family, lease_id, cwd, env):
-    argv = adapter.start_argv(lease_id, cwd, [])
+def review_argv(adapter, family, lease_id, cwd, env, *, injected_input=False):
+    argv = adapter.app_server_argv(cwd) if injected_input else adapter.start_argv(lease_id, cwd, [])
     if family == "codex" and any(a.startswith(("-c", "--config", "--enable", "--disable")) for a in argv[1:]):
         raise Refused("native-tool-overrides-unsupported")
     argv = adapter.with_read_only(argv)
@@ -186,11 +213,20 @@ def child_env(adapter, env):
     return adapter.without_local_memory(kept)
 
 
-def gate(config_path, ledger, row, phase):
+def gate(config_path, ledger, row, phase, *, supervisor=None):
     env = base_env()
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    proc = subprocess.Popen([sys.executable, "-m", "mesh_runner.ops_prechange_gate", "--config", str(config_path),
-                             "--request", row["id"], "--phase", phase], env=env,
+    module = "mesh_runner.ops_prechange_gate"
+    args = ["--config", str(config_path), "--request", row["id"], "--phase", phase]
+    command = [sys.executable, "-m", module, *args]
+    if supervisor is not None:
+        interpreter = Path(sys.executable)
+        python_sha256 = executable_digest(interpreter, native=True)
+        env = supervisor.gate_environment(interpreter)
+        command = isolated_runner(interpreter, module, args + [
+            "--protected-completion", "--config-sha256", supervisor.config_sha256,
+            "--runner-sha256", supervisor.runner_sha256, "--python-sha256", python_sha256])
+    proc = subprocess.Popen(command, env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True)
     try:
@@ -239,7 +275,7 @@ def prompt(row, contents, diff):
 
 def reviewer_identity(cfg, agent, row):
     available(cfg, agent)
-    mesh = client(cfg, agent)
+    mesh = client(cfg, agent, protected=row["unit"].get("protected_completion") is True)
     me = actor(mesh)
     if (me["id"] != row["assignment"]["agent_id"] or me["name"] != agent.name
             or me["workspace_id"] != row["source"]["workspace_id"]
@@ -248,21 +284,58 @@ def reviewer_identity(cfg, agent, row):
     return mesh
 
 
-def deliver(cfg, agent, ledger, row):
+def verdict_comments(mesh, row, body):
+    return [c for c in mesh.comments_all(row["source"]["id"])
+            if c.get("body") == body and c.get("author_id") == row["assignment"]["agent_id"]]
+
+
+def deliver(cfg, agent, ledger, row, *, supervisor=None):
+    require_mode(row, supervisor)
     mesh = reviewer_identity(cfg, agent, row)
-    check(cfg, mesh, row)
+    check(cfg, mesh, row, supervisor=supervisor)
+    if supervisor is not None and row["verdict"].splitlines()[0] == "SHIP":
+        from .ops_prechange_completion import ShipConflict, publish_ship, record, require_gate_end, ship_publication
+        from .ops_prechange_gate import configured_gate
+        from .ops_prechange_recovery import released_reservation
+        native = ledger.native(row["id"])
+        require_gate_end(native)
+        path, _, _ = configured_gate(agent)
+        gate_sha256 = supervisor.gate_digest(Path(agent.start_gate_command[0]), path, agent)
+        if gate_sha256 != native["gate_sha256"]:
+            raise Refused("native-gate-changed")
+        runtime = native["runtime"]
+        configs = runtime.get("codex_configs")
+        if row["assignment"]["family"] == "codex" and (
+                not configs or configs != codex_config_receipts(Path(path) for path in configs)):
+            raise Refused("native-runtime-binding-mismatch")
+        policy = supervisor.policy(tuple(map(Path, configs))) if configs else supervisor.policy()
+        if (policy.digest != runtime.get("lane_policy_sha256")
+                or not runtime.get("native_executable")
+                or executable_digest(Path(runtime["native_executable"]), native=True)
+                != runtime.get("native_executable_sha256")):
+            raise Refused("native-runtime-binding-mismatch")
+        released = released_reservation(cfg, row, native, native["gate"]["RES_ID"])
+        publication = ship_publication(row, native, released)
+        row, publication = ledger.begin_protected_ship_publication(row["id"], publication)
+        comment_id = row["comment_id"]
+        if comment_id is None:
+            try:
+                comment_id = publish_ship(mesh, publication)
+            except ShipConflict:
+                ledger.reject_protected_ship_publication(row["id"])
+                raise
+            ledger.confirm_protected_ship_publication(row["id"], comment_id)
+        record(supervisor.writer(cfg.mesh_url), publication, released, comment_id)
+        return ledger.complete_protected_ship(row["id"], comment_id)
     body = result_body(row)
-    # Only the selected authenticated reviewer posts its native assessment. The
-    # stable key handles a crash after the server write but before the local receipt.
     mesh.add_comment(row["source"]["id"], body, key="ops-prechange-verdict:" + row["id"])
-    matches = [c for c in mesh.comments_all(row["source"]["id"])
-               if c.get("body") == body and c.get("author_id") == row["assignment"]["agent_id"]]
+    matches = verdict_comments(mesh, row, body)
     if len(matches) != 1:
         raise Refused("native-verdict-readback-mismatch")
     return ledger.delivered(row["id"], matches[0])
 
 
-def spawn(adapter, launch, log, ledger, request_id):
+def spawn(adapter, launch, log, ledger, request_id, *, injected_input=False):
     """Retain the process even if recording its PID raises after Popen."""
     created = []
 
@@ -272,6 +345,9 @@ def spawn(adapter, launch, log, ledger, request_id):
 
     launch.on_created = record
     try:
+        if injected_input:
+            from .ops_prechange_codex import spawn as spawn_app_server
+            return spawn_app_server(launch, log)
         return adapter.spawn(launch, log)
     except BaseException:
         if created:
@@ -291,13 +367,15 @@ def assessment(adapter, env, ledger, row, log):
     return result
 
 
-def collect(cfg, config_path, ledger, row, release_only=False, *, historical_gate=None):
+def collect(cfg, config_path, ledger, row, release_only=False, *, historical_gate=None, supervisor=None):
     """Settle a stopped recorded worker; never launch, resume or kill a session."""
     with ledger.worker_lock(row["id"]):
-        return _collect(cfg, config_path, ledger, ledger.get(row["id"]), release_only, historical_gate)
+        return _collect(cfg, config_path, ledger, ledger.get(row["id"]), release_only, historical_gate,
+                        supervisor)
 
 
-def _collect(cfg, config_path, ledger, row, release_only, historical_gate):
+def _collect(cfg, config_path, ledger, row, release_only, historical_gate, supervisor):
+    require_mode(row, supervisor)
     native = ledger.native(row["id"])
     if ((native["pid"] and group_alive(native["pid"]))
             or (not native["pid"] and (native["runtime"] or not release_only))):
@@ -308,53 +386,133 @@ def _collect(cfg, config_path, ledger, row, release_only, historical_gate):
         raise Refused("historical-gate-requires-pointerless-release")
     if not native["released"]:
         if not native["gate"].get("RES_ID"):
+            if supervisor is not None:
+                raise Refused("native-reservation-pointer-unknown")
             from .ops_prechange_gate import pre_reserve_refusal_proof
             proof = pre_reserve_refusal_proof(cfg, row, native, historical_gate=historical_gate)
             ledger.record_reserve_refusal(row["id"], proof)
             return row
-        gate(config_path, ledger, row, "end")
+        gate(config_path, ledger, row, "end", supervisor=supervisor)
     if release_only:
         ledger.fail(row["id"], "native-released-by-owner")
         return ledger.get(row["id"])
     if row["state"] in {"result-ready", "completed"}:
-        return _run(cfg, config_path, ledger, row)
+        return _run(cfg, config_path, ledger, row, supervisor=supervisor)
     if row["state"] != "launch-intent":
         raise Refused("native-request-not-collectable")
     agent = next((a for a in cfg.agents if a.name == row["assignment"]["lane"]), None)
     if agent is None:
         raise Refused("selected-reviewer-not-configured")
+    if supervisor is not None:
+        supervisor.repository(row["unit"]["subject"]["repository"])
     mesh = reviewer_identity(cfg, agent, row)
-    check(cfg, mesh, row)
-    env = fresh_env(agent, row["source"]["id"])
-    adapter = native_adapter(agent, row["assignment"], env)
-    argv = review_argv(adapter, row["assignment"]["family"], native["lease_id"], cfg.state_dir, env)
-    if native["runtime"] != runtime_binding(adapter, row, argv, env):
+    check(cfg, mesh, row, supervisor=supervisor)
+    env = fresh_env(agent, row["source"]["id"], supervisor=supervisor)
+    adapter = native_adapter(agent, row["assignment"], env, protected=supervisor is not None)
+    cwd = supervisor.native_cwd if supervisor else cfg.state_dir
+    _, _, _, binding = prepared_runtime(adapter, row, native["lease_id"], cwd, env, supervisor,
+                                        injected_input=bool((native["runtime"] or {}).get("input_transport")))
+    if native["runtime"] != binding:
         raise Refused("native-runtime-binding-mismatch")
     result = assessment(adapter, env, ledger, row, cfg.state_dir / "logs" / ("ops-prechange-" + row["id"] + ".jsonl"))
     row = ledger.save_result(row["id"], row["assignment"]["agent_id"], result.session_id, result.final_text)
-    return deliver(cfg, agent, ledger, row)
+    return deliver(cfg, agent, ledger, row, supervisor=supervisor)
 
 
-def runtime_binding(adapter, row, argv, env):
-    return {"family": row["assignment"]["family"], "profile_id": row["assignment"]["profile_id"],
-            "adapter_profile": getattr(adapter, "profile", ""), "argv_sha256": digest(argv),
-            "environment_sha256": digest(env)}
+def protected_argv(argv, env):
+    executable = shutil.which(argv[0], path=env.get("PATH", os.defpath))
+    if not executable or not Path(executable).is_absolute():
+        raise Refused("protected-completion-supervisor-unverified")
+    return [executable, *argv[1:]]
 
 
-def run(cfg, config_path, ledger, row, *, owner_mesh=None):
+def codex_config_paths(adapter, env):
+    home = Path(env.get("CODEX_HOME") or Path(env["HOME"]) / ".codex")
+    profile = adapter.profile
+    if profile and (profile in {".", ".."} or "/" in profile or "\\" in profile):
+        raise Refused("native-tool-config-unreadable")
+    return [home / name for name in (["config.toml", f"{profile}.config.toml"] if profile else ["config.toml"])]
+
+
+def codex_config_receipts(paths):
+    result = {}
+    for path in paths:
+        try:
+            if not path.is_absolute() or path.resolve() != path:
+                raise Refused("native-tool-config-unreadable")
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            result[str(path)] = None
+            continue
+        except OSError:
+            raise Refused("native-tool-config-unreadable") from None
+        with os.fdopen(fd, "rb") as stream:
+            info = inspect_entry(fd, {0, os.geteuid()})
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+                raise Refused("native-tool-config-unreadable")
+            checksum = sha256(stream.read(1024 * 1024 + 1)).hexdigest()
+            current = path.stat()
+            if (current.st_dev, current.st_ino, current.st_ctime_ns) != (
+                    info.st_dev, info.st_ino, info.st_ctime_ns):
+                raise Refused("native-tool-config-unreadable")
+            result[str(path)] = [info.st_dev, info.st_ino, info.st_ctime_ns, checksum]
+    return result
+
+
+def runtime_binding(adapter, row, argv, env, *, policy=None):
+    binding = {"family": row["assignment"]["family"], "profile_id": row["assignment"]["profile_id"],
+               "adapter_profile": getattr(adapter, "profile", ""), "argv_sha256": digest(argv),
+               "environment_sha256": digest(env)}
+    if policy is not None:
+        binding.update(lane_policy_sha256=policy.digest,
+                       native_executable=argv[0],
+                       native_executable_sha256=executable_digest(Path(argv[0]), native=True))
+        if binding["family"] == "codex":
+            binding["codex_configs"] = codex_config_receipts(codex_config_paths(adapter, env))
+    return binding
+
+
+def prepared_runtime(adapter, row, lease_id, cwd, env, supervisor, *, injected_input=False):
+    family = row["assignment"]["family"]
+    configuration = codex_config_paths(adapter, env) if supervisor is not None and family == "codex" else ()
+    policy = None
+    if supervisor is not None:
+        policy = supervisor.policy(configuration) if configuration else supervisor.policy()
+    configs = codex_config_receipts(configuration)
+    argv = review_argv(adapter, family, lease_id, cwd, env, injected_input=injected_input)
+    launch_env = child_env(adapter, env)
+    if supervisor is not None:
+        argv = protected_argv(argv, launch_env)
+    binding = runtime_binding(adapter, row, argv, env, policy=policy)
+    if injected_input:
+        from .ops_prechange_codex import TRANSPORT
+        binding["input_transport"] = TRANSPORT
+    if configuration and binding["codex_configs"] != configs:
+        raise Refused("native-runtime-binding-mismatch")
+    return argv, launch_env, policy, binding
+
+
+def require_mode(row, supervisor):
+    if (row["unit"].get("protected_completion") is True) != (supervisor is not None):
+        raise Refused("protected-completion-mode-mismatch")
+
+
+def run(cfg, config_path, ledger, row, *, owner_mesh=None, supervisor=None):
     with ledger.worker_lock(row["id"]), ledger.lane_lock(row["assignment"]["lane"]):
-        return _run(cfg, config_path, ledger, ledger.get(row["id"]), owner_mesh=owner_mesh)
+        return _run(cfg, config_path, ledger, ledger.get(row["id"]), owner_mesh=owner_mesh,
+                    supervisor=supervisor)
 
 
-def _run(cfg, config_path, ledger, row, *, owner_mesh=None):
+def _run(cfg, config_path, ledger, row, *, owner_mesh=None, supervisor=None):
+    require_mode(row, supervisor)
     matches = [a for a in cfg.agents if a.name == row["assignment"]["lane"]]
     if len(matches) != 1:
         raise Refused("selected-reviewer-not-configured")
     agent = matches[0]
     mesh = reviewer_identity(cfg, agent, row)
-    contents, diff = check(cfg, mesh, row)
+    contents, diff = check(cfg, mesh, row, supervisor=supervisor)
     if row["state"] in {"completed", "result-ready"}:
-        return deliver(cfg, agent, ledger, row)
+        return deliver(cfg, agent, ledger, row, supervisor=supervisor)
     if row["state"] != "assigned":
         # A concurrent/uncertain run is observed, never replaced with a new session.
         return row
@@ -366,32 +524,40 @@ def _run(cfg, config_path, ledger, row, *, owner_mesh=None):
     try:
         mesh.add_comment(row["source"]["id"], assignment_body(row),
                          key="ops-prechange-assignment:" + row["id"])
-        native = gate(config_path, ledger, row, "reserve")
+        native = gate(config_path, ledger, row, "reserve", supervisor=supervisor)
         server = native["gate"].get("RES_BACKEND") == "server"
+        if supervisor is not None and not server:
+            raise Refused("protected-completion-server-reservation-required")
         if "final_review" in row["unit"] and not server:
             raise Refused("final-review-server-reservation-required")
-        env = fresh_env(agent, row["source"]["id"])
-        adapter = native_adapter(agent, row["assignment"], env)
+        env = fresh_env(agent, row["source"]["id"], supervisor=supervisor)
+        adapter = native_adapter(agent, row["assignment"], env, protected=supervisor is not None)
         if server:
             authorize_server_capacity(ledger, row, owner_mesh)
-        gate(config_path, ledger, row, "admit")
+        gate(config_path, ledger, row, "admit", supervisor=supervisor)
         # Re-read after admission; a route/env movement cannot silently pick a new account.
-        fresh = fresh_env(agent, row["source"]["id"])
+        fresh = fresh_env(agent, row["source"]["id"], supervisor=supervisor)
         if fresh != env:
             raise Refused("native-environment-changed")
         reviewer_identity(cfg, agent, row)
-        contents, diff = check(cfg, mesh, row)
+        contents, diff = check(cfg, mesh, row, supervisor=supervisor)
         host_admission(cfg, agent, ledger, row)
         native = ledger.native(row["id"])
-        argv = review_argv(adapter, row["assignment"]["family"], native["lease_id"], cfg.state_dir, env)
-        ledger.bind_runtime(row["id"], runtime_binding(adapter, row, argv, env))
+        cwd = supervisor.native_cwd if supervisor else cfg.state_dir
+        text = prompt(row, contents, diff)
+        injected_input = row["assignment"]["family"] == "codex" and len(text) > CODEX_TURN_INPUT_LIMIT
+        argv, launch_env, policy, binding = prepared_runtime(adapter, row, native["lease_id"], cwd, env, supervisor,
+                                                              injected_input=injected_input)
+        if supervisor is not None:
+            supervisor.confirm_native_boundary(policy)
+        ledger.bind_runtime(row["id"], binding)
         log.parent.mkdir(parents=True, exist_ok=True)
         for path in (log, log.with_suffix(".stderr")):
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             os.close(fd)
         started = time.monotonic()
-        proc = spawn(adapter, Launch(argv=argv, cwd=cfg.state_dir, env=child_env(adapter, env),
-                                     prompt=prompt(row, contents, diff)), log, ledger, row["id"])
+        proc = spawn(adapter, Launch(argv=argv, cwd=cwd, env=launch_env, prompt=text, one_shot_policy=policy),
+                     log, ledger, row["id"], injected_input=injected_input)
         next_check = started + HEARTBEAT_SECONDS
         while True:
             try:
@@ -404,12 +570,14 @@ def _run(cfg, config_path, ledger, row, *, owner_mesh=None):
             if now - started > MAX_SECONDS:
                 raise Refused("native-review-timeout")
             if now >= next_check:
-                gate(config_path, ledger, row, "renew")
+                gate(config_path, ledger, row, "renew", supervisor=supervisor)
                 next_check = now + HEARTBEAT_SECONDS
         if rc:
             raise Refused("native-review-failed")
         result = assessment(adapter, env, ledger, row, log)
-        gate(config_path, ledger, row, "end")
+        if supervisor is not None:
+            ledger.confirm_protected_native_result(row["id"], result.session_id, result.final_text)
+        gate(config_path, ledger, row, "end", supervisor=supervisor)
         row = ledger.save_result(row["id"], row["assignment"]["agent_id"], result.session_id, result.final_text)
     except BaseException:
         if proc is not None:
@@ -418,7 +586,7 @@ def _run(cfg, config_path, ledger, row, *, owner_mesh=None):
         native = ledger.native(row["id"])
         if native["gate"].get("RES_ID") and not native["released"]:
             try:
-                gate(config_path, ledger, row, "end")
+                gate(config_path, ledger, row, "end", supervisor=supervisor)
             except Exception:
                 # Keep the pointer durable; a subsequent request cannot bypass it.
                 pass
@@ -428,4 +596,4 @@ def _run(cfg, config_path, ledger, row, *, owner_mesh=None):
         if result is None:
             ledger.fail(row["id"], "native-execution-refused")
         raise
-    return deliver(cfg, agent, ledger, row)
+    return deliver(cfg, agent, ledger, row, supervisor=supervisor)

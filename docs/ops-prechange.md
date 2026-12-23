@@ -29,18 +29,18 @@ Supply one to sixteen `--file PATH=SHA256` arguments. Files must be regular UTF-
 files, normalized relative paths without symlinks. The commit must be a full Git
 commit reachable from HEAD. Each supplied file must match its SHA256 at that
 commit, HEAD, the index and the working tree. Unrelated commits may advance HEAD.
-Each file must fit within 512 KiB. The combined complete source and diff output
-must fit within 576 KiB. Without an explicit base, the diff is the original
-commit-show output.
+Each file must fit within 512 KiB. Without an explicit base, the combined source
+and original commit-show output must fit within 576 KiB.
 Criteria are immutable and limited to 16,000 characters.
 
 ### Explicit base for merge candidates
 
 Pass `--base-commit FULL_SHA` to dispatch a two-tree diff for the pinned paths.
 The base must be an existing 40-character lowercase commit SHA and a strict
-ancestor of `--commit`. The diff includes the resulting tree changes of merge
-commits. The same byte limits and commit, HEAD, index and working-tree checks
-apply.
+ancestor of `--commit`. The combined source and two-tree diff must fit within
+1152 KiB. The reviewer receives every pinned file in full and the complete diff
+for those paths, including the resulting tree changes of merge commits. The
+512 KiB per-file limit and the commit, HEAD, index and working-tree checks apply.
 
 The root launcher can reproduce the diff with the command below. Set `repo`,
 `base` and `candidate` to the canonical repository and full commit SHAs and
@@ -86,6 +86,136 @@ means refusal or an incomplete dispatch. Diagnostics contain fixed reason codes,
 never HTTP bodies, provider diagnostics or credential values. Repeating the exact
 dispatch returns the existing assignment and cannot create another native launch.
 Changing criteria alone cannot obtain a second verdict for an already reviewed subject.
+
+### Protected Mesh completion
+
+Use `--protected-completion` for a fresh dispatch in a host-enrolled one-shot
+supervisor. Use the same switch and exact request ID for `collect` after an
+interruption. A protected request uses server capacity. The worker confirms the
+successful account gate end and terminal release, then publishes SHIP with the
+reviewer's key through Mesh's reservation-scoped `ops-prechange-ship` endpoint.
+Mesh checks for a matching existing SHIP and publishes the comment and
+its reservation link in one transaction. This endpoint requires the Mesh
+release of !2199. The option is off by default.
+
+The supervisor records the exact publication request before sending it. If the
+response is lost, recovery sends that same request. Mesh returns the original
+UUID on an exact replay (HTTP 200) and returns HTTP 201 for a new SHIP. An HTTP
+409 ends publication for that request. After recording the UUID, the supervisor
+uses the writer key to record completion with the exact body hash and release
+UUID. Mesh checks the published comment and terminal release in that transaction.
+A failed completion write leaves the same UUID and body available for recovery.
+
+Recovery can deliver a native verdict only when the supervisor had recorded a
+zero process exit and the digest of the parsed result before releasing the
+reservation. It rechecks the gate bundle, native executable, Codex profile
+configuration and confinement profile before completing a protected SHIP.
+Runner Mesh requests and evidence downloads in protected mode require HTTPS
+and disable redirects and environment proxies. When protected evidence requires
+reading comment history, Runner checks pagination, complete pages and distinct
+comment IDs.
+
+The Mini installer enrolls the service with a root-owned, mode-0444 projection at
+`/private/var/db/mesh-runner/ops-prechange-supervisor.json`. Its JSON fields are
+`schema` (`ops-prechange-supervisor/v1`), `supervisor_uid`, `lane_uid`, `config`,
+`state_dir`, and `native_cwd`. An isolated CA can be declared with the optional
+`tls_ca_file`, a physical root-owned mode-0444 PEM file. The launcher sets
+`SSL_CERT_FILE` to that exact path. Runner passes the same trust to the configured
+gate and account selector. When enrollment admits Codex, set `codex_configs`
+to the absolute physical paths of `config.toml` and every admitted
+`<profile>.config.toml` for all of its native accounts. Include these paths
+even when the files are absent. Their containing directories must already
+exist under `native_cwd`. Runner refuses an account whose expected paths fall
+outside the enrollment list. Stop all native processes of this enrollment
+before changing the list or reusing its native directory with a different
+policy. The reviewer selector, account selector, and account gate also run
+with the enrollment-wide configuration write restrictions. Set the supervisor UID to its dedicated non-root
+service account. The lane UID on Mini is 501. Both state and native working
+directory use separate mode-0700 physical directories under root-owned,
+non-writable parents. Use a fresh state directory with the usual host and lane
+admission inputs for the isolated run. Populate its `repositories` directory
+with a supervised standalone Git checkout. For a local clone, use
+`git clone --no-local` to give the supervisor its own object files. The worker
+rejects Git metadata with symlinks, shared hard links, alternate object storage,
+linked worktrees or configuration includes. It uses system Git with the
+supervisor's repository configuration and no Git environment overrides.
+The metadata tree must also be free of ACLs, grafts and shallow history.
+
+Run the installed copy from a root-owned launcher that checks the selected
+signed Runner distribution and physical Python installation before executing
+Python. Start Python with `-I -S -B` in a clean environment and add only the
+verified Runner package root to its standard-library import path. Use physical root-owned
+installations of Runner, Python, the Python account gate and its imports,
+account helpers, and the native executable. Their directories and executable
+files must exclude group and other write access and ACLs. Isolated Python adds
+the verified Runner package root and the gate bundle's dedicated `scripts`
+directory for imports. Keep the gate's helper modules in that directory. The
+supervisor home must have no `bin` entry. Control subprocesses cannot create
+that entry, which the stock account selector adds to its import path. Configure
+the reviewer and account selectors as absolute Python and script paths followed
+by their arguments. Protected mode uses the stock `select-card-reviewer.py`;
+its `--router-home` must point to the root containing the selector's verified
+`scripts` directory. For the
+stock gate, install the matching `config/runtime/accounts.json` in the same
+bundle with mode 0444. Set `start_gate_command` and
+`turn_end_command` to the same absolute Python and gate script paths.
+Use Mach-O binaries for Python and the native executable. Give the
+isolated Runner its own admission configuration without `lane_write_boundary`;
+the one-shot process uses its supervisor's Darwin policy.
+
+The Runner configuration is a physical root-owned mode-0444 file. Set each
+agent's `key_file` to a private regular file inside supervisor state. Keep any
+`env_file` there as well. The gate runs with supervisor state as its home and
+reads the isolated Fiddler configuration at `.config/fiddler/fiddler.json`
+under that home. Use the same isolated home for the associated account
+and routing state. Install a private byte-identical copy of the projected
+Runner settings at `.mesh-runner/runner.toml` for the stock gate. The account selector and gate use
+`.fiddler/runtime-catalog` for reservation and routing state. Keep these paths
+under the isolated home. The gate protocol rechecks the reservation's profile and
+route generation. Runner checks the same configuration, gate and selector code,
+trust root and reviewer identity at each gate phase, including recovery.
+Release recovery requires the recorded reservation pointer.
+
+Configure the native home and credential cache inside the separate native working
+directory. The supervisor sets both `TMPDIR` and `CLAUDE_CODE_TMPDIR` for the
+native process to the enrolled working directory after account selection. The
+worker binds the native executable and confinement profile SHA-256 at launch
+and checks them during result recovery.
+The account selector must report the assigned subscription profile explicitly.
+Inline settings cannot replace the account identity emitted by that selector.
+The writer key is a private regular
+file named `ops-prechange-writer.key` inside the supervisor state, provisioned
+with the dedicated Mesh writer grant. The native process starts under a checked
+Darwin policy that denies reading supervisor state and the Runner configuration
+and limits writes to the native working directory. The supervisor loads the
+writer key after the native process has stopped. Every launch uses the same
+enrollment-wide rules excluding all listed Codex configs and their ancestor
+directory entries from writes. The worker pins the selected base and profile
+before launch. It checks the exact launch policy for read denial on the writer
+key and Runner config. It checks Seatbelt's write and unlink decisions on
+enrolled files, the creation decision on absent files, and the unlink decision
+on ancestor directory entries.
+The provider may use the approved local egress proxy and system resolver. Verify
+this path on the isolated installation before using its output for a release.
+
+The consuming launcher obtains its expected input from the authorized request
+and the exact published SHIP. Pass it as a JSON object with `workspace_id`
+(the receiving workspace), `binding_id`, `reservation_id`,
+`resource_owner_workspace_id`, and `request`. The latter contains `task_id`,
+`request_id` (Runner request SHA-256), `permit_request_id` (native lease UUID),
+`subject` (`commit`, optional `base_commit`, `diff_sha256`, and `files`),
+`criteria_sha256`, `reviewer_id`, `native_session_id`, and `ship_comment_id`.
+Use the protected launcher's own pins and a private read key authorized by Mesh
+for this task and reservation.
+
+```sh
+/path/to/installed/bin/mesh-runner ops-prechange verify-completion \
+  --mesh-url "$mesh_https_origin" --read-key-file "$read_key_file" < "$expected_json"
+```
+
+Exit 0 returns the verified Mesh completion receipt from HTTP 200. Exit 3 returns
+a fixed refusal reason. This command uses HTTPS to confirm the exact pins and terminal
+release directly with Mesh. It needs no local Runner configuration or ledger.
 
 ### Mesh evidence and a retry after BLOCKED
 
@@ -281,6 +411,33 @@ the recognized complete `invalid transport` config-loader error. Missing, unsafe
 changed or ambiguous evidence refuses recovery. The new request retains `retry_of`
 and `config_refusal` hashes; the original request, lease and logs are never changed.
 Selection and all owner, stage, scope, capacity and account gates run again.
+
+When the full Codex review prompt exceeds the native `turn/start` limit
+of 1,048,576 characters, Runner places it in the new review thread with
+`thread/inject_items` before starting one review turn. The transport preserves
+the complete files, diff, criteria and evidence. The selected Codex profile,
+tool restrictions, account admission and release checks still apply.
+
+To continue a legacy Codex request that failed at `turn/start` with
+`input_too_large`, use the original dispatch arguments and append
+`--retry-input-too-large REQUEST_SHA256`:
+
+```sh
+mesh-runner ops-prechange dispatch SAME_DISPATCH_ARGUMENTS \
+  --retry-input-too-large ORIGINAL_REQUEST_SHA256
+mesh-runner ops-prechange receipt --request CONTINUATION_REQUEST_SHA256
+```
+
+The original process group must have stopped with a confirmed release of
+its consumed reservation and no saved session, verdict or comment. Runner
+requires private native logs with exactly one `thread.started` event and
+the complete size refusal on stderr. The continuation must retain the
+original task, repository, commit, base, file and diff pins, criteria and
+evidence. The new receipt records `unit.retry_of` and the proof in
+`unit.input_limit`, including log hashes and the original lease and
+reservation. Repeating the identical command, including concurrently,
+returns the same continuation. A changed pin, ambiguous log or unreleased
+reservation prevents a new launch.
 
 If a Codex turn started and the native account gate then refused execution, use
 the identical dispatch with `--retry-interrupted-native REQUEST_SHA256` once

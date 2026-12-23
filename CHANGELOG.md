@@ -1,3 +1,12 @@
+## 0.2.259 — 2026-12-23
+
+- **Send the full PRE-CHANGE package to native Codex.** Large packages use
+  Codex thread history and one review turn. Resume a proven legacy
+  `turn/start` size refusal once with `--retry-input-too-large` after the
+  original reservation has been released. See `docs/ops-prechange.md`.
+- **Larger explicit-base PRE-CHANGE subjects.** Reviews using `--base-commit` can carry up to 1152 KiB of pinned sources and complete two-tree diff in one request. See [Active-card pre-change review](docs/ops-prechange.md#explicit-base-for-merge-candidates).
+- **Protected native PRE-CHANGE completion.** A host-enrolled one-shot worker can record Mesh completion after the account gate, server release, and published SHIP. Use `ops-prechange verify-completion` to check the exact receipt directly with Mesh. See [Active-card pre-change review](docs/ops-prechange.md#protected-mesh-completion).
+
 ## 0.2.258 — 2026-12-21
 
 - Preserve existing worktree slots with a verified repository identity when a lane moves to Mesh repository access, so post-merge checkout can reuse them.
