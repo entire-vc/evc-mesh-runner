@@ -22,6 +22,8 @@ from uuid import uuid4
 from mesh_runner import ops_prechange as review
 from mesh_runner import ops_prechange_gate as admission
 from mesh_runner import ops_prechange_worker as worker
+from mesh_runner.adapters.base import Launch
+from mesh_runner.config import load
 
 
 OWNER = "11111111-1111-4111-8111-111111111111"
@@ -180,15 +182,38 @@ class SubjectTests(Repository):
         self.assertEqual(pins, dict(repository=str(self.repo), commit=side_commit, files=self.files,
                                     diff_sha256=hashlib.sha256(expected.encode()).hexdigest()))
 
+    def test_explicit_base_accepts_all_ten_files_above_the_legacy_limit(self):
+        expected = {}
+        for i in range(9):
+            name = f"module_{i}.py"
+            expected[name] = f"# source {i}\n" * 10_000
+            (self.repo / name).write_text(expected[name])
+            self.files[name] = hashlib.sha256(expected[name].encode()).hexdigest()
+        self.git("add", ".")
+        self.git("commit", "-m", "test: pre-existing review sources")
+        self.commit = self.git("rev-parse", "HEAD").strip()
+        expected["install.py"] = "raise SystemExit('still disabled')\n"
+        base = self.merge_candidate(expected["install.py"])
+
+        pins, contents, diff = review.subject(self.repo, self.commit, self.files, base_commit=base)
+        expected_diff = self.git("diff", "--full-index", base, self.commit, "--", *self.files)
+        self.assertEqual(diff, expected_diff)
+        self.assertEqual(contents, expected)
+        self.assertEqual(pins, dict(repository=str(self.repo), commit=self.commit, base_commit=base,
+                                    files=self.files, diff_sha256=hashlib.sha256(expected_diff.encode()).hexdigest()))
+        with self.assertRaisesRegex(review.Refused, "subject-too-large"):
+            review.subject(self.repo, self.commit, self.files)
+
     def test_both_diff_modes_refuse_subjects_above_the_combined_limit(self):
         base = self.merge_candidate("#" * (272 * 1024) + "\n")
         _, files, diff = review.subject(self.repo, self.commit, self.files, base_commit=base)
         self.assertGreater(len(files["install.py"].encode()) + len(diff.encode()), 512 * 1024)
-        (self.repo / "install.py").write_text("#" * (320 * 1024) + "\n")
+        overflow_base = self.commit
+        (self.repo / "install.py").write_text("#" * (480 * 1024) + "\n")
         self.git("commit", "-am", "test: exceeds explicit subject budget")
         self.commit = self.git("rev-parse", "HEAD").strip()
         self.files["install.py"] = hashlib.sha256((self.repo / "install.py").read_bytes()).hexdigest()
-        for diff_base in (None, base):
+        for diff_base in (None, overflow_base):
             with self.subTest(base=diff_base), self.assertRaisesRegex(review.Refused, "subject-too-large"):
                 review.subject(self.repo, self.commit, self.files, base_commit=diff_base)
 
@@ -691,7 +716,7 @@ class HTTPRepository(Repository):
                         author_type="agent", author_name="owner" if owner else "reviewer",
                         author_id=OWNER if owner else fixture.reviewer_id))
                 payload = json.dumps(rows[-1] if rows else {"idempotent_reused": True}).encode()
-                self.send_response(200)
+                self.send_response(201)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -1840,6 +1865,297 @@ class DispatchTests(HTTPRepository):
             self.dispatch()
         self.assertEqual(self.ledger.db.execute("SELECT count(*) FROM requests").fetchone()[0], 0)
         self.assertTrue(all(method == "GET" for method, _ in self.calls))
+
+
+class FullCodexInputTests(HTTPRepository):
+    LIMIT = 1_048_576
+    CRITERIA = "Check the complete disabled package."
+
+    def setUp(self):
+        super().setUp()
+        from mesh_runner.store import Store
+
+        for index in range(9):
+            name = f"component-{index}.py"
+            (self.repo / name).write_text(f"# component {index}\n" + "# disabled module\n" * 6720)
+            self.files[name] = ""
+        self.git("add", ".")
+        self.git("commit", "-m", "test: add full package")
+        self.older_base = self.git("rev-parse", "HEAD").strip()
+        self.git("commit", "--allow-empty", "-m", "test: pin explicit base")
+        self.commit = self.git("rev-parse", "HEAD").strip()
+        self.base = self.commit
+        for name in self.files:
+            with (self.repo / name).open("a") as source:
+                source.write("# candidate change\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "test: update every pinned file")
+        self.commit = self.git("rev-parse", "HEAD").strip()
+        self.files = {name: hashlib.sha256((self.repo / name).read_bytes()).hexdigest() for name in self.files}
+        self.diff = self.git("diff", "--full-index", "--binary", self.base, self.commit, "--", *self.files)
+        total = sum(len((self.repo / name).read_text()) for name in self.files) + len(self.diff)
+        self.assertGreater(total, self.LIMIT)
+        self.assertLess(total, 1152 * 1024)
+        self.subject = dict(repository=str(self.repo), commit=self.commit, base_commit=self.base,
+                            files=self.files, diff_sha256=hashlib.sha256(self.diff.encode()).hexdigest())
+
+        self.selector.write_text(self.selector.read_text().replace("'codex'", "'claude'", 1)
+                                 .replace("'family': 'claude'", "'family': 'codex'")
+                                 .replace("claude/subscription", "codex/subscription"))
+        provider = self.root / "provider"
+        provider.write_text(f"#!{sys.executable}\n" + r'''
+import hashlib, json, os, sys
+from pathlib import Path
+
+root = Path(__file__).parent
+with (root / "launches").open("a") as out:
+    out.write("native\n")
+assert not any(k.startswith("MESH_") for k in os.environ)
+assert "SSH_AUTH_SOCK" not in os.environ
+assert "--sandbox" in sys.argv and sys.argv[sys.argv.index("--sandbox") + 1] == "read-only"
+for restriction in ('approval_policy="never"', 'web_search="disabled"', 'features.shell_tool=false',
+                    'features.apps=false', 'features.multi_agent=false', 'mcp_servers={}'):
+    assert restriction in sys.argv
+session = "00000002-1111-4111-8111-111111111111"
+if "exec" in sys.argv:
+    prompt = sys.stdin.read()
+    assert len(prompt) > 1048576
+    print(json.dumps({"type": "thread.started", "thread_id": session}, separators=(",", ":")))
+    print('Error: turn/start: turn/start failed: Input exceeds the maximum length of 1048576 characters. '
+          '(code -32602), data: {"input_error_code":"input_too_large","max_chars":1048576,'
+          '"actual_chars":%d}' % len(prompt), file=sys.stderr)
+    sys.exit(1)
+
+assert "app-server" in sys.argv and "stdio://" in sys.argv
+def request(method):
+    msg = json.loads(sys.stdin.readline())
+    assert msg["method"] == method
+    return msg
+def emit(msg):
+    print(json.dumps(msg), flush=True)
+def reply(msg, result):
+    emit({"id": msg["id"], "result": result})
+
+reply(request("initialize"), {})
+request("initialized")
+msg = request("thread/start")
+assert msg["params"]["sandbox"] == "read-only"
+assert msg["params"]["approvalPolicy"] == "never"
+reply(msg, {"thread": {"id": session}})
+msg = request("thread/inject_items")
+assert msg["params"]["threadId"] == session
+parts = []
+for item in msg["params"]["items"]:
+    assert item["type"] == "message" and item["role"] == "user"
+    for content in item["content"]:
+        assert content["type"] == "input_text"
+        parts.append(content["text"])
+data = "".join(parts)
+assert len(data) > 1048576
+payload = json.loads(data.split("\n", 1)[-1])
+subject = dict(payload["subject"])
+subject.update(files={name: hashlib.sha256(source.encode()).hexdigest()
+                      for name, source in payload["files"].items()},
+               diff_sha256=hashlib.sha256(payload["diff"].encode()).hexdigest())
+(root / "at-native.json").write_text(json.dumps(dict(
+    subject=subject, request_id=payload["request_id"], criteria=payload["criteria"])))
+reply(msg, {})
+msg = request("turn/start")
+assert msg["params"]["threadId"] == session
+assert sum(len(item["text"]) for item in msg["params"]["input"]) < 1048576
+turn = {"id": "test-turn", "status": "inProgress"}
+reply(msg, {"turn": turn})
+emit({"method": "item/completed", "params": {"threadId": session, "turnId": "test-turn",
+      "item": {"type": "agentMessage", "text": "SHIP\nComplete source and diff received."}}})
+emit({"method": "turn/completed", "params": {"threadId": session, "turn": dict(turn, status="completed")}})
+assert not sys.stdin.read()
+''')
+        provider.chmod(0o700)
+        gate = self.root / "account-gate.py"
+        gate.write_text(r'''
+import os
+from pathlib import Path
+phase = os.environ["MESH_RUNNER_PHASE"]
+lease = os.environ["MESH_RUNNER_ATTEMPT"]
+if phase == "reserve":
+    print("RES_ID=" + lease)
+    print("RES_BACKEND=local\nRES_PROFILE=codex/subscription\nACCOUNT_CAPACITY_READY=1")
+elif phase == "admit":
+    print("RES_CONSUMED=1\nRES_GENERATION=" + lease)
+elif phase == "end":
+    if not Path(__file__).with_suffix(".held").exists():
+        print("RELEASE_CONFIRMED=1")
+''')
+        self.held = gate.with_suffix(".held")
+        for name in ("owner", "reviewer"):
+            key = self.root / (name + ".key")
+            key.write_text(f"fixture-{name}-key")
+            key.chmod(0o600)
+        cfg = self.root / "runner.toml"
+        cfg.write_text(f'''
+[runner]
+mesh_url={json.dumps(self.cfg.mesh_url)}
+state_dir={json.dumps(str(self.root))}
+memory_hold_free_pct=0
+memory_hold_swap_mb=0
+load_hold_per_cpu=1000000
+reviewer_select_command={json.dumps(self.cfg.reviewer_select_command)}
+[[agents]]
+name="owner"
+harness="claude"
+key_file={json.dumps(str(self.root / "owner.key"))}
+profile_dir={json.dumps(str(self.root))}
+[[agents]]
+name="reviewer"
+harness="codex"
+max_parallel=1
+key_file={json.dumps(str(self.root / "reviewer.key"))}
+profile_dir={json.dumps(str(self.root))}
+binary={json.dumps(str(provider))}
+start_gate_command={json.dumps([sys.executable, str(gate)])}
+turn_end_command={json.dumps([sys.executable, str(gate)])}
+[agents.env]
+HOME={json.dumps(str(self.root))}
+''')
+        (self.root / "status.json").write_text(json.dumps({"unix": time.time(),
+            "agents": [{"agent": "reviewer", "cap": 1}]}))
+        store = Store(self.root / "runner.sqlite")
+        store.close()
+        self.cli = [sys.executable, "-m", "mesh_runner.cli", "ops-prechange"]
+        self.config_path = cfg
+        self.native_ledger = review.Ledger(self.root / "ops-prechange.sqlite3")
+        self.addCleanup(self.native_ledger.close)
+        self.auth = ["--config", str(cfg), "--agent", "owner"]
+        self.pins = ["--task", TASK, "--repository", str(self.repo), "--commit", self.commit,
+                     "--base-commit", self.base, "--criteria", self.CRITERIA]
+        for path, checksum in self.files.items():
+            self.pins.extend(("--file", f"{path}={checksum}"))
+
+    def call(self, action, *options, expected=0):
+        result = subprocess.run([*self.cli, action, *self.auth, *options], text=True,
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def assert_delivery(self, row):
+        self.assertEqual(json.loads((self.root / "at-native.json").read_text()),
+                         dict(subject=self.subject, request_id=row["id"], criteria=self.CRITERIA))
+        self.assertEqual(row["unit"]["subject"], self.subject)
+        self.assertEqual(row["unit"]["criteria"], self.CRITERIA)
+        self.assertEqual(row["assignment"]["agent_id"], REVIEWER)
+        self.assertNotEqual(row["assignment"]["agent_id"], OWNER)
+        self.assertTrue(review.native_consumed(row["native"]))
+        self.assertTrue(row["native"]["released"])
+        self.assertEqual(row["native"]["phase"], "end-done")
+        assignment = self.comments[-2]
+        self.assertEqual(assignment["author_id"], REVIEWER)
+        self.assertEqual(json.loads(assignment["body"].split(" ", 3)[-1])["subject"], self.subject)
+        verdict = self.comments[-1]
+        self.assertEqual(verdict["id"], row["comment_id"])
+        self.assertEqual(verdict["author_id"], REVIEWER)
+        self.assertIn(f"Verify: SHIP @{self.commit}\n", verdict["body"])
+        self.assertIn(f"Base: {self.base}; Diff SHA256: {self.subject['diff_sha256']}\n", verdict["body"])
+        self.assertIn(f"Files: {review.canonical(self.files)}\n", verdict["body"])
+        self.assertIn(f"Criteria SHA256: {review.digest(self.CRITERIA)}; reviewer: reviewer\n", verdict["body"])
+        self.assertEqual(self.call("receipt", "--request", row["id"]), row)
+
+    def test_cli_dispatches_full_package_to_native_codex(self):
+        proc = subprocess.run([*self.cli, "dispatch", *self.auth, *self.pins],
+                              text=True, capture_output=True, timeout=30)
+        if proc.returncode:
+            logs = list((self.root / "logs").glob("ops-prechange-*.stderr"))
+            self.fail(proc.stdout + proc.stderr + "\n".join(log.read_text() for log in logs))
+        result = json.loads(proc.stdout)
+        self.assert_delivery(result)
+        self.assertEqual(self.call("dispatch", *self.pins), result)
+        self.assertEqual((self.root / "launches").read_text().splitlines(), ["native"])
+
+    def legacy_refusal(self):
+        cfg = load(self.config_path)
+        owner, reviewer = cfg.agents
+        ledger = self.native_ledger
+        row = review.dispatch(cfg, owner, self.mesh, ledger, TASK, self.repo, self.commit, self.files,
+                              self.CRITERIA, base_commit=self.base)
+        rid = row["id"]
+        ledger.claim(rid)
+        review.client(cfg, reviewer).add_comment(TASK, review.assignment_body(row),
+                                                 key="ops-prechange-assignment:" + rid)
+        for phase in ("reserve", "admit"):
+            admission.execute(cfg, ledger, rid, phase)
+        lease_id = ledger.native(rid)["lease_id"]
+        env = worker.fresh_env(reviewer, TASK)
+        adapter = worker.native_adapter(reviewer, row["assignment"], env)
+        argv, child_env, _, binding = worker.prepared_runtime(adapter, row, lease_id, self.root, env, None)
+        ledger.bind_runtime(rid, binding)
+        log = self.root / "logs" / ("ops-prechange-" + rid + ".jsonl")
+        log.parent.mkdir()
+        for path in (log, log.with_suffix(".stderr")):
+            path.touch(mode=0o600)
+        source = {name: (self.repo / name).read_text() for name in self.files}
+        launch = Launch(argv, self.root, child_env, worker.prompt(row, source, self.diff))
+        proc = worker.spawn(adapter, launch, log, ledger, rid)
+        self.assertEqual(proc.wait(timeout=10), 1)
+        with self.assertRaisesRegex(review.Refused, "native-account-gate-refused"):
+            admission.execute(cfg, ledger, rid, "end")
+        ledger.fail(rid, "native-execution-refused")
+        return rid, log
+
+    def test_cli_recovers_proven_input_limit_once(self):
+        self.held.touch()
+        original_id, log = self.legacy_refusal()
+        stderr = log.with_suffix(".stderr").read_bytes()
+        self.assertIn(b'"input_error_code":"input_too_large"', stderr)
+        stdout = log.read_bytes()
+        retry = ["--retry-input-too-large", original_id]
+        launches = self.root / "launches"
+
+        def refused(reason, *extra):
+            self.assertEqual(self.call("dispatch", *self.pins, *retry, *extra, expected=3)["reason"], reason)
+            self.assertEqual(launches.read_text().splitlines(), ["native"])
+            self.assertEqual([row["id"] for row in self.native_ledger.history(TASK)], [original_id])
+
+        unreleased = self.call("receipt", "--request", original_id)
+        self.assertFalse(unreleased["native"]["released"])
+        refused("retry-requires-settled-codex-input-limit")
+        self.held.unlink()
+        admission.execute(load(self.config_path), self.native_ledger, original_id, "end")
+        original = self.call("receipt", "--request", original_id)
+        self.assertTrue(original["native"]["released"])
+        self.assertIsNone(original["verdict"])
+        refused("retry-input-limit-pins-mismatch", "--base-commit", self.older_base)
+        refused("retry-input-limit-pins-mismatch", "--criteria", "Changed criteria.")
+
+        log.write_bytes(stdout + b'{"type":"turn.started"}\n')
+        refused("retry-input-limit-not-proven")
+        log.write_bytes(stdout)
+        with log.with_suffix(".stderr").open("ab") as error:
+            error.write(b"Ambiguous additional failure.\n")
+        refused("retry-input-limit-not-proven")
+        log.with_suffix(".stderr").write_bytes(stderr)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.call, "dispatch", *self.pins, *retry)
+            second = pool.submit(self.call, "dispatch", *self.pins, *retry)
+            continued = first.result()
+            self.assertEqual(second.result(), continued)
+        self.assertEqual(self.call("dispatch", *self.pins, *retry), continued)
+        self.assertEqual(self.call("receipt", "--request", original_id), original)
+        self.assertEqual(continued["unit"]["retry_of"], original_id)
+        self.assertEqual({k: v for k, v in continued["unit"].items() if k not in {"retry_of", "input_limit"}},
+                         original["unit"])
+        self.assertNotEqual(continued["native"]["lease_id"], original["native"]["lease_id"])
+        self.assertEqual(continued["unit"]["input_limit"]["stdout_sha256"], hashlib.sha256(stdout).hexdigest())
+        self.assertEqual(continued["unit"]["input_limit"]["stderr_sha256"], hashlib.sha256(stderr).hexdigest())
+        proof = continued["unit"]["input_limit"]
+        self.assertEqual(proof["classification"], "codex-turn-start-input-too-large-v1")
+        self.assertEqual(proof["max_chars"], self.LIMIT)
+        self.assertGreater(proof["actual_chars"], self.LIMIT)
+        self.assertEqual(proof["pid"], original["native"]["pid"])
+        self.assertEqual(proof["lease_id"], original["native"]["lease_id"])
+        self.assertEqual(proof["reservation_id"], original["native"]["gate"]["RES_ID"])
+        self.assertEqual(continued["unit"]["input_limit"]["runtime_sha256"], review.digest(original["native"]["runtime"]))
+        self.assertEqual(launches.read_text().splitlines(), ["native", "native"])
+        self.assert_delivery(continued)
 
 
 class NativeGateSubprocessTests(HTTPRepository):

@@ -77,7 +77,7 @@ def parse_request(description: str | None) -> dict | None:
     return req
 
 
-def run_selector(argv: list[str], *, project_id: str, author: str, timeout: float = 60) -> dict:
+def run_selector(argv: list[str], *, project_id: str, author: str, timeout: float = 60, env=None, wrap=None) -> dict:
     """Run the configured router adapter: JSON ``{lane, reason, username, author_family}`` on stdout.
 
     ``{project_id}`` and ``{author}`` are substituted into argv (no shell). A failure or a malformed
@@ -85,8 +85,10 @@ def run_selector(argv: list[str], *, project_id: str, author: str, timeout: floa
     if not argv:
         raise Refused("reviewer-select-command-not-configured")
     argv = [p.replace("{project_id}", project_id).replace("{author}", author) for p in argv]
+    if wrap is not None:
+        argv = wrap(argv)
     try:
-        res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env)
         got = json.loads(res.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise Refused("reviewer-select-unreadable") from None

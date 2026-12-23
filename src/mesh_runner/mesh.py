@@ -9,6 +9,7 @@ import base64
 import datetime
 import email.utils
 import json
+from http.client import HTTPException
 import logging
 import math
 import random
@@ -51,6 +52,22 @@ RUNNER_NOTE_PREFIX = "[runner]"
 RUNNER_NOTE_SOURCE = "mesh-runner"
 # ``metadata.source`` values Mesh reads as an actor writing (any other label marks automation).
 ACTOR_COMMENT_SOURCES = frozenset({"", "api", "ui", "mcp"})
+
+
+def _unique_json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON object key")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+_STRICT_JSON = json.JSONDecoder(object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
 
 
 def automation_comment(c: dict) -> bool:
@@ -144,7 +161,7 @@ class DecisionInbox:
 
 class MeshClient:
     def __init__(self, base_url: str, agent_key: str, timeout: int = DEFAULT_TIMEOUT, opener=None,
-                 basic_auth: str = "", bearer=None):
+                 basic_auth: str = "", bearer=None, *, strict_json: bool = False):
         self.base = base_url.rstrip("/") + "/api/v1"
         self._key = agent_key
         # [runner] idempotency_keys: false sends no Idempotency-Key and repeats no lost write (rollback)
@@ -156,6 +173,7 @@ class MeshClient:
         self._bearer = bearer
         self.timeout = timeout
         self._open = opener or coalesced_http.urlopen
+        self._strict_json = strict_json
         # The checkout fence (checkout_fence.py). ``fence_for(task_id)`` returns the headers naming the
         # lock this lane holds on the task ({} when it holds none); ``on_fence_refused(task_id, code, body)``
         # hears a 409 Mesh gave a fenced write. Both unset: the writes go out unfenced, as before.
@@ -167,10 +185,15 @@ class MeshClient:
 
     # -- transport -------------------------------------------------------------
     def request(self, method: str, path: str, body: Any = None, query: dict | None = None,
-                headers: dict | None = None, idem_key: str = "", *, max_bytes: int | None = None) -> Any:
+                headers: dict | None = None, idem_key: str = "", *, max_bytes: int | None = None,
+                expected_status: int | tuple[int, ...] | None = None,
+                retry: bool = True, strict_json: bool = False, return_status: bool = False) -> Any:
         """One API call. ``idem_key`` (a write) is sent as ``Idempotency-Key`` unless keys are off;
         a keyed write whose answer was lost is then sent again with the same key, and a repeat that
-        finds the first send still running waits its Retry-After."""
+        finds the first send still running waits its Retry-After.
+        With ``return_status``, return the successful HTTP status and parsed body as a pair.
+        """
+        strict_json = strict_json or self._strict_json
         keyed = bool(idem_key) and self.idempotency_keys and method != "GET"
         if keyed:
             headers = {**(headers or {}), "Idempotency-Key": idem_key}
@@ -179,9 +202,17 @@ class MeshClient:
         while True:
             progress.beat()                        # a tick of many Mesh reads shows its lane is alive
             try:
-                bounded = {} if max_bytes is None else {"max_bytes": max_bytes}
-                return self._request(method, path, body, query, headers=headers, **bounded)
+                options = {} if max_bytes is None else {"max_bytes": max_bytes}
+                if expected_status is not None:
+                    options["expected_status"] = expected_status
+                if strict_json:
+                    options["strict_json"] = True
+                if return_status:
+                    options["return_status"] = True
+                return self._request(method, path, body, query, headers=headers, **options)
             except MeshError as e:
+                if not retry:
+                    raise
                 # a write is repeated only when the server named a Retry-After: that header comes from
                 # the rate-limit middleware, a handler-level 429 might have applied side effects; a
                 # keyed write also when Mesh says the same key is still being processed
@@ -270,7 +301,8 @@ class MeshClient:
 
     def _request(self, method: str, path: str, body: Any = None, query: dict | None = None,
                  *, timeout: float | None = None, max_bytes: int | None = None,
-                 headers: dict | None = None) -> Any:
+                 headers: dict | None = None, expected_status: int | tuple[int, ...] | None = None,
+                 strict_json: bool = False, return_status: bool = False) -> Any:
         url = self.base + path
         if query:
             url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
@@ -289,19 +321,31 @@ class MeshClient:
             raise self._spent(method, path) from None
         try:
             with budget.urlopen(self._open, req, allowed) as resp:
+                statuses = (expected_status,) if isinstance(expected_status, int) else expected_status
+                if statuses is not None and resp.status not in statuses:
+                    raise MeshError(resp.status, "unexpected response status", endpoint=f"{method} {path}")
+                if return_status:
+                    status = resp.status
                 raw = budget.read(resp, None if max_bytes is None else max_bytes + 1)
                 if max_bytes is not None and len(raw) > max_bytes:
                     raise MeshError(0, "diagnostic response bound", kind="response_bound")
         except urllib.error.HTTPError as e:
             try:
                 raw = budget.read(e, None if max_bytes is None else max_bytes + 1) or b""
-            except budget.Exhausted:
-                raise self._spent(method, path) from None
+            except (budget.Exhausted, HTTPException, OSError) as exc:
+                if e.code == 409:
+                    raise MeshError(409, "conflict response body unavailable", endpoint=f"{method} {path}") from None
+                if isinstance(exc, budget.Exhausted):
+                    raise self._spent(method, path) from None
+                raise
             try:
-                parsed = json.loads(raw)
-            except ValueError:
-                parsed = raw.decode(errors="replace")[:500]
-            msg = parsed.get("message") if isinstance(parsed, dict) else str(parsed)[:200]
+                parsed = _STRICT_JSON.decode(raw.decode("utf-8")) if strict_json else json.loads(raw)
+            except (ValueError, RecursionError):
+                parsed = None if strict_json else raw.decode(errors="replace")[:500]
+            if strict_json and parsed is None:
+                msg = "response is not JSON"
+            else:
+                msg = parsed.get("message") if isinstance(parsed, dict) else str(parsed)[:200]
             retry_after = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
             raise MeshError(e.code, msg or e.reason, parsed, retry_after=retry_after,
                             endpoint=f"{method} {path}") from None
@@ -310,13 +354,15 @@ class MeshClient:
         except (OSError, ValueError) as e:      # URLError, timeouts, resets
             raise MeshError(0, f"{type(e).__name__}: {str(e)[:200]}", kind=budget.classify(e) or "parse",
                             stage=budget.stage_of(method, path), cause=budget.cause_of(e)) from None
-        if not raw:
-            return None
         try:
-            return json.loads(raw)
-        except ValueError:
+            if strict_json:
+                result = _STRICT_JSON.decode(raw.decode("utf-8"))
+            else:
+                result = json.loads(raw) if raw else None
+        except (ValueError, RecursionError):
             raise MeshError(0, "response is not JSON", kind="parse",
                             stage=budget.stage_of(method, path)) from None
+        return (status, result) if return_status else result
 
     # -- agent -------------------------------------------------------------------
     def me(self) -> dict:
@@ -422,17 +468,63 @@ class MeshClient:
                      *, max_bytes: int | None = None) -> list[dict]:
         """EVERY comment of the card, oldest first (a receipt must be found however old it is)."""
         items: list[dict] = []
+        page_shape = None
+        seen_ids = set()
         page = 1
         while page <= max_pages:
             res = self.request("GET", f"/tasks/{task_id}/comments",
                                query={"limit": page_size, "page_size": page_size, "page": page},
+                               **({"expected_status": 200} if self._strict_json else {}),
                                **({} if max_bytes is None else {"max_bytes": max_bytes}))
+            if self._strict_json:
+                shape, comments = self._protected_comment_page(res, task_id, page, page_size, seen_ids)
+                if page_shape is not None and shape != page_shape:
+                    raise MeshError(0, "invalid comment history pagination", kind="parse")
+                page_shape = shape
+                items.extend(comments)
+                if page >= shape[2]:
+                    return sorted(items, key=lambda c: c["created_at"])
+                page += 1
+                continue
             res = res if isinstance(res, dict) else {"items": res or []}
             items += _items(res)
             if page >= int(res.get("total_pages") or 1):
                 return sorted(items, key=lambda c: c.get("created_at") or "")
             page += 1
         raise MeshError(0, "comment history exceeds the page bound")      # fail closed, never a partial read
+
+    @staticmethod
+    def _protected_comment_page(response, task_id, page, limit, seen_ids):
+        error = "invalid comment history response"
+        try:
+            if not isinstance(response, dict):
+                raise ValueError(error)
+            current, size, total, pages = (response[key] for key in ("page", "page_size", "total_count", "total_pages"))
+            if (not all(type(n) is int for n in (current, size, total, pages))
+                    or current != page or not 1 <= size <= limit or total < 0
+                    or pages < 0 or (page > pages and total != 0)):
+                raise ValueError(error)
+            counted_pages = (total + size - 1) // size
+            expected_items = min(size, max(0, total - (page - 1) * size))
+            comments = response["items"]
+            if ((pages != counted_pages and not (total == 0 and pages == 1))
+                    or response["has_more"] is not (page < pages)
+                    or not isinstance(comments, list) or len(comments) != expected_items):
+                raise ValueError(error)
+            for item in comments:
+                if (not isinstance(item, dict) or item.get("task_id") != task_id
+                        or not isinstance(item.get("body"), str)
+                        or not isinstance(item.get("created_at"), str) or not item["created_at"]):
+                    raise ValueError(error)
+                comment_id, author_id = item["id"], item["author_id"]
+                if (not isinstance(comment_id, str) or str(uuid.UUID(comment_id)) != comment_id
+                        or not isinstance(author_id, str) or str(uuid.UUID(author_id)) != author_id
+                        or comment_id in seen_ids):
+                    raise ValueError(error)
+                seen_ids.add(comment_id)
+        except (KeyError, ValueError):
+            raise MeshError(0, error, kind="parse") from None
+        return (total, size, pages), comments
 
     def add_comment(self, task_id: str, body: str, key: str = "") -> dict:
         """Post a comment. ``key`` names this write (kind, attempt, turn); it becomes the request's
@@ -452,11 +544,11 @@ class MeshClient:
                 return {"idempotent_reused": True}
             raise
 
-    def _fenced(self, method: str, task_id: str, path: str, body: Any, idem_key: str = "") -> Any:
+    def _fenced(self, method: str, task_id: str, path: str, body: Any, idem_key: str = "", **options) -> Any:
         """A result write on ``task_id``: with the fence of the lock this lane holds on it, if any."""
         fence = (self.fence_for(task_id) if self.fence_for else None) or {}
         try:
-            return self.request(method, path, body, headers=fence or None, idem_key=idem_key)
+            return self.request(method, path, body, headers=fence or None, idem_key=idem_key, **options)
         except MeshError as e:
             if fence and e.status == 409 and self.on_fence_refused is not None:
                 code = checkout_fence.refusal_code(e.body)
