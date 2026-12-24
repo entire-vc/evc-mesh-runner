@@ -1542,14 +1542,8 @@ class AttemptLifecycle:
             return runner_env.OutcomeRead(outcome, at, "typed")
         return runner_env.OutcomeRead(None, r._anchor(comments))
 
-    def typed_outcome(self, a: Attempt, started: dt.datetime | None, *, prompt_wait: bool = False):
-        """(Outcome, its created_at) of the newest turn outcome this agent recorded through Mesh's turn
-        commands after this turn started; None when there is none; ``TYPED_UNREADABLE`` when Mesh could
-        not be read. A Mesh without the turn-outcomes read (404) has none.
-
-        A wait outcome is stood on only while its wait is still the agent's active one: a wait met,
-        superseded or cancelled since is an ``unparsed`` outcome that says so, never a silent "nothing".
-        For prompt recovery, only a parseable wait with its exact active receipt is proof."""
+    def latest_turn_row(self, a: Attempt, started: dt.datetime | None, *, exact_launch: bool = False):
+        """Read the newest outcome for this agent. For recovery, check any supplied launch IDs."""
         r = self.runner
         try:
             rows = r.mesh.turn_outcomes(a.task_id)
@@ -1568,42 +1562,54 @@ class AttemptLifecycle:
             if adapters_registry.is_container(a.harness) and (row.get("task_id"), row.get("session_id"), row.get("turn_id")) != (
                     a.task_id, a.id, str(a.turns)):
                 continue
-            if prompt_wait and (
-                    row.get("kind") != "wait" or not row.get("id") or not row.get("wait_id")
+            if exact_launch and (
+                    not row.get("id")
                     or row.get("task_id") not in (None, "", a.task_id)
                     or row.get("session_id") not in (None, "", a.id)
                     or row.get("turn_id") not in (None, "", str(a.turns))):
                 return None
-            wait = None
-            if row.get("kind") == "wait":
-                try:
-                    if not prompt_wait and row.get("wait_server_observed") is True and row.get("wait_id"):
-                        # The target may finish before the agent process exits.
-                        # Read this exact receipt even when it is already resolved.
-                        wait = r.mesh.wait_receipt(a.task_id, row["wait_id"])
-                    else:
-                        wait = r.mesh.active_wait(a.task_id, r.agent_id)
-                except (MeshError, OSError):
-                    return runner_env.TYPED_UNREADABLE
-                if not wait or (row.get("wait_id") and wait.get("id") != row.get("wait_id")):
-                    if prompt_wait:
-                        return None
-                    outcome = outcome_mod.typed_unparsed(row, None, "its wait is no longer the active one on this card "
-                                                        "(met, superseded or cancelled since)")
-                    r.store.event(a.id, "typed_outcome", f"{row.get('kind')}:{row.get('id') or ''}")
-                    return outcome, row.get("created_at") or ""
-                if prompt_wait and (wait.get("task_id") not in (None, "", a.task_id)
-                                    or wait.get("agent_id") not in (None, "", r.agent_id)):
-                    return None
-            outcome = outcome_mod.from_typed(row, wait, store_mod.now(), a.task8, merge=r.merge_enabled,
-                                 shared_result=r.cfg.shared_result_waits)
-            if outcome.extra.get("ci_default") or outcome.extra.get("mr_default"):
-                outcome = self._call("_default_baseline", self.default_baseline, outcome)
-            if prompt_wait and outcome.kind == "unparsed":
-                return None
-            r.store.event(a.id, "typed_outcome", f"{row.get('kind')}:{row.get('id') or ''}")
-            return outcome, row.get("created_at") or ""
+            return row
         return None
+
+    def typed_outcome(self, a: Attempt, started: dt.datetime | None, *, prompt_wait: bool = False):
+        """Return (Outcome, created_at), None for no outcome, or TYPED_UNREADABLE on a failed read.
+
+        A superseded wait is unparsed. Prompt recovery requires its exact active receipt."""
+        r = self.runner
+        row = self.latest_turn_row(a, started, exact_launch=prompt_wait)
+        if row is None or row is runner_env.TYPED_UNREADABLE:
+            return row
+        if prompt_wait and (row.get("kind") != "wait" or not row.get("wait_id")):
+            return None
+        wait = None
+        if row.get("kind") == "wait":
+            try:
+                if not prompt_wait and row.get("wait_server_observed") is True and row.get("wait_id"):
+                    # The target may finish before the agent process exits.
+                    # Read this exact receipt even when it is already resolved.
+                    wait = r.mesh.wait_receipt(a.task_id, row["wait_id"])
+                else:
+                    wait = r.mesh.active_wait(a.task_id, r.agent_id)
+            except (MeshError, OSError):
+                return runner_env.TYPED_UNREADABLE
+            if not wait or (row.get("wait_id") and wait.get("id") != row.get("wait_id")):
+                if prompt_wait:
+                    return None
+                outcome = outcome_mod.typed_unparsed(row, None, "its wait is no longer the active one on this card "
+                                                    "(met, superseded or cancelled since)")
+                r.store.event(a.id, "typed_outcome", f"{row.get('kind')}:{row.get('id') or ''}")
+                return outcome, row.get("created_at") or ""
+            if prompt_wait and (wait.get("task_id") not in (None, "", a.task_id)
+                                or wait.get("agent_id") not in (None, "", r.agent_id)):
+                return None
+        outcome = outcome_mod.from_typed(row, wait, store_mod.now(), a.task8, merge=r.merge_enabled,
+                             shared_result=r.cfg.shared_result_waits)
+        if outcome.extra.get("ci_default") or outcome.extra.get("mr_default"):
+            outcome = self._call("_default_baseline", self.default_baseline, outcome)
+        if prompt_wait and outcome.kind == "unparsed":
+            return None
+        r.store.event(a.id, "typed_outcome", f"{row.get('kind')}:{row.get('id') or ''}")
+        return outcome, row.get("created_at") or ""
 
     def turn_over(self, a: Attempt) -> bool:
         """True when the turn's whole process group is gone. Enforces the turn
@@ -4077,11 +4083,12 @@ class AttemptLifecycle:
         if not ack and resolution == runner_messages.NEUROHUB_DELIVERY_UNKNOWN:
             try:
                 task = r._task(a.task_id)
-                closed = bool(task) and r.cats.category(task) in ("done", "cancelled")
-            except MeshError:
-                closed = False
-            if closed:
-                self.end_neurohub_on_closed_card(a, intent, resolution)
+                category = r.cats.category(task) if task else ""
+            except (MeshError, OSError):
+                category = ""
+            receipt = self.review_handoff_receipt(a, intent) if category == "review" else ""
+            if category in ("done", "cancelled") or receipt:
+                self.end_neurohub_delivery(a, intent, resolution, receipt)
                 return False
         if not ack and (self._call("_end_after_own_lock_stop", self.end_after_own_lock_stop, a, intent, resolution)
                         or self._call("_end_after_own_cut", self.end_after_own_cut, a, intent, resolution)):
@@ -4115,25 +4122,51 @@ class AttemptLifecycle:
                             r.agent.name, a.task8, intent.get("turn"), resolution)
         return False
 
-    def end_neurohub_on_closed_card(self, a: Attempt, intent: dict, resolution: str) -> None:
-        """A terminal card needs no writer. Preserve the uncertain delivery for accounting and audit."""
+    def review_handoff_receipt(self, a: Attempt, intent: dict) -> str:
+        """Only the author's accepted finish_task ends its writer lease on a card in review."""
+        if (a.mode != "work" or not adapters_registry.is_neurohub(a.harness)
+                or intent.get("kind") != "headless" or intent.get("turn") != a.turns
+                or intent.get("log_path") != a.log_path or not self.runner.agent_id
+                or self._call("_lock_loss_stop", self._ws_coord().lock_loss_stop, a) is not None):
+            return ""
+        started = selection_mod.parse_time(self._call("_turn_wall_start", self.turn_wall_start, a))
+        if started is None:
+            return ""
+        row = self.latest_turn_row(a, started, exact_launch=True)
+        if row is None or row is runner_env.TYPED_UNREADABLE or row.get("kind") != "review":
+            return ""
+        return row["id"].strip() if isinstance(row["id"], str) else ""
+
+    def end_neurohub_delivery(self, a: Attempt, intent: dict, resolution: str, receipt: str) -> None:
+        """Archive the uncertain delivery and the cleanup obligation together before releasing resources."""
         r = self.runner
         result = r.adapter_for(a.harness).parse(Path(intent["log_path"]))
         if result.usage or result.cost_usd is not None:
             self._call("_report_spend", self.report_spend, a, result)
         wait = {key: value for key, value in a.wait.items() if key != "interactive_prompt_intent"}
-        wait["closed_neurohub_cleanup"] = True
-        record = json.dumps({"intent": intent, "observed": resolution, "at": store_mod.iso()})
-        if not r.store.update_with_marks(a, {"closed_card_intent:" + a.id: record}, expect=a.state,
+        record = {"intent": intent, "observed": resolution, "at": store_mod.iso()}
+        if receipt:
+            archive = "review_handoff_intent:"
+            record["receipt"] = receipt
+            wait["review_handoff_receipt"] = receipt
+        else:
+            archive = "closed_card_intent:"
+            wait["closed_neurohub_cleanup"] = True
+        if not r.store.update_with_marks(a, {archive + a.id: json.dumps(record)}, expect=a.state,
                                          expect_wait=a.wait, wait=wait):
             return
         a = r.store.get(a.id)
-        r.store.event(a.id, "prompt_ended_on_closed_card", resolution)
-        self.finish_closed_neurohub(a)
+        r.store.event(a.id, "prompt_ended_on_review_handoff" if receipt else "prompt_ended_on_closed_card", resolution)
+        self.finish_neurohub_cleanup(a)
 
-    def finish_closed_neurohub(self, a: Attempt) -> None:
-        self._call("_finish", self.finish, a, "completed", "card closed during uncertain NeuroHub delivery",
-                   lock_lost=True)
+    def finish_neurohub_cleanup(self, a: Attempt) -> None:
+        r = self.runner
+        note = "card closed during uncertain NeuroHub delivery"
+        if a.wait.get("review_handoff_receipt"):
+            r.store.finish_outcome(a, "review")
+            r.effects.clear_working_state(a.task_id)
+            note = "review handoff confirmed during uncertain NeuroHub delivery"
+        self._call("_finish", self.finish, a, "completed", note, lock_lost=True)
 
     def end_after_own_lock_stop(self, a: Attempt, intent: dict, resolution: str) -> bool:
         """Settle a turn the Runner stopped on checkout loss and keep unresolved delivery fenced.
@@ -4499,8 +4532,8 @@ class AttemptLifecycle:
         r = self.runner
         if self._call("_settle_rendezvous", self.settle_rendezvous, a):
             return
-        if a.wait.get("closed_neurohub_cleanup"):
-            self._call("_guard", self._gate_coord().guard, a, "closed-neurohub", self.finish_closed_neurohub)
+        if a.wait.get("closed_neurohub_cleanup") or a.wait.get("review_handoff_receipt"):
+            self._call("_guard", self._gate_coord().guard, a, "closed-neurohub", self.finish_neurohub_cleanup)
             return
         if a.state == "unknown" and delivery_resolution.operator_cleanup_pending(a):
             self._call("_guard", self._gate_coord().guard, a, "operator-resolution", getattr(r, "_operator_resolution", self.operator_resolution))

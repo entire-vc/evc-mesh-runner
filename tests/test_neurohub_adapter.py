@@ -18,7 +18,7 @@ from uuid import uuid4
 import fakes
 
 from fakes import FakeMesh, task
-from mesh_runner import (auth, delivery_requests, host_bridge_admission, interactive, lane_write_policy,
+from mesh_runner import (auth, delivery_requests, delivery_resolution, host_bridge_admission, interactive, lane_write_policy,
                          neurohub_work, op_resolve, spend_attribution, start_hold)
 from mesh_runner.adapters import base as adapters_base, neurohub
 from mesh_runner.adapters.base import LaunchProbeDenied
@@ -32,6 +32,7 @@ from test_runner import Bench
 
 WRAPPER = r'''
 import argparse
+import datetime
 import json
 import os
 import runpy
@@ -106,6 +107,11 @@ receipt = {"type": "model_call", "request_id": "call-1", "model": model,
 print(json.dumps(receipt))
 print(json.dumps(receipt))
 if status in ("post_delivery_unknown", "renew_conflict"):
+    if os.environ.get("FIXTURE_FINISH_REVIEW"):
+        row = {"kind": "review", "id": str(uuid4()), "agent_id": os.environ["MESH_RUNNER_AGENT_ID"],
+               "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        (root / "outcomes.jsonl").write_text(json.dumps({"task8": os.environ["FIXTURE_TASK"][:8],
+                                                         "row": row, "wait": None}) + "\n")
     if status == "renew_conflict":
         print(json.dumps({"type": "diagnostic", "stage": "transport",
                           "code": "neurohub_payment_capacity_renew_unknown",
@@ -876,6 +882,101 @@ raise SystemExit(spawn_gate.main([gate, *sys.argv[1:]]))
         self.assertNotIn("interactive_prompt_intent", settled.wait)
         self.assertFalse(any(key.startswith("unknown|") for key in getattr(self.mesh, "comment_keys", [])))
         self.assertEqual(len(self.mesh.reports), 1)
+
+    def start_pi_review_handoff(self):
+        self.agent.inline_env.update(FIXTURE_STATUS="renew_conflict", FIXTURE_FINISH_REVIEW="1")
+        card, running = self.start_working_bridge()
+        tid = card["id"]
+        self.mesh.shows_runtime = True
+        self.r.effects.publish([running])
+        self.assertEqual(self.mesh.runtime[tid]["lane"], self.agent.name)
+        row = json.loads(fakes.OUTCOME_SINK.read_text())["row"]
+        self.assertEqual(self.mesh.category(self.mesh.task(tid)), "review")
+        self.mesh.assign(tid, str(uuid4()))
+        return card, running, row
+
+    def test_pi_review_handoff_before_renew_conflict_admits_independent_review(self):
+        card, running, row = self.start_pi_review_handoff()
+        tid = card["id"]
+        self.r.settle_finished()
+
+        settled = self.r.store.get(running.id)
+        self.assertEqual(delivery_resolution.pending_reason(self.r.store, tid), "")
+        self.assertEqual(settled.state, "completed")
+        self.assertFalse(settled.checkout)
+        self.assertFalse(self.r.pool.leased_to(running.id))
+        self.assertEqual(len((self.root / "releases").read_text().splitlines()), 1)
+        journal = interactive.read_delivery(interactive.agent_dir(self.cfg.state_dir, self.agent.name), running.id)
+        self.assertEqual(journal["phase"], "native-exited")
+        self.assertEqual(journal["returncode"], 1)
+        archive, _ = self.r.store.mark(self.agent.name, tid, "review_handoff_intent:" + settled.id)
+        record = json.loads(archive)
+        self.assertEqual(record["intent"], running.wait["interactive_prompt_intent"])
+        self.assertEqual(record["receipt"], row["id"])
+        self.assertEqual([d for _, k, d in self.r.store.events(running.id) if k == "outcome"], ["review"])
+        self.assertNotIn(tid, self.mesh.runtime)
+        self.assertEqual(len(self.mesh.reports), 1)
+        self.assertEqual(len((self.root / "sessions.jsonl").read_text().splitlines()), 1)
+        self.assertFalse(any(key.startswith("unknown|") for key in getattr(self.mesh, "comment_keys", [])))
+
+        self.agent = replace(self.agent, name="reviewer", harness="claude", args=[],
+                             env=self.ordinary_env, inline_env={}, start_gate_command=None, turn_end_command=None)
+        self.adapter = fakes.FakeAdapter(self.root / "agent.py")
+        self.enterContext(patch.object(fakes, "AGENT_ID", card["assignee_id"]))
+        reviewer = self.runner(self.mesh)
+        self.addCleanup(reviewer.store.db.close)
+        reviewer.refresh_me()
+        self.assertTrue(reviewer._start_one(dict(card, _mode="review")), reviewer.store.on_task(tid))
+        review, = reviewer.store.by_state(self.agent.name, ("running",))
+        self.assertEqual(review.mode, "review")
+        reviewer.effects.publish([review])
+        self.assertEqual(self.mesh.runtime[tid]["lane"], "reviewer")
+        self.assertEqual(reviewer.procs[review.id].wait(timeout=10), 0)
+        reviewer.settle_finished()
+
+    def test_pi_review_handoff_recovers_after_restart_and_preserves_reviewer_state(self):
+        card, running, _ = self.start_pi_review_handoff()
+        tid = card["id"]
+        self.mesh.typed_error = OSError("Mesh unavailable")
+        self.r.settle_finished()
+        self.assertEqual(self.r.store.get(running.id).state, "unknown")
+        self.assertEqual(delivery_resolution.pending_reason(self.r.store, tid), "Prompt delivery pending")
+        self.mesh.typed_error = None
+        self.r.store.db.close()
+        self.r = self.runner(self.mesh)
+        self.r.refresh_me()
+        with patch.object(self.r, "_finish") as finish:
+            self.r.settle_finished()
+        finish.assert_called_once()
+        self.assertEqual(delivery_resolution.pending_reason(self.r.store, tid), "Prompt delivery pending")
+        self.r.store.db.close()
+        self.r = self.runner(self.mesh)
+        self.r.refresh_me()
+        self.mesh.typed_error = OSError("Mesh unavailable")
+        self.mesh.runtime[tid] = {"kind": "working", "lane": "reviewer"}
+        self.r.effects.publish([self.r.store.get(running.id)])
+        self.assertEqual(self.mesh.runtime[tid]["lane"], "reviewer")
+        self.r.settle_finished()
+        self.assertEqual(self.r.store.get(running.id).state, "completed")
+        self.assertEqual(delivery_resolution.pending_reason(self.r.store, tid), "")
+        self.assertEqual(self.mesh.runtime[tid]["lane"], "reviewer")
+        self.assertFalse(self.r.pool.leased_to(running.id))
+        self.assertEqual(len(self.mesh.reports), 1)
+        self.assertEqual([d for _, k, d in self.r.store.events(running.id) if k == "outcome"], ["review"])
+        self.assertEqual(len((self.root / "sessions.jsonl").read_text().splitlines()), 1)
+
+    def test_pi_review_without_current_author_receipt_retains_delivery_fence(self):
+        card, running, row = self.start_pi_review_handoff()
+        tid = card["id"]
+        fakes.OUTCOME_SINK.unlink()
+        for mismatch in ({"agent_id": card["assignee_id"]}, {"created_at": running.turn_started_at},
+                         {"task_id": str(uuid4())}, {"session_id": str(uuid4())}, {"turn_id": "2"},
+                         {"id": ""}, {"id": " "}, {"kind": "next"}):
+            with self.subTest(mismatch=mismatch):
+                self.mesh.outcomes = {tid: [{**row, **mismatch}]}
+                self.r.settle_finished()
+                self.assertEqual(self.r.store.get(running.id).state, "unknown")
+                self.assertEqual(delivery_resolution.pending_reason(self.r.store, tid), "Prompt delivery pending")
 
     def test_closed_card_ends_a_preexisting_pi_unknown(self):
         self.agent.inline_env["FIXTURE_STATUS"] = "renew_conflict"
