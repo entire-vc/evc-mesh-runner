@@ -433,6 +433,7 @@ class Store:
         rows = self.db.execute("SELECT * FROM attempts WHERE task_id=? "
                                "AND state NOT IN ('ready','waiting') AND "
                                "(state='archived-unknown' OR json_type(wait,'$.interactive_prompt_intent')='object' OR "
+                               "(state IN ('running','unknown') AND json_extract(wait,'$.review_handoff_receipt') IS NOT NULL) OR "
                                "(state='unknown' AND (json_extract(wait,'$.delivery_resolution_attempt')=id OR "
                                "json_extract(wait,'$.codex_resolution_attempt')=id)))",
                                (task_id,))

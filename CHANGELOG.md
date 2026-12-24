@@ -1,3 +1,9 @@
+## 0.2.262 — 2026-12-24
+
+- **An accepted review handoff now releases the author's NeuroHub attempt after an uncertain delivery.**
+  Runner preserves the delivery record, checks the author's Mesh receipt and lets the reviewer start
+  without replaying the request. Recovery after a restart uses the same receipt.
+
 ## 0.2.261 — 2026-12-23
 
 - Keep MCP servers disabled during large Codex PRE-CHANGE reviews with transport-valid app-server overrides that omit private commands, URLs, and credentials.

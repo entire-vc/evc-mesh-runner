@@ -334,6 +334,8 @@ def wait_constraints(a: Attempt, until: str | None = None) -> list[dict]:
 
 def runtime_state(a: Attempt, lane: str, *, hold_reason: str = "") -> dict | None:
     """The runtime_state a task shows for this attempt (Mesh's vocabulary)."""
+    if a.wait.get("review_handoff_receipt"):
+        return None
     if a.state in ("starting", "running", "unknown"):
         return {"kind": "working", "lane": lane}
     if a.state == "ready":
@@ -688,6 +690,18 @@ class Effects:
         if self.enabled:
             self._load_skipped()
         self._forget(task_id)
+
+    def clear_working_state(self, task_id: str) -> None:
+        """After a handoff, clear only this lane's explicit working state, including after restart."""
+        if not self.enabled:
+            return
+        try:
+            task = self.mesh.task(task_id)
+        except (MeshError, OSError):
+            return
+        shown = task.get("task", task).get("runtime_state") or {}
+        if shown.get("source") == "explicit" and shown.get("lane") == self.lane and shown.get("kind") == "working":
+            self.clear_state(task_id)
 
     def clear_state(self, task_id: str) -> bool:
         """True when the state is gone (cleared now, or nothing to clear)."""

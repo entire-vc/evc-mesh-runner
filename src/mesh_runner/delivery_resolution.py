@@ -42,7 +42,7 @@ def pending_reason(store: Store, task_id: str, *, own_launch: str = "", preserve
         held = isinstance(intent, dict) and (
             needs_terminal_resolution(attempt, intent)
             or (attempt.state == "unknown" and intent.get("retryable") is not True))
-        if operator_cleanup_pending(attempt) or held:
+        if attempt.wait.get("review_handoff_receipt") or operator_cleanup_pending(attempt) or held:
             return "Codex delivery pending" if attempt.harness == "codex" else "Prompt delivery pending"
     return ""
 
