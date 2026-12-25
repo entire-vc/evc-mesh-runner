@@ -30,10 +30,20 @@ lane applies them. Without the lane write boundary, hot reload supports the foll
   A lower limit constrains creation of further slots. Existing slots and access grants are retained.
 - Updating `paused`, `max_parallel`, `env_file`, `env_command`, or `[agents.env]` on an existing lane.
 - Updating `args` or `alt.<harness>.args`, including `--disallowedTools`.
+- Switching a standalone headless lane between `codex` and `acp`, or updating its
+  `[agents.acp]` settings. Put the Codex model in `args` and the ACP model in
+  `agents.acp.model`. Supply the complete profile for the target harness, including
+  the ACP binary and explicit API opt-in. The usual startup checks apply.
+
+During an adapter change, the lane stays in `applying_lanes` while a turn is starting,
+running or awaiting recovery. The lane settles those turns before replacing the adapter
+and admitting new starts or resumes. Other lanes continue on their own schedules.
+To undo a temporary repository addition, restore the exact bytes of the immediately
+preceding accepted file and send `SIGHUP`. Slots keep their registered clone for cleanup.
 
 Restart-only changes include service settings, storage paths, client URLs and credentials,
-lane membership and order, lane identity and launch configuration, alternate harness routing,
-and removal or rebinding of a repository. The exact changed paths appear in the top-level
+lane membership and order, lane identity, other launch changes, alternate harness routing,
+and removal or rebinding of a repository outside an exact rollback. The exact changed paths appear in the top-level
 `pending_restart_fields` array. The runner keeps its previous snapshot when any changed field
 requires a restart. After correcting a rejected file or atomically restoring the previous file,
 send `SIGHUP` again.
@@ -52,6 +62,9 @@ file bytes and require empty `applying_lanes` and `pending_restart_fields` and a
 `config_reload.error`. Verify the live `receipt.pid` and the freshness of `status_unix` as well.
 The effective `receipt.cfg_sha256` remains a separate digest computed from the loaded
 configuration. The launch-time activation receipt describes process startup.
+At startup the runner publishes the first snapshot once a lane reports a row or tick
+error. Silent lanes have unknown-state placeholders until they report. If all lanes
+are silent, the first snapshot still has a 30-second wait budget.
 
 ## Guarded reload
 
@@ -59,7 +72,9 @@ With `[runner.lane_write_boundary]` enabled, a changed file needs the
 [root-owned delta projection](mini-supervisor-write-boundary.md#guarded-live-toml-updates)
 bound to the active signed install plan and the current and candidate byte
 digests. The process can change `paused`, `max_parallel`, `args` and
-`alt.<harness>.args` for existing lanes. It can change existing repo
+`alt.<harness>.args` for existing lanes. An admitted ACP lane can update its model
+with the same idle boundary. The signed activation binds its harness, bridge,
+images and credential sources. The process can change existing repo
 `max_slots` and add repositories in `[[agents.repos]]` and
 `[[repositories]]` using existing local clones. New clones and any named
 host-inventory alias targets must be disjoint from protected paths and

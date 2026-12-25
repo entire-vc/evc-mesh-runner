@@ -1,4 +1,4 @@
-"""Send a large PRE-CHANGE as user history before one native Codex turn."""
+"""Send a large PRE-CHANGE across user history and one native Codex turn."""
 from __future__ import annotations
 
 import json
@@ -6,10 +6,12 @@ import subprocess
 import threading
 
 from .lane_write_policy import open_lane_output
-from .ops_prechange import Refused, canonical, uuid
+from .ops_prechange import CODEX_TURN_INPUT_LIMIT, Refused, canonical, uuid
 
-TRANSPORT = "codex-injected-items-v1"
+TRANSPORT = "codex-split-turn-v2"
 MAX_EVENT_BYTES = 16 * 1024 * 1024
+ASSESSMENT = ("\nThe preceding user message and the text above are consecutive parts of one "
+              "PRE-CHANGE request. Assess the complete package as instructed in the first part.")
 
 
 def send(pipe, method, params, *, request_id=None):
@@ -84,13 +86,16 @@ def exchange(proc, prompt, output):
                  request_id=1)
             thread_id = uuid(response(events, 1)["thread"]["id"])
             emit(type="thread.started", thread_id=thread_id)
+            # Codex can compact history before adding the current turn. Keep only
+            # the overflow in history and preserve the original prompt verbatim.
+            split = len(prompt) + len(ASSESSMENT) - CODEX_TURN_INPUT_LIMIT
             send(proc.stdin, "thread/inject_items", {"threadId": thread_id, "items": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt[:split]}]},
             ]}, request_id=2)
             response(events, 2)
-            send(proc.stdin, "turn/start", {"threadId": thread_id, "input": [{"type": "text", "text":
-                 "Perform the independent PRE-CHANGE assessment requested in the preceding user message."}]},
-                 request_id=3)
+            send(proc.stdin, "turn/start", {"threadId": thread_id, "input": [
+                {"type": "text", "text": prompt[split:] + ASSESSMENT},
+            ]}, request_id=3)
             text = verdict(events, thread_id, 3)
             emit(type="item.completed", item={"type": "agent_message", "text": text})
             emit(type="turn.completed")

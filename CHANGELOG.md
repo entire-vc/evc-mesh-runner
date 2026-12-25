@@ -1,3 +1,12 @@
+## 0.2.265 — 2026-12-25
+
+- Large Codex PRE-CHANGE reviews now keep only the overflow in thread history and send the rest in the review turn, reducing the risk of losing source and diff content to pre-turn compaction.
+- **Switch a headless lane between Codex and ACP with SIGHUP.** The lane finishes active turns before replacing its adapter. Restoring the previous file also rolls back temporary repository additions. Startup now publishes the receipt as soon as the first lane reports. See [config receipts](docs/config-receipt.md).
+
+## 0.2.264 — 2026-12-25
+
+- **Fenced Docker ACP lanes require a Git identity.** The configuration loader now reports the lane and `identity` field before leasing a worktree if the Git name or email is missing or blank.
+
 ## 0.2.263 — 2026-12-25
 
 - **Idle waits use fewer Mesh requests.** Manual waits, human gates, distant timers and Gmail waits with

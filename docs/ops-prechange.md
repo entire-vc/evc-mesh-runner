@@ -421,9 +421,11 @@ and `config_refusal` hashes; the original request, lease and logs are never chan
 Selection and all owner, stage, scope, capacity and account gates run again.
 
 When the full Codex review prompt exceeds the native `turn/start` limit
-of 1,048,576 characters, Runner places it in the new review thread with
-`thread/inject_items` before starting one review turn. The transport preserves
-the complete files, diff, criteria and evidence. The selected Codex profile,
+of 1,048,576 characters, Runner sends only the leading overflow with
+`thread/inject_items` and puts the rest in the single review turn. This keeps
+the bulk of the package out of history that Codex can compact before a turn.
+The two parts preserve the complete files, diff, criteria and evidence.
+The receipt identifies this transport as `codex-split-turn-v2`. The selected Codex profile,
 tool restrictions, account admission and release checks still apply.
 
 To continue a legacy Codex request that failed at `turn/start` with

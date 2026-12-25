@@ -1885,9 +1885,10 @@ class FullCodexInputTests(HTTPRepository):
         self.git("commit", "--allow-empty", "-m", "test: pin explicit base")
         self.commit = self.git("rev-parse", "HEAD").strip()
         self.base = self.commit
-        for name in self.files:
+        self.markers = {name: f"candidate-{index:02}" for index, name in enumerate(self.files)}
+        for name, marker in self.markers.items():
             with (self.repo / name).open("a") as source:
-                source.write("# candidate change\n")
+                source.write(f"# {marker}\n")
         self.git("add", ".")
         self.git("commit", "-m", "test: update every pinned file")
         self.commit = self.git("rev-parse", "HEAD").strip()
@@ -1938,7 +1939,7 @@ assert all("reviewer-private" not in arg for arg in sys.argv)
 assert 'plugins={"_default"={enabled=false},"base-plugin"={enabled=false}}' in sys.argv
 assert 'model="test-review-model"' in sys.argv
 assert 'model_reasoning_effort="high"' in sys.argv
-assert "model_auto_compact_token_limit=250000" in sys.argv
+assert "model_auto_compact_token_limit=120000" in sys.argv
 assert "features.hooks=false" in sys.argv and "notify=[]" in sys.argv
 def request(method):
     msg = json.loads(sys.stdin.readline())
@@ -1963,23 +1964,35 @@ for item in msg["params"]["items"]:
     for content in item["content"]:
         assert content["type"] == "input_text"
         parts.append(content["text"])
-data = "".join(parts)
+history = "".join(parts)
+reply(msg, {})
+msg = request("turn/start")
+assert msg["params"]["threadId"] == session
+current = "".join(item["text"] for item in msg["params"]["input"])
+assert 0 < len(current) <= 1048576
+# External boundary: reproduce the observed Codex 0.177.4 pre-turn compaction.
+if len(history.encode()) > 120000 * 4:
+    history = history[:40000] + "…tokens truncated…" + history[-40000:]
+data = history + current
 assert len(data) > 1048576
-payload = json.loads(data.split("\n", 1)[-1])
+preamble, body = data.split("\n", 1)
+payload, end = json.JSONDecoder().raw_decode(body)
+assert body[end:].strip()
+prompt = preamble + "\n" + body[:end]
 subject = dict(payload["subject"])
 subject.update(files={name: hashlib.sha256(source.encode()).hexdigest()
                       for name, source in payload["files"].items()},
                diff_sha256=hashlib.sha256(payload["diff"].encode()).hexdigest())
 (root / "at-native.json").write_text(json.dumps(dict(
-    subject=subject, request_id=payload["request_id"], criteria=payload["criteria"])))
-reply(msg, {})
-msg = request("turn/start")
-assert msg["params"]["threadId"] == session
-assert sum(len(item["text"]) for item in msg["params"]["input"]) < 1048576
+    subject=subject, request_id=payload["request_id"], criteria=payload["criteria"],
+    prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())))
+markers = [source.splitlines()[-1] for source in payload["files"].values()]
+added = [line[1:] for line in payload["diff"].splitlines() if line.startswith("+# candidate-")]
+assert sorted(added) == sorted(markers)
 turn = {"id": "test-turn", "status": "inProgress"}
 reply(msg, {"turn": turn})
 emit({"method": "item/completed", "params": {"threadId": session, "turnId": "test-turn",
-      "item": {"type": "agentMessage", "text": "SHIP\nComplete source and diff received."}}})
+      "item": {"type": "agentMessage", "text": "SHIP\n" + "\n".join(markers + added)}}})
 emit({"method": "turn/completed", "params": {"threadId": session, "turn": dict(turn, status="completed")}})
 assert not sys.stdin.read()
 ''')
@@ -2012,7 +2025,7 @@ elif phase == "end":
             '[plugins.base-plugin]\nenabled = true\n')
         (codex_home / "reviewer.config.toml").write_text(
             'model = "test-review-model"\nmodel_reasoning_effort = "high"\n'
-            'model_auto_compact_token_limit = 250000\n'
+            'model_auto_compact_token_limit = 120000\n'
             '[mcp_servers.profile-only]\ncommand = "/usr/bin/false"\n'
             '[plugins.profile-plugin]\nenabled = true\n')
         cfg = self.root / "runner.toml"
@@ -2063,8 +2076,11 @@ HOME={json.dumps(str(self.root))}
         return json.loads(result.stdout)
 
     def assert_delivery(self, row):
+        contents = {name: (self.repo / name).read_text() for name in self.files}
+        prompt = worker.prompt(row, contents, self.diff)
         self.assertEqual(json.loads((self.root / "at-native.json").read_text()),
-                         dict(subject=self.subject, request_id=row["id"], criteria=self.CRITERIA))
+                         dict(subject=self.subject, request_id=row["id"], criteria=self.CRITERIA,
+                              prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest()))
         self.assertEqual(row["unit"]["subject"], self.subject)
         self.assertEqual(row["unit"]["criteria"], self.CRITERIA)
         self.assertEqual(row["assignment"]["agent_id"], REVIEWER)
@@ -2072,6 +2088,7 @@ HOME={json.dumps(str(self.root))}
         self.assertTrue(review.native_consumed(row["native"]))
         self.assertTrue(row["native"]["released"])
         self.assertEqual(row["native"]["phase"], "end-done")
+        self.assertEqual(row["native"]["runtime"]["input_transport"], "codex-split-turn-v2")
         assignment = self.comments[-2]
         self.assertEqual(assignment["author_id"], REVIEWER)
         self.assertEqual(json.loads(assignment["body"].split(" ", 3)[-1])["subject"], self.subject)
@@ -2082,6 +2099,8 @@ HOME={json.dumps(str(self.root))}
         self.assertIn(f"Base: {self.base}; Diff SHA256: {self.subject['diff_sha256']}\n", verdict["body"])
         self.assertIn(f"Files: {review.canonical(self.files)}\n", verdict["body"])
         self.assertIn(f"Criteria SHA256: {review.digest(self.CRITERIA)}; reviewer: reviewer\n", verdict["body"])
+        for marker in self.markers.values():
+            self.assertEqual(verdict["body"].count(marker), 2)
         self.assertEqual(self.call("receipt", "--request", row["id"]), row)
 
     def test_cli_dispatches_full_package_to_native_codex(self):

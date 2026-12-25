@@ -10,11 +10,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mesh_runner import config, config_receipt, config_reload, guarded_config_reload, lane_snapshot, launch_guard
+from mesh_runner import (config, config_receipt, config_reload, config_reload_admission,
+                         guarded_config_reload, lane_snapshot, launch_guard)
 from mesh_runner.runner import Runner
 from mesh_runner.selection import StatusCategories
 from mesh_runner.store import Store
 
+from acp_config_fixture import write_acp_config
+from fakes import FakeProfileAdapter, mesh_turn, slow
 from test_repository_access import access
 from test_runner import Bench, FakeMesh, task, write_replies
 from test_workspace import make_repo
@@ -98,6 +101,140 @@ base = {json.dumps(str(self.root / "extra"))}
             lane.mesh = FakeMesh([])
             lane.effects.enabled = False
         return runner
+
+    def harness_configs(self):
+        source = self.toml().replace("http://mesh", "https://mesh.test")
+        source = source.replace("args = []", f'''args = []
+[agents.env]
+FAKE_REPLIES = {json.dumps(str(self.replies))}
+FAKE_CALLS = {json.dumps(str(self.calls))}
+FAKE_OUTCOMES = {json.dumps(str(self.root / "outcomes.jsonl"))}''')
+        codex = source.replace("args = []", 'harness = "codex"\nargs = ["--model", "native"]')
+        fixture = self.root / "acp"
+        fixture.mkdir()
+        acp = write_acp_config(fixture).read_text().split('binary = ', 1)[1]
+        acp = source.replace("args = []", 'harness = "acp"\nbinary = ' + acp)
+        return codex, acp
+
+    def reload_config(self, runner, source, applying=()):
+        self.path.write_text(source)
+        signal.raise_signal(signal.SIGHUP)
+        self.tick_ok(runner)
+        status = self.status()
+        self.assertEqual(status["pending_restart_fields"], [])
+        details = status["config_reload"]
+        self.assertEqual(details["applying_lanes"], list(applying))
+        digest = hashlib.sha256(source.encode()).hexdigest()
+        self.assertEqual(details["loaded_source_sha256"], digest)
+        self.assertEqual(details["observed_source_sha256"], digest)
+        self.assertEqual(status["receipt"]["cfg_sha256"], config_receipt.digest(config.load(self.path)))
+
+    def test_switch_and_rollback_with_temporary_inventory(self):
+        codex, acp = self.harness_configs()
+        self.path.write_text(codex)
+        runner = self.idle_runner()
+        builder, lane = runner.agents
+        untouched = builder.agent, builder.adapter
+        initial = config_receipt.digest(runner.cfg)
+        acp += f"""
+[[repositories]]
+name = "temporary"
+host = "git.example"
+project_path = "g/app"
+base = {json.dumps(str(self.agent.repos[0].base))}
+"""
+        mesh = lane.mesh
+        mesh.me = lambda: {**FakeMesh.me(mesh), "repository_access": access(1, "g/app")}
+        self.reload_config(runner, acp)
+        self.assertEqual(lane.adapter.name, "acp")
+        self.assertEqual(lane.adapter.config.model, "fixture")
+        self.assertEqual(lane._routed_harness, "acp")
+        self.assertIn("temporary", lane.pool.repos)
+        self.assertNotIn(builder.agent.name, runner._wake_gen)
+        self.assertNotEqual(self.status()["receipt"]["cfg_sha256"], initial)
+        self.path.write_text(codex + "\n# Not the admitted preimage\n")
+        signal.raise_signal(signal.SIGHUP)
+        self.tick_ok(runner)
+        self.assertEqual(self.status()["pending_restart_fields"], ["host_repositories"])
+        self.assertEqual(lane.adapter.name, "acp")
+        self.reload_config(runner, codex)
+        self.assertEqual(lane.adapter.name, "codex")
+        self.assertEqual(lane.adapter.extra_args, ["--model", "native"])
+        self.assertEqual(lane._routed_harness, "codex")
+        self.assertNotIn("temporary", lane.pool.repos)
+        self.assertEqual(self.status()["receipt"]["cfg_sha256"], initial)
+        self.assertIs(builder.agent, untouched[0])
+        self.assertIs(builder.adapter, untouched[1])
+
+    def test_active_turn_keeps_its_adapter_until_settled(self):
+        codex, acp = self.harness_configs()
+        self.path.write_text(codex)
+        runner = self.idle_runner()
+        lane = runner.agents[1]
+        card = task(1)
+        gate = self.root / "gate"
+        write_replies(self.replies, {card["id"][:8]: slow(f"GATE:{gate}:", mesh_turn("finish", to="done"))})
+        # The Mesh service and Codex executable are external boundaries.
+        lane.mesh = FakeMesh([card])
+        lane.cats = StatusCategories(lane.mesh)
+        lane.adapter = FakeProfileAdapter(self.adapter.script, "native", native="codex")
+        old = lane.agent, lane.adapter
+        try:
+            self.tick_ok(runner)
+            self.until(gate.with_suffix(".started").exists)
+            attempt, = lane.store.by_state("other", ("running",))
+            changed = acp.replace('harness = "acp"', 'harness = "acp"\nidentity = ["Test", "a@example.test"]')
+            self.path.write_text(changed)
+            signal.raise_signal(signal.SIGHUP)
+            self.tick_ok(runner)
+            status = self.status()
+            self.assertEqual(status["pending_restart_fields"], ["agents.other.identity"])
+            details = status["config_reload"]
+            self.assertEqual(details["loaded_source_sha256"], hashlib.sha256(codex.encode()).hexdigest())
+            self.assertEqual(details["observed_source_sha256"], hashlib.sha256(changed.encode()).hexdigest())
+            self.assertIs(lane.adapter, old[1])
+            second = task(2)
+            lane.mesh.tasks[second["id"]] = second
+            self.reload_config(runner, acp, applying=["other"])
+            self.assertIs(lane.agent, old[0])
+            self.assertIs(lane.adapter, old[1])
+            running, = lane.store.by_state("other", ("running",))
+            self.assertEqual((running.id, running.pid), (attempt.id, attempt.pid))
+            self.assertIsNone(lane.procs[attempt.id].poll())
+            del lane.mesh.tasks[second["id"]]
+        finally:
+            gate.with_suffix(".released").touch()
+        self.until(lambda: lane.procs[attempt.id].poll() is not None)
+        self.tick_ok(runner)
+        self.tick_ok(runner)
+        self.assertEqual(lane.store.get(attempt.id).state, "completed")
+        self.assertEqual(lane.adapter.name, "acp")
+        self.assertEqual(self.status()["config_reload"]["applying_lanes"], [])
+        self.reload_config(runner, acp.replace('model = "fixture"', 'model = "updated"'))
+        self.assertEqual(lane.adapter.config.model, "updated")
+
+    def test_guarded_delta_only_allows_the_supported_pair(self):
+        codex, acp = (text.encode() for text in self.harness_configs())
+        protected = config_reload_admission.protected_changes
+        self.assertEqual(protected(codex, acp), set())
+        self.assertEqual(protected(acp, codex, rollback=True), set())
+        for field in (b'key_env = "OTHER"', b'identity = ["Test", "a@example.test"]',
+                      b'env_command = ["test"]', b'unknown = true'):
+            changed = acp.replace(b'harness = "acp"', b'harness = "acp"\n' + field)
+            self.assertIn("agents.other." + field.decode().split()[0], protected(codex, changed))
+        self.assertIn("agents.other.binary", protected(codex, codex.replace(
+            b'harness = "codex"', b'harness = "codex"\nbinary = "/tmp/codex"')))
+        self.assertIn("agents.other.harness", protected(codex, codex.replace(b'"codex"', b'"claude"')))
+
+    def test_guarded_delta_keeps_the_signed_bridge_and_credential_inputs(self):
+        codex, acp = (text.replace("[[agents]]", "[runner.lane_write_boundary]\n[[agents]]", 1).encode()
+                      for text in self.harness_configs())
+        protected = config_reload_admission.protected_changes
+        self.assertIn("agents.other.harness", protected(codex, acp))
+        self.assertEqual(protected(acp, acp.replace(b'model = "fixture"', b'model = "updated"')), set())
+        for field in ("sidecar_image", "workspace_image", "secret_env", "endpoint", "gitlab_publish"):
+            changed = acp.replace(f"{field} = ".encode(), f"{field} = true # ".encode(), 1)
+            self.assertIn("agents.other.acp." + field, protected(acp, changed))
 
     def test_staged_file_waits_for_reload_signal_or_next_start(self):
         runner = self.idle_runner()
