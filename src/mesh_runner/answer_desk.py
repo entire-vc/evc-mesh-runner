@@ -1081,9 +1081,12 @@ class AnswerDesk:
         try:
             # Native turns occupy the same cross-process cap as card/chat windows. No room: return to
             # the durable desk queue without starting a process or spending the answering deadline.
-            lease = (HostAdmission(state_root(self.cfg.state_dir), self.cfg.interactive_max_sessions,
-                                   self._tmux()).acquire(time.monotonic() + 0.1, self.stop)
-                     if native else nullcontext())
+            lease = nullcontext()
+            if native:
+                reserve = getattr(self.cfg, "interactive_fast_reserve_sessions", 0)
+                admission = HostAdmission(state_root(self.cfg.state_dir), self.cfg.interactive_max_sessions,
+                                          self._tmux(), fast_reserve=reserve)
+                lease = admission.acquire(time.monotonic() + 0.1, self.stop)
         except AdmissionError:
             return HOST_BUSY
         with lease:

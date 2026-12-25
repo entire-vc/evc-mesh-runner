@@ -281,6 +281,7 @@ def make_plan(ar, client: ChatClient, chat_workspace: str = "none"):
         cwd = slot or (adapter.dir if native else ar.agent.profile_dir)
         argv = (adapter.resume_argv if resume else adapter.start_argv)(sid, cwd, attachment_dirs(ar, thread, harness, slot))
         if not native:
+            argv = interactive.with_host_reserve(argv, getattr(ar.cfg, "interactive_fast_reserve_sessions", 0))
             i = argv.index("--")
             # a chat answers a person: short polling and settle (the card defaults are 1 s / 1.5 s)
             argv = argv[:i] + ["--key", key, "--poll", CHAT_POLL, "--settle", CHAT_SETTLE] + argv[i:]
@@ -376,7 +377,8 @@ class ChatHost:
         ar = lane_of(self.runners[self._name(agent_id)])
         state = self.runner.cfg.state_dir
         admission = HostAdmission(interactive.state_root(state),
-                                  getattr(self.runner.cfg, "interactive_max_sessions", 20), self.tmux)
+                                  getattr(self.runner.cfg, "interactive_max_sessions", 20), self.tmux,
+                                  fast_reserve=getattr(self.runner.cfg, "interactive_fast_reserve_sessions", 0))
         return DriverDelivery(ar.routed_harness, make_plan(ar, self.client, self.workspace),
                               state / "chat" / "logs", isolate_driver=self.boundary is not None,
                               native_admission=admission)

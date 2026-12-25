@@ -80,6 +80,7 @@ from . import (
 )
 from . import prompt as prompts
 from . import store as store_mod
+from . import work_slots
 from .adapters import base as adapters_base
 from .adapters.base import Adapter, TurnResult
 from .attempt_lifecycle import AttemptLifecycle
@@ -479,7 +480,9 @@ class AgentRunner:
         """One JSON line per lifecycle event, for metrics and audits."""
         row = {"at": store_mod.iso(), "agent": self.agent.name, "kind": kind}
         if a is not None:
-            row.update(task=a.task_id, attempt=a.id, turn=a.turns)
+            row.update(task=a.task_id, attempt=a.id, turn=a.turns, work_class=a.work_class)
+            if kind == "wait" and a.state == "waiting":
+                row["wait_temp"] = self._coord("wake").wait_temperatures([a])[a.id]
         row.update(detail)
         try:
             path = self.cfg.state_dir / "events.jsonl"
@@ -1578,8 +1581,8 @@ class AgentRunner:
         return _coord_for(self, "wake").claim_cycle(a, sig)
 
 
-    def resume_ready(self, room: int) -> int:
-        return _coord_for(self, "life").resume_ready(room)
+    def resume_ready(self, room: int, *, fast: bool | None = None) -> int:
+        return _coord_for(self, "life").resume_ready(room, fast=fast)
 
 
     def _branch_blocked(self, a: Attempt) -> bool:
@@ -1985,12 +1988,14 @@ class AgentRunner:
         if (room > 0 and not self.paused() and time.monotonic() >= self._starts_paused_until
                 and not self._outage_paused() and not self.pool.disk_hold()):
             mine = radar.startable_for(self.agent.name)
+            limits = work_slots.Limits.for_lane(self)
             mono = time.monotonic()
             ready = {a.task_id: a for a in self.store.by_state(self.agent.name, ("ready",))}
             busy = {a.task_id for a in self.store.by_state(self.agent.name, ACTIVE + ("waiting",))}
             for task_id, a in ready.items():
                 weight = self._ramp_weight(task_id, resuming=True)
                 if (weight <= 0
+                        or not limits.allows(room, a.work_class)
                         or mono < max(self._quarantine.get((a.id, "resume"), 0), self._resume_hold_until(a))
                         or self._branch_blocked(a) or self._maintenance_held(a)
                         or not self._ready_root_claims(a)):
@@ -2008,6 +2013,7 @@ class AgentRunner:
                 t = feed.get(task_id)
                 mode = (t or {}).get("_mode", "work")
                 if (t is None or (t.get("human_gate") and mode != source_review.MODE)
+                        or not limits.allows(room, work_slots.for_task(self, t, mode))
                         or (pool_full and mode != source_review.MODE and not self._workspace_candidate_fits(t, mode))
                         or self.hold_reason(t, mode, log_change=False)):
                     continue
@@ -2059,8 +2065,8 @@ class AgentRunner:
         loaded = self.loadgate.check()
         return bool(short or loaded)
 
-    def start_new(self, room: int) -> int:
-        return start_queue.start_new(self, room)
+    def start_new(self, room: int, *, resume_ordinary: bool = False) -> int:
+        return start_queue.start_new(self, room, resume_ordinary=resume_ordinary)
 
     def _break_review_streaks(self) -> None:
         """A hold of the whole runner (quota pause, memory, full worktree pool) means the start gate was
@@ -2262,9 +2268,13 @@ class AgentRunner:
         room = self.cap() - self.store.active_count(self.agent.name)
         self._claim_ramp(room)
         self._step("resume")
-        room = self.resume_ready(room)
+        prioritize = work_slots.prioritize_fast(self)
+        room = self.resume_ready(room, fast=True) if prioritize else self.resume_ready(room)
         self._step("start")
-        self.start_new(room)
+        if prioritize:
+            self.start_new(room, resume_ordinary=True)
+        else:
+            self.start_new(room)
         self._step("slots")
         self.recheck_slots()
         self._step("publish")
@@ -2356,13 +2366,24 @@ class AgentRunner:
             rows.append({"task": t["id"][:8], "mode": t["_mode"], "priority": t.get("priority"),
                          "title": (t.get("title") or "")[:70],
                          "decision": f"skip: {reason}" if reason else "eligible"})
-        eligible = sum(r["decision"] == "eligible" for r in rows)
+        eligible = [t for t, row in zip(tasks, rows) if row["decision"] == "eligible"]
+        if work_slots.prioritize_fast(self):
+            eligible.sort(key=lambda t: work_slots.for_task(self, t) != "fast")
+        limits = work_slots.Limits.for_lane(self)
+        room = self.cap() - active
+        would_start = 0
+        for task in eligible:
+            kind = work_slots.for_task(self, task)
+            if limits.allows(room, kind):
+                limits.started(kind)
+                room -= 1
+                would_start += 1
         return {"agent": self.agent.name, "agent_id": self.agent_id, "cap": self.cap(), "active": active,
                 "auth_holds": auth.status(self.store),
                 "disk_hold": self.pool.disk_hold(),
                 "memory_hold": self.memgate.describe() if self.memgate.check() else "",
                 "load_hold": self.loadgate.describe() if self.loadgate.check() else "",
-                "would_start": min(eligible, max(0, self.cap() - active)), "tasks": rows}
+                "would_start": would_start, "tasks": rows}
 
     def _own_profiles(self, store: Store | None = None) -> set[str]:
         """The logins this lane uses now: those it launched in the last OWN_PROFILE_DAYS and
@@ -2393,8 +2414,12 @@ class AgentRunner:
 
     def status(self) -> dict:
         rows = self.store.by_state(self.agent.name, ACTIVE + ("waiting", "ready"))
+        waiting = [a for a in rows if a.state == "waiting"]
+        temperatures = self._coord("wake").wait_temperatures(waiting)
+        cold = sum(temp == "cold" for temp in temperatures.values())
         pause_details = op_pause.details(self.cfg.state_dir, self.agent.name)
         out = {"agent": self.agent.name, "cap": self.cap(), "paused": self.paused(),
+               "waiting_counts": {"hot": len(waiting) - cold, "cold": cold, "total": len(waiting)},
                "launch_mode": self.launch_mode,
                "pause_tokens": [d["token"] for d in pause_details],
                "pause_token_details": pause_details,
@@ -2403,9 +2428,13 @@ class AgentRunner:
                "auth_holds": auth.status(self.store, profiles=self._own_profiles()),
                "harness_holds": harness_hold.status(self.store),
                "start_holds": start_hold.status(self.store),
+               "slots_by_class": work_slots.breakdown((a.work_class for a in rows if a.state in ACTIVE),
+                                                      work_slots.reserve(self)),
                "attempts": [{"task": a.task8, "task_id": a.task_id, "state": a.state, "title": a.title[:60],
+                             "work_class": a.work_class,
                              "session": a.session_id, "wait": a.wait.get("kind", ""), "harness": a.harness,
                              "turns": a.turns, "since": a.updated_at,
+                             **({"wait_temp": temperatures[a.id]} if a.state == "waiting" else {}),
                              **({"pid": a.pid} if a.state in ACTIVE and a.pid else {}),
                              **({"prompt_delivery": {"pending": True,
                                     "turn": a.wait["interactive_prompt_intent"].get("turn"),
@@ -2418,6 +2447,9 @@ class AgentRunner:
                                 if typed_wait(a.wait) else {})} for a in rows]}
         if self._start_error and time.monotonic() < self._starts_paused_until:
             out["error"] = f"starts paused: {self._start_error}"   # alerting reads this field
+        elif out["slots_by_class"]["fast"]["reserve"] >= out["cap"]:
+            # Mesh can lower the effective cap after config validation.
+            out["error"] = f"fast_reserve_slots must be less than the lane cap ({out['cap']})"
         refusals = self._coord("ws").restore_refusal_rows()
         if refusals:
             out["restore_refusals"] = refusals         # alerting reads count, target and error
@@ -2452,7 +2484,20 @@ class TaskOwners:
 
     def __init__(self) -> None:
         self._owner: dict[str, str] = {}
+        self._wait_events: dict[str, set[str]] = {}
         self._lock = threading.Lock()
+
+    def mark_wait_event(self, names: set[str], task_id: str) -> None:
+        with self._lock:
+            for name in names:
+                self._wait_events.setdefault(name, set()).add(task_id)
+
+    def wait_events(self, name: str, *, consume: bool = False) -> set[str]:
+        """Only the lane drains its events. A concurrent arrival stays queued for the next pass."""
+        with self._lock:
+            if consume:
+                return self._wait_events.pop(name, set())
+            return self._wait_events.get(name, set()).copy()
 
     def get(self, task_id: str) -> str:
         with self._lock:
@@ -2596,6 +2641,8 @@ class Runner:
         self.ship_due = ShipDue(self.wake)      # cards handed back to an author lane, looked at between its steps
         for ar in self.agents:
             ar.owners = self._task_owner
+            held = ar.store.by_state(ar.agent.name, ("waiting",))
+            self._task_owner.replace_for(ar.agent.name, {a.task_id for a in held})
             ar.legacy_pause = legacy_pause
             ar.roots = self.roots
             ar.lanes = self.agents             # whom a question can reach: an agent's lanes by workspace
@@ -2628,16 +2675,18 @@ class Runner:
             return names
         names: set[str] = set()
         assignee, task_id, author = (str(payload.get(k) or "") for k in ("assignee_id", "task_id", "author_id"))
+        owner = self._task_owner.get(task_id) if task_id else ""
         if assignee:
             names |= {ar.agent.name for ar in self.agents if ar.agent_id == assignee}
             if task_id and names:
                 self._task_owner.set(task_id, next(iter(names)))
-        owner = self._task_owner.get(task_id) if task_id else ""
         if owner:
             names.add(owner)
         if author:                                       # author_id is a Mesh agent id: map it to the loop's name
             author_names = {ar.agent.name for ar in self.agents if ar.agent_id == author}
             names -= author_names
+        if task_id:
+            self._task_owner.mark_wait_event(names, task_id)
         due = getattr(self, "ship_due", None)
         if kind in SHIP_DUE_EVENTS and task_id and due is not None:
             # the card may have come back with a reviewer's SHIP: the lane looks between its steps, not at

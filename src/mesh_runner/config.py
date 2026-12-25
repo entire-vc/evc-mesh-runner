@@ -75,6 +75,7 @@ from typing import TYPE_CHECKING
 from . import artifact_peer, asks, catalog_launch, effort_policy, lane_write_policy
 from . import isolated_operation as isolated_operation_ipc
 from . import runtime_identity
+from . import work_slots
 from .limit_router_activation import VerifiedAdapter
 from . import acp_bridge
 from . import api_mode as _api_mode
@@ -355,6 +356,9 @@ class AgentConfig:
     codex_profile: str = ""
     binary: str = ""
     max_parallel: int = 0
+    work_class_rules: tuple[work_slots.Rule, ...] | None = None
+    fast_reserve_slots: int | None = None
+    long_max_slots: int | None = None
     workspace_wait_release_minutes: float | None = None  # per-agent canary; None inherits runner
     env: dict[str, str] = field(default_factory=dict, repr=False)
     env_file: Path | None = None      # re-read before every spawn: account switches apply at once
@@ -506,6 +510,8 @@ class RunnerConfig:
     source_preparation_enabled: bool = False
     poll_seconds: int = 20
     wake_poll_seconds: int = 120
+    cold_wait_poll_seconds: int = 300
+    time_wait_hot_lead_seconds: int = 60
     alert_resolved_key_file: Path | None = None
     # one shared deadline for every read and backoff of a single WAIT observation (docs/wait-observation-budget.md)
     wake_budget_seconds: float = 45.0
@@ -720,6 +726,10 @@ class RunnerConfig:
     launch_mode: str = "interactive"
     interactive_idle_minutes: float = 60.0  # a warm session idle this long is closed
     interactive_max_sessions: int = 20      # live interactive sessions on this host, all agents
+    interactive_fast_reserve_sessions: int = 0
+    work_class_rules: tuple[work_slots.Rule, ...] = work_slots.DEFAULT_RULES
+    fast_reserve_slots: int = 0
+    long_max_slots: int = 0
     # an interactive turn's prompt waits this long while the session's background agents run
     # (Claude Code resumes the main thread itself when one finishes); 0 = paste at once
     background_wait_minutes: float = 45.0
@@ -960,6 +970,37 @@ def _loop_streak_limit(value) -> int:
     return value
 
 
+def _slot_count(value: int | None, name: str) -> int | None:
+    if value is not None and (type(value) is not int or value < 0):
+        raise ConfigError(f"{name} must be a nonnegative integer")
+    return value
+
+
+def _work_rules(rules: list | None, default=None):
+    if rules is None:
+        return default
+    if not isinstance(rules, list):
+        raise ConfigError("work_class_rules must be an array of tables")
+    parsed = []
+    for i, rule in enumerate(rules):
+        where = f"work_class_rules[{i}]"
+        if not isinstance(rule, dict) or set(rule) - {"work_class", "labels", "priority", "mode"}:
+            raise ConfigError(f"{where}: expected work_class and selectors labels, priority, mode")
+        if rule.get("work_class") not in work_slots.CLASSES:
+            raise ConfigError(f"{where}: work_class must be fast, standard or long")
+        labels = rule.get("labels", [])
+        if "labels" in rule and (not isinstance(labels, list) or not labels or
+                                 any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in labels)):
+            raise ConfigError(f"{where}: labels must be a nonempty array of labels")
+        if "priority" in rule and rule["priority"] not in ("urgent", "high", "medium", "low", "none"):
+            raise ConfigError(f"{where}: invalid priority")
+        if "mode" in rule and rule["mode"] not in ("work", "review", "source-review"):
+            raise ConfigError(f"{where}: invalid mode")
+        parsed.append(work_slots.Rule(rule["work_class"], tuple(labels), rule.get("priority", ""),
+                                      rule.get("mode", "")))
+    return tuple(parsed)
+
+
 def _positive(value, name: str, integer: bool = False):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{name} must be a number, got {value!r}")
@@ -1172,6 +1213,11 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
                 or any(not Path(native_pin[k]).is_absolute() for k in ("policy", "revocations"))):
             raise ConfigError("invalid [native_result_adoption] policy pin")
     r = raw.get("runner") or {}
+    fast_reserve = _slot_count(r.get("fast_reserve_slots", 0), "fast_reserve_slots")
+    host_reserve = _slot_count(r.get("interactive_fast_reserve_sessions", 0), "interactive_fast_reserve_sessions")
+    host_cap = int(r.get("interactive_max_sessions", 20))
+    if host_reserve and host_reserve >= host_cap:
+        raise ConfigError("interactive_fast_reserve_sessions must be less than interactive_max_sessions")
     try:
         identity_pin = runtime_identity.parse(r.get("runtime_identity"))
         runtime_identity.check(identity_pin, os.environ)
@@ -1292,6 +1338,11 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
             quota_file = _path(quota_file) if isinstance(quota_file, str) else None
             if quota_file is None or not quota_file.is_absolute():
                 raise ConfigError(f"agent {a['name']}: quota_observations_file requires an absolute path")
+        lane_reserve = _slot_count(a.get("fast_reserve_slots"), "fast_reserve_slots")
+        effective_reserve = fast_reserve if lane_reserve is None else lane_reserve
+        max_parallel = int(a.get("max_parallel", 0))
+        if max_parallel > 0 and effective_reserve >= max_parallel:
+            raise ConfigError(f"agent {a['name']}: fast_reserve_slots must be less than max_parallel")
         agents.append(AgentConfig(
             name=a["name"],
             key=("" if ext_token is not None and not (a.get("key_file") or a.get("key_env"))
@@ -1304,7 +1355,10 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
             binary=a.get("binary", ""),
             acp=acp,
             writer_lock=writer_lock,
-            max_parallel=int(a.get("max_parallel", 0)),
+            max_parallel=max_parallel,
+            work_class_rules=_work_rules(a.get("work_class_rules")),
+            fast_reserve_slots=lane_reserve,
+            long_max_slots=_slot_count(a.get("long_max_slots"), "long_max_slots"),
             workspace_wait_release_minutes=(float(a["workspace_wait_release_minutes"])
                 if a.get("workspace_wait_release_minutes") is not None else None),
             env={**read_env_file(_path(a.get("env_file"))), **{k: str(v) for k, v in (a.get("env") or {}).items()}},
@@ -1381,6 +1435,12 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         raise ConfigError(str(exc)) from None
     spend_turn_fields, spend_account_refs = _spend_report(raw.get("spend_report"))
     scope_policy_file, scope_pool = _bob_checkout_scope(r.get("bob_checkout_scope"))
+    cold_poll = _positive(r.get("cold_wait_poll_seconds", 300), "cold_wait_poll_seconds", integer=True)
+    if not 60 <= cold_poll <= 900:
+        raise ConfigError("cold_wait_poll_seconds must be between 60 and 900")
+    hot_lead = r.get("time_wait_hot_lead_seconds", 60)
+    if type(hot_lead) is not int or hot_lead < 0:
+        raise ConfigError("time_wait_hot_lead_seconds must be a nonnegative integer")
     cfg = RunnerConfig(
         mesh_url=r["mesh_url"],
         runtime_identity=identity_pin,
@@ -1397,6 +1457,8 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         source_preparation_enabled=_source_preparation_enabled(r),
         alert_resolved_key_file=_alert_resolved_key_file(r.get("alert_resolved")),
         poll_seconds=int(r.get("poll_seconds", 20)),
+        cold_wait_poll_seconds=cold_poll,
+        time_wait_hot_lead_seconds=hot_lead,
         daily_start_cap=int(r.get("daily_start_cap", 0)),
         comment_wake=comment_wake,
         comment_wake_always_from=[v.strip() for v in always_from],
@@ -1432,7 +1494,11 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         memory_hold_free_pct=float(r.get("memory_hold_free_pct", 0)),
         tmux_binary=str(r.get("tmux_binary", "tmux")),
         interactive_idle_minutes=float(r.get("interactive_idle_minutes", 60.0)),
-        interactive_max_sessions=int(r.get("interactive_max_sessions", 20)),
+        interactive_max_sessions=host_cap,
+        interactive_fast_reserve_sessions=host_reserve,
+        work_class_rules=_work_rules(r.get("work_class_rules"), work_slots.DEFAULT_RULES),
+        fast_reserve_slots=fast_reserve,
+        long_max_slots=_slot_count(r.get("long_max_slots", 0), "long_max_slots"),
         mesh_basic_auth=_basic_auth(r),
         catalog=_catalog(raw.get("catalog"), _path(r.get("state_dir") or _default_state_dir())),
         api=_api_mode.parse_config(raw.get("api"), _path(r.get("state_dir") or _default_state_dir()),

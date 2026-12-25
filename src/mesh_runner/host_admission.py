@@ -94,14 +94,21 @@ def count_leases(root: Path) -> int:
 
 
 def make_room(tmux, root: Path, cap: int, *, own_key: str = "", read_own_meta, pid_alive, forget, chat_prefix: str,
-              log=sys.stderr) -> bool:
+              log=sys.stderr, fast_reserve: int = 0, work_class: str = "standard", reuse_session: str = "") -> bool:
     """Room for one more session under ``cap``, counting windows and editor leases together; close the card windows
     idle longest when needed. Call under the start lock. A chat window counts but is never closed here, and a window
     without readable metadata under ``root`` is unknown (another runner's) and never closed either. False when the
     cap is reached and no window of ours is provably idle."""
     listed = tmux.all_windows()
     held = len(listed) + count_leases(root)
-    if cap <= 0 or held < cap:
+    if cap <= 0:
+        return True
+    if work_class != "fast":
+        cap -= fast_reserve
+    # A resumed window already counts. Check the same limit as for a new window, counting it once.
+    if reuse_session and (reuse_session, own_key) in listed:
+        held -= 1
+    if held < cap:
         return True
     windows = [(se, w) for se, w in listed if not w.startswith(chat_prefix)]
     idle = []
@@ -153,9 +160,11 @@ class HostAdmission:
     """Admission of editor jobs into the host cap shared with card and chat windows (``interactive_max_sessions``)."""
 
     def __init__(self, root: Path, cap: int, tmux, *, read_own_meta=None, pid_alive=None, forget=None,
-                 chat_prefix: str = "chat-", mono: Callable[[], float] = time.monotonic, sleep=time.sleep):
+                 chat_prefix: str = "chat-", mono: Callable[[], float] = time.monotonic, sleep=time.sleep,
+                 fast_reserve: int = 0):
         from mesh_runner import interactive
         self.root, self.cap, self.tmux = Path(root), cap, tmux
+        self.fast_reserve = fast_reserve
         self.mono, self.sleep = mono, sleep
         self._meta = read_own_meta or _read_own_meta
         self._alive = pid_alive or interactive.pid_alive
@@ -186,7 +195,7 @@ class HostAdmission:
                 with start_lock(self.root, stop, self.sleep):
                     self._check(deadline, cancel)
                     if make_room(self.tmux, self.root, self.cap, read_own_meta=self._meta, pid_alive=self._alive,
-                                 forget=self._forget, chat_prefix=self._chat):
+                                 forget=self._forget, chat_prefix=self._chat, fast_reserve=self.fast_reserve):
                         return self._create()
             except AdmissionTimeout:
                 self._check(deadline, cancel)

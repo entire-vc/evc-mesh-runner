@@ -25,6 +25,7 @@ from . import progress
 from . import runner_env
 from . import runner_messages
 from . import store as store_mod
+from . import work_slots
 
 
 if TYPE_CHECKING:
@@ -1037,7 +1038,7 @@ class MergeCoordinator:
             outcome.extra["merge"]["external_ship"] = evidence
         try:
             a = r.store.create(r.agent.name, task["id"], r.agent.harness, task.get("title", ""),
-                               mode=mode)
+                               mode=mode, work_class=work_slots.for_task(r, task, mode))
         except sqlite3.IntegrityError:
             return False
         if not r._acquire(a):

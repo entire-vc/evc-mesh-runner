@@ -20,6 +20,7 @@ import uuid
 
 from .queue_order import run_helper
 from . import manifest_review
+from . import work_slots
 
 log = logging.getLogger("mesh_runner")
 MODE = "source-review"
@@ -255,7 +256,8 @@ def start(runner, task: dict) -> bool:
     try:
         a = runner.store.create(runner.agent.name, task["id"], runner.agent.harness,
                                 ("Manifest scope review: " + unit["subject"] if unit.get("type") == "manifest-review"
-                                 else "External source refresh: " + unit["mr_url"]), mode=MODE)
+                                 else "External source refresh: " + unit["mr_url"]), mode=MODE,
+                                work_class=work_slots.for_task(runner, task, MODE))
     except sqlite3.IntegrityError:
         runner._turn_end(task["id"], MODE, None, gate, "not-started")
         return False

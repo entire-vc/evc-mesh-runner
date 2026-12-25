@@ -394,6 +394,14 @@ class InteractiveAdapter(Adapter):
                                     before_input=launch.before_input), log_path)
 
 
+def with_host_reserve(argv: list[str], reserve: int, work_class: str = "standard") -> list[str]:
+    """Keep admission options on the driver side of the separator, outside the harness command."""
+    if not reserve:
+        return argv
+    i = argv.index("--")
+    return argv[:i] + ["--fast-reserve", str(reserve), "--work-class", work_class] + argv[i:]
+
+
 def wrap(base: Adapter, agent: str, mode: str, state_dir: Path, tmux: str, max_sessions: int,
          background_wait_minutes: float = BACKGROUND_WAIT_MINUTES,
          memory_floor: tuple[float, float] = (0.0, 0.0), *,

@@ -623,11 +623,49 @@ The Bob installation policy is described in [Operator-confirmed checkout scope](
 |---|---|
 | Mesh and state | `mesh_url`, `state_dir`, `workspace_pool_root`, `basic_auth_file`, `poll_seconds`, `announce_controllers`, `idempotency_keys` ([repeat-safe writes](docs/idempotent-writes.md)), `checkout_fence` ([checkout fence](docs/checkout-fence.md)), `completion_comment` (below) |
 | Daily budgets and caps | `daily_start_cap`, `daily_next_budget`, `daily_wait_budget`, `daily_step_budget`, `max_compactions`, `context_rotate_tokens`, `agy_context_rotate_tokens` (below) |
+| Work slots | `work_class_rules`, `fast_reserve_slots`, `long_max_slots`, `interactive_fast_reserve_sessions` ([work slots](#work-slots)) |
 | Interactive sessions | `tmux_binary`, `interactive_idle_minutes`, `interactive_max_sessions`, `turn_first_output_minutes`, `turn_idle_minutes` ([turn watchdog](docs/turn-watchdog.md)) |
 | Waits and wakes | `comment_wake`, `comment_wake_always_from`, `hold_labels` (below), `time_wait_ignore_names`, `deploy_inventory` (below), `workspace_wait_release_minutes`, `gmail_watch_v1`, `gmail_watch_reader` ([Gmail watch](docs/gmail-watch.md)), `named_result_wait_prompts` ([named results](docs/named-result-wait.md)) |
 | Questions and reviews | `login_ask_check`, `repo_access_contacts` ([repository access](docs/repository-access.md)), `decision_request_metadata_only_recipients` ([metadata producer](docs/decision-metadata-producer.md)), `cardless_question_lanes` (answer desk, below), `review_own_hold_hours`, `review_label_prefix`, `review_verdict_pattern`, `reviewer_select_command` ([reviewer merge](docs/reviewer-merge.md)) |
 | Merge waits | `merge_command`, `merge_command_cwd`, `merge_rerun_minutes` |
 | Host gates | `min_free_gb`, `archive_root`, `archive_require_mount`, `memory_hold_free_pct`, `memory_release_free_pct`, `memory_hold_swap_mb`, `memory_release_swap_mb`, `load_hold_per_cpu`, `load_release_per_cpu`, `host_release_settle_seconds`, `host_ramp_seconds`, `host_ramp_start_interval_seconds` |
+
+#### Work slots
+
+The runner classifies each new attempt once. Resumes keep the saved class. Existing attempts
+receive `standard` on upgrade. The first matching rule wins. Within a rule, all specified
+selectors must match, with any one label sufficient. Unmatched work is `standard`.
+
+The following rules are the defaults. An agent can replace the entire list in `[[agents]]`.
+
+```toml
+[runner]
+work_class_rules = [
+  { work_class = "fast", labels = ["auto-incident", "kind:ops"] },
+  { work_class = "fast", priority = "urgent" },
+  { work_class = "fast", priority = "high", mode = "review" },
+  { work_class = "long", labels = ["wake:manual", "epic", "migration"] },
+]
+fast_reserve_slots = 0
+long_max_slots = 0
+interactive_fast_reserve_sessions = 0
+```
+
+Set `fast_reserve_slots` below the lane cap (`max_parallel` or the Mesh concurrency limit).
+If the Mesh limit falls to the reserve or below, the lane reports an error in `status.json`
+and admits only fast work up to the new cap.
+Only fast work can use the last reserved slots. Set `long_max_slots` to limit concurrent long
+attempts. Zero disables that limit. Both settings can be overridden per agent. A positive
+`interactive_fast_reserve_sessions` reserves space within `interactive_max_sessions` across
+the host. Chat windows and native editor leases use general capacity.
+
+With either reserve enabled, fast candidates precede other work within a lane. With both
+reserves at zero the original queue order applies. In `status.json`, `slots_by_class` counts
+starting, running and unknown attempts. The agent's fast reserve is its lane setting and
+the runner's fast reserve is the host setting. Attempt rows and lifecycle events include
+`work_class`.
+
+#### Other runner options
 
 `hold_labels` (list of label names, default `["awaiting-owner"]`): a card carrying one of them is never
 continued automatically by a starvation or queue wake, like a card labelled `no-runner`,

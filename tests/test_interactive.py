@@ -884,6 +884,22 @@ class DriverTurns(unittest.TestCase):
         self.assertEqual([(e["state"], e.get("reason")) for e in waits], [("waiting", "cap"), ("timeout", "cap")])
         self.assertEqual(set(self.tmux.windows(interactive.session_name("builder"))), {"b1"})
 
+    def test_warm_resume_respects_host_reserve(self):
+        for key in ("b1", "b2"):
+            d, _ = self.driver("claude", key=key, sid=key)
+            self.assertEqual(d.run("hi"), 0)
+        meta = interactive.read_meta(self.state, "b1")
+        meta["busy_pid"] = os.getpid()
+        interactive.write_meta(self.state, "b1", meta)
+        for kind, result in (("standard", 1), ("long", 1), ("fast", 0)):
+            d, out = self.driver("claude", key="b2", sid="b2", mode="resume",
+                                 kw={"fast_reserve": 1, "work_class": kind})
+            d.max_sessions = 2
+            self.assertEqual(d.run("resume"), result)
+            if result:
+                self.assertIn("timeout", [e.get("state") for e in self.events(out)
+                                          if e.get("type") == interactive.HOST_WAIT_EVENT])
+
     def test_a_start_that_waited_for_the_cap_runs_once_a_slot_frees(self):
         d, _ = self.driver("claude", key="b1", sid="b1")
         self.assertEqual(d.run("hi"), 0)

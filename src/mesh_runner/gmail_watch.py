@@ -643,6 +643,14 @@ def _failed(db, r, cls: str, now_ms: int, detail: str = "") -> Tick:
 
 
 # ------------------------------------------------------------------ outbox
+def pending_wakes(db, resume_agent: str) -> set[str]:
+    """Local readiness only. The delivery path still checks the exact registration and acks it."""
+    ensure_schema(db)
+    return {row[0] for row in db.execute(
+        "SELECT r.id FROM gmail_registration r JOIN gmail_outbox o ON o.registration_id=r.id "
+        "WHERE r.resume_agent=? AND o.kind='wake' AND o.state='pending'", (resume_agent,))}
+
+
 def pending(db, reg_id: str, kind: str) -> list[dict]:
     return [dict(x) for x in db.execute(
         "SELECT * FROM gmail_outbox WHERE registration_id=? AND kind=? AND state='pending' ORDER BY outbox_id",
