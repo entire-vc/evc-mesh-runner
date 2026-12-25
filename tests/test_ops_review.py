@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from mesh_runner import ops_review, protected_pi_review
 from mesh_runner.store import Store
-from fakes import FakeMesh
+from fakes import FakeMesh, calls, task
 from test_runner import Bench
 
 
@@ -311,6 +311,55 @@ class OpsReviewTest(unittest.TestCase):
 
 
 class OpsReviewStartGateTest(Bench):
+    def test_refused_admit_releases_exact_server_pin(self):
+        self.check_refused_release("writer:42/7=AgY")
+
+    def test_refused_admit_without_pin_still_requires_confirmation(self):
+        self.check_refused_release(None)
+
+    def check_refused_release(self, pin):
+        card = task(1)
+        runner = self.runner(FakeMesh([card], max_concurrent=1))
+        self.agent.start_gate_command = ["board-gate"]
+        self.agent.turn_end_command = ["release-gate"]
+        task_id = card["id"]
+        ends = []
+
+        def hook(argv, env, timeout):
+            phase = env["MESH_RUNNER_PHASE"]
+            if phase == "reserve":
+                return 0, "RES_ID=reservation\nRES_BACKEND=server", ""
+            if phase == "admit":
+                # The server consumed the reservation but the Board receipt is missing.
+                output = ("RES_ADMITTED=1\nRES_CONSUMED=1\nRES_GENERATION=4\n"
+                          "RES_SPEND_HEAD=ops-result:missing")
+                if pin is not None:
+                    output += f"\nRES_RELAY_SERVER_PIN={pin}"
+                return 0, output, ""
+            self.assertEqual((phase, argv), ("end", ["release-gate"]))
+            ends.append(env)
+            return 0, "RELEASE_CONFIRMED=1" if len(ends) == 2 else "", ""
+
+        with patch.object(runner, "_run_hook", side_effect=hook):
+            runner.tick()
+            self.assertEqual(calls(self.calls), [])
+            self.assertIn("ops review phase receipt missing or changed", runner.hold_reason(card, "work"))
+            self.assertEqual(len(ends), 1)
+            pending, = runner._pending_releases(task_id)
+            gate = pending["gate"]
+            self.assertEqual(gate.get("RES_RELAY_SERVER_PIN"), pin)
+            self.assertNotIn("RES_SPEND_HEAD", gate)
+            self.assertEqual(gate["RES_GENERATION"], "4")
+            pending["next_at"] = None
+            runner._save_pending(task_id, [pending])
+            runner.retry_gate_releases()
+            self.assertEqual(runner._pending_releases(task_id), [])
+            self.assertEqual(len(ends), 2)
+            for env in ends:
+                self.assertEqual(env["MESH_RUNNER_OUTCOME"], "aborted")
+                self.assertEqual(env.get("MESH_RUNNER_GATE_RES_RELAY_SERVER_PIN"), pin)
+                self.assertEqual(env["MESH_RUNNER_GATE_RES_ID"], "reservation")
+
     def test_admit_requires_a_new_board_receipt_and_keeps_release_generation(self):
         task_id, result_id, author_id = (str(uuid4()) for _ in range(3))
         mesh = FakeMesh([{"id": task_id, "status_category": "in_progress"}])
@@ -354,8 +403,11 @@ class OpsReviewStartGateTest(Bench):
 
         reason, gate = run("reserve", reserve)
         self.assertEqual(reason, "")
-        reason, _ = run("admit", {**capacity, "RES_OPS_REVIEW": json.dumps(admitted)}, gate)
+        pin = "writer:42/7=AgY"
+        reason, admitted_gate = run("admit", {**capacity, "RES_OPS_REVIEW": json.dumps(admitted),
+                                             "RES_RELAY_SERVER_PIN": pin}, gate)
         self.assertEqual(reason, "")
+        self.assertEqual(admitted_gate["RES_RELAY_SERVER_PIN"], pin)
 
         outcome = mesh.outcomes[task_id][0]
         outcome.update(session_id=None, turn_id=None)
