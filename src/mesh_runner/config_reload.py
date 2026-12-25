@@ -13,7 +13,7 @@ from dataclasses import fields, replace
 
 from . import (
     config, config_reload_admission, headless_enrollment, interactive, lane_admission,
-    lane_write_policy, launch_guard, native_result_config,
+    lane_write_policy, launch_guard, native_result_config, runner_env,
 )
 from .workspace import WorkspaceError
 
@@ -116,6 +116,9 @@ def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig, 
         new = by_name.get(old.name)
         if new is None:
             continue
+        mutable = _AGENT_FIELDS if active.guarded_reload is None else config_reload_admission.AGENT_MUTABLE
+        if not (old.chat or old.alt or old.task_route_harnesses or new.task_route_harnesses):
+            mutable |= config_reload_admission.harness_fields(old.harness, new.harness)
         for field in fields(old):
             name = field.name
             if name == "env" or getattr(old, name) == getattr(new, name):
@@ -125,7 +128,6 @@ def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig, 
             elif name == "alt":
                 needs_restart = not _alt_args_only(old.alt, new.alt)
             else:
-                mutable = _AGENT_FIELDS if active.guarded_reload is None else config_reload_admission.AGENT_MUTABLE
                 needs_restart = name not in mutable
             if needs_restart:
                 pending.append(f"agents.{old.name}.{name}")
@@ -137,6 +139,7 @@ class Reload:
         self.path = cfg.source
         self.observed_sha256 = cfg.native_config_preimage
         self.loaded_sha256 = cfg.native_config_preimage
+        self.previous_sha256: str | None = None
         self.pending_restart_fields: list[str] = []
         self.error = ""
         self.requested = False
@@ -226,7 +229,8 @@ class Reload:
             self.observed_sha256 = digest
             guarded = active.guarded_reload
             changed = digest != self.loaded_sha256
-            rollback = guarded is not None and digest == guarded.previous_sha256
+            previous = guarded.previous_sha256 if guarded is not None else self.previous_sha256
+            rollback = digest == previous
             if guarded is not None and changed:
                 protected = config_reload_admission.protected_changes(guarded.raw, raw, rollback=rollback)
                 if protected:
@@ -277,6 +281,8 @@ class Reload:
             return self._restart_required(pending)
         self.error = ""
         self.pending_restart_fields = []
+        if changed:
+            self.previous_sha256 = self.loaded_sha256
         self.loaded_sha256 = digest
         candidate.guarded_reload = guarded
         return candidate
@@ -288,6 +294,16 @@ def wait_runner(runner, stop: threading.Event, timeout: float) -> None:
         stop.wait(timeout)
         return
     reload.wait(stop, timeout)
+
+
+def _needs_apply(lane, cfg: config.RunnerConfig, agent: config.AgentConfig) -> bool:
+    if lane.agent is not agent:
+        return True
+    if lane.cfg.host_repositories == cfg.host_repositories:
+        return False
+    # A host inventory delta only affects lanes with a grant for the changed entries.
+    # Every lane still picks up the new inventory on its next tick for future grants.
+    return lane.lane_repos != lane.access.lane_repos(agent.repos, cfg.host_repositories)
 
 
 def poll_runner(runner) -> None:
@@ -308,8 +324,9 @@ def poll_runner(runner) -> None:
     candidate.agents = [old if same_agent_config(old, new) else new
                         for old, new in zip(previous.agents, candidate.agents)]
     runner.cfg = candidate
-    runner.wake([old.name for old, new in zip(previous.agents, candidate.agents)
-                 if old is not new or previous.host_repositories != candidate.host_repositories])
+    by_name = {agent.name: agent for agent in candidate.agents}
+    runner.wake([lane.agent.name for lane in runner.agents
+                 if _needs_apply(lane, candidate, by_name[lane.agent.name])])
 
 
 def _update_adapter_args(adapter, args: list[str]) -> None:
@@ -320,7 +337,7 @@ def _update_adapter_args(adapter, args: list[str]) -> None:
 
 def _apply_lane(lane, cfg: config.RunnerConfig, agent: config.AgentConfig) -> None:
     old = lane.agent
-    if agent is not old or lane.cfg.host_repositories != cfg.host_repositories:
+    if _needs_apply(lane, cfg, agent):
         pool_repos = lane.pool.repos.copy()
         old_repos = {spec.name: spec for spec in lane.lane_repos}
         new_repos = {spec.name: spec for spec in lane.access.lane_repos(agent.repos, cfg.host_repositories)}
@@ -338,7 +355,15 @@ def _apply_lane(lane, cfg: config.RunnerConfig, agent: config.AgentConfig) -> No
                 raise WorkspaceError("config reload conflicts with a registered repository")
             pool_repos[spec.name] = spec
 
-        if old.args != agent.args:
+        if old.harness != agent.harness or old.acp != agent.acp:
+            lane.adapter = lane._launch(runner_env.make_adapter(agent))
+            lane._routed_harness = lane._chat_harness = agent.harness
+            lane._api_routed = ""
+            lane._task_profile = lane._prechange_digest = lane._env_task_id = ""
+            lane._card_routed = False
+            lane.env = runner_env.agent_env(agent)
+            lane.pool.env = lane.env
+        elif old.args != agent.args:
             _update_adapter_args(lane.adapter, agent.args)
             if lane.chat is not None and not agent.chat.get("command"):
                 lane._chat_commands[lane._chat_harness] = [agent.binary or "claude", *agent.args]
@@ -359,6 +384,10 @@ def sync_lane(runner, lane) -> None:
     if not getattr(lane, "_is_agent_runner", False) or lane.cfg is cfg:
         return
     agent = next(agent for agent in cfg.agents if agent.name == lane.agent.name)
+    changing_adapter = lane.agent.harness != agent.harness or lane.agent.acp != agent.acp
+    lane._config_reload_draining = changing_adapter and bool(lane.store.active_count(agent.name))
+    if lane._config_reload_draining:
+        return
     try:
         _apply_lane(lane, cfg, agent)
     except WorkspaceError:
@@ -381,7 +410,7 @@ def add_status(runner, status: dict) -> None:
     conflicts = []
     for lane in runner.agents:
         name = lane.agent.name
-        if lane.agent is by_name.get(name) and lane.cfg.host_repositories == cfg.host_repositories:
+        if not _needs_apply(lane, cfg, by_name[name]):
             applying.discard(name)
         elif getattr(lane, "_config_reload_conflict", None) is cfg:
             conflicts.append(name)

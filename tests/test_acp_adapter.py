@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from acp_config_fixture import GIT_IDENTITY, load_acp_lane
 from fakes import FakeMesh, task, turn_rows, wait_card
 from mesh_runner import acp_lifecycle, prompt
 from mesh_runner.acp_bridge import Config as ACPConfig, verifier_failed
@@ -17,7 +18,7 @@ from mesh_runner import repo_access
 from mesh_runner.checkout_scope import acp_gitlab_target
 from mesh_runner import host_bridge_admission, lane_write_policy
 from mesh_runner.adapters.base import TurnResult
-from mesh_runner.config import AgentConfig, ConfigError, load
+from mesh_runner.config import AgentConfig, ConfigError
 from mesh_runner.runner import AgentRunner, make_adapter
 from mesh_runner.workspace import RepoSpec, git
 from test_runner import Bench
@@ -389,62 +390,11 @@ class ACPConfigTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assertFalse(verifier_failed("verify:app", {**result, "jobs": [dict(job, failure_reason=reason)]}))
 
-    def config(self, *, backend="docker", mode="build", launch="headless", extra="", harness="acp",
-               provider="neurohub", pilot_files=False, submodules="[]", mesh_fence="false", checkout_fence="true",
-               gitlab_publish="false", reviewers="[]", cached_rate=""):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            key = root / "key"
-            key.write_text("fixture")
-            key.chmod(0o600)
-            for name in ("routing_policy.json", "SKILL.md"):
-                (root / name).write_text("fixture")
-            pilot = ('routing_policy_file = "routing_policy.json"\nskill_file = "SKILL.md"\n'
-                     'routing_verifier_job = "verify:app"'
-                     if pilot_files else "")
-            path = root / "runner.toml"
-            path.write_text(f"""
-[runner]
-mesh_url = "https://mesh.test"
-state_dir = "{root}"
-checkout_fence = {checkout_fence}
-[[agents]]
-name = "ACP lane"
-key_file = "{key}"
-profile_dir = "{root}"
-harness = "{harness}"
-launch_mode = "{launch}"
-binary = "/opt/evc/evc-cli"
-api_optin = true
-{extra}
-[agents.acp]
-backend = "{backend}"
-mode_id = "{mode}"
-sidecar_image = "sha256:{'a' * 64}"
-workspace_image = "sha256:{'b' * 64}"
-provider = "{provider}"
-endpoint = "https://provider.test"
-model = "fixture"
-secret_env = "TEST_ACP_KEY"
-max_turn_usd = 1.0
-max_task_usd = 2.0
-max_wall_minutes = 2.0
-input_usd_per_mtok = 1.0
-{cached_rate}
-output_usd_per_mtok = 1.0
-submodule_paths = {submodules}
-routing_reviewer_ids = {reviewers}
-mesh_checkout_fence = {mesh_fence}
-gitlab_publish = {gitlab_publish}
-{pilot}
-""")
-            return load(path).agents[0]
-
     def test_optional_cached_input_rate_reaches_the_cli(self):
         for rate in ("", "0", "0.3", "1.0"):
             with self.subTest(rate=rate):
                 setting = f"cached_input_usd_per_mtok = {rate}" if rate else ""
-                adapter = make_adapter(self.config(cached_rate=setting))
+                adapter = make_adapter(load_acp_lane(cached_rate=setting))
                 argv = adapter.start_argv(SESSION, Path("/private/profile"), [Path("/private/leased-slot")])
                 flag = "--cached-input-usd-per-mtok"
                 if rate:
@@ -453,10 +403,10 @@ gitlab_publish = {gitlab_publish}
                     self.assertNotIn(flag, argv)
         for rate in ("-0.1", "1.1", "nan", "inf", "true", '"0.3"'):
             with self.subTest(rate=rate), self.assertRaisesRegex(ConfigError, "cached_input_usd_per_mtok"):
-                self.config(cached_rate=f"cached_input_usd_per_mtok = {rate}")
+                load_acp_lane(cached_rate=f"cached_input_usd_per_mtok = {rate}")
 
     def test_only_approved_relative_submodule_paths_reach_the_cli(self):
-        agent = self.config(submodules='["design/brandkit", "vendor/ui"]')
+        agent = load_acp_lane(submodules='["design/brandkit", "vendor/ui"]')
         adapter = make_adapter(agent)
         argv = adapter.start_argv(SESSION, Path("/private/profile"), [Path("/private/leased-slot")])
         self.assertEqual([argv[i + 1] for i, flag in enumerate(argv) if flag == "--acp-submodule"],
@@ -464,12 +414,12 @@ gitlab_publish = {gitlab_publish}
         for invalid in ('"design/brandkit"', '["../brandkit"]', '["/tmp/brandkit"]',
                         '["design/./brandkit"]', '["design/.git"]', '["ui", "ui"]'):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ConfigError, "ACP"):
-                self.config(submodules=invalid)
+                load_acp_lane(submodules=invalid)
 
     def test_pilot_files_and_supported_providers_reach_the_cli(self):
         for provider in ("anthropic", "openai", "neurohub"):
             with self.subTest(provider=provider):
-                adapter = make_adapter(self.config(provider=provider, pilot_files=True))
+                adapter = make_adapter(load_acp_lane(provider=provider, pilot_files=True))
                 argv = adapter.start_argv(SESSION, Path("/private/profile"), [Path("/private/leased-slot")])
                 self.assertEqual(argv[argv.index("--provider") + 1], provider)
                 for flag, name in (("--routing-policy", "routing_policy.json"), ("--skill-file", "SKILL.md")):
@@ -482,7 +432,7 @@ gitlab_publish = {gitlab_publish}
                        {"extra": 'chat = { command = "opencode acp" }'},
                        {"extra": 'args = ["--backend", "host"]'}, {"harness": "codex"}):
             with self.subTest(**kwargs), self.assertRaisesRegex(ConfigError, "ACP"):
-                self.config(**kwargs)
+                load_acp_lane(**kwargs)
 
     def test_direct_adapter_construction_cannot_bypass_config_gate(self):
         agent = AgentConfig("ACP lane", "", "acp", Path("/private/lane"), [])
@@ -490,7 +440,7 @@ gitlab_publish = {gitlab_publish}
             make_adapter(agent)
 
     def test_container_pair_has_typed_adapter(self):
-        adapter = make_adapter(self.config())
+        adapter = make_adapter(load_acp_lane())
         self.assertEqual(adapter.name, "acp")
         self.assertTrue(adapter.session_id_known_upfront)
         slot = Path("/private/leased-slot")
@@ -502,7 +452,7 @@ gitlab_publish = {gitlab_publish}
             adapter.with_slot_confined(argv)
 
     def test_cli_mcp_binding_comes_from_the_current_attempt(self):
-        adapter = make_adapter(self.config())
+        adapter = make_adapter(load_acp_lane())
         current = SimpleNamespace(task_id=TASK, id=ATTEMPT, turns=1)
         path = Path("/private/state/attempt.turn2.acp.jsonl")
         flags = adapter.bind_turn(["evc-cli"], path.parent, path, current, "https://mesh.test/")
@@ -515,7 +465,7 @@ gitlab_publish = {gitlab_publish}
             adapter.bind_turn(["evc-cli"], path.parent, path, current, "http://mesh.test/")
 
     def test_fenced_cli_binding_requires_the_current_host_fence_path(self):
-        adapter = make_adapter(self.config(mesh_fence="true"))
+        adapter = make_adapter(load_acp_lane(mesh_fence="true", extra=GIT_IDENTITY))
         current = SimpleNamespace(task_id=TASK, id=ATTEMPT, turns=1)
         path = Path("/private/state/attempt.turn2.acp.jsonl")
         fence = Path(f"/private/fences/agent/{TASK}.json")
@@ -524,12 +474,12 @@ gitlab_publish = {gitlab_publish}
         with self.assertRaisesRegex(ValueError, "checkout fence"):
             adapter.bind_turn(["evc-cli"], path.parent, path, current, "https://mesh.test/")
         with self.assertRaisesRegex(ConfigError, "checkout_fence"):
-            self.config(mesh_fence="true", checkout_fence="false")
+            load_acp_lane(mesh_fence="true", extra=GIT_IDENTITY, checkout_fence="false")
 
     def test_gitlab_publication_is_bound_to_the_authorized_leased_repository(self):
         with self.assertRaisesRegex(ConfigError, "mesh_checkout_fence"):
-            self.config(gitlab_publish="true")
-        agent = self.config(mesh_fence="true", gitlab_publish="true")
+            load_acp_lane(gitlab_publish="true")
+        agent = load_acp_lane(mesh_fence="true", extra=GIT_IDENTITY, gitlab_publish="true")
         adapter = make_adapter(agent)
         path = Path("/private/state/attempt.turn2.acp.jsonl")
         fence = Path(f"/private/fences/agent/{TASK}.json")
@@ -561,7 +511,7 @@ gitlab_publish = {gitlab_publish}
             adapter.bind_turn([], path.parent, path, attempt, "https://mesh.test/", fence_path=fence)
 
     def test_only_the_woken_acp_turn_receives_a_verifier_verdict(self):
-        adapter = make_adapter(self.config(pilot_files=True))
+        adapter = make_adapter(load_acp_lane(pilot_files=True))
         path = Path("/private/state/attempt.turn2.acp.jsonl")
         current = SimpleNamespace(task_id=TASK, id=ATTEMPT, turns=1,
                                   wait={"acp_routing_verdict": {"turn": 2, "job": "verify:app",
@@ -579,7 +529,7 @@ gitlab_publish = {gitlab_publish}
 
     def test_only_the_woken_acp_turn_receives_an_approved_review_verdict(self):
         reviewers = json.dumps([REVIEWER])
-        adapter = make_adapter(self.config(pilot_files=True, reviewers=reviewers))
+        adapter = make_adapter(load_acp_lane(pilot_files=True, reviewers=reviewers))
         current = SimpleNamespace(task_id=TASK, id=ATTEMPT, turns=1, wait={})
         for turn, reviewer in ((2, REVIEWER), (1, REVIEWER), (2, TASK)):
             with self.subTest(turn=turn, reviewer=reviewer):
@@ -594,7 +544,7 @@ gitlab_publish = {gitlab_publish}
         for kwargs in ({"reviewers": reviewers}, {"pilot_files": True, "reviewers": '["spark-reviewer-*"]'},
                        {"pilot_files": True, "reviewers": json.dumps([REVIEWER, REVIEWER])}):
             with self.subTest(**kwargs), self.assertRaisesRegex(ConfigError, "ACP"):
-                self.config(**kwargs)
+                load_acp_lane(**kwargs)
 
     def test_only_the_current_acp_turn_can_park_the_attempt(self):
         created_at = "2026-12-11T00:01:00Z"
@@ -617,7 +567,7 @@ gitlab_publish = {gitlab_publish}
         self.assertEqual((result.kind, result.target, at), ("card", wait["target_task_id"][:8], created_at))
 
     def test_exact_terminal_result_is_required_to_ack_a_start(self):
-        adapter = make_adapter(self.config())
+        adapter = make_adapter(load_acp_lane())
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "turn.acp.jsonl"
             intent = dict(log_path=str(log), token="token", sha256="hash", turn=2, session_id=SESSION)

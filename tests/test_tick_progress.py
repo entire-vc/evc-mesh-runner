@@ -1,6 +1,7 @@
 """A lane's status row stays fresh while a long tick works (progress beats), and a wedged one
 is still reported."""
 import contextlib
+import json
 import os
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from mesh_runner import checkpoint, progress, workspace
+from mesh_runner import checkpoint, config_receipt, progress, workspace
 from mesh_runner.runner import AgentRunner, Runner
 import fakes
 from test_runner import Bench
@@ -283,6 +284,19 @@ class FirstRowAfterStart(Bench):
         row = first[0][0]
         self.assertIn("tick_running_since", row)            # the lane's early row, not its finished tick
         self.assert_lane_contract(row, time.time())
+
+    def test_a_ready_lane_publishes_without_waiting_for_a_silent_peer(self):
+        runner, ar = self.lane()
+        runner.agents.append(SimpleNamespace(agent=SimpleNamespace(name="silent")))
+        runner._tick_agent(ar)
+        started = time.monotonic()
+        runner._await_first_rows(threading.Event(), budget=2)
+        self.assertLess(time.monotonic() - started, 1)
+        runner.write_status(runner.snapshot())
+        status = json.loads((self.cfg.state_dir / "status.json").read_text())
+        self.assertEqual(status["receipt"]["cfg_sha256"], config_receipt.digest(runner.cfg))
+        self.assert_lane_contract(status["agents"][0], time.time())
+        self.assertNotIn("attempts", status["agents"][1])
 
     def test_a_silent_lane_holds_the_first_status_only_for_its_budget(self):
         runner, ar = self.lane()

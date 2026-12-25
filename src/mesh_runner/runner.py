@@ -289,6 +289,7 @@ class AgentRunner:
         self.alt_adapters = {h: self._launch(make_alt_adapter(h, spec))
                              for h, spec in agent.alt.items() if h != agent.harness}
         self._routed_harness = agent.harness
+        self._config_reload_draining = False
         self._api_routed = ""                    # the API profile the last env read routed to (api_mode)
         self.gitlab = gitlab
         self.env = runner_env.agent_env(agent)
@@ -2265,7 +2266,8 @@ class AgentRunner:
         self._step("mentions")
         mention_replay.consume(self)
         self.deliver_mentions()
-        room = self.cap() - self.store.active_count(self.agent.name)
+        # Drain the old adapter without admitting another turn on it.
+        room = 0 if self._config_reload_draining else self.cap() - self.store.active_count(self.agent.name)
         self._claim_ramp(room)
         self._step("resume")
         prioritize = work_slots.prioritize_fast(self)
@@ -2935,22 +2937,21 @@ class Runner:
         return out
 
     def _await_first_rows(self, stop: threading.Event, budget: float = FIRST_STATUS_SECONDS) -> None:
-        """Hold this process's first status.json until every lane has published a row of its own (or the
-        error of its tick), at most ``budget`` seconds. Written at once, the file carries a placeholder for
-        every lane still reading its Mesh identity: no cap, pause state or attempts, which every reader
-        takes for an unknown state until the next write. Meanwhile the previous process's last file
-        stands, younger than any reader's limit; a lane still silent at the deadline keeps its placeholder."""
+        """Wait for the first real row or tick error, at most ``budget`` seconds.
+
+        A silent peer keeps its unknown-state placeholder until it reports. Its Mesh
+        read must not delay the receipt or the rows of lanes already serving work.
+        """
         deadline = time.monotonic() + budget
         while not stop.is_set():
             with self._latest_lock:
                 rows = {ar.agent.name: self._latest.get(ar.agent.name, ({}, 0.0))[0] for ar in self.agents}
-            missing = [name for name, row in rows.items() if not (_lane_row(row) or "error" in row)]
-            left = deadline - time.monotonic()
-            if not missing:
+            if not rows or any(_lane_row(row) or "error" in row for row in rows.values()):
                 return
+            left = deadline - time.monotonic()
             if left <= 0:
-                log.warning("first status without a row of its own for %d lane(s): %s", len(missing),
-                            ", ".join(missing[:5]))
+                log.warning("first status without a row of its own for %d lane(s): %s", len(rows),
+                            ", ".join(list(rows)[:5]))
                 return
             stop.wait(min(0.5, left))
 

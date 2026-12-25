@@ -165,6 +165,13 @@ def _validate_acp_config(
         acp = acp_bridge.lane_config(agent_raw["acp"], base_dir)
         if acp.mesh_checkout_fence and runner.get("checkout_fence", True) is not True:
             raise ValueError("ACP mesh_checkout_fence requires [runner] checkout_fence")
+        if acp.mesh_checkout_fence:
+            identity = agent_raw.get("identity")
+            if not isinstance(identity, list) or len(identity) != 2 or not all(
+                isinstance(value, str) and value.strip() for value in identity
+            ):
+                raise ValueError(f"agent {agent_raw.get('name')}: identity must contain a non-empty "
+                                 "Git name and email for ACP host checkpoints")
         acp_bridge.mesh_mcp_url(runner.get("mesh_url", ""))
         acp_bridge.require_lane(
             acp,

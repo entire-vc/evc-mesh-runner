@@ -11,7 +11,51 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from acp_config_fixture import GIT_IDENTITY, load_acp_lane
 from mesh_runner import chat_diag, config, runner
+
+
+class TestACPCheckpointIdentity(unittest.TestCase):
+    def test_fenced_lane_requires_git_identity(self):
+        for extra in (
+            "",
+            'identity = []',
+            'identity = ["Agent"]',
+            'identity = ["", "agent@example.test"]',
+            'identity = ["Agent", "  "]',
+            'identity = ["Agent", 42]',
+            'identity = "ab"',
+            'identity = ["Agent", "agent@example.test", "extra"]',
+        ):
+            with self.subTest(extra=extra), self.assertRaisesRegex(config.ConfigError, "ACP lane.*identity"):
+                load_acp_lane(mesh_fence="true", extra=extra)
+
+    def test_fenced_lane_keeps_git_identity(self):
+        lane = load_acp_lane(mesh_fence="true", extra=GIT_IDENTITY)
+        self.assertEqual(lane.identity, ("Agent", "agent@example.test"))
+
+    def test_unfenced_acp_does_not_require_identity(self):
+        self.assertIsNone(load_acp_lane().identity)
+
+    def test_ordinary_lane_does_not_require_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = root / "key"
+            key.write_text("fixture")
+            key.chmod(0o600)
+            path = root / "runner.toml"
+            path.write_text(f"""
+[runner]
+mesh_url = "https://mesh.test"
+state_dir = "{root}"
+checkout_fence = true
+[[agents]]
+name = "Ordinary lane"
+key_file = "{key}"
+profile_dir = "{root}"
+harness = "codex"
+""")
+            self.assertIsNone(config.load(path).agents[0].identity)
 
 
 class TestReadEnvFilePermissions(unittest.TestCase):

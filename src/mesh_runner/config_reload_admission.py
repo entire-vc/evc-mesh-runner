@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 AGENT_MUTABLE = frozenset({"args", "max_parallel", "paused"})
+HARNESS_SWITCH = frozenset({"harness", "acp", "binary", "api_optin", "codex_profile"})
 _REPO_FIELDS = frozenset({"name", "base", "max_slots", "remote", "branch"})
 _INVENTORY_FIELDS = _REPO_FIELDS | {"provider", "host", "project_path", "pool_alias_of"}
 _MISSING = object()
@@ -89,16 +90,35 @@ def _repos(old: list, new: list, path: str, *, rollback: bool) -> set[str]:
     return result
 
 
+def harness_fields(before: str, after: str) -> frozenset[str]:
+    """Only a Codex/ACP transition may replace the executable or API consent."""
+    if {before, after} == {"codex", "acp"}:
+        return HARNESS_SWITCH
+    if before == after == "acp":
+        return frozenset({"acp"})
+    return frozenset()
+
+
 def protected_changes(previous: bytes, candidate: bytes, *, rollback: bool = False) -> set[str]:
     old, new = (tomllib.loads(data.decode()) for data in (previous, candidate))
     result = _changed(old, new, skip={"agents", "repositories"})
+    boundary = "lane_write_boundary" in old.get("runner", {})
     before, after = (_named(doc.get("agents", [])) for doc in (old, new))
     if list(before) != list(after):
         result.add("agents")
     for name in before.keys() & after.keys():
         path = f"agents.{name}"
         a, b = before[name], after[name]
-        result.update(_changed(a, b, path, skip=AGENT_MUTABLE | {"repos", "alt"}))
+        mutable = harness_fields(a.get("harness", "claude"), b.get("harness", "claude"))
+        if boundary:
+            # A signed Codex lane has no ACP bridge admission to reuse. Keep the
+            # executable, bridge images and credential sources bound to startup.
+            mutable = frozenset()
+            if (a.get("harness") == b.get("harness") == "acp"
+                    and isinstance(a.get("acp"), dict) and isinstance(b.get("acp"), dict)):
+                mutable = frozenset({"acp"})
+                result.update(_changed(a["acp"], b["acp"], f"{path}.acp", skip={"model"}))
+        result.update(_changed(a, b, path, skip=AGENT_MUTABLE | mutable | {"repos", "alt"}))
         result.update(_repos(a.get("repos", []), b.get("repos", []), f"{path}.repos", rollback=rollback))
         a_routes, b_routes = a.get("alt", {}), b.get("alt", {})
         for harness in a_routes.keys() ^ b_routes.keys():

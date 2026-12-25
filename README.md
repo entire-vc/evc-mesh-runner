@@ -807,7 +807,9 @@ contains the committed files from each submodule at the superproject's pinned re
 
 The workspace reaches Mesh through `evc-sidecar`, which holds the agent key and binds writes to
 the current task, attempt and turn. Set `mesh_checkout_fence = true` after the Mesh REST
-enforcement is installed. Each turn can record one terminal command, such as `wait_for` or
+enforcement is installed. For host checkpoints, set `identity = ["Agent Name", "agent@example.com"]`
+in the lane's `[[agents]]` table. Both the Git name and email are required even when GitLab
+publication is disabled. Each turn can record one terminal command, such as `wait_for` or
 `continue_next`, after the host saves the bounded Git checkpoint. The fenced Mesh tool
 `upload_artifact` takes inline scrubbed text for the current card.
 
