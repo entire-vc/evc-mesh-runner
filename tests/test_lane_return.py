@@ -217,6 +217,15 @@ class MetadataReturn(unittest.TestCase):
             self.restage(path=path, digest=digest)
         self.assertEqual(before, self.state())
 
+    def test_return_cannot_change_work_class(self):
+        snapshot = copy.deepcopy(self.snapshot)
+        snapshot['tables']['attempts'][0]['work_class'] = 'fast'
+        path, digest = self.publish(self.binding, snapshot)
+        before = self.state()
+        with self.assertRaisesRegex(lane_transfer.Refused, 'return_session_changed'):
+            self.restage(path=path, digest=digest)
+        self.assertEqual(before, self.state())
+
     def test_path_or_lease_change_is_not_a_supported_return(self):
         for change in ('workspaces', 'lease'):
             with self.subTest(change=change):

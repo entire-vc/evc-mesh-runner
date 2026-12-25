@@ -7,6 +7,7 @@ import os
 import sqlite3
 
 from . import auth, config_receipt, config_reload, harness_hold, queue_wait, start_hold
+from . import work_slots
 from .store import iso
 
 log = logging.getLogger("mesh_runner")
@@ -25,7 +26,14 @@ def publish(runner, out: list[dict], stamp: float) -> None:
         if getattr(runner, "answer_desk", None) is not None:
             runner.answer_desk.annotate(out)
         status = {"at": iso(), "unix": stamp, "agents": out, "pool": pool,
+                  "waiting_counts": {key: sum(row.get("waiting_counts", {}).get(key, 0) for row in out)
+                                     for key in ("hot", "cold", "total")},
                   "outcome_sources": runner.outcome_sources()}
+        totals = work_slots.breakdown((), getattr(runner.cfg, "interactive_fast_reserve_sessions", 0))
+        for lane in out:
+            for kind, counts in lane.get("slots_by_class", {}).items():
+                totals[kind]["active"] += counts["active"]
+        status["slots_by_class"] = totals
         config_reload.add_status(runner, status)
         try:                # runner-wide, once: holds of the logins some lane uses now
             in_use = set()

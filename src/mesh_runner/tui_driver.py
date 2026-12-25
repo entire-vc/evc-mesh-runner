@@ -150,13 +150,15 @@ class Driver:
                  session_id: str, mode: str, key: str, argv: list[str], out=None, env: dict | None = None,
                  python: str | None = None, clock=time.time, sleep=time.sleep, timeouts: dict | None = None,
                  memory_floor: tuple[float, float] = (0.0, 0.0), memory_reader=None,
-                 pane_policy: LaneWritePolicy | None = None, fresh_pane: bool = False):
+                 pane_policy: LaneWritePolicy | None = None, fresh_pane: bool = False,
+                 fast_reserve: int = 0, work_class: str = "standard"):
         self.harness, self.agent, self.dir = harness, agent, Path(state)
         _ = self.dialect
         # (hold free %, hold swap MB) of the runner's memory gate: no window starts while the host is under it
         self.memory_floor = (float(memory_floor[0]), float(memory_floor[1]))
         self.memory_reader = memory_reader
         self.tmux, self.max_sessions, self.cwd = tmux, max_sessions, Path(cwd)
+        self.fast_reserve, self.work_class = fast_reserve, work_class
         self.pane_policy = pane_policy
         if fresh_pane and pane_policy is None:
             raise ValueError("a fresh admission pane requires a verified write policy")
@@ -631,7 +633,7 @@ class Driver:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
-    def make_room(self) -> bool:
+    def make_room(self, *, reuse: bool = False) -> bool:
         """At most max_sessions runner windows on this host, chats included: close the
         card window idle longest. A chat window counts against the cap but is never closed from here,
         it is the chat pool's (idle minutes, per-agent and host limits). Editor-job leases count against the cap too
@@ -645,7 +647,10 @@ class Driver:
         of ours is provably idle."""
         from mesh_runner.host_admission import make_room
         return make_room(self.tmux, self.dir.parent, self.max_sessions, own_key=self.key, read_own_meta=read_own_meta,
-                         pid_alive=pid_alive, forget=forget, chat_prefix=CHAT_PREFIX)
+                         pid_alive=pid_alive, forget=forget, chat_prefix=CHAT_PREFIX,
+                         fast_reserve=getattr(self, "fast_reserve", 0),
+                         work_class=getattr(self, "work_class", "standard"),
+                         reuse_session=self.session if reuse else "")
 
     def memory_short(self) -> str:
         """The host reading under the memory floor right now ("" when there is room or no floor). A start into an
@@ -852,6 +857,11 @@ class Driver:
         print(f"interactive: {why}", file=sys.stderr, flush=True)
         self.resumed_history = False
         if reuse:
+            if self.fast_reserve:
+                with self.host_lock():
+                    if not self.make_room(reuse=True):
+                        self.emit({"type": HOST_WAIT_EVENT, "state": "timeout", "reason": "cap"})
+                        raise HostBusy("host session limit reached for this work class")
             self.require_pane_policy()
             # a busy session (it goes on after a background task, or a cut-off turn still
             # runs) is not interrupted: turn() waits for it to become idle before pasting
@@ -1669,6 +1679,7 @@ def main(argv: list[str] | None = None) -> int:
     driver = Driver(harness=opts["harness"], agent=opts["agent"], state=Path(opts["state"]),
                     tmux=Tmux(opts.get("tmux", "tmux"), socket_path=Path(tmux_socket) if tmux_socket else None),
                     max_sessions=int(opts.get("max_sessions", 20)),
+                    fast_reserve=int(opts.get("fast_reserve", 0)), work_class=opts.get("work_class", "standard"),
                     cwd=Path(opts["cwd"]), session_id=opts.get("session", ""), mode=opts.get("mode", "start"),
                     key=opts["key"], argv=harness,
                     timeouts=timeouts_from(opts),

@@ -115,6 +115,7 @@ class WakeDispatcher:
 
     def __init__(self, runner: AgentRunner | Any) -> None:
         self.runner = runner
+        self._last_phase: dict[str, str] = {}
 
     @classmethod
     def for_runner(cls, runner: AgentRunner | Any) -> WakeDispatcher:
@@ -134,6 +135,35 @@ class WakeDispatcher:
         r = self.runner
         return marks.MarkStore(r.store, agent=getattr(getattr(r, "agent", None), "name", None))
 
+    def wait_temperatures(self, waiting: list[Attempt]) -> dict[str, str]:
+        """A pending event makes its target hot until the lane consumes the event."""
+        phases = self._wait_phases(waiting)
+        dirty = self.runner.owners.wait_events(self.runner.agent.name)
+        return {a.id: "cold" if phases[a.id] == "cold" and a.task_id not in dirty else "hot"
+                for a in waiting}
+
+    def _wait_phases(self, waiting: list[Attempt]) -> dict[str, str]:
+        """Classify locally. An elapsed timer is hot, with a second boundary at its deadline."""
+        r = self.runner
+        now = store_mod.now()
+        mail = set()
+        if r.cfg.gmail_watch_v1 and any(a.wait.get("kind") == "gmail" for a in waiting):
+            mail = gmail_watch.pending_wakes(r.store.db, r.agent_id)
+        phases = {}
+        for a in waiting:
+            kind = a.wait.get("kind")
+            phase = "hot"
+            if kind in ("manual", "blocking") or (kind == "gmail" and a.wait.get("gmail_reg") not in mail):
+                phase = "cold"
+            elif kind == "time":
+                until = parse_time(a.wait.get("until"))
+                if until and now >= until:
+                    phase = "elapsed"
+                elif until and (until - now).total_seconds() > r.cfg.time_wait_hot_lead_seconds:
+                    phase = "cold"
+            phases[a.id] = phase
+        return phases
+
     def check_wakes(self) -> None:
         r = self.runner
         mono = time.monotonic()
@@ -150,7 +180,10 @@ class WakeDispatcher:
         self._call("_scan_recovery", self.scan_recovery)
         self._call("_scan_stall", self.scan_stall)
         task_env_hold.check_wakes(r, mono, runner_env.session_env)
+        dirty = r.owners.wait_events(r.agent.name, consume=True)
         waiting = r.store.by_state(r.agent.name, ("waiting",))
+        phases = self._wait_phases(waiting)
+        previous, self._last_phase = self._last_phase, phases
         waiting_ids = {a.id for a in waiting}
         r._wait_worktrees_to_reconcile.intersection_update(waiting_ids)
         for key in [k for k, j in r._merge_jobs.items()
@@ -166,9 +199,15 @@ class WakeDispatcher:
                 reconciled = a.id not in r._wait_worktrees_to_reconcile
             if r._merge_job_service and merge_job.active(a.wait):
                 continue                      # the isolated fast observer owns this wait, including its gate job
-            if mono - r._last_wake_check.get(a.id, 0) < r.cfg.wake_poll_seconds:
+            phase = phases[a.id]
+            interval = r.cfg.wake_poll_seconds
+            if phase == "cold" and interval:  # zero disables throttling for embedded callers
+                interval = r.cfg.cold_wait_poll_seconds
+            last = r._last_wake_check.get(a.id)
+            if (last is not None and a.task_id not in dirty and previous.get(a.id) == phase
+                    and mono - last < interval):
                 continue
-            r._last_wake_check[a.id] = mono
+            r._last_wake_check[a.id] = time.monotonic()
             progress.beat()
             r._between()                        # a long wake loop holds neither a reservation nor a hand-back
             r._guard(a, "wake", wake_fn)

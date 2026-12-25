@@ -269,6 +269,7 @@ class ScopedSnapshot(unittest.TestCase):
                                     auth_profiles={self.profile})
 
     def test_scoped_snapshot_preserves_both_sessions_guards_and_lease_identity(self):
+        self.store.update(self.attempts[0], work_class="fast")
         before = [dict(r) for r in self.store.db.execute('SELECT * FROM slots ORDER BY path')]
         snapshot = self.snapshot()
         tables = snapshot['tables']
@@ -276,6 +277,7 @@ class ScopedSnapshot(unittest.TestCase):
         self.assertEqual({a['session_id'] for a in tables['attempts']},
                          {a.session_id for a in self.attempts})
         self.assertEqual([a['turns'] for a in tables['attempts']], [12, 13])
+        self.assertEqual([a['work_class'] for a in tables['attempts']], ['fast', 'standard'])
         self.assertEqual(tables['slots'], before)
         self.assertEqual([lease_token(r) for r in tables['slots']], [lease_token(r) for r in before])
         self.assertEqual({e['attempt'] for e in tables['events']}, {a.id for a in self.attempts})
@@ -581,7 +583,7 @@ sys.exit(0)
                         '{"tries":3,"permanent":true}')
         self.store.mark('_runtime', auth.PREFIX + self.profile, 'auth_wake_v1',
                         '{"generation":"same-generation","lane":"builder"}')
-        self.store.update(a, log_path=str(self.state / 'source-log.jsonl'), stamp='old-process')
+        self.store.update(a, log_path=str(self.state / 'source-log.jsonl'), stamp='old-process', work_class='fast')
         path, digest = self.export_capsule(binding)
         receipt = self.stage_capsule(path, digest, binding)
         target_profile = auth.codex_profile_id({'CODEX_HOME': binding['target']['native_home']})
@@ -590,6 +592,7 @@ sys.exit(0)
         self.addCleanup(target.close)
         for original in self.attempts:
             imported = target.get(original.id)
+            self.assertEqual(imported.work_class, 'fast' if original.id == a.id else 'standard')
             self.assertEqual((imported.id, imported.task_id, imported.harness, imported.state,
                               imported.session_id, imported.workspaces, imported.turns),
                              (original.id, original.task_id, original.harness, original.state,

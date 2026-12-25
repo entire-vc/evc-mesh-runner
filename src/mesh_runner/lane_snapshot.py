@@ -19,7 +19,7 @@ from .store import Store
 _COLUMNS = {
     'attempts': ('id agent task_id title harness state session_id pid log_path workspaces checkout wait '
                  'wake_text turns no_outcome turn_started_at source_read_at stamp leader_done_at mode '
-                 'created_at updated_at note queue_order').split(),
+                 'created_at updated_at note queue_order work_class').split(),
     'marks': 'agent task_id key value at'.split(),
     'events': 'at attempt kind detail'.split(),
     'slots': 'path pool attempt state note updated_at'.split(),

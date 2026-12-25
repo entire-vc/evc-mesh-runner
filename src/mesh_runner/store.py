@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     stamp TEXT NOT NULL DEFAULT '',
     leader_done_at TEXT NOT NULL DEFAULT '',
     mode TEXT NOT NULL DEFAULT 'work',
+    work_class TEXT NOT NULL DEFAULT 'standard',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT '',
@@ -126,6 +127,7 @@ class Attempt:
     updated_at: str = ""
     note: str = ""
     queue_order: dict = field(default_factory=dict)
+    work_class: str = "standard"
 
     @property
     def task8(self) -> str:
@@ -165,7 +167,8 @@ class Store:
         from .maintenance import SCHEMA as MAINTENANCE_SCHEMA
         self.db.executescript(MAINTENANCE_SCHEMA)
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(attempts)")}
-        for col, default in (("stamp", ""), ("leader_done_at", ""), ("mode", "work"), ("source_read_at", "")):
+        for col, default in (("stamp", ""), ("leader_done_at", ""), ("mode", "work"), ("source_read_at", ""),
+                             ("work_class", "standard")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE attempts ADD COLUMN {col} TEXT NOT NULL DEFAULT '{default}'")
         if "queue_order" not in cols:
@@ -246,12 +249,12 @@ class Store:
         return {r[0] for r in rows}
 
     def create(self, agent: str, task_id: str, harness: str, title: str = "", mode: str = "work",
-               cap_rearm: str | None = None, queue_order: dict | None = None) -> Attempt:
+               cap_rearm: str | None = None, queue_order: dict | None = None, *, work_class: str = "standard") -> Attempt:
         """Reserve a new attempt. Raises sqlite3.IntegrityError when the agent
         already holds an open attempt on this task (one writer per task)."""
         a = Attempt(id=str(uuid.uuid4()), agent=agent, task_id=task_id, harness=harness,
                     state="starting", title=title, created_at=iso(), updated_at=iso(), mode=mode,
-                    queue_order=queue_order or {})
+                    queue_order=queue_order or {}, work_class=work_class)
         cols = [f.name for f in fields(Attempt)]
         vals = [json.dumps(getattr(a, c)) if c in _JSON else getattr(a, c) for c in cols]
         if cap_rearm is not None:

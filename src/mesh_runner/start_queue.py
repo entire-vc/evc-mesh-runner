@@ -4,12 +4,16 @@ from __future__ import annotations
 import logging
 import time
 
-from . import single_start, source_review
+from . import single_start, source_review, work_slots
 
 log = logging.getLogger("mesh_runner")
 
 
-def start_new(runner, room: int) -> int:
+def start_new(runner, room: int, *, resume_ordinary: bool = False) -> int:
+    """With a reserve, resume fast, start fast, then resume and start ordinary work.
+
+    The feed and the per-tick review budget are shared across both groups of new starts.
+    """
     runner._pool_hold = ""                   # only what this tick measured
     if room <= 0:
         return room
@@ -33,19 +37,29 @@ def start_new(runner, room: int) -> int:
     if runner.pool.disk_hold():
         runner._pool_full()
         runner._break_review_streaks()
-        return room
+        return runner.resume_ready(room, fast=False) if resume_ordinary else room
     reviews = 0
     kept = False                           # the ramp kept this tick's slot for another lane's root
     passed_over: list[str] = []
     runner._ship_declared.clear()
     candidates = (single_start.recovery_candidates(runner, permissions) if paused
                   else ((task, None) for task in runner.candidates()))
+    limits = work_slots.Limits.for_lane(runner)
+    if work_slots.prioritize_fast(runner):
+        candidates = sorted(candidates, key=lambda pair: work_slots.for_task(runner, pair[0]) != "fast")
     for task, permission in candidates:
+        work_class = work_slots.for_task(runner, task)
+        if resume_ordinary and work_class != "fast":
+            room = runner.resume_ready(room, fast=False)
+            resume_ordinary = False
+            limits = work_slots.Limits.for_lane(runner)
         pause_blocks = single_start.pause_blocks(runner, single_start.pause_scope(permission))
         if (room <= 0 or time.monotonic() < runner._starts_paused_until or pause_blocks
                 or not runner.ramp.open()):
             runner._break_review_streaks()
             break                          # a start just paused the agent, an operator token landed, or the ramp spaces starts
+        if not limits.allows(room, work_class):
+            continue
         runner._between()
         tid = task.get("id") or ""
         if tid in runner._ship_declared:
@@ -81,6 +95,7 @@ def start_new(runner, room: int) -> int:
                 reviews += 1
             if started:
                 room -= 1
+                limits.started(work_class)
             elif runner._start_held:
                 break                          # the gate holds (pool full, …): do not ask per task
             elif ordered:
@@ -90,4 +105,6 @@ def start_new(runner, room: int) -> int:
                 reviews += 1                   # it reached the gate: the slot is spent
             log.warning("%s: start #%s failed: %s", runner.agent.name, task["id"][:8], e)
             runner._backoff_on_input(task, time.monotonic() + runner.cfg.abort_backoff_minutes * 60)
+    if resume_ordinary and room > 0:
+        return runner.resume_ready(room, fast=False)
     return room

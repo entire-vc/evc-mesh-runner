@@ -126,6 +126,8 @@ def _continuity(previous: dict, incoming: dict) -> None:
         if replacement is None or any(replacement[k] != row[k] for k in
                                        ('agent', 'task_id', 'harness', 'session_id')):
             raise Refused('return_session_changed')
+        if replacement['work_class'] != row.get('work_class', 'standard'):
+            raise Refused('return_session_changed')
         if json.loads(replacement['workspaces'] or '[]') != json.loads(row['workspaces'] or '[]'):
             raise Refused('return_lease_changed')
     slots = {r['path']: r for r in incoming['tables']['slots']}

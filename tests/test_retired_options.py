@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from mesh_runner import config as config_mod
-from mesh_runner import native_result_config
+from mesh_runner import native_result_config, work_slots
 
 # removed in 0.2.1: the behaviour each one switched on is unconditional
 RETIRED = ("mention_requests", "turn_cap_continue_on_progress", "queue_wait_freshness_v1", "recovery_wait_v1",
@@ -41,21 +41,27 @@ RETIRED = ("mention_requests", "turn_cap_continue_on_progress", "queue_wait_fres
 # it defaults off and does not itself admit an operation (docs/source-preparation-authority.md).
 # 57-58: review_verdict_pattern and review_label_prefix restored as configurable [runner] options
 # for generic OSS deployments without fleet hardcoding.
-MAX_RUNNER_OPTIONS = 58
+# 59-62: work class rules, lane fast reserve, long limit and host fast reserve
+# control admission independently (README.md#work-slots).
+# 63-64: cold_wait_poll_seconds sets the fallback interval for passive waits and
+# time_wait_hot_lead_seconds sets when a timed wait returns to regular polling.
+MAX_RUNNER_OPTIONS = 64
 RUNNER_OPTIONS = frozenset("""
 agy_context_rotate_tokens announce_controllers archive_require_mount archive_root basic_auth_file cardless_question_lanes checkout_fence
-comment_wake completion_comment context_rotate_tokens
+cold_wait_poll_seconds comment_wake completion_comment context_rotate_tokens
 comment_wake_always_from daily_next_budget daily_start_cap daily_step_budget daily_wait_budget
-decision_request_metadata_only_recipients deploy_inventory
+decision_request_metadata_only_recipients deploy_inventory fast_reserve_slots
 gmail_watch_reader gmail_watch_v1 hold_labels host_ramp_seconds host_ramp_start_interval_seconds
-host_release_settle_seconds idempotency_keys interactive_idle_minutes interactive_max_sessions load_hold_per_cpu
-load_release_per_cpu login_ask_check max_compactions memory_hold_free_pct memory_hold_swap_mb
+host_release_settle_seconds idempotency_keys interactive_fast_reserve_sessions interactive_idle_minutes
+interactive_max_sessions load_hold_per_cpu load_release_per_cpu login_ask_check long_max_slots
+max_compactions memory_hold_free_pct memory_hold_swap_mb
 memory_release_free_pct memory_release_swap_mb merge_command merge_command_cwd merge_rerun_minutes mesh_url
 min_free_gb named_result_wait_prompts poll_seconds repo_access_contacts review_label_prefix review_own_hold_hours
-review_verdict_pattern reviewer_select_command state_dir time_wait_ignore_names tmux_binary turn_first_output_minutes turn_idle_minutes
+review_verdict_pattern reviewer_select_command state_dir time_wait_hot_lead_seconds time_wait_ignore_names
+tmux_binary turn_first_output_minutes turn_idle_minutes
 shared_result_waits shared_result_wait_prompts shared_result_native_readback shared_result_native_readback_prompts
 source_preparation_enabled
-workspace_pool_root workspace_wait_release_minutes
+work_class_rules workspace_pool_root workspace_wait_release_minutes
 """.split())
 # Not operator options: the native-result adoption protocol reads and CAS-checks these two keys in the
 # file itself (native_result_config.py, docs/native-result-config.md), so the loader keeps reading them.
@@ -83,6 +89,7 @@ def _settable(tmp: str) -> dict:
         "basic_auth_file": (f'"{auth}"', "mesh_basic_auth", "user:pw"),
         "cardless_question_lanes": ('["lead"]', "cardless_question_lanes", ["lead"]),
         "checkout_fence": ("false", "checkout_fence", False),
+        "cold_wait_poll_seconds": ("600", "cold_wait_poll_seconds", 600),
         "comment_wake": ('"addressed"', "comment_wake", "addressed"),
         "comment_wake_always_from": ('["Lead"]', "comment_wake_always_from", ["Lead"]),
         "completion_comment": ("false", "completion_comment", False),
@@ -92,6 +99,7 @@ def _settable(tmp: str) -> dict:
         "daily_wait_budget": ("9", "daily_wait_budget", 9),
         "decision_request_metadata_only_recipients": (f'["{RECIPIENT}"]', "decision_request_metadata_only_recipients",
                                                       [RECIPIENT]),
+        "fast_reserve_slots": ("1", "fast_reserve_slots", 1),
         "gmail_watch_reader": ('["reader", "--json"]', "gmail_watch_reader", ("reader", "--json")),
         "idempotency_keys": ("false", "idempotency_keys", False),
         "gmail_watch_v1": ("true", "gmail_watch_v1", True),
@@ -99,11 +107,13 @@ def _settable(tmp: str) -> dict:
         "host_ramp_seconds": ("240", "host_ramp_seconds", 240.0),
         "host_ramp_start_interval_seconds": ("15", "host_ramp_start_interval_seconds", 15.0),
         "host_release_settle_seconds": ("90", "host_release_settle_seconds", 90.0),
+        "interactive_fast_reserve_sessions": ("3", "interactive_fast_reserve_sessions", 3),
         "interactive_idle_minutes": ("61.5", "interactive_idle_minutes", 61.5),
         "interactive_max_sessions": ("21", "interactive_max_sessions", 21),
         "load_hold_per_cpu": ("5.5", "load_hold_per_cpu", 5.5),
         "load_release_per_cpu": ("1.5", "load_release_per_cpu", 1.5),
         "login_ask_check": ('["check"]', "login_ask_check", ("check",)),
+        "long_max_slots": ("2", "long_max_slots", 2),
         "repo_access_contacts": ('["infra", "lead"]', "repo_access_contacts", ("infra", "lead")),
         "max_compactions": ("2", "max_compactions", 2),
         "memory_hold_free_pct": ("10", "memory_hold_free_pct", 10.0),
@@ -128,11 +138,14 @@ def _settable(tmp: str) -> dict:
         "shared_result_native_readback": ("true", "shared_result_native_readback", True),
         "shared_result_native_readback_prompts": ("true", "shared_result_native_readback_prompts", True),
         "source_preparation_enabled": ("true", "source_preparation_enabled", True),
+        "time_wait_hot_lead_seconds": ("30", "time_wait_hot_lead_seconds", 30),
         "time_wait_ignore_names": ('["nightly"]', "time_wait_ignore_names", ["nightly"]),
         "deploy_inventory": ('"/srv/deploy-versions.json"', "deploy_inventory", Path("/srv/deploy-versions.json")),
         "tmux_binary": ('"/usr/bin/tmux"', "tmux_binary", "/usr/bin/tmux"),
         "turn_first_output_minutes": ("20", "turn_first_output_minutes", 20.0),
         "turn_idle_minutes": ("45", "turn_idle_minutes", 45.0),
+        "work_class_rules": ('[{work_class="fast", mode="review"}]', "work_class_rules",
+                             (work_slots.Rule("fast", mode="review"),)),
         "workspace_wait_release_minutes": ("5", "workspace_wait_release_minutes", 5.0),
         "native_result_dir": ('"/private/native/journal"', "native_result_dir", Path("/private/native/journal")),
         "native_result_channels_dir": ('"/private/native/channels"', "native_result_channels_dir",
@@ -282,7 +295,7 @@ class RunnerOptions(Base):
 
     def test_the_option_count_is_capped(self):
         self.assertLessEqual(len(RUNNER_OPTIONS), MAX_RUNNER_OPTIONS)
-        self.assertEqual(len(RUNNER_OPTIONS), 58)
+        self.assertEqual(len(RUNNER_OPTIONS), 64)
 
     def test_retired_and_settable_do_not_overlap(self):
         retired = set(config_mod.RETIRED_RUNNER_OPTIONS)

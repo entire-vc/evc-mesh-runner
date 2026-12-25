@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from . import auth, workspace
+from . import auth, work_slots, workspace
 from .lane_snapshot import _COLUMNS, _LOCAL_TABLES, _marks, collect
 from .lane_transfer import Refused, _SCHEMA, fence_record
 from .store import iso
@@ -63,6 +63,11 @@ def _prepare(document: dict) -> tuple[dict, str, str]:
             or set(snapshot['tables']) != _TABLES):
         raise Refused('unsupported_capsule_schema')
     for name, rows in snapshot['tables'].items():
+        # A capsule exported before work classes has the same default as a migrated database.
+        if name == 'attempts' and isinstance(rows, list) and all(
+                isinstance(row, dict) and 'work_class' not in row for row in rows):
+            for row in rows:
+                row['work_class'] = 'standard'
         if not isinstance(rows, list) or any(
                 not isinstance(row, dict) or set(row) != set(_COLUMNS[name]) for row in rows):
             raise Refused('unsupported_capsule_schema')
@@ -73,6 +78,8 @@ def _prepare(document: dict) -> tuple[dict, str, str]:
                                            binding['codex_profile']) for side in ('source', 'target'))
     snapshot['auth_profiles'] = [target]
     for attempt in snapshot['tables']['attempts']:
+        if attempt['work_class'] not in work_slots.CLASSES:
+            raise Refused('invalid_capsule_cell')
         # A stopped registry never gives the new owner a path to the old owner's
         # log file or a process-group signal target. Original evidence stays in
         # the capsule; session IDs, waits, turns and lease rows remain unchanged.

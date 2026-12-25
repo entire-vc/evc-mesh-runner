@@ -1,3 +1,13 @@
+## 0.2.263 — 2026-12-25
+
+- **Idle waits use fewer Mesh requests.** Manual waits, human gates, distant timers and Gmail waits with
+  no pending delivery use `[runner] cold_wait_poll_seconds` (default 300, range 60–900). A task event or
+  pending mail triggers a check on the next lane tick. Timers switch to regular polling
+  `time_wait_hot_lead_seconds` before expiry (default 60) and are checked again at expiry.
+  `status.json` reports `wait_temp` per waiting attempt and `waiting_counts` per lane and for the runner.
+  Wait events record the temperature at declaration.
+- **Lanes can reserve capacity for fast work and limit concurrent long tasks.** Attempts retain their class across resumes, and `status.json` reports active counts by class per lane and across the runner. Both reserves and the long limit default to zero. See [Work slots](README.md#work-slots).
+
 ## 0.2.262 — 2026-12-24
 
 - **An accepted review handoff now releases the author's NeuroHub attempt after an uncertain delivery.**

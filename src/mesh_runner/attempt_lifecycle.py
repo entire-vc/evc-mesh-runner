@@ -43,6 +43,7 @@ from . import gate_owner
 from . import gmail_watch
 from . import harness_hold
 from . import headless_acceptance
+from . import work_slots
 from . import interactive
 from . import launch_probe
 from . import launch_readiness
@@ -920,6 +921,8 @@ class AttemptLifecycle:
         def build_argv() -> list[str]:
             argv = (adapter.resume_argv if resume else adapter.start_argv)(
                 sid, r.agent.profile_dir, workspaces)
+            if interactive_driver:
+                argv = interactive.with_host_reserve(argv, r.cfg.interactive_fast_reserve_sessions, a.work_class)
             if container_acp:
                 fence_path = self._call("_fence", self._ws_coord().fence).path(a.task_id).absolute() if fenced_acp else None
                 return adapter.bind_turn(argv, log_path.parent, log_path, a, r.cfg.mesh_url,
@@ -4749,20 +4752,27 @@ class AttemptLifecycle:
                 elif rendezvous_requests.eligible(a, record['request'], r.agent.name):
                     self._call("_settle_rendezvous", self.settle_rendezvous, a, cancelled=True)
 
-    def resume_ready(self, room: int) -> int:
+    def resume_ready(self, room: int, *, fast: bool | None = None) -> int:
         r = self.runner
         if r.paused() or time.monotonic() < r._starts_paused_until or self._call("_outage_paused", self._gate_coord().outage_paused):
             return room                       # a limit error: do not burn resumes either
         if r.host_hold() or not r.ramp.open():
             return room
         ready = r.store.by_state(r.agent.name, ("ready",))
+        if fast is not None:
+            ready = [a for a in ready if (a.work_class == "fast") == fast]
         weight = {a.task_id: r._ramp_weight(a.task_id, resuming=True) for a in ready}
         ready.sort(key=lambda a: -weight[a.task_id])     # a wait root resumes first; stable otherwise
+        limits = work_slots.Limits.for_lane(r)
+        if fast is None and work_slots.prioritize_fast(r):
+            ready.sort(key=lambda a: a.work_class != "fast")
         for a in ready:
             if room <= 0:
                 break
             if r.paused() or not r.ramp.open():    # a pause that arrived meanwhile, or the ramp spaces starts
                 break
+            if not limits.allows(room, a.work_class):
+                continue
             self._call("_between", self.between)
             self._call("_recheck_checkpoint_quarantine", self._ws_coord().recheck_checkpoint_quarantine, a)
             if time.monotonic() < max(r._quarantine.get((a.id, "resume"), 0), self._call("_resume_hold_until", self._gate_coord().resume_hold_until, a)):
@@ -4775,6 +4785,7 @@ class AttemptLifecycle:
             self._call("_guard", self._gate_coord().guard, a, "resume", getattr(r, "_resume_one", self.resume_one))
             if r.store.active_count(r.agent.name) > before:
                 room -= 1
+                limits.started(a.work_class)
         return room
 
     def legacy_handoff_ready(self, a: Attempt, route: str) -> bool:
@@ -5723,6 +5734,8 @@ class AttemptLifecycle:
             r._overflow_feed, r._overflow_reason = None, ""
         backoff = time.monotonic() + r.cfg.abort_backoff_minutes * 60
         mode = task.get("_mode", "work")
+        # Keep the class used for admission even if the review ownership recheck sees new labels.
+        work_class = work_slots.for_task(r, task, mode)
         queue_trace = task.pop("_queue_order", None)
         from . import cap_rearm
         if mode == "review" and not self._call("_awaits_reviewer", self._review_coord().awaits_reviewer, task, mode):
@@ -5815,7 +5828,7 @@ class AttemptLifecycle:
         try:
             a = r.store.create(r.agent.name, task["id"], r.agent.harness, task.get("title", ""),
                                   mode=mode, cap_rearm=rearm["id"] if rearm else None,
-                                  queue_order=queue_trace)
+                                  queue_order=queue_trace, work_class=work_class)
         except sqlite3.IntegrityError:
             self._call("_turn_end", self._gate_coord().turn_end, task["id"], mode, None, gate, "not-started")
             return False
