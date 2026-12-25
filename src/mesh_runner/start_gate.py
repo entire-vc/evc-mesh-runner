@@ -102,8 +102,8 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
                 self._gate_task_only = True
                 if phase == "admit":
                     # The reservation may already be consumed. Carry its release receipt.
-                    gate.update({key: fresh[key] for key in ("RES_ADMITTED", "RES_CONSUMED", "RES_GENERATION")
-                                 if key in fresh})
+                    release_keys = ("RES_ADMITTED", "RES_CONSUMED", "RES_GENERATION", "RES_RELAY_SERVER_PIN")
+                    gate.update({key: fresh[key] for key in release_keys if key in fresh})
                 else:
                     gate.update(fresh)
                 reason = str(exc) if isinstance(exc, ops_review.Refused) else "ops review authority unreadable"

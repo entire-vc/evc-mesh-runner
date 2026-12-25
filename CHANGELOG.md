@@ -1,3 +1,7 @@
+## 0.2.266 — 2026-12-25
+
+- **Preserve the relay server pin when an ops review blocks a start after admission.** The end hook and its retries can release the exact writer reservation.
+
 ## 0.2.265 — 2026-12-25
 
 - Large Codex PRE-CHANGE reviews now keep only the overflow in thread history and send the rest in the review turn, reducing the risk of losing source and diff content to pre-turn compaction.
