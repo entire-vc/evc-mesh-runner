@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -230,6 +231,117 @@ base = "{self.agent.repos[0].base}"
         self.assertIs(builder.adapter, untouched[1])
         self.assertNotIn(builder.agent.name, runner._wake_gen)
 
+    def pinned_profiles(self):
+        codex, acp = self.profile_configs()
+
+        def helper(name):
+            return json.dumps([sys.executable, "-c", f"print('RELOAD_TEST={name}')"])
+
+        codex = codex.replace('harness = "codex"', f'''harness = "codex"
+default_effort = "medium"
+escalate_effort = "high"
+human_gate_flag_holds = false
+env_command = {helper("native-env")}''')
+        acp = acp.replace('harness = "acp"', f'''harness = "acp"
+gitlab_username = "other"
+env_command = {helper("docker-env")}''')
+        self.path.write_text(codex)
+        pin = self.path.with_suffix(".toml.profile-pair")
+        pin.write_text("".join(hashlib.sha256(s.encode()).hexdigest() + "\n" for s in (codex, acp)))
+        pin.chmod(0o600)
+        return codex, acp
+
+    def test_pinned_profile_round_trip(self):
+        codex, acp = self.pinned_profiles()
+        runner = self.idle_runner()
+        old = runner.cfg
+        approved = config.load(self.path, source_raw=acp.encode())
+        pair = runner.config_reload.profile_pair
+        self.assertEqual(config_reload.restart_fields(old, approved, profile_pair=pair), [])
+        self.assertEqual(config_reload.restart_fields(approved, old, profile_pair=pair, rollback=True), [])
+        self.assertIn("agents.other.env_command", config_reload.restart_fields(approved, old, profile_pair=pair))
+        self.assertEqual(config_reload.restart_fields(old, approved),
+                         ["agents.other.env_command", "agents.other.policy"])
+        for field in ("inline_env", "declared_env"):
+            with self.subTest(field=field):
+                agent = replace(approved.agents[1], **{field: {"FIXTURE": "changed"}})
+                changed = replace(approved, agents=[approved.agents[0], agent])
+                self.assertIn("agents.other." + field, config_reload.restart_fields(old, changed, profile_pair=pair))
+        neighbor, lane = runner.agents
+        untouched = neighbor.agent
+        initial = config_receipt.digest(runner.cfg)
+        self.reload_config(runner, acp)
+        self.assertIn("docker-env", lane.agent.env_command[-1])
+        self.assertTrue(lane.agent.policy.human_gate)
+        self.assertEqual((lane.agent.default_effort, lane.agent.escalate_effort), ("", ""))
+        self.reload_config(runner, codex)
+        self.assertIn("native-env", lane.agent.env_command[-1])
+        self.assertFalse(lane.agent.policy.human_gate)
+        self.assertEqual((lane.agent.default_effort, lane.agent.escalate_effort), ("medium", "high"))
+        self.assertEqual(self.status()["receipt"]["cfg_sha256"], initial)
+        self.assertIs(neighbor.agent, untouched)
+
+    def test_profile_pair_is_fixed_at_start_and_requires_exact_bytes(self):
+        codex, acp = self.pinned_profiles()
+        runner = self.idle_runner()
+        lane = runner.agents[1]
+        pin = self.path.with_suffix(".toml.profile-pair")
+        altered = acp.replace("docker-env", "different-env")
+        pin.write_text("".join(hashlib.sha256(s.encode()).hexdigest() + "\n" for s in (codex, altered)))
+        for source in (altered, acp + "\n"):
+            self.path.write_text(source)
+            signal.raise_signal(signal.SIGHUP)
+            self.tick_ok(runner)
+            self.assertIn("agents.other.env_command", self.status()["pending_restart_fields"])
+            self.assertIn("native-env", lane.agent.env_command[-1])
+        self.reload_config(runner, acp)
+        self.path.write_text(codex + "\n")
+        signal.raise_signal(signal.SIGHUP)
+        self.tick_ok(runner)
+        self.assertIn("agents.other.policy", self.status()["pending_restart_fields"])
+        self.assertIn("docker-env", lane.agent.env_command[-1])
+        self.reload_config(runner, codex)
+
+    def test_profile_pair_requires_private_startup_pin(self):
+        codex, acp = self.pinned_profiles()
+        pin = self.path.with_suffix(".toml.profile-pair")
+        read = config_reload_admission.read_profile_pair
+        digest = hashlib.sha256(codex.encode()).hexdigest()
+        self.assertIsNotNone(read(self.path, digest))
+        self.assertIsNone(read(self.path, hashlib.sha256(acp.encode()).hexdigest()))
+        pin.chmod(0o644)
+        self.assertIsNone(read(self.path, digest))
+        pin.chmod(0o600)
+        pin.write_text(pin.read_text() + "\n")
+        self.assertIsNone(read(self.path, digest))
+        pin.unlink()
+        self.assertIsNone(read(self.path, digest))
+
+    def test_profile_pair_keeps_protected_sources_and_policy(self):
+        codex, acp = self.pinned_profiles()
+        old = codex.encode()
+        new = acp.replace('gitlab_username = "other"', 'gitlab_username = "different"').encode()
+        pair = tuple(hashlib.sha256(s).hexdigest() for s in (old, new))
+        self.assertIn("agents.other.gitlab_username",
+                      config_reload_admission.protected_changes(old, new, profile_pair=pair))
+        for field in ('env_file = "/fixture/env"', 'key_env = "OTHER"', 'skip_labels = ["changed"]',
+                      'identity = ["Test", "a@example.test"]', 'unknown_option = true'):
+            with self.subTest(field=field):
+                new = acp.replace('harness = "acp"', 'harness = "acp"\n' + field).encode()
+                pair = tuple(hashlib.sha256(s).hexdigest() for s in (old, new))
+                protected = config_reload_admission.protected_changes(old, new, profile_pair=pair)
+                self.assertIn("agents.other." + field.split()[0], protected)
+        new = acp.replace("FAKE_CALLS", "OTHER_CALLS").encode()
+        pair = tuple(hashlib.sha256(s).hexdigest() for s in (old, new))
+        self.assertIn("agents.other.env.FAKE_CALLS",
+                      config_reload_admission.protected_changes(old, new, profile_pair=pair))
+        old, new = (s.replace(b"[[agents]]", b"[runner.lane_write_boundary]\n[[agents]]", 1)
+                    for s in (old, acp.encode()))
+        pair = tuple(hashlib.sha256(s).hexdigest() for s in (old, new))
+        protected = config_reload_admission.protected_changes(old, new, profile_pair=pair)
+        self.assertIn("agents.other.harness", protected)
+        self.assertIn("agents.other.env_command", protected)
+
     def test_profile_switch_cannot_rebind_existing_clone(self):
         codex, acp = self.profile_configs()
         self.path.write_text(codex)
@@ -328,7 +440,7 @@ base = {json.dumps(str(self.agent.repos[0].base))}
         self.assertIs(builder.adapter, untouched[1])
 
     def test_active_turn_keeps_its_adapter_until_settled(self):
-        codex, acp = self.profile_configs()
+        codex, acp = self.pinned_profiles()
         self.path.write_text(codex)
         runner = self.idle_runner()
         lane = runner.agents[1]
@@ -350,7 +462,8 @@ base = {json.dumps(str(self.agent.repos[0].base))}
             signal.raise_signal(signal.SIGHUP)
             self.tick_ok(runner)
             status = self.status()
-            self.assertEqual(status["pending_restart_fields"], ["agents.other.identity"])
+            self.assertEqual(status["pending_restart_fields"],
+                             ["agents.other.env_command", "agents.other.identity", "agents.other.policy"])
             details = status["config_reload"]
             self.assertEqual(details["loaded_source_sha256"], hashlib.sha256(codex.encode()).hexdigest())
             self.assertEqual(details["observed_source_sha256"], hashlib.sha256(changed.encode()).hexdigest())
@@ -360,6 +473,8 @@ base = {json.dumps(str(self.agent.repos[0].base))}
             self.reload_config(runner, acp, applying=["other"])
             self.assertIs(lane.agent, old[0])
             self.assertIs(lane.adapter, old[1])
+            self.assertIn("native-env", lane.agent.env_command[-1])
+            self.assertFalse(lane.agent.policy.human_gate)
             self.assertEqual(lane.launch_mode, "interactive")
             self.assertEqual(lane.preamble, "native")
             self.assertEqual(set(lane.alt_adapters), {"claude", "agy"})
@@ -378,6 +493,8 @@ base = {json.dumps(str(self.agent.repos[0].base))}
         self.tick_ok(runner)
         self.assertEqual(lane.store.get(attempt.id).state, "completed")
         self.assertEqual(lane.adapter.name, "acp")
+        self.assertIn("docker-env", lane.agent.env_command[-1])
+        self.assertTrue(lane.agent.policy.human_gate)
         self.assertEqual(self.status()["config_reload"]["applying_lanes"], [])
         self.assertEqual(lane.launch_mode, "headless")
         self.assertEqual(lane.alt_adapters, {})

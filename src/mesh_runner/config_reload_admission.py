@@ -1,8 +1,10 @@
 """Protected TOML comparison shared by the standalone guard and the supervisor."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import stat
 import tomllib
 from dataclasses import dataclass, field
@@ -12,7 +14,9 @@ AGENT_MUTABLE = frozenset({"args", "max_parallel", "paused"})
 HARNESS_SWITCH = frozenset({
     "harness", "acp", "binary", "api_optin", "codex_profile", "launch_mode",
     "profile_dir", "preamble_file", "start_gate_command", "on_limit_command", "turn_end_command",
+    "default_effort", "escalate_effort",
 })
+ProfilePair = tuple[str, str]
 _REPO_FIELDS = frozenset({"name", "base", "max_slots", "remote", "branch"})
 _INVENTORY_FIELDS = _REPO_FIELDS | {"provider", "host", "project_path", "pool_alias_of"}
 _MISSING = object()
@@ -45,6 +49,30 @@ class AcceptedReload:
         if value != result.receipt(plan, loaded_sha256):
             raise ValueError("reload receipt mismatch")
         return result
+
+
+def read_profile_pair(path: Path, loaded: str) -> ProfilePair | None:
+    """Read the operator's two full-file pins once, at supervisor startup."""
+    pin = path.with_name(path.name + ".profile-pair")
+    try:
+        fd = os.open(pin, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                return None
+            data = stream.read(131)
+    except OSError:
+        return None
+    match = re.fullmatch(rb"([0-9a-f]{64})\n([0-9a-f]{64})\n?", data)
+    if match is None:
+        return None
+    first, second = (part.decode("ascii") for part in match.groups())
+    return (first, second) if first == loaded and first != second else None
+
+
+def pinned_switch(pair: ProfilePair | None, old: str, new: str, rollback: bool) -> bool:
+    return pair is not None and pair == ((new, old) if rollback else (old, new))
 
 
 def _same(old, new) -> bool:
@@ -102,13 +130,19 @@ def harness_fields(before: str, after: str) -> frozenset[str]:
     return frozenset()
 
 
-def protected_changes(previous: bytes, candidate: bytes, *, rollback: bool = False) -> set[str]:
+def protected_changes(previous: bytes, candidate: bytes, *, rollback: bool = False,
+                      profile_pair: ProfilePair | None = None) -> set[str]:
     old, new = (tomllib.loads(data.decode()) for data in (previous, candidate))
     result = _changed(old, new, skip={"agents", "repositories"})
     boundary = "lane_write_boundary" in old.get("runner", {})
     before, after = (_named(doc.get("agents", [])) for doc in (old, new))
     if list(before) != list(after):
         result.add("agents")
+    pinned = (not boundary and profile_pair is not None
+              and sum(before[name].get("harness") != after[name].get("harness")
+                      for name in before.keys() & after.keys()) == 1
+              and pinned_switch(profile_pair, hashlib.sha256(previous).hexdigest(),
+                                hashlib.sha256(candidate).hexdigest(), rollback))
     for name in before.keys() & after.keys():
         path = f"agents.{name}"
         a, b = before[name], after[name]
@@ -123,14 +157,19 @@ def protected_changes(previous: bytes, candidate: bytes, *, rollback: bool = Fal
                     and isinstance(a.get("acp"), dict) and isinstance(b.get("acp"), dict)):
                 mutable = frozenset({"acp"})
                 result.update(_changed(a["acp"], b["acp"], f"{path}.acp", skip={"model"}))
+        if pinned and mutable == HARNESS_SWITCH and b.get("harness") == ("codex" if rollback else "acp"):
+            mutable |= {"env_command", "human_gate_flag_holds"}
+            # An explicit spelling of AgentConfig's default preserves the GitLab identity.
+            if a.get("gitlab_username", name.lower()) == b.get("gitlab_username", name.lower()):
+                mutable |= {"gitlab_username"}
         result.update(_changed(a, b, path, skip=AGENT_MUTABLE | mutable | {"repos", "alt"}))
         # A dedicated ACP profile may narrow its lane list. The host inventory
         # and the clone identity of every retained entry remain pinned.
-        activating = mutable == HARNESS_SWITCH and b.get("harness") == "acp"
+        activating = "harness" in mutable and b.get("harness") == "acp"
         result.update(_repos(a.get("repos", []), b.get("repos", []), f"{path}.repos",
                              allow_removal=rollback or activating))
         a_routes, b_routes = a.get("alt", {}), b.get("alt", {})
-        if mutable == HARNESS_SWITCH and (not b_routes or (rollback and not a_routes)):
+        if "harness" in mutable and (not b_routes or (rollback and not a_routes)):
             # ACP has no alternates. Only the exact previous snapshot may restore them.
             continue
         for harness in a_routes.keys() ^ b_routes.keys():

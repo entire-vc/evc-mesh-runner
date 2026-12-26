@@ -1,3 +1,7 @@
+## 0.2.269 — 2026-12-26
+
+- **Pin a Codex and ACP profile pair for hot reload.** On an unguarded host, a private startup file can authorize an exact switch and rollback of the environment helper and human gate for one lane. The permission is off by default. See [Config receipt](docs/config-receipt.md#pinning-a-codex-and-acp-profile-pair).
+
 ## 0.2.268 — 2026-12-26
 
 - **Retry unconfirmed releases after a refused resume.** The runner records the reservation and cleanup pin before calling the end hook. It blocks another start or overflow attempt for the card until the hook confirms the release.
