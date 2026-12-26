@@ -179,6 +179,29 @@ class DecisionLifecycle(Bench):
         r.effects.reconcile_decisions()
         self.assertEqual(mesh.category(mesh.tasks[wait['request']['id']]), 'done')
 
+    def test_addressee_retires_a_generated_request_after_source_completion(self):
+        r, mesh, source, attempt, wait = self.setup_question()
+        request = mesh.tasks[wait["request"]["id"]]
+        request["assignee_id"] = r.agent_id
+        mesh.set_category(source["id"], "done")
+        # The recipient has no need for the asker's local wait record.
+        r.publish_skips()
+        self.assertEqual(mesh.category(request), "done")
+        self.assertIn(source["id"], mesh.comment_log[request["id"]][0]["body"])
+
+    def test_terminal_source_respects_independent_gate_and_links_source_after_clearance(self):
+        r, mesh, source, attempt, wait = self.setup_question()
+        request = mesh.tasks[wait["request"]["id"]]
+        request["human_gate"] = True
+        mesh.set_category(source["id"], "done")
+        r.effects.close_terminal_decision(attempt)
+        self.assertEqual(mesh.category(request), "todo")
+        self.assertNotIn(request["id"], mesh.comment_log)
+        request["human_gate"] = False
+        r.effects.reconcile_decisions()
+        self.assertEqual(mesh.category(request), "done")
+        self.assertIn(f"https://mesh.test/t/{source['id']}", mesh.comment_log[request["id"]][0]["body"])
+
     def test_reconciliation_limits_source_checks_per_pass_and_heartbeat(self):
         r, mesh, source, attempt, wait = self.setup_question()
         record = r.effects._decision(source['id'])

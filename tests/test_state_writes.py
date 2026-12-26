@@ -111,6 +111,7 @@ class AttemptStateMachinePassesThrough(unittest.TestCase):
         names = {lifecycle.STARTING: "to_starting", lifecycle.RUNNING: "to_running", lifecycle.WAITING: "to_waiting",
                  lifecycle.READY: "to_ready", lifecycle.UNKNOWN: "to_unknown", lifecycle.COMPLETED: "to_completed",
                  lifecycle.ARCHIVED_UNKNOWN: "to_archived_unknown",
+                 lifecycle.ARCHIVED_LANE: "to_archived_lane",
                  lifecycle.FAILED: "to_failed", lifecycle.ABORTED: "to_aborted",
                  lifecycle.ABORTED_NOTIFIED: "to_aborted_notified"}
         self.assertEqual(set(names), set(lifecycle.STATES))

@@ -10,7 +10,7 @@ from pathlib import Path
 import test_interactive_spawn_gate as shared
 from test_runner import Bench
 from fakes import FakeMesh, task
-from mesh_runner import interactive
+from mesh_runner import interactive, op_resolve
 from mesh_runner.adapters.base import group_alive, interrupt_group, read_events
 from mesh_runner.adapters.codex import CodexAdapter
 
@@ -80,6 +80,8 @@ class CodexDeliveryRecovery(shared.InteractiveSpawnGate):
             r.tick()
             a = r.store.get(key)
             self.assertEqual(a.state, 'unknown')
+            marker = op_resolve.path(r.cfg.state_dir, key)
+            self.assertTrue(marker.exists())
             self.assert_pending(r, a)
             self.assertEqual(self.starts(), 1)
             events_path = directory / (key + '.events.jsonl')
@@ -105,6 +107,7 @@ class CodexDeliveryRecovery(shared.InteractiveSpawnGate):
             r.settle_finished()
             done = r.store.get(key)
             self.assertEqual((done.state, done.turns), ('ready', 2))
+            self.assertFalse(marker.exists())
             self.assertNotIn('interactive_prompt_intent', done.wait)
             for field, value in self.pending.items():
                 self.assertNotIn(field, done.wait)

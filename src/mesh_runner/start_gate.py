@@ -4,7 +4,7 @@ import logging
 import sqlite3
 import time
 
-from . import access_recovery, delivery_resolution, ops_review
+from . import access_recovery, delivery_resolution, ops_review, prechange_handoff
 from .adapters.neurohub import WORK_ELIGIBLE_VAR
 from .limit_routing import ReleasedAdmission
 from .mesh import MeshError
@@ -41,11 +41,11 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
         self._gate_task_only = False
         self._gate_pool_held = ""
         self._gate_quota_refusal = None
-    if phase in ("reserve", "admit") and (delivery_hold := delivery_resolution.pending_reason(
+    if phase in ("reserve", "admit", prechange_handoff.CHECK) and (delivery_hold := delivery_resolution.pending_reason(
             self.store, task_id, own_launch=attempt.id if attempt is not None else "")):
         self._gate_task_only = True
         return delivery_hold, gate
-    if phase in ("reserve", "admit") and access_recovery.held(self.store, self.agent.name, task_id):
+    if phase in ("reserve", "admit", prechange_handoff.CHECK) and access_recovery.held(self.store, self.agent.name, task_id):
         self._gate_task_only = True
         return access_recovery.REASON, gate
     quota_required = phase in ("reserve", "admit") and (require_capacity or self._quota_admission_required(attempt))
@@ -56,6 +56,9 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
     )
     prechange_required = prechange_status == "yes"
     if not self.agent.start_gate_command:
+        if phase == prechange_handoff.CHECK or prechange_handoff.eligible(self, task_id, mode, phase):
+            self._gate_task_only = True
+            return "PRE-CHANGE handoff requires a start gate", {}
         if prechange_status == "unknown":
             self._gate_task_only = True
             return prechange_reason or "prechange task state unavailable", gate
@@ -93,6 +96,10 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
         if rc != 0 and implementation is not None:
             self._gate_implementations[task_id] = implementation
     if rc == 0:
+        reply = prechange_handoff.gate_reply(self, phase, task_id, mode, attempt, gate, out, err)
+        if reply is not None:
+            self._gate_task_only = bool(reply[0])
+            return reply
         fresh = self._kv(out)
         if phase in ("reserve", "admit"):
             try:

@@ -73,12 +73,23 @@ exact rollback. The exact changed paths appear in the top-level
 requires a restart. After correcting a rejected file or atomically restoring the previous file,
 send `SIGHUP` again.
 
+On an unguarded host with a supervisor configured to restart the runner on clean exit,
+send `SIGHUP` for a restart-only change and let the runner exit on its own. The runner
+pauses starts and resumes across all lanes while it settles active turns. A held attempt
+with a stopped writer can survive the restart. A direct service restart can signal the
+workers before this drain finishes.
+
+The drain deadline is 600 seconds after admission closes. At the deadline the runner keeps its current snapshot
+and reopens admission. Send another `SIGHUP` to retry. Restoring the accepted file and
+sending `SIGHUP` cancels the drain. Guarded changes still require startup admission.
+
 | `config_reload` field | meaning |
 |---|---|
 | `trigger` | `sighup` when this process has installed the reload signal handler |
 | `observed_source_sha256` | SHA-256 of the most recently examined file bytes, including a rejected file |
 | `loaded_source_sha256` | SHA-256 of the file bytes accepted by the process |
 | `applying_lanes` | lanes that still need to apply the accepted snapshot |
+| `restart_drain` | `draining` while turns settle, `ready` before supervisor restart, `timed_out` after deferral or `superseded` when the staged bytes changed during the drain |
 | `repository_conflict_lanes` | lanes that retained their snapshot because a pool name is registered to a different clone, when present |
 | `error` | validation or read error type, when present |
 

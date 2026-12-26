@@ -153,6 +153,36 @@ class CardEdgeNarrowed(Bench):
     flow = CardEdgeRemoved.flow
     """An owner narrowed the WAIT edge task_done -> deployed (AC2/AC5 audit 07.11)."""
 
+    def assert_closed_target(self, status):
+        r, a, t, g = self.flow(lambda t, g: [typed_row(t['id'], g['id'], 'deployed', False)])
+        g['status_category'] = status
+        r._wake_one(a)
+        ready = r.store.get(a.id)
+        self.assertEqual(ready.state, 'ready')
+        self.assertIn(status, ready.wake_text)
+        self.assertIn('unconfirmed', ready.wake_text)
+
+    def test_closed_target_releases_unmet_typed_wait_without_claiming_delivery(self):
+        self.assert_closed_target('done')
+
+    def test_cancelled_target_releases_unmet_typed_wait(self):
+        self.assert_closed_target('cancelled')
+
+    def test_satisfied_edge_wakes_despite_another_blocker(self):
+        r, a, t, g = self.flow(lambda t, g: [
+            typed_row(t['id'], g['id'], 'deployed', True),
+            edge_row(t['id'], task(4)['id'], 'e2')])
+        r._wake_one(a)
+        self.assertEqual(r.store.get(a.id).state, 'ready')
+        self.assertIn('typed condition deployed', r.store.get(a.id).wake_text)
+
+    def test_conflicting_typed_verdicts_keep_the_wait(self):
+        r, a, t, g = self.flow(lambda t, g: [
+            typed_row(t['id'], g['id'], 'deployed', True),
+            typed_row(t['id'], g['id'], 'deployed', False, 'e2')])
+        r._wake_one(a)
+        self.assertEqual(r.store.get(a.id).state, 'waiting')
+
     def test_satisfied_typed_condition_wakes_same_attempt_once_target_open(self):
         r, a, t, g = self.flow(lambda t, g: [typed_row(t['id'], g['id'], 'deployed', True)])
         r._wake_one(a)

@@ -62,6 +62,16 @@ def sole_dependency(rows: dict, task_id: str, target: str, *, allow_satisfied: b
     return edge
 
 
+def observation_edges(rows: dict, task_id: str) -> list[dict] | None:
+    """Distinct IDs permit exact cleanup, but duplicate predicates make observation ambiguous."""
+    outgoing = readable_outgoing(rows, task_id)
+    if outgoing is None:
+        return None
+    predicates = {(edge["depends_on_task_id"], edge["dependency_type"], edge["condition"])
+                  for edge in outgoing}
+    return outgoing if len(predicates) == len(outgoing) else None
+
+
 def blocks_stale_observation(rows: dict, task_id: str, target: str) -> bool:
     """An absent newer declaration grants no authority to ignore formal edges.
 
@@ -71,20 +81,10 @@ def blocks_stale_observation(rows: dict, task_id: str, target: str) -> bool:
     the current target (other blockers beside it do not retire the target).
     Unsupported or ambiguous edges preserve WAIT.
     """
-    outgoing = readable_outgoing(rows, task_id)
+    outgoing = observation_edges(rows, task_id)
     if outgoing is None:
         return True
-    # Validate even informational links before excluding them: malformed,
-    # foreign, unknown or duplicate rows must not weaken the guard.
-    edges = []
-    seen_semantic = set()
-    for edge in outgoing:
-        semantic = (edge["depends_on_task_id"], edge["dependency_type"], edge["condition"])
-        if semantic in seen_semantic:
-            return True
-        seen_semantic.add(semantic)
-        if edge["dependency_type"] == "blocks":
-            edges.append(edge)
+    edges = [edge for edge in outgoing if edge["dependency_type"] == "blocks"]
     # Mesh's explicit verdict releases known conditions, including deployment
     # and acceptance. This only admits the ordinary observer, not a wake or
     # retarget; unknown/false verdicts still require the task_done-only path.
@@ -126,38 +126,20 @@ def removed_wait_edge(rows: dict, wait: dict, task_id: str) -> str | None:
 _TYPED_CONDITIONS = tuple(c for c in _DEPENDENCY_CONDITIONS if c != "task_done")
 
 
-def satisfied_wait_edge(rows: dict, wait: dict, task_id: str) -> dict | None:
-    """The edge this exact WAIT created, if its owner narrowed it to a typed condition and
-    Mesh itself reports that edge released. For artifact_published this is not necessarily
-    result evidence: callers must distinguish released_by before describing the wake.
-
-    Fails closed (None) on an unreadable/paginated/malformed edge set, on an edge that is not
-    ours (id, task, blocks, target prefix), on a non-boolean verdict and on an unsatisfied
-    one. The target's own state is not consulted: the typed condition, not task_done,
-    is what was asked for."""
+def typed_wait_edge(rows: dict, wait: dict, task_id: str) -> dict | None:
+    """Match the exact observed block in a complete, well-formed dependency set."""
     # ``edge``: created by this WAIT; ``observe_edge``: an existing operator-shaped edge it only watches.
     edge_id, target = wait.get("edge") or wait.get("observe_edge"), wait.get("target")
     if not isinstance(edge_id, str) or not edge_id or not isinstance(target, str):
         return None
-    if (not isinstance(rows, dict) or not isinstance(rows.get("outgoing"), list)
-            or rows.get("has_more") or rows.get("next")):
+    outgoing = observation_edges(rows, task_id)
+    if outgoing is None:
         return None
-    found, seen = None, set()
-    for edge in rows["outgoing"]:
-        if not isinstance(edge, dict) or not isinstance(edge.get("id"), str) or edge["id"] in seen:
-            return None
-        seen.add(edge["id"])
-        if edge["id"] == edge_id:
-            found = edge
-    if found is None:
+    found = next((edge for edge in outgoing if edge["id"] == edge_id), None)
+    if not found or found["dependency_type"] != "blocks" or found["condition"] not in _TYPED_CONDITIONS:
         return None
     destination = found.get("depends_on_task_id")
-    if (found.get("task_id") != task_id or found.get("dependency_type") != "blocks"
-            or found.get("condition") not in _TYPED_CONDITIONS
-            or found.get("condition_satisfied") is not True
-            or not isinstance(destination, str)
-            or not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', destination)
-            or destination == task_id or destination[:8] != target
+    if (destination[:8] != target
             or (wait.get("target_id") and wait["target_id"] != destination)):
         return None
     return found

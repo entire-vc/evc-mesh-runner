@@ -203,6 +203,22 @@ base = "{self.agent.repos[0].base}"
         self.assertEqual(details["observed_source_sha256"], digest)
         self.assertEqual(status["receipt"]["cfg_sha256"], config_receipt.digest(config.load(self.path)))
 
+    def test_accepted_reload_reconciles_absent_lanes(self):
+        key = self.root / "mesh-key"
+        key.write_text("fixture-key")
+        key.chmod(0o600)
+        runner = Runner(config.load(self.path))
+        self.addCleanup(runner._lock.close)
+        self.addCleanup(runner.store.close)
+        self._runners = runner.agents.copy()
+        a = runner.store.create("moved", "old-task", "claude")
+        runner.store.update(a, state="waiting")
+        self.path.write_text(self.toml(changed=True))
+        runner.config_reload.requested = True
+        config_reload.poll_runner(runner)
+        self.assertTrue(runner.cfg.agents[1].paused)
+        self.assertEqual(runner.store.get(a.id).state, "archived-lane")
+
     def test_full_profile_round_trip(self):
         codex, acp = self.profile_configs()
         self.path.write_text(codex)
@@ -890,6 +906,81 @@ provenance_socket = {json.dumps(str(root / "operator/sock"))}
         self.assertEqual(worker_pool.registered_repo("extra").base, clone)
         self.assertEqual(resumed.pool.release("fixture-attempt"), [])
         self.assertEqual([(row["path"], row["state"]) for row in resumed.pool.rows()], [(str(slot), "free")])
+
+    def test_restart_drains_running_turn_and_blocks_new_work_on_other_lanes(self):
+        card, queued = task(1), task(2)
+        gate = self.root / "gate"
+        write_replies(self.replies, {card["id"][:8]: slow(f"GATE:{gate}:", mesh_turn("finish", to="done"))})
+        runner = self.idle_runner()
+        builder, other = runner.agents
+        # Mesh and the harness are external boundaries.
+        builder.mesh, builder.adapter = FakeMesh([card]), self.adapter
+        builder.cats = StatusCategories(builder.mesh)
+        other.adapter = self.adapter
+        other.cats = StatusCategories(other.mesh)
+        stop = threading.Event()
+        thread = threading.Thread(target=runner.run_forever, args=(stop,))
+        thread.start()
+        try:
+            self.until(gate.with_suffix(".started").exists)
+            self.until((self.cfg.state_dir / "status.json").exists)
+            self.path.write_text(self.toml(runner="interactive_max_sessions = 12\n"
+                                           "interactive_fast_reserve_sessions = 2\nlong_max_slots = 1"))
+            signal.raise_signal(signal.SIGHUP)
+            self.until(lambda: self.status()["config_reload"].get("restart_drain") == "draining")
+            other.mesh.tasks[queued["id"]] = queued
+            before = runner._tick_done["other"]
+            runner.wake(["other"])
+            self.until(lambda: runner._tick_done["other"] > before)
+            self.assertTrue(thread.is_alive())
+            self.assertFalse(runner.store.on_task(queued["id"]))
+            gate.with_suffix(".released").touch()
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(self.status()["config_reload"]["restart_drain"], "ready")
+            self.assertFalse(runner.store.by_state("builder", ("running", "starting", "unknown")))
+            self.assertFalse(runner.store.on_task(queued["id"]))
+        finally:
+            gate.with_suffix(".released").touch()
+            stop.set()
+            thread.join(timeout=15)
+
+    def test_restart_timeout_defers_restart_and_reopens_admission(self):
+        runner = self.idle_runner()
+        lane = runner.agents[0]
+        lane.store.create("builder", task(1)["id"], "claude")
+        self.path.write_text(self.toml(runner="long_max_slots = 1"))
+        signal.raise_signal(signal.SIGHUP)
+        with patch("mesh_runner.config_reload.time.monotonic", return_value=100):
+            self.assertFalse(config_reload.poll_runner(runner))
+            for agent in runner.agents:
+                config_reload.sync_lane(runner, agent)
+            self.assertTrue(lane.paused())
+        with patch("mesh_runner.config_reload.time.monotonic", return_value=699):
+            self.assertFalse(config_reload.poll_runner(runner))
+            self.assertTrue(lane.paused())
+        with patch("mesh_runner.config_reload.time.monotonic", return_value=700):
+            self.assertFalse(config_reload.poll_runner(runner))
+            self.assertFalse(config_reload.poll_runner(runner))
+        self.assertFalse(lane.paused())
+        runner.write_status([])
+        self.assertEqual(self.status()["config_reload"]["restart_drain"], "timed_out")
+        self.assertEqual(self.status()["pending_restart_fields"], ["long_max_slots"])
+
+    def test_restoring_config_cancels_drain_and_leaves_operator_pause_intact(self):
+        runner = self.idle_runner()
+        builder, other = runner.agents
+        self.path.write_text(self.toml(runner="long_max_slots = 1"))
+        signal.raise_signal(signal.SIGHUP)
+        self.assertFalse(config_reload.poll_runner(runner))
+        self.assertTrue(builder.paused())
+        self.assertTrue(other.paused())
+        self.path.write_text(self.toml(changed=True))
+        signal.raise_signal(signal.SIGHUP)
+        self.tick_ok(runner)
+        self.assertFalse(builder.paused())
+        self.assertTrue(other.paused())
+        self.assertNotIn("restart_drain", self.status()["config_reload"])
 
     def test_running_attempt_survives_reload_on_another_lane(self):
         card = task(1)

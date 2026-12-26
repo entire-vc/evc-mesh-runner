@@ -60,8 +60,10 @@ from . import (
     native_result_rebind,
     op_pause,
     operator_alert,
+    prechange_handoff,
     prestart_hold,
     progress,
+    queue_cleanup,
     queue_order,
     queue_wait,
     rendezvous_requests,
@@ -293,6 +295,8 @@ class AgentRunner:
         self.alt_adapters = self._launch_alternates(agent, self.launch_mode)
         self._routed_harness = agent.harness
         self._config_reload_draining = False
+        self._restart_drain = None
+        self._drain_seen = None
         self._api_routed = ""                    # the API profile the last env read routed to (api_mode)
         self.gitlab = gitlab
         self.env = runner_env.agent_env(agent)
@@ -428,6 +432,7 @@ class AgentRunner:
         self._backoff_inputs: dict[str, tuple[float, dict]] = {}
         self._backoff_checked: dict[str, tuple[float, float, bool]] = {}   # task -> (deadline, mono, changed)
         self._skips_due = 0.0
+        self.queue_cleanup = queue_cleanup.QueueCleanup()
         self._review_assignment_waits: dict[str, dict] = {}  # fresher task detail than the queue feed
         self._queue_seen: tuple[int, str] | None = None
         self._start_error = ""
@@ -476,7 +481,7 @@ class AgentRunner:
         """Operator pause: config ``paused`` or any operation token under <state_dir>/pause.d (see
         op_pause; the old marker <state_dir>/pause/<agent> became the token ``legacy-pause-file`` at start
         and is read only where that failed). Paused agents start and resume nothing; waits are still tracked."""
-        return self._name_paused(self.agent)
+        return self._restart_drain is not None or self._name_paused(self.agent)
 
     def _name_paused(self, agent: AgentConfig) -> bool:
         return (agent.paused or op_pause.any_token(self.cfg.state_dir, agent.name)
@@ -804,8 +809,8 @@ class AgentRunner:
     def _pending_checkout(self, a: Attempt) -> tuple[str, str] | None:
         return _coord_for(self, "ws").pending_checkout(a)
 
-    def _acquire(self, a: Attempt, *, fresh_once: bool = False) -> bool:
-        return _coord_for(self, "ws").acquire(a, fresh_once=fresh_once)
+    def _acquire(self, a: Attempt, *, fresh_once: bool = False, replay_only: bool = False) -> bool:
+        return _coord_for(self, "ws").acquire(a, fresh_once=fresh_once, replay_only=replay_only)
 
     def _finish(self, a: Attempt, state: str, note: str = "", report: bool = False,
                 lock_lost: bool = False, emit: bool = True) -> None:
@@ -1917,6 +1922,11 @@ class AgentRunner:
         self.owners.replace_for(self.agent.name, mine)   # Mesh events name a task; this says whose it is
         return out
 
+    def queued_candidates(self) -> list[dict]:
+        """Only live queue passes may write. Planning and resume lookups use the read-only feed."""
+        tasks = self.candidates()
+        return self.queue_cleanup.filter(self, tasks) if self.cfg.mesh_effects else tasks
+
     def _source_review_candidates(self, held: set[str]) -> list[dict]:
         return _coord_for(self, "review").source_review_candidates(held)
 
@@ -2268,6 +2278,7 @@ class AgentRunner:
             self._sync_profile_cap()
         progress.ready()          # the cap is known: a lane without a row of its own publishes one now
         source_review.manifest_review.advertise(self)
+        prechange_handoff.reconcile(self)
         self.heartbeat()
         progress.step("releases")
         self.retry_releases()
@@ -2298,7 +2309,8 @@ class AgentRunner:
         mention_replay.consume(self)
         self.deliver_mentions()
         # Drain the old adapter without admitting another turn on it.
-        room = 0 if self._config_reload_draining else self.cap() - self.store.active_count(self.agent.name)
+        draining = self._config_reload_draining or self._restart_drain is not None
+        room = 0 if draining else self.cap() - self.store.active_count(self.agent.name)
         self._claim_ramp(room)
         self._step("resume")
         prioritize = work_slots.prioritize_fast(self)
@@ -2335,7 +2347,7 @@ class AgentRunner:
             return
         self._skips_due = time.monotonic() + SKIP_EVERY.total_seconds()
         try:
-            tasks = [t for t in self.candidates() if t.get("_mode") != source_review.MODE]
+            tasks = [t for t in self.queued_candidates() if t.get("_mode") != source_review.MODE]
         except MeshError as e:
             log.warning("%s: skip states: %s", self.agent.name, e)
             return
@@ -2649,6 +2661,7 @@ class Runner:
         # rows and fence can remain in this registry without disabling others.
         for agent in cfg.agents:
             lane_admission.preflight(self.store, cfg, agent)
+        self.reconcile_lanes()
         github = GitHub(cfg.github_token, cfg.github_api_url, cfg.github_orgs) if (cfg.github_orgs or cfg.github_token) else None
         gitlab = GitLab(cfg.gitlab_url, cfg.gitlab_token, github) if (cfg.gitlab_url or github) else None
         # one sqlite connection per agent: each agent ticks in its own thread (run_forever)
@@ -2736,6 +2749,13 @@ class Runner:
         while time.monotonic() < end and (self._wake_gen.get(name, 0) == gen or time.monotonic() < not_before):
             if stop.wait(min(0.5, max(0.0, end - time.monotonic()))):
                 return
+
+    def reconcile_lanes(self) -> None:
+        if self._lock is None:
+            return
+        count = self.store.archive_absent_lanes({agent.name for agent in self.cfg.agents})
+        if count:
+            log.info("archived %d attempts of lanes absent from this host", count)
 
     def tick(self) -> list[dict]:
         config_reload.poll_runner(self)
@@ -3075,7 +3095,8 @@ class Runner:
         try:
             self._await_first_rows(stop)
             while not stop.is_set():
-                config_reload.poll_runner(self)
+                if config_reload.poll_runner(self):
+                    break
                 self._prune_ignored_if_due()
                 self.roots.refresh_if_due()
                 self.write_status(self.snapshot())

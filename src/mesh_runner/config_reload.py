@@ -16,11 +16,13 @@ from . import (
     lane_write_policy, launch_guard, native_result_config, prompt, runner_env,
 )
 from .workspace import WorkspaceError
+from .adapters.base import group_alive
 
 log = logging.getLogger(__name__)
 
 _SIGHUP_WAKE = b"\x01"
 _STOP_WAKE = b"\x02"
+RESTART_DRAIN_SECONDS = 600
 
 _AGENT_FIELDS = frozenset({
     "args", "repos", "max_parallel", "paused", "env_file", "env_command",
@@ -179,6 +181,9 @@ class Reload:
                         self.profile_pair = config_reload_admission.read_profile_pair(self.path, self.loaded_sha256)
         self.previous_sha256: str | None = None
         self.pending_restart_fields: list[str] = []
+        self.restart_requested = False
+        self.restart_deadline: float | None = None
+        self.restart_state = ""
         self.error = ""
         self.requested = False
         rfd, wfd = os.pipe()
@@ -254,6 +259,7 @@ class Reload:
         log.info("Config reload requires restart: %s", ", ".join(self.pending_restart_fields))
 
     def poll(self, active: config.RunnerConfig, store) -> config.RunnerConfig | None:
+        self.restart_requested = False
         drained = _drain_pipe(self._wake_rfd)
         saw_sighup = _SIGHUP_WAKE in drained
         if self.path is None or not (self.requested or saw_sighup):
@@ -327,6 +333,9 @@ class Reload:
             return None
 
         if pending:
+            # Only a successfully parsed, unguarded candidate may request a
+            # supervisor restart. Admission refusals above remain operator-only.
+            self.restart_requested = guarded is None and active.lane_write_boundary is None
             return self._restart_required(pending)
         self.error = ""
         self.pending_restart_fields = []
@@ -344,6 +353,8 @@ def wait_runner(runner, stop: threading.Event, timeout: float) -> None:
     if reload is None:
         stop.wait(timeout)
         return
+    if reload.restart_deadline is not None:
+        timeout = min(timeout, max(0, reload.restart_deadline - time.monotonic()))
     reload.wait(stop, timeout)
 
 
@@ -357,14 +368,62 @@ def _needs_apply(lane, cfg: config.RunnerConfig, agent: config.AgentConfig) -> b
     return lane.lane_repos != lane.access.lane_repos(agent.repos, cfg.host_repositories)
 
 
-def poll_runner(runner) -> None:
+def _set_drain(runner, deadline: float | None, state: str) -> None:
+    reload = runner.config_reload
+    reload.restart_deadline = deadline
+    reload.restart_state = state
+    for lane in runner.agents:
+        lane._restart_drain = deadline
+    runner.wake([lane.agent.name for lane in runner.agents])
+
+
+def _restart_ready(runner) -> bool:
+    reload = runner.config_reload
+    deadline = reload.restart_deadline
+    if deadline is None:
+        return False
+    if time.monotonic() >= deadline:
+        log.warning("Config restart deferred after drain timeout; send SIGHUP to retry")
+        _set_drain(runner, None, "timed_out")
+        return False
+    # Each lane must cross a tick boundary after admission closed. A tick already
+    # inside a start could otherwise register its attempt after an empty snapshot.
+    for lane in runner.agents:
+        if lane._drain_seen != deadline:
+            return False
+        if runner.store.by_state(lane.agent.name, ("starting", "running")):
+            return False
+        for held in runner.store.by_state(lane.agent.name, ("unknown",)):
+            if held.pid and group_alive(held.pid, held.stamp):
+                return False
+    # A staged replacement during the drain needs a fresh reload decision.
+    try:
+        unchanged = hashlib.sha256(reload.path.read_bytes()).hexdigest() == reload.observed_sha256
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        _set_drain(runner, None, "superseded")
+        return False
+    reload.restart_state = "ready"
+    log.info("Config restart drain complete; exiting for supervisor restart")
+    return True
+
+
+def poll_runner(runner) -> bool:
     reload = getattr(runner, "config_reload", None)
     if reload is None:
-        return
+        return False
     previous = runner.cfg
     candidate = reload.poll(previous, runner.store)
+    if reload.restart_requested and reload.restart_deadline is None:
+        _set_drain(runner, time.monotonic() + RESTART_DRAIN_SECONDS, "draining")
+    if (reload.pending_restart_fields and reload.restart_state
+            and "lane_write_boundary" not in reload.pending_restart_fields):
+        return _restart_ready(runner)
+    if reload.restart_state:
+        _set_drain(runner, None, "")
     if candidate is None:
-        return
+        return False
     # Keep state owned by the process and per-turn routing on unchanged lane objects.
     candidate._native_paths = native_result_config.state(previous)
     candidate.headless_route_pins = previous.headless_route_pins
@@ -375,9 +434,11 @@ def poll_runner(runner) -> None:
     candidate.agents = [old if same_agent_config(old, new) else new
                         for old, new in zip(previous.agents, candidate.agents)]
     runner.cfg = candidate
+    runner.reconcile_lanes()
     by_name = {agent.name: agent for agent in candidate.agents}
     runner.wake([lane.agent.name for lane in runner.agents
                  if _needs_apply(lane, candidate, by_name[lane.agent.name])])
+    return False
 
 
 def _update_adapter_args(adapter, args: list[str]) -> None:
@@ -457,7 +518,10 @@ def sync_lane(runner, lane) -> None:
     if reload is None or reload.path is None:
         return
     cfg = runner.cfg
-    if not getattr(lane, "_is_agent_runner", False) or lane.cfg is cfg:
+    if not getattr(lane, "_is_agent_runner", False):
+        return
+    lane._drain_seen = lane._restart_drain
+    if lane.cfg is cfg:
         return
     agent = next(agent for agent in cfg.agents if agent.name == lane.agent.name)
     changing_adapter = lane.agent.harness != agent.harness or lane.agent.acp != agent.acp
@@ -497,6 +561,8 @@ def add_status(runner, status: dict) -> None:
     }
     if reload.signal_installed:
         details["trigger"] = "sighup"
+    if reload.restart_state:
+        details["restart_drain"] = reload.restart_state
     if reload.error:
         details["error"] = reload.error
     if conflicts:

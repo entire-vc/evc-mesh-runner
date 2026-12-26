@@ -35,6 +35,7 @@ from . import (
     queue_wait,
     recovery_wait,
     shared_result_wait,
+    source_review,
     stall_wait,
     task_env_hold,
     waiting_worktrees,
@@ -216,12 +217,28 @@ class WakeDispatcher:
                 r._guard(current, "workspace-suspend", r._suspend_waiting)
         # Storage maintenance must not depend on admission: pause, memory,
         # capacity, auth or checkout holds can bypass _resume_one entirely.
-        # The existing helper reads ownership only after its opt-in hold timer.
+        # A timed lease defers the ownership read until its hold expires.
         for a in r.store.by_state(r.agent.name, ("ready",)):
             if mono - r._last_wake_check.get(a.id, 0) < r.cfg.wake_poll_seconds:
                 continue
             r._last_wake_check[a.id] = mono
-            r._guard(a, "ready-workspace-suspend", r._suspend_held_ready)
+            r._guard(a, "ready-workspace-suspend", self.reconcile_ready)
+
+    def reconcile_ready(self, a: Attempt) -> None:
+        """Admission may be paused indefinitely. Check closure before any resume gate."""
+        r = self.runner
+        task = r._coord("ws").suspend_held_ready(a, reconcile=True)
+        if not a.wait.get("interactive_prompt_intent"):
+            self.retire_closed(a, task)
+
+    def retire_closed(self, a: Attempt, task: dict | None) -> bool:
+        r = self.runner
+        if (not task or task.get("id") != a.task_id or a.mode == source_review.MODE
+                or r.cats.category(task) not in ("done", "cancelled")):
+            return False
+        queue_wait.cancel(r.store, a)
+        r._finish(a, "completed", f"task closed while {a.state}")
+        return True
 
     def gmail_reader(self):
         r = self.runner
@@ -741,14 +758,8 @@ class WakeDispatcher:
         return True
 
     def wake_satisfied_card_edge(self, a: Attempt, task: dict) -> bool:
-        """The edge this card WAIT created was narrowed by its owner to a typed condition
-        (access_ready/contract_ready/artifact_published/shipped/deployed/accepted) and Mesh
-        reports that edge released: wake the same attempt once. Publication evidence and
-        closure without a result get distinct notes. The target's own
-        state is deliberately not read: a typed condition is satisfied before the card closes, and a
-        closed target is the ordinary observer's wake; both end in the one waiting->ready CAS, so
-        whichever comes first is the single wake. Only Mesh's own projection counts (never prose, an LLM or another edge);
-        an unsatisfied, unknown, foreign or revoked verdict wakes nothing."""
+        """A typed verdict releases this wait independently of sibling blockers.
+        For an unmet condition, only a confirmed terminal target ends the wait."""
         r = self.runner
         if a.state != "waiting" or not (a.wait.get("edge") or a.wait.get("observe_edge")):
             return False
@@ -756,7 +767,7 @@ class WakeDispatcher:
             rows = r.mesh.dependencies(a.task_id)
         except MeshError:
             return False
-        edge = card_wait_reconcile.satisfied_wait_edge(rows, a.wait, a.task_id)
+        edge = card_wait_reconcile.typed_wait_edge(rows, a.wait, a.task_id)
         if not edge:
             return False
         key = f"card_edge_satisfied:{a.id}:{edge['id']}:{edge['condition']}"
@@ -764,17 +775,31 @@ class WakeDispatcher:
             return False
         expected = copy.deepcopy(a.wait)
         wait = copy.deepcopy(expected)
-        event = card_wait.legacy_edge_event(wait, edge)
+        if edge["condition_satisfied"]:
+            event = card_wait.legacy_edge_event(wait, edge)
+        else:
+            if edge.get("released_by"):
+                return False                         # contradictory projection
+            target = r._task(edge["depends_on_task_id"])
+            if not target or target.get("id") != edge["depends_on_task_id"]:
+                return False
+            status = r.cats.category(target)
+            if status not in ("done", "cancelled"):
+                return False
+            event = (f"card #{wait['target']} closed ({status}) with {edge['condition']} unconfirmed. "
+                     "Read its closing comment and decide the next step.")
 
         def still_satisfied():
             try:
-                again = card_wait_reconcile.satisfied_wait_edge(
+                again = card_wait_reconcile.typed_wait_edge(
                     r.mesh.dependencies(a.task_id), expected, a.task_id)
-                return (bool(again) and again["id"] == edge["id"] and again["condition"] == edge["condition"]
-                        and card_wait.legacy_edge_event(expected, again) == event)
+                return again == edge
             except MeshError:
                 return False
-        if r.life.to_ready(a, marks={key: edge["id"]}, expect="waiting", expect_wait=expected,
+        marks_out = {key: edge["id"]}
+        if edge["condition_satisfied"]:
+            marks_out.update(runner_env.MET_WAKE_MARK.as_mark(a.id))
+        if r.life.to_ready(a, marks=marks_out, expect="waiting", expect_wait=expected,
                            validate=still_satisfied, wait=wait, wake_text=prompts.wake_prompt(task, event)):
             r.emit("wake", a, event="card edge released", condition=edge["condition"])
         return True
@@ -837,7 +862,12 @@ class WakeDispatcher:
         cause = ""
         with observation_budget.observe(r.cfg.wake_budget_seconds) as obs:
             try:
-                self._call("_wake_one", self.wake_one, a)
+                if a.wait.get("kind") == "shared_result" and r.cfg.shared_result_waits is not True:
+                    # Check only the card lifecycle while the result observer is disabled.
+                    if not r._maintenance_held(a):
+                        self.retire_closed(a, r._task(a.task_id))
+                else:
+                    self._call("_wake_one", self.wake_one, a)
             except Exception as e:                       # noqa: BLE001 - classified below
                 if not observation_budget.classify(e):
                     raise
@@ -1338,6 +1368,8 @@ class WakeDispatcher:
         if a.wait.get("kind") == "result" and not named_result_wait.current(r, a, a.wait):
             return
         task = r._task(a.task_id)
+        if self.retire_closed(a, task):
+            return
         review_merge = None
         if not r._still_ours(task, a.mode):
             merge = r._coord("merge")
@@ -1408,11 +1440,11 @@ class WakeDispatcher:
             if self._call("_wake_prep_generation", self.wake_prep_generation, a, task, comments):
                 return
             target_held = self._call("_reconcile_card_wait", self.reconcile_card_wait, a, task, comments)
-            if not target_held:
-                if self._call("_wake_removed_card_edge", self.wake_removed_card_edge, a, task):
-                    return
-                if self._call("_wake_satisfied_card_edge", self.wake_satisfied_card_edge, a, task):
-                    return
+            if not target_held and self._call("_wake_removed_card_edge", self.wake_removed_card_edge, a, task):
+                return
+            # A sibling blocker holds the generic observer, not this exact edge's verdict.
+            if self._call("_wake_satisfied_card_edge", self.wake_satisfied_card_edge, a, task):
+                return
         if a.mode == "work" and a.wait.get("kind") == "time":
             try:
                 source = r._queue_source(task, time.time())

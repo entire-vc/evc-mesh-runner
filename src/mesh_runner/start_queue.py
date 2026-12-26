@@ -43,7 +43,7 @@ def start_new(runner, room: int, *, resume_ordinary: bool = False) -> int:
     passed_over: list[str] = []
     runner._ship_declared.clear()
     candidates = (single_start.recovery_candidates(runner, permissions) if paused
-                  else ((task, None) for task in runner.candidates()))
+                  else ((task, None) for task in runner.queued_candidates()))
     limits = work_slots.Limits.for_lane(runner)
     if work_slots.prioritize_fast(runner):
         candidates = sorted(candidates, key=lambda pair: work_slots.for_task(runner, pair[0]) != "fast")

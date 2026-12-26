@@ -31,29 +31,31 @@ from __future__ import annotations
 STARTING, RUNNING, WAITING, READY, UNKNOWN = "starting", "running", "waiting", "ready", "unknown"
 COMPLETED, FAILED, ABORTED, ABORTED_NOTIFIED = "completed", "failed", "aborted", "aborted-notified"
 ARCHIVED_UNKNOWN = "archived-unknown"
+ARCHIVED_LANE = "archived-lane"
 
 LIVE = (STARTING, RUNNING, WAITING, READY, UNKNOWN)
-ENDED = (COMPLETED, FAILED, ABORTED, ABORTED_NOTIFIED, ARCHIVED_UNKNOWN)
+ENDED = (COMPLETED, FAILED, ABORTED, ABORTED_NOTIFIED, ARCHIVED_UNKNOWN, ARCHIVED_LANE)
 STATES = LIVE + ENDED
 
 # from -> the states it may change to. A state may always be written again unchanged (a refresh of the row).
 TRANSITIONS: dict[str, frozenset[str]] = {
     # reserved, process spawned or about to be: the turn begins, the start is held and retried later,
     # the spawn outcome is unknown, the task is gone before the first turn, or the start is refused
-    STARTING: frozenset({RUNNING, READY, UNKNOWN, COMPLETED, FAILED, ABORTED}),
+    STARTING: frozenset({RUNNING, READY, UNKNOWN, COMPLETED, FAILED, ABORTED, ARCHIVED_LANE}),
     # a turn runs: it ends in a wait, in "continue" (ready), with the task gone, in a give-up,
     # or with a delivery whose outcome cannot be established; or the native binary could not be
     # executed after the launch was registered, so the turn never began and the start is held again
-    RUNNING: frozenset({WAITING, READY, UNKNOWN, COMPLETED, FAILED, STARTING}),
+    RUNNING: frozenset({WAITING, READY, UNKNOWN, COMPLETED, FAILED, STARTING, ARCHIVED_LANE}),
     # parked on an event: the event arrives, the task leaves the lane, the wait is given up, the attempt
     # is withdrawn before it ever resumes, or a registration turns out unresolvable
-    WAITING: frozenset({READY, RUNNING, UNKNOWN, COMPLETED, FAILED, ABORTED}),
+    WAITING: frozenset({READY, RUNNING, UNKNOWN, COMPLETED, FAILED, ABORTED, ARCHIVED_LANE}),
     # wake condition met: resumed (directly, or through a fresh spawn), parked again without a turn,
     # gone, given up, or a resume delivery left unknown
-    READY: frozenset({RUNNING, STARTING, WAITING, UNKNOWN, COMPLETED, FAILED, ABORTED}),
+    READY: frozenset({RUNNING, STARTING, WAITING, UNKNOWN, COMPLETED, FAILED, ABORTED, ARCHIVED_LANE}),
     # unknown delivery: reconciled to ready (retry) or to a turn that did begin, or ended
     UNKNOWN: frozenset({READY, RUNNING, WAITING, COMPLETED, FAILED, ABORTED, ARCHIVED_UNKNOWN}),
     ARCHIVED_UNKNOWN: frozenset(),
+    ARCHIVED_LANE: frozenset(),
     # ended. The one move after an end is the bookkeeping mark that its abort notice was posted.
     ABORTED: frozenset({ABORTED_NOTIFIED}),
     ABORTED_NOTIFIED: frozenset(),
@@ -144,6 +146,10 @@ class AttemptStateMachine:
     def to_archived_unknown(self, a, marks: dict[str, str] | None = None, **changes) -> bool:
         """Retire the stopped writer's slot while preserving unresolved delivery evidence."""
         return self.to(a, ARCHIVED_UNKNOWN, marks, **changes)
+
+    def to_archived_lane(self, a, marks: dict[str, str] | None = None, **changes) -> bool:
+        """Retire an inactive local row when its lane is no longer configured here."""
+        return self.to(a, ARCHIVED_LANE, marks, **changes)
 
     def to_completed(self, a, marks: dict[str, str] | None = None, **changes) -> bool:
         """End: the task left the agent's working statuses."""

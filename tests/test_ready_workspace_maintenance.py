@@ -59,6 +59,16 @@ class ReadyMaintenance(Bench):
             self.assertEqual(task.call_count, 1)
         self.assertEqual(r.pool.leased_to(a.id), [])
 
+    def test_closed_card_uses_the_aged_lease_ownership_read(self):
+        r, a = self.ready()
+        self.age(r, a)
+        r.mesh.set_category(a.task_id, 'done')
+        with patch.object(r, '_task', wraps=r._task) as task:
+            r.check_wakes()
+            task.assert_called_once_with(a.task_id)
+        self.assertEqual(r.store.get(a.id).state, 'completed')
+        self.assertEqual(r.pool.leased_to(a.id), [])
+
     def test_unknown_owner_retries_only_at_poll_boundary_and_restart_restores(self):
         r, a = self.ready()
         self.age(r, a)

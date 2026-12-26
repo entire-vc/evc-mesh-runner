@@ -701,6 +701,7 @@ class RunnerConfig:
     # (MESH_CHAT_TOKEN_FILE), never the agent key; empty = the session gets no Mesh MCP from the runner
     chat_mcp_command: tuple = ()
     chat_mcp_url: str = ""                  # MESH_API_URL for it; empty = [runner] mesh_url
+    chat_agy_guard_sha256: str = ""          # optional pin of the sole PreToolUse guard in config/hooks.json
     # side services run as their own processes (`mesh-runner service <name>`), supervised by `run`; empty =
     # every service is a thread of the runner, as before (top-level key, see service_process.py)
     service_processes: tuple = ()
@@ -1140,6 +1141,14 @@ def _session_metadata(section):
         return parse_settings(section or {}, read_secret)
     except ValueError as e:
         raise ConfigError(str(e)) from None
+
+
+def _chat_agy_guard_sha256(value) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ConfigError("[chat] agy_guard_sha256 must be a lowercase SHA-256 digest")
+    return value
 
 
 def _chat_workspace(value) -> str:
@@ -1625,6 +1634,7 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         chat_workspace=_chat_workspace(chat.get("chat_workspace", "none")),
         chat_mcp_command=_string_list(chat.get("mcp_command"), "[chat] mcp_command", ()),
         chat_mcp_url=str(chat.get("mcp_url") or ""),
+        chat_agy_guard_sha256=_chat_agy_guard_sha256(chat.get("agy_guard_sha256")),
         gitlab_url=gl.get("base_url", ""),
         gitlab_token=read_secret(gl.get("token_file"), gl.get("token_env"), "gitlab token")
         if gl.get("base_url") else "",

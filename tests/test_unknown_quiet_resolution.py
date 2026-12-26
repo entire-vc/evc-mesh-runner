@@ -181,6 +181,57 @@ class TakenThenFailed(UnknownAfterPaste):
 
     PHASE = "accepted"
 
+    def test_instruction_survives_restart_and_requires_an_operator_decision(self):
+        self.r.settle_finished()
+        marker = op_resolve.path(self.cfg.state_dir, self.a.id)
+        instructions = marker.read_text()
+        self.assertIn("prompt-taken-session-failed", instructions)
+        self.assertIn(f"/t/{self.t['id']}", instructions)
+        self.assertIn("native", instructions)
+        self.assertIn("operator", instructions)
+        self.assertNotIn(self.intent["token"], instructions)
+        self.assertIsNone(op_resolve.read(self.cfg.state_dir, self.a.id))
+        restarted = self.runner(self.mesh)
+        restarted.settle_finished()
+        self.assertEqual(restarted.store.get(self.a.id).state, "unknown")
+        self.assertEqual(marker.read_text(), instructions)
+        self.assertEqual(calls(self.calls), [])
+        marker.write_text("operator checked this turn\n")
+        restarted.settle_finished()
+        self.assertEqual(restarted.store.get(self.a.id).state, "completed")
+        self.assertFalse(marker.exists())
+
+    def test_missing_instruction_is_repaired_without_repeating_the_alert(self):
+        self.r.settle_finished()
+        marker = op_resolve.path(self.cfg.state_dir, self.a.id)
+        marker.unlink(missing_ok=True)
+        self.runner(self.mesh).settle_finished()
+        self.assertTrue(marker.exists())
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_existing_decision_survives_unknown_transition(self):
+        marker = op_resolve.path(self.cfg.state_dir, self.a.id)
+        marker.parent.mkdir()
+        marker.write_text("operator checked this turn\n")
+        self.r.settle_finished()
+        self.assertEqual(marker.read_text(), "operator checked this turn\n")
+        self.r.settle_finished()
+        self.assertEqual(self.r.store.get(self.a.id).state, "completed")
+
+    def test_late_exact_ack_resumes_the_original_attempt(self):
+        super().test_late_exact_ack_resumes_the_original_attempt()
+        self.assertFalse(op_resolve.path(self.cfg.state_dir, self.a.id).exists())
+
+    def test_failed_instruction_write_cannot_commit_unknown(self):
+        directory = self.cfg.state_dir / "resolve.d"
+        directory.touch()
+        self.r.settle_finished()
+        self.assertEqual(self.r.store.get(self.a.id).state, "running")
+        directory.unlink()
+        self.r.settle_finished()
+        self.assertEqual(self.r.store.get(self.a.id).state, "unknown")
+        self.assertTrue(op_resolve.path(self.cfg.state_dir, self.a.id).exists())
+
     def test_unknown_signals_once_and_explains_itself(self):
         for _ in range(3):
             self.r.settle_finished()

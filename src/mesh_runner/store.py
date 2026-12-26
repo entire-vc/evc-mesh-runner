@@ -15,6 +15,7 @@ States (the changes between them are one table: ``lifecycle.TRANSITIONS``):
     failed     gave up (no outcome, repeated crashes); workspace kept for a human
     unknown    process outcome cannot be established; counts as occupied
     aborted    never started (checkout refused, no workspace); nothing to clean up
+    archived-lane  lane absent from this host; history kept, no remote effects
 """
 from __future__ import annotations
 
@@ -404,6 +405,34 @@ class Store:
     def by_state(self, agent: str, states: tuple[str, ...]) -> list[Attempt]:
         q = f"SELECT * FROM attempts WHERE agent=? AND state IN ({','.join('?' * len(states))}) ORDER BY created_at"
         return [self._row(r) for r in self.db.execute(q, (agent, *states))]
+
+    def archive_absent_lanes(self, configured: set[str]) -> int:
+        """Only the registry owner calls this, with the accepted host inventory.
+
+        A migrated lane may have an active wait on another host. Keep its local
+        history intact and never resolve its Mesh wait or release its checkout.
+        """
+        from .adapters.base import group_alive
+        from .maintenance import ensure, held
+
+        if not configured:
+            return 0
+        states = ("starting", "running", "waiting", "ready")
+        rows = self.db.execute("SELECT * FROM attempts WHERE state IN (?,?,?,?)", states).fetchall()
+        ensure(self)
+        life = lifecycle.AttemptStateMachine(self)
+        count = 0
+        for row in rows:
+            if row["agent"] in configured:
+                continue
+            a = self._row(row)
+            if a.wait.get("interactive_prompt_intent") or group_alive(a.pid, a.stamp):
+                continue
+            if life.to_archived_lane(a, marks={}, expect=a.state, expect_wait=a.wait,
+                                     validate=lambda: not held(self, attempt=a.id),
+                                     note=f"lane absent from local configuration (was {a.state})"):
+                count += 1
+        return count
 
     def terminal_with_intent(self, agent: str) -> list[Attempt]:
         """Ended attempts that still carry a prompt-delivery intent (candidates for proven retirement)."""

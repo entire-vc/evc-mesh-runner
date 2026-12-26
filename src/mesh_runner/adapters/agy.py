@@ -54,6 +54,7 @@ pending prompt is kept, never a quota). Without admission commands every start i
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 import os
 import re
@@ -125,6 +126,34 @@ def _settings(permissions: dict) -> str:
 
 def gemini_dir(env: dict) -> Path:
     return Path(env.get("AGY_HOME") or env.get("HOME") or Path.home()) / ".gemini"
+
+
+def _check_chat_guard(config: Path, expected: str) -> None:
+    """Only an explicitly pinned, single catch-all PreToolUse command may run in a chat."""
+    path = config / "hooks.json"
+    if not expected:
+        if path.exists() or path.is_symlink():
+            raise ValueError("unapproved agy hooks")
+        return
+    if any(p.is_symlink() for p in (config.parent, config, path)):
+        raise ValueError("symlinked agy guard")
+    if not path.is_file():
+        raise ValueError("missing agy guard")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("agy guard changed")
+    try:
+        group, = json.loads(raw).values()
+        rule, = group["PreToolUse"]
+        hook, = rule["hooks"]
+        command = hook["command"]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError("invalid agy chat guard") from None
+    if (set(group) != {"enabled", "PreToolUse"} or group["enabled"] is not True
+            or set(rule) != {"matcher", "hooks"} or rule["matcher"] != "*"
+            or set(hook) - {"type", "command", "timeout"} or hook.get("type") != "command"
+            or not isinstance(command, str) or not command.strip()):
+        raise ValueError("invalid agy chat guard")
 
 
 def transcript_path(session_id: str, env: dict) -> Path | None:
@@ -322,7 +351,7 @@ class AgyAdapter(Adapter):
         # The scoped launch also disables slash expansion (/learn) and denies file writes.
         return env
 
-    def chat_profile(self, env: dict) -> None:
+    def chat_profile(self, env: dict, *, guard_sha256: str = "") -> None:
         """Check customizations that agy loads from outside the chat workspace."""
         args = iter(_drop(self.extra_args, ("--settings",)))
         for arg in args:
@@ -333,6 +362,7 @@ class AgyAdapter(Adapter):
             if not value or value.startswith("-"):
                 raise NotImplementedError("agy flag has no value")
         global_cfg = gemini_dir(env) / "config"
+        _check_chat_guard(global_cfg, guard_sha256)
         try:
             raw = (global_cfg / "mcp_config.json").read_text()
         except FileNotFoundError:
@@ -343,7 +373,7 @@ class AgyAdapter(Adapter):
         servers = config.get("mcpServers", {})
         if (not isinstance(servers, dict) or
                 any(not isinstance(server, dict) or server.get("disabled") is not True for server in servers.values()) or
-                (global_cfg / "hooks.json").exists() or (global_cfg / "plugins.json").exists() or
+                (global_cfg / "plugins.json").exists() or
                 any((global_cfg / "plugins").glob("*/plugin.json"))):
             raise NotImplementedError("agy profile has shared tool customizations")
 
