@@ -1,3 +1,15 @@
+## 0.2.274 — 2026-12-26
+
+- **The runner retires orphaned decision and mention requests.** It checks assigned work cards against their source and links the closed source in a comment. A human gate or an active checkout protects the request.
+- **Test fixtures have a 48-hour lifetime.** The `fixture` label opts into automatic cancellation. The `smoke` label and bracketed fixture or smoke markers in legacy titles prompt a reminder to the assignee.
+- **Agent Chat can use a required agy guard.** Operators can pin a single reviewed `PreToolUse` guard with `[chat] agy_guard_sha256`. The default refuses hook files. See [Harness agy](docs/harness-agy.md).
+- A scoped PRE-CHANGE recovery can return a task to its owner through a single fenced handoff. The start gate must confirm the same snapshot before and after checkout. The runner reconciles a lost response from the typed outcome and current assignment.
+- **Drain active turns before a configuration restart.** On an unguarded host, a validated restart-only reload pauses admission until all lanes finish their active turns. The runner then exits for its supervisor to restart it. If the drain reaches 600 seconds, the runner resumes admission under the old configuration and waits for another SIGHUP.
+- **Keep recovery instructions for a prompt taken by a failed session.** The runner writes the task link, reason and recovery steps to `resolve.d/<attempt_id>` before committing the delivery hold. The blank first line preserves the hold until native evidence or an explicit operator decision resolves it.
+- **The runner reconciles orphaned attempts and card waits.** Startup and accepted configuration
+  reloads archive inactive attempts from absent lanes as `archived-lane`. Local observers retire
+  closed cards and resume typed waits when their condition is met or the target closes.
+
 ## 0.2.273 — 2026-12-26
 
 - ACP routing accepts a single exact GitLab job name or an array of names in `routing_verifier_job`. Names can include spaces and shard suffixes such as `test:backend 1/3`. A script failure in any listed job on the current MR head can trigger escalation.

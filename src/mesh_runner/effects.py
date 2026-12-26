@@ -46,7 +46,7 @@ import time
 import uuid
 from urllib.parse import unquote, urlsplit
 
-from . import answer_desk, card_wait_reconcile, marks, outcome, runner_env
+from . import answer_desk, card_wait_reconcile, marks, outcome, queue_cleanup, runner_env
 from .mesh import MeshClient, MeshError, automation_comment
 from .blocking_path import BlockingPath, Budget
 
@@ -1500,7 +1500,7 @@ class Effects:
                 task = self.mesh.task(task_id)
                 task = task.get("task", task)
                 if self.cats.category(task) in ("done", "cancelled"):
-                    self._end_decision(task_id, record, "source task is terminal")
+                    self._end_decision(task_id, record, queue_cleanup.TERMINAL_REASON)
             except MeshError as e:
                 log.warning("%s: decision terminal check #%s: HTTP %s", self.lane, task_id[:8], e.status)
 
@@ -1521,7 +1521,7 @@ class Effects:
             log.warning("%s: decision reconcile #%s: HTTP %s", self.lane, task_id[:8], e.status)
             return
         if found:
-            why = "source task is terminal" if terminal else ""
+            why = queue_cleanup.TERMINAL_REASON if terminal else ""
             if not terminal:
                 try:
                     if self._question_still_awaited(task_id, record) is None:
@@ -1667,7 +1667,7 @@ class Effects:
             task = self.mesh.task(a.task_id)
             task = task.get("task", task)
             if self.cats.category(task) in ("done", "cancelled"):
-                self._end_decision(a.task_id, active, "source task is terminal")
+                self._end_decision(a.task_id, active, queue_cleanup.TERMINAL_REASON)
         except MeshError as e:
             log.warning("%s: decision terminal check #%s: HTTP %s", self.lane, a.task8, e.status)
 
@@ -2475,6 +2475,8 @@ class Effects:
             if self.cats.category(card) not in ("done", "cancelled"):
                 if blocked and not self._close_retry_due(blocked, card):
                     return              # still behind a gate: no write until the card changes
+                if card.get("human_gate"):
+                    return
                 if card.get("checked_out_by"):
                     # The addressee's turn on the request is still running. Closing the card under its
                     # live checkout makes its next heartbeat fail and the turn is killed. Its
@@ -2483,6 +2485,9 @@ class Effects:
                 done = next((s["id"] for s in self.mesh.statuses(req["project_id"]) if s.get("category") == "done"),
                             None)
                 if not done:
+                    return
+                terminal = why == queue_cleanup.TERMINAL_REASON
+                if terminal and (card.get("version") is None or not card.get("status_id")):
                     return
                 # Without a durable legacy identity an optional comment cannot
                 # be retried safely. Status closure still has an observable result.
@@ -2493,8 +2498,13 @@ class Effects:
                     # the terminal card status is the authoritative receipt.
                     record["close_comment_attempted"] = True
                     self._save_decision(task_id, record)
-                    self.mesh.add_comment(req["id"], f"[runner] closed: {why}", key=f"request-closed|{req['id']}")
-                self.mesh.move(req["id"], done)
+                    reason = queue_cleanup.source_reason(self.mesh, task_id) if terminal else why
+                    self.mesh.add_comment(req["id"], f"[runner] closed: {reason}", key=f"request-closed|{req['id']}")
+                if terminal:
+                    self.mesh.move(req["id"], done, expected_version=card["version"],
+                                   expected_status_id=card["status_id"])
+                else:
+                    self.mesh.move(req["id"], done)
             wait.pop("request", None)
             if blocked:
                 self._close_blocked_set(req["id"], None)

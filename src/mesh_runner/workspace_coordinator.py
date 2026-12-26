@@ -783,7 +783,7 @@ class WorkspaceCoordinator:
             return str(data["session_id"]), str(data["request_id"])
         return None
 
-    def acquire(self, a: Attempt, *, fresh_once: bool = False) -> bool:
+    def acquire(self, a: Attempt, *, fresh_once: bool = False, replay_only: bool = False) -> bool:
         """Take the Mesh checkout idempotently across a lost response.
 
         Mesh treats a repeat POST with the same holder, session_id and request_id on a live checkout
@@ -792,13 +792,15 @@ class WorkspaceCoordinator:
         written down BEFORE the request, kept on an ambiguous failure and sent again on the next
         acquire of this task, even from a later attempt. Any other answer is definitive and
         forgets it; a refused replay (the lease was released or expired) is retried once with
-        fresh ids."""
+        fresh ids. A cleanup replay is bound to this attempt and never requests fresh ids."""
         r = self.runner
         pending = self._call("_pending_checkout", self.pending_checkout, a)
+        if replay_only and (not pending or pending[0] != a.id or fresh_once):
+            return False
         if fresh_once and (pending or self._call("_read_pending", self.read_pending, a.task_id) is not None):
             return False
         flushed = False
-        for _ in range(1 if fresh_once else 3):
+        for _ in range(1 if fresh_once or replay_only else 3):
             replay = pending is not None
             session_id, request_id = pending or (a.id, str(uuid.uuid4()))
             mark_store = self._marks()
@@ -812,7 +814,7 @@ class WorkspaceCoordinator:
                                 r.agent.name, a.task8, e, request_id[:8],
                                 " for reconciliation" if fresh_once else " for replay")
                     return False                  # may exist on the server: keep the ids
-                held = self._call("_read_pending", self.read_pending, a.task_id) if e.status == 409 and not flushed and not fresh_once else None
+                held = self._call("_read_pending", self.read_pending, a.task_id) if e.status == 409 and not flushed and not fresh_once and not replay_only else None
                 if held is not None:
                     # Mesh still holds the lease whose release never got through: release it with
                     # the kept token, then ask again in this same tick.
@@ -927,19 +929,21 @@ class WorkspaceCoordinator:
                 return False
         return True
 
-    def suspend_held_ready(self, a: Attempt) -> None:
+    def suspend_held_ready(self, a: Attempt, *, reconcile: bool = False) -> dict | None:
         """Apply the existing opt-in release policy to an admission-held ready attempt.
 
         Keep readiness and the original WAIT intact. The hold clock belongs to
         this exact attempt and survives restart; checkout bookkeeping must not
-        restart it on every refused admission.
+        restart it on every refused admission. Return the ownership read for
+        closure checks. Only scheduled reconciliation needs a read without a timer.
         """
         r = self.runner
         own = r.agent.workspace_wait_release_minutes
         threshold = r.cfg.workspace_wait_release_minutes if own is None else own
-        if (threshold <= 0 or a.state != "ready" or not r.pool.leased_to(a.id)
-                or r._maintenance_held(a)):
+        if a.state != "ready" or r._maintenance_held(a):
             return
+        if threshold <= 0 or not r.pool.leased_to(a.id):
+            return r._task(a.task_id) if reconcile else None
         mark_store = self._marks(agent=a.agent)
         value = mark_store.get(runner_env.WORKSPACE_READY_HOLD_MARK, a.task_id) or {}
         started = selection_mod.parse_time(value.get("since")) if value.get("attempt") == a.id else None
@@ -950,9 +954,10 @@ class WorkspaceCoordinator:
             return
         # A hold never grants ownership. Re-read immediately before capture;
         # unknown ownership retains the source rather than releasing it.
-        if not r._still_ours(r._task(a.task_id), a.mode):
-            return
-        self._call("_suspend_waiting", self.suspend_waiting, a, requested=True)
+        task = r._task(a.task_id)
+        if r._still_ours(task, a.mode):
+            self._call("_suspend_waiting", self.suspend_waiting, a, requested=True)
+        return task
 
     def admission_drift(self, repo_name: str, *, local=False):
         """Fresh canonical config vs. the one this process runs. Only the requested repo may differ;

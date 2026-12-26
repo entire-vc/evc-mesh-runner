@@ -39,6 +39,19 @@ admission_commands = [
 refuses the start before a process runs: the pending prompt is kept and the start is retried after
 the gate hold. It is never read as a quota.
 
+## Agent Chat with a mandatory guard
+
+By default Agent Chat refuses a profile with `config/hooks.json`. If a deployment requires a
+protective hook, the operator can review the file and pin the SHA-256 of its exact bytes in
+`[chat] agy_guard_sha256`. This setting applies to every agy chat on the runner. The file must
+contain one enabled group with a single `PreToolUse` command matching `*`. A missing, changed,
+symlinked or additional hook refuses the chat before launch. The operator must verify the command
+and its dependencies. The digest covers the configuration file alone.
+
+The usual admission commands still check the routed profile before every launch. Chats keep
+read-only permissions, the scoped Mesh server and the restrictions on local memory, global MCP
+servers and plugins. Removing the pin restores the default refusal of hook files.
+
 ## Other MCP servers: `mcp_allow`
 
 ```toml

@@ -309,7 +309,7 @@ def make_plan(ar, client: ChatClient, chat_workspace: str = "none"):
                 raise ChatRefused("chat_token_unavailable", "could not issue a token for this chat")
             try:
                 env = adapter.without_local_memory(dict(env))
-                adapter.chat_profile(env)
+                adapter.chat_profile(env, guard_sha256=getattr(ar.cfg, "chat_agy_guard_sha256", ""))
             except (OSError, ValueError, NotImplementedError):
                 raise ChatRefused("chat_isolation_unsupported", "native agy cannot apply its chat profile") from None
             env.pop("MESH_AGENT_KEY", None)

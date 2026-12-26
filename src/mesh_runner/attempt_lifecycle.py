@@ -59,6 +59,7 @@ from . import neurohub_work as neurohub_work_mod
 from . import next_action
 from . import op_resolve
 from . import outcome as outcome_mod
+from . import prechange_handoff
 from . import pricing
 from . import proc_stamp as proc_stamp_mod
 from . import profile_runtime
@@ -3533,10 +3534,25 @@ class AttemptLifecycle:
                 continue               # only this protocol's pending outbox keeps its existing lease
             if a.state == "running":
                 self._call("_guard", self._gate_coord().guard, a, "fence", getattr(r, "_watch_fence", self._ws_coord().watch_fence))
-            if not a.checkout.get("token") or mono - r._last_beat.get(a.id, 0) < r.cfg.heartbeat_seconds:
+            if mono - r._last_beat.get(a.id, 0) < r.cfg.heartbeat_seconds:
                 continue
             r._last_beat[a.id] = mono
+            if not a.checkout.get("token"):
+                if a.state == "running" and a.pid and a.mode != source_review.MODE:
+                    self._call("_guard", self._gate_coord().guard, a, "heartbeat", self.check_closed_writer)
+                continue
             self._call("_guard", self._gate_coord().guard, a, "heartbeat", getattr(r, "_beat", self.beat))
+
+    def check_closed_writer(self, a: Attempt) -> None:
+        """A lost checkout must not leave a running writer outside the heartbeat check."""
+        r = self.runner
+        if not self.card_closed(a):
+            r._closed_seen.discard(a.id)
+        elif a.id not in r._closed_seen:
+            r._closed_seen.add(a.id)
+        else:
+            r.store.event(a.id, "kill", "task closed while the turn ran without a checkout")
+            self._call("_kill", self.kill, a)
 
     def beat(self, a: Attempt) -> None:
         r = self.runner
@@ -3606,7 +3622,7 @@ class AttemptLifecycle:
         r = self.runner
         try:
             task = r._task(a.task_id)
-            return bool(task) and r.cats.category(task) in ("done", "cancelled")
+            return bool(task) and task.get("id") == a.task_id and r.cats.category(task) in ("done", "cancelled")
         except MeshError:
             return None
 
@@ -3989,8 +4005,16 @@ class AttemptLifecycle:
                         r.agent.name, a.task8, harness)
         wait.pop("interactive_prompt_intent")
         wait.pop("unsent_scope_recovery", None)
-        return r.life.to_running(a, marks=marks, expect=a.state, expect_wait=a.wait,
+        changed = r.life.to_running(a, marks=marks, expect=a.state, expect_wait=a.wait,
                                     wait=wait, wake_text="", note="", source_read_at=intent["source_read_at"])
+        if changed and intent.get("resolution"):
+            op_resolve.clear_instruction(r.cfg.state_dir, a.id, delivery_recovery.TAKEN_THEN_FAILED)
+        return changed
+
+    def ensure_unknown_instruction(self, a: Attempt) -> bool:
+        cfg = self.runner.cfg
+        return op_resolve.ensure_instruction(cfg.state_dir, a.id, cfg.mesh_url, a.task_id,
+                                             delivery_recovery.TAKEN_THEN_FAILED)
 
     def reconcile_interactive_prompt(self, a: Attempt, *, settle_mesh_wait: bool = False) -> bool:
         """Reconcile the durable prompt outbox from native or Mesh evidence.
@@ -4119,7 +4143,11 @@ class AttemptLifecycle:
             return False
         if a.state != "unknown" or intent.get("resolution") != resolution:
             wait = {**a.wait, "interactive_prompt_intent": {**intent, "resolution": resolution}}
+            validate = None
+            if resolution == delivery_recovery.TAKEN_THEN_FAILED:
+                validate = lambda: self.ensure_unknown_instruction(a)
             if r.life.to_unknown(a, marks={}, expect=a.state, expect_wait=a.wait, wait=wait,
+                                 validate=validate,
                                  note="HOLD: mandatory delivery pending: " + resolution
                                       + "; native evidence or operator resolution required"):
                 r.store.event(a.id, "prompt_delivery_unknown", resolution)
@@ -4566,6 +4594,9 @@ class AttemptLifecycle:
             if a.state == "unknown" and op_resolve.read(r.cfg.state_dir, a.id) is not None:
                 self._call("_guard", self._gate_coord().guard, a, "operator-resolution", getattr(r, "_operator_resolution", self.operator_resolution))
                 return
+            if (a.state == "unknown" and
+                    a.wait["interactive_prompt_intent"].get("resolution") == delivery_recovery.TAKEN_THEN_FAILED):
+                self._call("_guard", self._gate_coord().guard, a, "resolution-instruction", self.ensure_unknown_instruction)
             self._call("_guard", self._gate_coord().guard, a, "prompt-delivery", lambda x:
                 self._call("_reconcile_interactive_prompt", self.reconcile_interactive_prompt, x, settle_mesh_wait=True) and self._call("_turn_over", self.turn_over, x) and self._call("settle", self.settle, x))
             current = r.store.get(a.id)
@@ -5729,6 +5760,8 @@ class AttemptLifecycle:
     def start_one(self, task: dict, *, overflow_retry: bool = False,
                    recovery_permission: dict | None = None) -> bool:
         r = self.runner
+        if r._restart_drain is not None:
+            return False
         ops = (recovery_permission or {}).get("ops")
         if ops:
             if overflow_retry or task.get("_mode") != "work":
@@ -5841,7 +5874,10 @@ class AttemptLifecycle:
             if mode == "review":
                 self._call("_review_gate_refused", self._review_coord().review_gate_refused, task, reason)
             return False
-        if held := self._call("_matching_pool_hold", self._gate_coord().matching_pool_hold, task["id"], gate, env_checked=False):
+        handoff = prechange_handoff.KEY in gate
+        if handoff and (scoped or overflow_retry):
+            return False
+        if not handoff and (held := self._call("_matching_pool_hold", self._gate_coord().matching_pool_hold, task["id"], gate, env_checked=False)):
             self._call("_turn_end", self._gate_coord().turn_end, task["id"], mode, None, gate, "held")
             self._call("_hold_matching_pool", self._gate_coord().hold_matching_pool, task, mode, held, gate)
             if refusal := held.get("quota_refusal"):
@@ -5855,6 +5891,8 @@ class AttemptLifecycle:
         except sqlite3.IntegrityError:
             self._call("_turn_end", self._gate_coord().turn_end, task["id"], mode, None, gate, "not-started")
             return False
+        if handoff:
+            return prechange_handoff.start(r, a, gate)
         if overflow_retry:
             r._overflow_attempt = a.id
         self._call("_remember_gate", self._gate_coord().remember_gate, a, gate)

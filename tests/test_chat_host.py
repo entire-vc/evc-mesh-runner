@@ -599,10 +599,53 @@ Path({str(pid_file)!r}).write_text(str(child.pid))
         self.assertEqual(self.mesh.acks["delete"]["result"], "done")
         self.assertEqual([path.name for path in transcripts if path.exists()], [])
 
+    def test_native_chat_admits_only_the_pinned_pre_tool_guard(self):
+        host, lane = self.host()
+        hooks = self.home / ".gemini/config/hooks.json"
+        hooks.parent.mkdir(parents=True)
+        guard = {"guard": {"enabled": True, "PreToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": "/guard", "timeout": 30}]}]}}
+        hooks.write_text(json.dumps(guard))
+        lane.cfg.chat_agy_guard_sha256 = hashlib.sha256(hooks.read_bytes()).hexdigest()
+        lane.adapter.admission_commands = [[sys.executable, "-c",
+            "import pathlib, sys; assert (pathlib.Path(sys.argv[1]) / 'config/hooks.json').is_file()",
+            "{gemini_dir}"]]
+        queued = self.mesh.queue_turn()
+        self.assertEqual(host.service.step(), 1)
+        self.assertEqual((queued["state"], queued["text"]), ("done", "OK\n"))
+        self.assertEqual(queued["events"][0]["harness"], "agy")
+        self.probe.unlink()
+
+        def refused(code="chat_isolation_unsupported"):
+            queued = self.mesh.queue_turn()
+            self.assertEqual(host.service.step(), 1)
+            self.assertEqual(queued["events"][-1]["code"], code)
+            self.assertFalse(self.probe.exists())
+
+        lane.adapter.admission_commands = [[sys.executable, "-c", "raise SystemExit(1)"]]
+        refused("agy_admission_refused")
+        lane.adapter.admission_commands = [[sys.executable, "-c", "pass"]]
+        mcp = hooks.with_name("mcp_config.json")
+        mcp.write_text(json.dumps({"mcpServers": {"shared": {"command": "/server"}}}))
+        refused()
+        mcp.unlink()
+        hooks.write_text(json.dumps(guard, indent=2))
+        refused()
+        hooks.write_text(json.dumps({**guard, "extra": guard["guard"]}))
+        lane.cfg.chat_agy_guard_sha256 = hashlib.sha256(hooks.read_bytes()).hexdigest()
+        refused()
+        hooks.unlink()
+        refused()
+        target = self.state / "guard.json"
+        target.write_text(json.dumps(guard))
+        lane.cfg.chat_agy_guard_sha256 = hashlib.sha256(target.read_bytes()).hexdigest()
+        hooks.symlink_to(target)
+        refused()
+
     def test_native_chat_refuses_global_local_memory_before_launch(self):
         host, _ = self.host()
         for path in ("GEMINI.md", "config/AGENTS.md", "config/rules/learned.md", "config/rules.json",
-                     "config/plugins.json", "config/plugins/ruleset/plugin.json"):
+                     "config/hooks.json", "config/plugins.json", "config/plugins/ruleset/plugin.json"):
             with self.subTest(path=path):
                 rule = self.home / ".gemini" / path
                 rule.parent.mkdir(parents=True, exist_ok=True)
@@ -902,6 +945,14 @@ class Cfg(unittest.TestCase):
         self.assertEqual(self.load("").chat_mcp_command, ())
         with self.assertRaises(config.ConfigError):
             self.load('[chat]\nmcp_command = "/b/mesh-mcp"\n')
+
+    def test_agy_guard_pin_is_explicit_and_validated(self):
+        self.assertEqual(self.load("").chat_agy_guard_sha256, "")
+        digest = "a" * 64
+        self.assertEqual(self.load(f'[chat]\nagy_guard_sha256 = "{digest}"').chat_agy_guard_sha256, digest)
+        for value in ('""', '"bad"', 'true'):
+            with self.assertRaises(config.ConfigError):
+                self.load(f'[chat]\nagy_guard_sha256 = {value}')
 
     def test_write_workspace_parsed_and_unknown_rejected(self):
         self.assertEqual(self.load('[chat]\nchat_workspace = "write"\n').chat_workspace, "write")

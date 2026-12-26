@@ -564,6 +564,14 @@ class MeshClient:
         out = self.request("GET", f"/tasks/{task_id}/turn-outcomes", query={"limit": limit})
         return out if isinstance(out, list) else list((out or {}).get("items") or [])
 
+    def handoff(self, task_id: str, to: str, why: str, checkout: dict, *, turn_id: str) -> None:
+        """One typed handoff under the supplied live token. Never retry a turn command."""
+        if not checkout.get("token") or not checkout.get("session_id") or not turn_id:
+            raise ValueError("handoff requires a checkout and turn identity")
+        self.request("POST", f"/tasks/{task_id}/handoff",
+                     {"to": to, "why": why, "session_id": checkout["session_id"], "turn_id": turn_id},
+                     headers=checkout_fence.headers(checkout), retry=False, strict_json=True)
+
     def active_wait(self, task_id: str, agent_id: str) -> dict | None:
         """The agent's active typed wait on the task; None when it has none."""
         try:

@@ -65,6 +65,16 @@ class Mentions(Desk):
         desk.step()
         self.assertEqual(len(mesh.created), 1)
 
+    def test_closed_source_retires_the_generated_mention_card(self):
+        mesh, r, desk, c = self.setup_mention(body="@builder: please re-check the migration")
+        r._mention(mesh.mention_rows[0], desk_fallback=True)
+        card = mesh.created[0]
+        source = mesh.mention_rows[0]["task_id"]
+        mesh.set_category(source, "done")
+        r.publish_skips()
+        self.assertEqual(mesh.category(mesh.tasks[card["id"]]), "done")
+        self.assertIn(source, mesh.comment_log[card["id"]][0]["body"])
+
     def test_a_mention_its_lane_gate_holds_goes_to_its_card(self):
         mesh, r, desk, c = self.setup_mention()
         gated(self.clock, r)

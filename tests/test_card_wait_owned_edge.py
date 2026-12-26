@@ -91,6 +91,16 @@ class TypedCardWaitEdge(TypedTurn):
     def satisfy(self, mesh, source):
         mesh.deps[source["id"]][0]["condition_satisfied"] = True     # the producer's evidence released it
 
+    def test_typed_wake_resolves_only_this_wait_as_met(self):
+        r, a, mesh, source, target = self.flow()
+        self.satisfy(mesh, source)
+        mesh.deps[source["id"]][0]["released_by"] = "evidence"
+        r._wake_budgeted(a)
+        self.assertEqual(r.store.get(a.id).state, "ready")
+        self.assertEqual([row[:3] for row in mesh.resolved], [(source["id"], "w-1", "met")])
+        r._wake_budgeted(a)
+        self.assertEqual(len(mesh.resolved), 1)
+
     def test_owned_edge_is_bound_and_removed_owner_checked_after_the_wake(self):
         """AC1, the live case: artifact_published satisfied -> wake -> the next turn's cleanup deletes
         exactly this wait's edge; the reverse wait then has no edge to close a cycle with."""

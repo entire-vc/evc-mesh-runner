@@ -48,7 +48,7 @@ from . import merge_order
 from . import neurohub_work as neurohub_work_mod
 from . import next_action
 from . import operator_alert
-from . import prechange_verdict
+from . import prechange_handoff, prechange_verdict
 from . import progress
 from . import prompt as prompts
 from . import runner_env
@@ -2551,6 +2551,8 @@ class GateCoordinator:
                    MESH_RUNNER_TASK=task_id, MESH_RUNNER_MODE=mode, MESH_RUNNER_PHASE=phase,
                    MESH_RUNNER_HARNESS=attempt.harness if attempt else r.agent.harness,
                    MESH_RUNNER_ATTEMPT=attempt.id if attempt else "")
+        if prechange_handoff.eligible(r, task_id, mode, phase):
+            env["MESH_RUNNER_PRECHANGE_HANDOFF_V1"] = "1"
         if getattr(r.agent, 'gate_owner_admission', None) and r.cfg.config_path:
             env["MESH_RUNNER_GATE_OWNER_CHECK"] = json.dumps([
                 sys.executable, str(Path(gate_owner.__file__).resolve())])
