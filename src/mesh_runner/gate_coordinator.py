@@ -2647,12 +2647,13 @@ class GateCoordinator:
             return f"account capacity: launch observation quota_blocked ({obs.reason})"
         return f"account capacity: launch observation unproven ({obs.reason})"
 
-    def run_hook(self, argv: list[str], env: dict, timeout: int) -> tuple[int, str, str]:
+    def run_hook(self, argv: list[str], env: dict, timeout: int, *, pass_fds=()) -> tuple[int, str, str]:
         """(rc, stdout, stderr); rc -1 = could not run. Own process group, killed whole
         on timeout; no stdin."""
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+                                    stderr=subprocess.PIPE, text=True, env=env, start_new_session=True,
+                                    pass_fds=pass_fds)
         except (OSError, ValueError) as e:
             return -1, "", f"{type(e).__name__}: {e}"
         try:

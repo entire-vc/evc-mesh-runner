@@ -449,15 +449,22 @@ reservation. Repeating the identical command, including concurrently,
 returns the same continuation. A changed pin, ambiguous log or unreleased
 reservation prevents a new launch.
 
-If a Codex turn started and the native account gate then refused execution, use
+If the native account gate refused execution after Codex started, use
 the identical dispatch with `--retry-interrupted-native REQUEST_SHA256` once
 the original process group has stopped and its lease is released. The failed
 request must still have its consumed reservation bound to that lease and
 its selected subscription profile. It must have no saved session, verdict or
-comment. The private JSONL must contain exactly a complete `thread.started`
-record with its thread UUID and a complete `turn.started` record. Stderr must
-be empty. Extra events, including partial output or terminal events, prevent
-this recovery.
+comment. Stderr must be empty. Extra events, including partial output or
+terminal events, prevent this recovery.
+
+For ordinary Codex execution the private JSONL must contain exactly a complete
+`thread.started` record with its thread UUID and a complete `turn.started` record.
+For an ordinary review with the recorded `codex-split-turn-v2` transport, the
+only accepted output is its canonical `thread.started` line. The split transport
+records the thread before sending the turn and writes the next event only after
+receiving a verdict. The thread record alone cannot establish whether Codex
+received the turn. Runner records `codex-split-thread-only-v1` and allows one
+retry. A second interruption of that retry requires separate recovery.
 
 For an interrupted final review, replace `--final-review-decision` with
 `--retry-interrupted-native` and the interrupted final request ID. Pass the

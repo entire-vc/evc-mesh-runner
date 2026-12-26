@@ -375,7 +375,7 @@ def _requires_release_confirmation(gate: dict) -> bool:
     """A refused admit can return a cleanup pin before it reports RES_ADMITTED."""
     return (isinstance(gate, dict) and bool(gate.get("RES_ID"))
             and (gate.get("RES_ADMITTED") == "1" or bool(gate.get("RECOVERY_BINDING"))
-                 or bool(gate.get("RES_RELAY_SERVER_PIN"))))
+                 or bool(gate.get("RES_RELAY_SERVER_PIN")) or bool(gate.get("RES_RELAY_INTENT"))))
 
 
 def overflow_requested(gate: dict | None) -> bool:

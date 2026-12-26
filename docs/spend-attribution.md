@@ -96,6 +96,29 @@ the effective account directory, the Result and the launch history. AGY admissio
 commands, workspace MCP setup and native launch use the configured kernel
 write boundary. The subscription route has no paid bridge or spend dispatch.
 
+For every start and resume Runner calls the configured start gate with
+`MESH_RUNNER_PHASE=agy-spawn` and the usual attempt, checkout and gate fields.
+The admitted server reservation must include `RES_ID`, `RES_CONSUMED=1`,
+`RES_GENERATION` matching the checkout, `RES_RELAY_SERVER_PIN` and
+`RES_RELAY_INTENT`. Runner blocks dispatch during pending release.
+
+The Board gate takes the local cleanup, route and projection locks, checks
+the current review and route, and reads the reservation from the server.
+It grants only an active `CONSUMED` reservation with the exact identity,
+generation, fence, intent, profile and unexpired receipt. It sends a single
+`AGY_SPAWN_V1` datagram over the inherited `MESH_RUNNER_AGY_LOCK_SOCKET`
+descriptor with three `SCM_RIGHTS` descriptors in order. These are the cleanup
+directory (exclusive), route lock file (shared) and projection parent directory
+(shared). The gate closes its copies without unlocking and exits zero.
+Runner holds the received
+descriptors through native handoff and checks the receipt again before input.
+
+A missing grant, failed hook or changed admission holds the turn. The ordinary
+`end` hook receives the original reservation for confirmed release and retry.
+Enable the matching Board gate before dispatching this route. To exercise
+Runner from the release source on macOS with a fixture CLI and no live review,
+run `PYTHONPATH=src:tests python3 -m unittest test_ops_review.SubscriptionSpawnTest`.
+
 ## Readback
 
 Run this from the trusted Runner environment with its configured state directory

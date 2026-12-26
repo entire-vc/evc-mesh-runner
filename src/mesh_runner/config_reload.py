@@ -449,6 +449,7 @@ def _apply_lane(lane, cfg: config.RunnerConfig, agent: config.AgentConfig) -> No
         lane.pool.repos = pool_repos
         lane._repo_hold_checked.clear()
     lane.cfg, lane.agent = cfg, agent
+    lane._cap_sync_pending = agent.max_parallel > 0
 
 
 def sync_lane(runner, lane) -> None:

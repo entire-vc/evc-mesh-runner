@@ -16,14 +16,15 @@ def load_acp_lane(**options):
 
 def write_acp_config(root, *, backend="docker", mode="build", launch="headless", extra="", harness="acp",
                      provider="neurohub", pilot_files=False, submodules="[]", mesh_fence="false",
-                     checkout_fence="true", gitlab_publish="false", reviewers="[]", cached_rate=""):
+                     checkout_fence="true", gitlab_publish="false", reviewers="[]", cached_rate="",
+                     verifier_job='"verify:app"'):
     key = root / "key"
     key.write_text("fixture")
     key.chmod(0o600)
     for name in ("routing_policy.json", "SKILL.md"):
         (root / name).write_text("fixture")
     pilot = ('routing_policy_file = "routing_policy.json"\nskill_file = "SKILL.md"\n'
-             'routing_verifier_job = "verify:app"'
+             f'routing_verifier_job = {verifier_job}'
              if pilot_files else "")
     path = root / "runner.toml"
     path.write_text(f"""

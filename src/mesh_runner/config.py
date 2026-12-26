@@ -66,8 +66,10 @@ import logging
 import math
 import os
 import re
+import socket
 import stat
 import tomllib
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -311,11 +313,7 @@ def read_secret(file: str | None, env: str | None, what: str) -> str:
     return value
 
 
-def read_env_file(path: Path | None) -> dict[str, str]:
-    """KEY=VALUE lines (optionally prefixed by ``export``); comments ignored."""
-    out: dict[str, str] = {}
-    if not path:
-        return out
+def _private_text(path: Path, limit: int = -1) -> str:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
@@ -333,7 +331,16 @@ def read_env_file(path: Path | None) -> dict[str, str]:
         os.close(fd)
         raise
     with os.fdopen(fd, "r", encoding="utf-8") as fh:
-        text = fh.read()
+        return fh.read(limit)
+
+
+def read_env_file(path: Path | None) -> dict[str, str]:
+    """KEY=VALUE lines (optionally prefixed by ``export``); comments ignored."""
+    return _env_lines(_private_text(path)) if path else {}
+
+
+def _env_lines(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -343,6 +350,69 @@ def read_env_file(path: Path | None) -> dict[str, str]:
         k, v = line.split("=", 1)
         out[k.strip()] = v.strip().strip("'\"")
     return out
+
+
+@dataclass(frozen=True)
+class TokenLedger:
+    url: str
+    host: str
+    token_file: Path | None
+    token_env: str
+    send_calls: bool = True
+    send_diagnostics: bool = True
+    timeout_seconds: float = 3.0
+    spool_max_rows: int = 1024
+    spool_max_bytes: int = 4 * 1024 * 1024
+
+    def credential(self) -> str:
+        # Resolve at delivery time so rotation needs no restart. Never serialize the token.
+        if self.token_file:
+            text = _private_text(self.token_file, 65537).strip()
+            if len(text) > 65536:
+                raise ValueError("oversized credential")
+            token = _env_lines(text).get("TOKENLEDGER_INGEST_TOKEN", text)
+        else:
+            token = os.environ.get(self.token_env, "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9._~+/-]{1,4096}=*", token) or len(token) > 4096:
+            raise ValueError("invalid credential")
+        return token
+
+
+def _tokenledger(section) -> TokenLedger | None:
+    if section is None:
+        return None
+    if not isinstance(section, dict) or section.keys() - TokenLedger.__dataclass_fields__.keys():
+        raise ConfigError("invalid [tokenledger] options")
+    url = section.get("url")
+    try:
+        parts = urlsplit(url) if isinstance(url, str) else None
+        valid = (parts and parts.scheme == "https" and parts.hostname and not parts.username
+                 and "@" not in parts.netloc and not re.search(r"[\s?#\\\x00-\x1f\x7f]", url)
+                 and parts.port != 0)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ConfigError("[tokenledger] url must be an HTTPS base URL")
+    host = section.get("host", socket.gethostname())
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,128}", host):
+        raise ConfigError("invalid [tokenledger] host")
+    source = section.keys() & {"token_file", "token_env"}
+    filename = section.get("token_file", "")
+    env = section.get("token_env", "")
+    if (len(source) != 1 or not isinstance(filename, str) or not isinstance(env, str) or "\0" in filename
+            or not (filename.strip() or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env))):
+        raise ConfigError("[tokenledger] set exactly one of token_file or token_env")
+    for key in ("send_calls", "send_diagnostics"):
+        if type(section.get(key, True)) is not bool:
+            raise ConfigError(f"[tokenledger] {key} must be a boolean")
+    for key, maximum in (("spool_max_rows", 10000), ("spool_max_bytes", 64 * 1024 * 1024)):
+        if key in section and (type(section[key]) is not int or not 1 <= section[key] <= maximum):
+            raise ConfigError(f"[tokenledger] {key} must be an integer in 1..{maximum}")
+    timeout = section.get("timeout_seconds", 3)
+    if type(timeout) not in (int, float) or not 0.1 <= timeout <= 30:
+        raise ConfigError("[tokenledger] timeout_seconds must be in 0.1..30")
+    return TokenLedger(**{**section, "url": url.rstrip("/"), "host": host,
+                          "token_file": _path(filename), "token_env": env})
 
 
 @dataclass
@@ -718,6 +788,7 @@ class RunnerConfig:
     # account, billing mode and cache split (turn_usage.py). Off by default: a Mesh that does not know
     # the fields refuses the report (a cache name in ``unknown``), and with it the turn's tokens and cost.
     spend_report_turn_fields: bool = False
+    tokenledger: TokenLedger | None = None
     # ``[spend_report.account_refs]``: {absolute login directory: account_ref} for a login directory
     # whose name is not its account (the harness's default directory, a hidden directory)
     account_refs: dict = field(default_factory=dict)
@@ -1542,6 +1613,7 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         session_metadata=_session_metadata(raw.get("session_metadata")),
         prices=_prices(raw.get("prices")),
         spend_report_turn_fields=spend_turn_fields,
+        tokenledger=_tokenledger(raw.get("tokenledger")),
         account_refs=spend_account_refs,
         chat_enabled=chat.get("enabled", False) is True,
         chat_agents=tuple(_string_list(chat.get("agents"), "[chat] agents", ())),

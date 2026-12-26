@@ -102,14 +102,19 @@ class AttemptStateMachine:
     ``check`` of the change against ``TRANSITIONS``. The attempt is created in ``starting`` by ``Store.create``.
     """
 
-    def __init__(self, store) -> None:
+    def __init__(self, store, on_end=None) -> None:
         self.store = store
+        self.on_end = on_end
 
     def to(self, a, state: str, marks: dict[str, str] | None = None, **changes) -> bool:
         """Move ``a`` to ``state`` (for a caller that holds the target state in a variable, e.g. an end)."""
         if marks is None:
-            return self.store.update(a, state=state, **changes)
-        return self.store.update_with_marks(a, marks, state=state, **changes)
+            changed = self.store.update(a, state=state, **changes)
+        else:
+            changed = self.store.update_with_marks(a, marks, state=state, **changes)
+        if changed and self.on_end and state in ENDED and state != ABORTED_NOTIFIED:
+            self.on_end(a)
+        return changed
 
     def to_starting(self, a, marks: dict[str, str] | None = None, **changes) -> bool:
         """Reserve or re-reserve the start: the prompt intent is recorded before the spawn, or the native binary
