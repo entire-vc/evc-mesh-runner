@@ -9,7 +9,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 AGENT_MUTABLE = frozenset({"args", "max_parallel", "paused"})
-HARNESS_SWITCH = frozenset({"harness", "acp", "binary", "api_optin", "codex_profile"})
+HARNESS_SWITCH = frozenset({
+    "harness", "acp", "binary", "api_optin", "codex_profile", "launch_mode",
+    "profile_dir", "preamble_file", "start_gate_command", "on_limit_command", "turn_end_command",
+})
 _REPO_FIELDS = frozenset({"name", "base", "max_slots", "remote", "branch"})
 _INVENTORY_FIELDS = _REPO_FIELDS | {"provider", "host", "project_path", "pool_alias_of"}
 _MISSING = object()
@@ -75,10 +78,10 @@ def _named(items: list) -> dict:
     return by_name
 
 
-def _repos(old: list, new: list, path: str, *, rollback: bool) -> set[str]:
+def _repos(old: list, new: list, path: str, *, allow_removal: bool) -> set[str]:
     before, after = _named(old), _named(new)
     result = set()
-    if not rollback:
+    if not allow_removal:
         result.update(f"{path}.{name}" for name in before.keys() - after.keys())
     allowed = _INVENTORY_FIELDS if path == "host_repositories" else _REPO_FIELDS
     for name in after.keys() - before.keys():
@@ -91,7 +94,7 @@ def _repos(old: list, new: list, path: str, *, rollback: bool) -> set[str]:
 
 
 def harness_fields(before: str, after: str) -> frozenset[str]:
-    """Only a Codex/ACP transition may replace the executable or API consent."""
+    """Only a Codex/ACP transition may replace the launch profile."""
     if {before, after} == {"codex", "acp"}:
         return HARNESS_SWITCH
     if before == after == "acp":
@@ -110,6 +113,8 @@ def protected_changes(previous: bytes, candidate: bytes, *, rollback: bool = Fal
         path = f"agents.{name}"
         a, b = before[name], after[name]
         mutable = harness_fields(a.get("harness", "claude"), b.get("harness", "claude"))
+        if any(agent.get("chat") or agent.get("task_route_harnesses") for agent in (a, b)):
+            mutable = frozenset()
         if boundary:
             # A signed Codex lane has no ACP bridge admission to reuse. Keep the
             # executable, bridge images and credential sources bound to startup.
@@ -119,11 +124,18 @@ def protected_changes(previous: bytes, candidate: bytes, *, rollback: bool = Fal
                 mutable = frozenset({"acp"})
                 result.update(_changed(a["acp"], b["acp"], f"{path}.acp", skip={"model"}))
         result.update(_changed(a, b, path, skip=AGENT_MUTABLE | mutable | {"repos", "alt"}))
-        result.update(_repos(a.get("repos", []), b.get("repos", []), f"{path}.repos", rollback=rollback))
+        # A dedicated ACP profile may narrow its lane list. The host inventory
+        # and the clone identity of every retained entry remain pinned.
+        activating = mutable == HARNESS_SWITCH and b.get("harness") == "acp"
+        result.update(_repos(a.get("repos", []), b.get("repos", []), f"{path}.repos",
+                             allow_removal=rollback or activating))
         a_routes, b_routes = a.get("alt", {}), b.get("alt", {})
+        if mutable == HARNESS_SWITCH and (not b_routes or (rollback and not a_routes)):
+            # ACP has no alternates. Only the exact previous snapshot may restore them.
+            continue
         for harness in a_routes.keys() ^ b_routes.keys():
             result.add(f"{path}.alt.{harness}")
         for harness in a_routes.keys() & b_routes.keys():
             result.update(_changed(a_routes[harness], b_routes[harness], f"{path}.alt.{harness}", skip={"args"}))
     return result | _repos(old.get("repositories", []), new.get("repositories", []),
-                           "host_repositories", rollback=rollback)
+                           "host_repositories", allow_removal=rollback)

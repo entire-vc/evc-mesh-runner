@@ -286,8 +286,7 @@ class AgentRunner:
         self._outcome_sources_lock = threading.Lock()
         self.adapter = adapter or self._launch(make_adapter(agent))
         # other harnesses the operator's routing may move this agent to (per attempt)
-        self.alt_adapters = {h: self._launch(make_alt_adapter(h, spec))
-                             for h, spec in agent.alt.items() if h != agent.harness}
+        self.alt_adapters = self._launch_alternates(agent, self.launch_mode)
         self._routed_harness = agent.harness
         self._config_reload_draining = False
         self._api_routed = ""                    # the API profile the last env read routed to (api_mode)
@@ -495,7 +494,11 @@ class AgentRunner:
         except OSError as e:
             log.warning("event log: %s", e)
 
-    def _launch(self, base: Adapter) -> Adapter:
+    def _launch_alternates(self, agent: AgentConfig, mode: str) -> dict[str, Adapter]:
+        return {h: self._launch(make_alt_adapter(h, spec), mode=mode)
+                for h, spec in agent.alt.items() if h != agent.harness}
+
+    def _launch(self, base: Adapter, *, mode: str | None = None) -> Adapter:
         admission = self.cfg.artifact_peer_admission
         isolated = self.cfg.isolated_operation
         fresh_pane = self._lane_write_policy is not None and (
@@ -503,7 +506,7 @@ class AgentRunner:
              and self.agent.name not in admission.headless_task_routes)
             or (isolated is not None and self.agent.name == isolated.lane)
         )
-        return interactive.wrap(base, self.agent.name, self.launch_mode, self.cfg.state_dir,
+        return interactive.wrap(base, self.agent.name, mode or self.launch_mode, self.cfg.state_dir,
                                 self.cfg.tmux_binary, self.cfg.interactive_max_sessions,
                                 background_wait_minutes=self.cfg.background_wait_minutes,
                                 memory_floor=(self.cfg.memory_hold_free_pct, self.cfg.memory_hold_swap_mb),

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mesh_runner import (config, config_receipt, config_reload, config_reload_admission,
+from mesh_runner import (config, config_receipt, config_reload, config_reload_admission, interactive,
                          guarded_config_reload, lane_snapshot, launch_guard)
 from mesh_runner.runner import Runner
 from mesh_runner.selection import StatusCategories
@@ -116,6 +116,53 @@ FAKE_OUTCOMES = {json.dumps(str(self.root / "outcomes.jsonl"))}''')
         acp = source.replace("args = []", 'harness = "acp"\nbinary = ' + acp)
         return codex, acp
 
+    def profile_configs(self):
+        codex, acp = self.harness_configs()
+        for name in ("native", "docker"):
+            (self.root / f"{name}.md").write_text(name)
+        codex = codex.replace('name = "other"\nlaunch_mode = "headless"',
+                              'name = "other"\nlaunch_mode = "interactive"')
+        native = make_repo(self.root / "native")
+        codex += f'\n[[agents.repos]]\nname = "native"\nbase = "{native}"\n'
+
+        def hook(name):
+            cmd = f"from pathlib import Path; Path({str(self.root / name)!r}).touch(); print('RESERVATION={name}')"
+            return json.dumps([sys.executable, "-c", cmd])
+
+        codex = codex.replace('harness = "codex"', f'''harness = "codex"
+binary = "/opt/bin/codex"
+codex_profile = "native"
+on_limit_command = ["native-limit"]
+start_gate_command = {hook("native-gate")}
+turn_end_command = {hook("native-end")}
+preamble_file = "{self.root / 'native.md'}"
+[agents.alt.claude]
+args = ["--model", "alternate"]
+[agents.alt.agy]
+mcp_allow = ["mesh"]''')
+        profile = self.root / "docker"
+        profile.mkdir()
+        acp = acp.replace(
+            'harness = "acp"', f'''harness = "acp"
+on_limit_command = ["docker-limit"]
+start_gate_command = {hook("docker-gate")}
+turn_end_command = {hook("docker-end")}
+preamble_file = "{self.root / 'docker.md'}"''')
+        before, after = acp.split('name = "other"')
+        acp = before + 'name = "other"' + after.replace(
+            str(self.agent.profile_dir), str(profile), 1)
+        acp += f"""
+[[agents.repos]]
+name = "pilot"
+base = "{self.root / 'pilot'}"
+[[repositories]]
+name = "temporary"
+host = "git.example"
+project_path = "g/app"
+base = "{self.agent.repos[0].base}"
+"""
+        return codex, acp
+
     def reload_config(self, runner, source, applying=()):
         self.path.write_text(source)
         signal.raise_signal(signal.SIGHUP)
@@ -128,6 +175,120 @@ FAKE_OUTCOMES = {json.dumps(str(self.root / "outcomes.jsonl"))}''')
         self.assertEqual(details["loaded_source_sha256"], digest)
         self.assertEqual(details["observed_source_sha256"], digest)
         self.assertEqual(status["receipt"]["cfg_sha256"], config_receipt.digest(config.load(self.path)))
+
+    def test_full_profile_round_trip(self):
+        codex, acp = self.profile_configs()
+        self.path.write_text(codex)
+        runner = self.idle_runner()
+        old, approved = (config.load(self.path, source_raw=s.encode()) for s in (codex, acp))
+        self.assertEqual(config_reload.restart_fields(old, approved), [])
+        self.assertEqual(config_reload.restart_fields(approved, old, rollback=True), [])
+        protected = config_reload_admission.protected_changes
+        self.assertEqual(protected(codex.encode(), acp.encode()), set())
+        self.assertEqual(protected(acp.encode(), codex.encode(), rollback=True), set())
+        builder, lane = runner.agents
+        untouched = builder.agent, builder.adapter
+        initial = config_receipt.digest(runner.cfg)
+        mesh = lane.mesh
+        mesh.me = lambda: {**FakeMesh.me(mesh), "repository_access": access(1, "g/app")}
+        self.assertIsInstance(lane.adapter, interactive.InteractiveAdapter)
+        self.assertEqual(set(lane.alt_adapters), {"claude", "agy"})
+        card = task(1)
+        lane._gate_hold[card["id"]] = ("old gate", time.monotonic() + 600)
+        lane._agent_gate_hold = ("old gate", time.monotonic() + 600, card["id"])
+        self.reload_config(runner, acp)
+        self.assertEqual(lane.launch_mode, "headless")
+        self.assertEqual(lane.adapter.name, "acp")
+        self.assertNotIsInstance(lane.adapter, interactive.InteractiveAdapter)
+        self.assertEqual(lane.alt_adapters, {})
+        self.assertEqual(lane.preamble, "docker")
+        self.assertEqual(lane.agent, approved.agents[1])
+        self.assertNotIn("native", lane.pool.repos)
+        self.assertIn("pilot", lane.pool.repos)
+        self.assertIn("temporary", lane.pool.repos)
+        lane.mesh.tasks[card["id"]] = card
+        reason, gate = lane._gate("reserve", card["id"], "work")
+        self.assertEqual(reason, "")
+        self.assertEqual(gate["RESERVATION"], "docker-gate")
+        self.assertTrue(lane._turn_end(card["id"], "work", None, gate, "turn-end"))
+        self.assertTrue((self.root / "docker-end").exists())
+        del lane.mesh.tasks[card["id"]]
+        self.reload_config(runner, codex)
+        self.assertEqual(lane.launch_mode, "interactive")
+        self.assertIsInstance(lane.adapter, interactive.InteractiveAdapter)
+        self.assertEqual(lane.adapter.base.profile, "native")
+        self.assertEqual(lane.preamble, "native")
+        self.assertEqual(set(lane.alt_adapters), {"claude", "agy"})
+        self.assertEqual(lane.alt_adapters["claude"].extra_args, ["--model", "alternate"])
+        self.assertEqual(lane.agent, old.agents[1])
+        self.assertIn("native", {spec.name for spec in lane.agent.repos})
+        self.assertEqual(lane.lane_repos, [])  # Mesh still controls access.
+        self.assertNotIn("pilot", lane.pool.repos)
+        self.assertNotIn("temporary", lane.pool.repos)
+        self.assertEqual(self.status()["receipt"]["cfg_sha256"], initial)
+        self.assertIs(builder.agent, untouched[0])
+        self.assertIs(builder.adapter, untouched[1])
+        self.assertNotIn(builder.agent.name, runner._wake_gen)
+
+    def test_profile_switch_cannot_rebind_existing_clone(self):
+        codex, acp = self.profile_configs()
+        self.path.write_text(codex)
+        runner = self.idle_runner()
+        before, after = acp.split('name = "other"')
+        self.path.write_text(before + 'name = "other"' + after.replace(
+            str(self.agent.repos[0].base), str(self.root / "different"), 1))
+        signal.raise_signal(signal.SIGHUP)
+        self.tick_ok(runner)
+        self.assertIn("agents.other.repos", self.status()["pending_restart_fields"])
+        self.assertEqual(runner.agents[1].adapter.name, "codex")
+
+    def test_profile_switch_keeps_protected_inputs_and_requires_exact_rollback(self):
+        codex, acp = self.profile_configs()
+        self.path.write_text(codex)
+        runner = self.idle_runner()
+        lane = runner.agents[1]
+        old = lane.agent
+        different_key = self.root / "other-key"
+        different_key.write_bytes((self.root / "mesh-key").read_bytes())
+        different_key.chmod(0o600)
+        before, after = acp.split('name = "other"')
+        self.path.write_text(before + 'name = "other"' + after.replace(
+            str(self.root / "mesh-key"), str(different_key)))
+        signal.raise_signal(signal.SIGHUP)
+        self.tick_ok(runner)
+        self.assertEqual(self.status()["pending_restart_fields"], ["agents.other.key_file"])
+        self.assertIs(lane.agent, old)
+        for field in ('identity = ["Test", "a@example.test"]', 'env_command = ["test"]',
+                      'on_auth_command = ["test"]', 'unknown_option = true'):
+            with self.subTest(field=field):
+                changed = acp.replace('harness = "acp"', 'harness = "acp"\n' + field)
+                self.path.write_text(changed)
+                signal.raise_signal(signal.SIGHUP)
+                self.tick_ok(runner)
+                self.assertIn("agents.other." + field.split()[0], self.status()["pending_restart_fields"])
+                self.assertIs(lane.agent, old)
+        self.reload_config(runner, acp)
+        self.path.write_text(codex + "\n# Different source\n")
+        signal.raise_signal(signal.SIGHUP)
+        self.tick_ok(runner)
+        self.assertIn("agents.other.alt", self.status()["pending_restart_fields"])
+        self.assertEqual(lane.adapter.name, "acp")
+        self.reload_config(runner, codex)
+
+    def test_profile_missing_preamble_rejects_snapshot_before_publication(self):
+        codex, acp = self.profile_configs()
+        self.path.write_text(codex)
+        runner = self.idle_runner()
+        old = runner.cfg
+        (self.root / "docker.md").unlink()
+        self.path.write_text(acp)
+        signal.raise_signal(signal.SIGHUP)
+        self.tick_ok(runner)
+        self.assertIs(runner.cfg, old)
+        self.assertEqual(self.status()["config_reload"]["error"], "FileNotFoundError")
+        self.assertEqual(runner.agents[1].preamble, "native")
+        (self.root / "docker.md").write_text("docker")
+        self.reload_config(runner, acp)
 
     def test_switch_and_rollback_with_temporary_inventory(self):
         codex, acp = self.harness_configs()
@@ -167,7 +328,7 @@ base = {json.dumps(str(self.agent.repos[0].base))}
         self.assertIs(builder.adapter, untouched[1])
 
     def test_active_turn_keeps_its_adapter_until_settled(self):
-        codex, acp = self.harness_configs()
+        codex, acp = self.profile_configs()
         self.path.write_text(codex)
         runner = self.idle_runner()
         lane = runner.agents[1]
@@ -183,6 +344,7 @@ base = {json.dumps(str(self.agent.repos[0].base))}
             self.tick_ok(runner)
             self.until(gate.with_suffix(".started").exists)
             attempt, = lane.store.by_state("other", ("running",))
+            self.assertTrue((self.root / "native-gate").exists())
             changed = acp.replace('harness = "acp"', 'harness = "acp"\nidentity = ["Test", "a@example.test"]')
             self.path.write_text(changed)
             signal.raise_signal(signal.SIGHUP)
@@ -198,6 +360,10 @@ base = {json.dumps(str(self.agent.repos[0].base))}
             self.reload_config(runner, acp, applying=["other"])
             self.assertIs(lane.agent, old[0])
             self.assertIs(lane.adapter, old[1])
+            self.assertEqual(lane.launch_mode, "interactive")
+            self.assertEqual(lane.preamble, "native")
+            self.assertEqual(set(lane.alt_adapters), {"claude", "agy"})
+            self.assertFalse((self.root / "docker-gate").exists())
             running, = lane.store.by_state("other", ("running",))
             self.assertEqual((running.id, running.pid), (attempt.id, attempt.pid))
             self.assertIsNone(lane.procs[attempt.id].poll())
@@ -206,10 +372,19 @@ base = {json.dumps(str(self.agent.repos[0].base))}
             gate.with_suffix(".released").touch()
         self.until(lambda: lane.procs[attempt.id].poll() is not None)
         self.tick_ok(runner)
+        self.assertTrue((self.root / "native-end").exists())
+        self.assertFalse((self.root / "docker-end").exists())
+        self.assertEqual(self.status()["config_reload"]["applying_lanes"], ["other"])
         self.tick_ok(runner)
         self.assertEqual(lane.store.get(attempt.id).state, "completed")
         self.assertEqual(lane.adapter.name, "acp")
         self.assertEqual(self.status()["config_reload"]["applying_lanes"], [])
+        self.assertEqual(lane.launch_mode, "headless")
+        self.assertEqual(lane.alt_adapters, {})
+        self.assertEqual(lane.preamble, "docker")
+        self.assertNotIn("native", {spec.name for spec in lane.lane_repos})
+        self.assertIn("native", lane.pool.repos)  # Existing slots keep their clone.
+        self.assertEqual(lane.agent.start_gate_command, config.load(self.path).agents[1].start_gate_command)
         self.reload_config(runner, acp.replace('model = "fixture"', 'model = "updated"'))
         self.assertEqual(lane.adapter.config.model, "updated")
 

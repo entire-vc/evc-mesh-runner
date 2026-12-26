@@ -13,7 +13,7 @@ from dataclasses import fields, replace
 
 from . import (
     config, config_reload_admission, headless_enrollment, interactive, lane_admission,
-    lane_write_policy, launch_guard, native_result_config, runner_env,
+    lane_write_policy, launch_guard, native_result_config, prompt, runner_env,
 )
 from .workspace import WorkspaceError
 
@@ -57,13 +57,13 @@ def _drain_pipe(rfd: int | None) -> bytes:
     return b"".join(chunks)
 
 
-def _repo_changes_require_restart(active, candidate, *, rollback: bool) -> bool:
+def _repo_changes_require_restart(active, candidate, *, allow_removal: bool) -> bool:
     """A pool can gain a clone or change capacity. Existing slots pin its clone identity."""
     by_name = {repo.name: repo for repo in candidate}
     for old in active:
         new = by_name.get(old.name)
         if new is None:
-            if rollback:
+            if allow_removal:
                 continue
             return True
         if replace(old, max_slots=new.max_slots) != new:
@@ -86,7 +86,7 @@ def _token_source(token):
 def same_agent_config(active: config.AgentConfig, candidate: config.AgentConfig) -> bool:
     # The current turn can route agent.env. declared_env keeps the file's inputs.
     return all(getattr(active, f.name) == getattr(candidate, f.name) for f in fields(active)
-               if f.name != "env")
+               if f.compare and f.name != "env")
 
 
 def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig, *,
@@ -106,7 +106,8 @@ def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig, 
             old, new = _token_source(old), _token_source(new)
         if old != new:
             pending.append(name)
-    if _repo_changes_require_restart(active.host_repositories, candidate.host_repositories, rollback=rollback):
+    if _repo_changes_require_restart(active.host_repositories, candidate.host_repositories,
+                                     allow_removal=rollback):
         pending.append("host_repositories")
     if [agent.name for agent in active.agents] != [agent.name for agent in candidate.agents]:
         pending.append("agents")
@@ -117,16 +118,27 @@ def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig, 
         if new is None:
             continue
         mutable = _AGENT_FIELDS if active.guarded_reload is None else config_reload_admission.AGENT_MUTABLE
-        if not (old.chat or old.alt or old.task_route_harnesses or new.task_route_harnesses):
-            mutable |= config_reload_admission.harness_fields(old.harness, new.harness)
+        if not (old.chat or new.chat or old.task_route_harnesses or new.task_route_harnesses):
+            profile = config_reload_admission.harness_fields(old.harness, new.harness)
+            if active.lane_write_boundary is not None and profile == config_reload_admission.HARNESS_SWITCH:
+                profile = frozenset()
+            if profile == config_reload_admission.HARNESS_SWITCH:
+                # The profile switch cannot also change credentials or routing policy.
+                mutable = config_reload_admission.AGENT_MUTABLE | profile
+                if not new.alt or (rollback and not old.alt):
+                    mutable |= {"alt"}
+            elif not old.alt:
+                mutable |= profile
         for field in fields(old):
             name = field.name
-            if name == "env" or getattr(old, name) == getattr(new, name):
+            if not field.compare or name == "env" or getattr(old, name) == getattr(new, name):
                 continue
             if name == "repos":
-                needs_restart = _repo_changes_require_restart(old.repos, new.repos, rollback=rollback)
+                activating = "harness" in mutable and new.harness == "acp"
+                needs_restart = _repo_changes_require_restart(old.repos, new.repos,
+                                                               allow_removal=rollback or activating)
             elif name == "alt":
-                needs_restart = not _alt_args_only(old.alt, new.alt)
+                needs_restart = name not in mutable and not _alt_args_only(old.alt, new.alt)
             else:
                 needs_restart = name not in mutable
             if needs_restart:
@@ -139,6 +151,17 @@ class Reload:
         self.path = cfg.source
         self.observed_sha256 = cfg.native_config_preimage
         self.loaded_sha256 = cfg.native_config_preimage
+        # Typed configs discard unknown TOML options and resolve credential sources.
+        # Keep the admitted bytes for the same protected comparison as the launcher.
+        self._source = None
+        if self.path is not None and cfg.guarded_reload is None:
+            try:
+                raw = self.path.read_bytes()
+            except OSError:
+                pass
+            else:
+                if hashlib.sha256(raw).hexdigest() == self.loaded_sha256:
+                    self._source = raw
         self.previous_sha256: str | None = None
         self.pending_restart_fields: list[str] = []
         self.error = ""
@@ -242,6 +265,11 @@ class Reload:
 
             candidate = config.load(self.path, source_raw=raw)
             pending = restart_fields(active, candidate, rollback=rollback)
+            switching = any(old.harness != new.harness for old, new in zip(active.agents, candidate.agents))
+            if switching and not pending and guarded is None:
+                if self._source is None:
+                    return self._restart_required({"agents"})
+                pending = sorted(config_reload_admission.protected_changes(self._source, raw, rollback=rollback))
             if active.lane_write_boundary is not None and changed:
                 if guarded is None or pending:
                     return self._restart_required({"lane_write_boundary", *pending})
@@ -259,8 +287,11 @@ class Reload:
                 if verified is None or verified[1] != active.headless_route_pins:
                     pending.append("headless_route_pins")
             if not pending:
-                for agent in candidate.agents:
+                for old, agent in zip(active.agents, candidate.agents):
                     lane_admission.preflight(store, candidate, agent)
+                    agent.reload_preamble = old.reload_preamble
+                    if old.harness != agent.harness:
+                        agent.reload_preamble = prompt.load_preamble(agent.preamble_file)
                 if guarded is not None and changed:
                     try:
                         guarded.verify_delta(self.loaded_sha256, digest)
@@ -284,6 +315,8 @@ class Reload:
         if changed:
             self.previous_sha256 = self.loaded_sha256
         self.loaded_sha256 = digest
+        if guarded is None:
+            self._source = raw
         candidate.guarded_reload = guarded
         return candidate
 
@@ -335,6 +368,31 @@ def _update_adapter_args(adapter, args: list[str]) -> None:
         adapter.base.extra_args = list(args)
 
 
+def _replace_profile(lane, cfg: config.RunnerConfig, agent: config.AgentConfig) -> None:
+    # Prepare the complete launch state before replacing any part of the old profile.
+    mode = agent.launch_mode or cfg.launch_mode
+    adapter = lane._launch(runner_env.make_adapter(agent), mode=mode)
+    alternates = lane._launch_alternates(agent, mode)
+    env = runner_env.agent_env(agent)
+    lane.launch_mode = mode
+    lane.adapter = adapter
+    lane.alt_adapters = alternates
+    if agent.reload_preamble is not None:
+        lane.preamble = agent.reload_preamble
+    lane._routed_harness = lane._chat_harness = agent.harness
+    lane._api_routed = ""
+    lane._task_profile = lane._prechange_digest = lane._env_task_id = ""
+    lane._card_routed = False
+    lane.env = lane.pool.env = env
+    if lane.agent.start_gate_command != agent.start_gate_command:
+        # A refusal from the previous hook cannot decide admission under the new one.
+        lane._gate_hold.clear()
+        lane._gate_implementations.clear()
+        lane._agent_gate_hold = None
+        lane._pool_gate_hold.clear()
+        lane._gate_failures.clear()
+
+
 def _apply_lane(lane, cfg: config.RunnerConfig, agent: config.AgentConfig) -> None:
     old = lane.agent
     if _needs_apply(lane, cfg, agent):
@@ -342,9 +400,13 @@ def _apply_lane(lane, cfg: config.RunnerConfig, agent: config.AgentConfig) -> No
         old_repos = {spec.name: spec for spec in lane.lane_repos}
         new_repos = {spec.name: spec for spec in lane.access.lane_repos(agent.repos, cfg.host_repositories)}
         with_rows = {row["pool"].split("/", 1)[1] for row in lane.pool.rows()}
-        for name in old_repos.keys() - new_repos.keys() - with_rows:
-            if pool_repos.get(name) == old_repos[name]:
-                del pool_repos[name]
+        # A Mesh grant may have superseded the legacy list after activation.
+        # Drop removed legacy entries too, but keep bindings with outstanding slots.
+        declared = {spec.name for spec in agent.repos}
+        removed = [spec for spec in old.repos if spec.name not in declared]
+        for spec in (*removed, *old_repos.values()):
+            if spec.name not in new_repos and spec.name not in with_rows and pool_repos.get(spec.name) == spec:
+                del pool_repos[spec.name]
         for spec in new_repos.values():
             if spec == old_repos.get(spec.name):
                 continue
@@ -356,21 +418,16 @@ def _apply_lane(lane, cfg: config.RunnerConfig, agent: config.AgentConfig) -> No
             pool_repos[spec.name] = spec
 
         if old.harness != agent.harness or old.acp != agent.acp:
-            lane.adapter = lane._launch(runner_env.make_adapter(agent))
-            lane._routed_harness = lane._chat_harness = agent.harness
-            lane._api_routed = ""
-            lane._task_profile = lane._prechange_digest = lane._env_task_id = ""
-            lane._card_routed = False
-            lane.env = runner_env.agent_env(agent)
-            lane.pool.env = lane.env
-        elif old.args != agent.args:
-            _update_adapter_args(lane.adapter, agent.args)
-            if lane.chat is not None and not agent.chat.get("command"):
-                lane._chat_commands[lane._chat_harness] = [agent.binary or "claude", *agent.args]
-        for harness, adapter in lane.alt_adapters.items():
-            args = agent.alt[harness].get("args", [])
-            if old.alt[harness].get("args", []) != args:
-                _update_adapter_args(adapter, args)
+            _replace_profile(lane, cfg, agent)
+        else:
+            if old.args != agent.args:
+                _update_adapter_args(lane.adapter, agent.args)
+                if lane.chat is not None and not agent.chat.get("command"):
+                    lane._chat_commands[lane._chat_harness] = [agent.binary or "claude", *agent.args]
+            for harness, adapter in lane.alt_adapters.items():
+                args = agent.alt[harness].get("args", [])
+                if old.alt[harness].get("args", []) != args:
+                    _update_adapter_args(adapter, args)
         lane.pool.repos = pool_repos
         lane._repo_hold_checked.clear()
     lane.cfg, lane.agent = cfg, agent

@@ -1,3 +1,7 @@
+## 0.2.267 — 2026-12-25
+
+- **Switch a standalone Codex lane to headless Docker ACP with SIGHUP.** The lane finishes active turns before replacing its launch mode, alternate adapters, hooks, preamble and repository list. Restore the exact previous configuration to recover the Codex profile and remove temporary inventory entries. See [config receipts](docs/config-receipt.md).
+
 ## 0.2.266 — 2026-12-25
 
 - **Preserve the relay server pin when an ops review blocks a start after admission.** The end hook and its retries can release the exact writer reservation.
