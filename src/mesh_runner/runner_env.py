@@ -372,9 +372,10 @@ def agent_env(agent: AgentConfig) -> dict[str, str]:
 
 
 def _requires_release_confirmation(gate: dict) -> bool:
-    """Keep pointers to admitted reservations and scoped recovery routes until end confirms them."""
+    """A refused admit can return a cleanup pin before it reports RES_ADMITTED."""
     return (isinstance(gate, dict) and bool(gate.get("RES_ID"))
-            and (gate.get("RES_ADMITTED") == "1" or bool(gate.get("RECOVERY_BINDING"))))
+            and (gate.get("RES_ADMITTED") == "1" or bool(gate.get("RECOVERY_BINDING"))
+                 or bool(gate.get("RES_RELAY_SERVER_PIN"))))
 
 
 def overflow_requested(gate: dict | None) -> bool:

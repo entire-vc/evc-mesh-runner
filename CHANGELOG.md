@@ -1,3 +1,7 @@
+## 0.2.268 — 2026-12-26
+
+- **Retry unconfirmed releases after a refused resume.** The runner records the reservation and cleanup pin before calling the end hook. It blocks another start or overflow attempt for the card until the hook confirms the release.
+
 ## 0.2.267 — 2026-12-25
 
 - **Switch a standalone Codex lane to headless Docker ACP with SIGHUP.** The lane finishes active turns before replacing its launch mode, alternate adapters, hooks, preamble and repository list. Restore the exact previous configuration to recover the Codex profile and remove temporary inventory entries. See [config receipts](docs/config-receipt.md).

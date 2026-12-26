@@ -6,7 +6,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from fakes import FakeMesh, task
+from fakes import FakeMesh, task, wait_time, write_replies
 from test_runner import Bench
 from mesh_runner import runner as rmod
 from mesh_runner.runner import GATE_RELEASE_PENDING
@@ -200,6 +200,93 @@ class WriterHold(Bench):
         self.assertTrue(kept["escalated"])
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0]["incident"], "gate_release_exhausted")
+
+    def test_resume_refused_after_admit_keeps_exact_pin_until_confirmed(self):
+        self.check_resume_release(0, "RES_ADMITTED=1\nRES_CONSUMED=1\nRES_SPEND_HEAD=ops-result:missing")
+
+    def test_resume_hold_task_keeps_cleanup_pin_without_admitted_flag(self):
+        self.check_resume_release(76, WRITER)
+
+    def test_resume_hold_task_with_cleanup_pin_blocks_overflow_until_confirmed(self):
+        self.check_resume_release(76, f"{WRITER}\nTASK_ROUTE_OVERFLOW=requested")
+
+    def test_resume_matching_pool_hold_ends_reservation_before_admit(self):
+        self.check_resume_release(0, "RES_PROFILE=p", pool_hold=True)
+
+    def ready_resume(self):
+        t = task(1)
+        write_replies(self.replies, {t["id"][:8]: wait_time(why="soak window")})
+        r = self.runner(FakeMesh([t]))
+        r.tick()
+        self.settle_all(r)
+        [a] = r.store.by_state("builder", ("waiting",))
+        r.store.update(a, state="ready", wake_text="go on")
+        return t, self._gated(r), a
+
+    def check_resume_release(self, rc, output, *, pool_hold=False):
+        t, r, a = self.ready_resume()
+        pin = "writer:42/7=AgY"
+        output_with_pin = f"{output}\nRES_GENERATION=4\nRES_RELAY_SERVER_PIN={pin}"
+        ends = []
+
+        def hook(argv, env, timeout):
+            phase = env["MESH_RUNNER_PHASE"]
+            if phase == "reserve":
+                reservation = "RES_ID=r1\nRES_BACKEND=server"
+                if not pool_hold:
+                    return 0, reservation, ""
+                r._pool_gate_hold["p"] = {
+                    "pool": "p", "reason": "held", "until": rmod.time.monotonic() + 120,
+                    "source": "other", "tasks": {"other"}, "res_profile": "p",
+                    "res_task_route": "", "harness": r.agent.harness, "profile": "p",
+                    "card_routed": False, "slot_only": False,
+                }
+                return 0, f"{reservation}\n{output_with_pin}", ""
+            if phase == "admit":
+                self.assertFalse(pool_hold, "a held pool must stop resume before admit")
+                return rc, output_with_pin, ""
+            self.assertEqual((phase, argv), ("end", ["operator-end"]))
+            self.assertEqual([x["gate"]["RES_RELAY_SERVER_PIN"] for x in pending(r, t["id"])], [pin])
+            self.assertEqual(env["MESH_RUNNER_GATE_RES_RELAY_SERVER_PIN"], pin)
+            ends.append(env)
+            return 0, "RELEASE_CONFIRMED=1" if len(ends) == 3 else "", ""
+
+        # mock: external boundary — operator gate and separate release hook
+        with patch.object(r, "_run_hook", side_effect=hook) as hook_calls:
+            r._resume_one(r.store.get(a.id))
+            self.assertEqual(r.store.get(a.id).state, "ready")
+            self.assertEqual(len(ends), 1)
+            [entry] = pending(r, t["id"])
+            self.assertEqual(entry["gate"]["RES_RELAY_SERVER_PIN"], pin)
+            self.assertEqual(entry["attempt"], a.id)
+            self.assertIn("release pending", r._local_writer(t["id"]))
+            hook_calls.reset_mock()
+            r._resume_hold.clear()
+            r._resume_one(r.store.get(a.id))
+            hook_calls.assert_not_called()
+            for count in (2, 3):
+                [entry] = pending(r, t["id"])
+                entry["next_at"] = None
+                r._save_pending(t["id"], [entry])
+                r.retry_gate_releases()
+                self.assertEqual(len(ends), count)
+                self.assertEqual(ends[-1]["MESH_RUNNER_GATE_RES_GENERATION"], "4")
+                self.assertEqual(ends[-1]["MESH_RUNNER_GATE_RES_ID"], "r1")
+                self.assertEqual(ends[-1]["MESH_RUNNER_OUTCOME"], "held")
+            self.assertEqual(pending(r, t["id"]), [])
+            self.assertEqual(r._local_writer(t["id"]), "")
+
+    def test_resume_hold_task_without_reservation_ends_once_without_retry(self):
+        t, r, a = self.ready_resume()
+        # mock: external boundary — operator gate and separate release hook
+        with patch.object(r, "_run_hook", side_effect=[
+                (0, "RES_PROFILE=p", ""), (76, WRITER, ""), (0, "", "")]) as hook:
+            r._resume_one(r.store.get(a.id))
+            r.retry_gate_releases()
+        self.assertEqual([call.args[1]["MESH_RUNNER_PHASE"] for call in hook.call_args_list],
+                         ["reserve", "admit", "end"])
+        self.assertEqual(pending(r, t["id"]), [])
+        self.assertEqual(r.store.get(a.id).state, "ready")
 
     def test_pending_or_escalated_release_blocks_resume_before_checkout(self):
         t = task(1, cat="in_progress")
