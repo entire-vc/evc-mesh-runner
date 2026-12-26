@@ -32,7 +32,7 @@ lane applies them. Without the lane write boundary, hot reload supports the foll
 - Updating `args` or `alt.<harness>.args`, including `--disallowedTools`.
 - Switching a standalone lane between `codex` and `acp`, or updating its
   `[agents.acp]` settings. A switch may replace the launch mode, profile directory,
-  preamble and start, limit and turn-end hooks. Put the Codex model in `args` and the
+  preamble, effort settings and start, limit and turn-end hooks. Put the Codex model in `args` and the
   ACP model in `agents.acp.model`. For ACP, use headless mode, remove `alt` and supply
   the ACP binary and explicit API opt-in. The usual startup checks apply.
 
@@ -42,6 +42,28 @@ and admitting new starts or resumes. Other lanes continue on their own schedules
 An ACP activation may narrow the lane's repository list. To restore Codex alternates
 and remove temporary inventory additions, restore the exact bytes of the immediately
 preceding accepted file and send `SIGHUP`. Slots keep their registered clone for cleanup.
+
+### Pinning a Codex and ACP profile pair
+
+On an unguarded host, an operator can also authorize a change to `env_command` and
+`human_gate_flag_holds` for one switching lane. Before starting the runner on Codex,
+place a private file alongside the config named `runner.toml.profile-pair` (append
+`.profile-pair` to the actual filename). Use a regular file owned by the runner user
+with mode 0600 and one link. Write exactly two lowercase SHA-256 digests, one per line.
+The first covers the complete startup TOML and the second covers the complete approved
+ACP TOML. Review both snapshots, including the helper arguments, before pinning them.
+
+The runner reads the file once at startup. A missing, unsafe or malformed file or a
+wrong startup digest leaves the extra permission disabled. Changing the file during
+the process lifetime has no effect. The switch must match both digests in order.
+The reverse switch requires the exact preceding snapshot and the same digests in
+reverse order. Even a comment change alters the digest. The usual checks on identity,
+secret sources, repository bindings and other policy settings still apply.
+
+For a read-only preflight, pass the tuple returned by
+`config_reload_admission.read_profile_pair(path, startup_sha256)` as `profile_pair`
+to both `config_reload.restart_fields` and `config_reload_admission.protected_changes`.
+Check both directions with `rollback=True` on the return path.
 
 Restart-only changes include service settings, storage paths, client URLs and credentials,
 lane membership and order, lane identity, other launch changes, alternate harness routing

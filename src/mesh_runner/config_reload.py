@@ -90,7 +90,9 @@ def same_agent_config(active: config.AgentConfig, candidate: config.AgentConfig)
 
 
 def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig, *,
-                   rollback: bool = False) -> list[str]:
+                   rollback: bool = False,
+                   profile_pair: config_reload_admission.ProfilePair | None = None,
+                   loaded_sha256: str | None = None) -> list[str]:
     """Fail closed for new options until the owner of their runtime state supports reload.
 
     The isolated-operation listener and its one-time grant belong to the
@@ -113,6 +115,12 @@ def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig, 
         pending.append("agents")
 
     by_name = {agent.name: agent for agent in candidate.agents}
+    pinned = (active.guarded_reload is None and active.lane_write_boundary is None
+              and profile_pair is not None
+              and sum(old.harness != new.harness for old, new in zip(active.agents, candidate.agents)) == 1
+              and config_reload_admission.pinned_switch(
+                  profile_pair, loaded_sha256 or active.native_config_preimage,
+                  candidate.native_config_preimage, rollback))
     for old in active.agents:
         new = by_name.get(old.name)
         if new is None:
@@ -123,8 +131,12 @@ def restart_fields(active: config.RunnerConfig, candidate: config.RunnerConfig, 
             if active.lane_write_boundary is not None and profile == config_reload_admission.HARNESS_SWITCH:
                 profile = frozenset()
             if profile == config_reload_admission.HARNESS_SWITCH:
-                # The profile switch cannot also change credentials or routing policy.
+                # Only a pinned pair may also replace the environment helper and human gate.
                 mutable = config_reload_admission.AGENT_MUTABLE | profile
+                if pinned and new.harness == ("codex" if rollback else "acp"):
+                    mutable |= {"env_command"}
+                    if replace(old.policy, human_gate=new.policy.human_gate) == new.policy:
+                        mutable |= {"policy"}
                 if not new.alt or (rollback and not old.alt):
                     mutable |= {"alt"}
             elif not old.alt:
@@ -154,6 +166,7 @@ class Reload:
         # Typed configs discard unknown TOML options and resolve credential sources.
         # Keep the admitted bytes for the same protected comparison as the launcher.
         self._source = None
+        self.profile_pair = None
         if self.path is not None and cfg.guarded_reload is None:
             try:
                 raw = self.path.read_bytes()
@@ -162,6 +175,8 @@ class Reload:
             else:
                 if hashlib.sha256(raw).hexdigest() == self.loaded_sha256:
                     self._source = raw
+                    if cfg.lane_write_boundary is None:
+                        self.profile_pair = config_reload_admission.read_profile_pair(self.path, self.loaded_sha256)
         self.previous_sha256: str | None = None
         self.pending_restart_fields: list[str] = []
         self.error = ""
@@ -264,12 +279,15 @@ class Reload:
                     return self._restart_required({"lane_write_boundary"})
 
             candidate = config.load(self.path, source_raw=raw)
-            pending = restart_fields(active, candidate, rollback=rollback)
+            # native_config_preimage stays bound to process startup across reloads.
+            pending = restart_fields(active, candidate, rollback=rollback, profile_pair=self.profile_pair,
+                                     loaded_sha256=self.loaded_sha256)
             switching = any(old.harness != new.harness for old, new in zip(active.agents, candidate.agents))
             if switching and not pending and guarded is None:
                 if self._source is None:
                     return self._restart_required({"agents"})
-                pending = sorted(config_reload_admission.protected_changes(self._source, raw, rollback=rollback))
+                pending = sorted(config_reload_admission.protected_changes(
+                    self._source, raw, rollback=rollback, profile_pair=self.profile_pair))
             if active.lane_write_boundary is not None and changed:
                 if guarded is None or pending:
                     return self._restart_required({"lane_write_boundary", *pending})
