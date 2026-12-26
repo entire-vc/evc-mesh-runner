@@ -2797,11 +2797,7 @@ class GateCoordinator:
             del r._hold_log_at[k]
 
     def release_gate(self, a: Attempt, outcome: str) -> None:
-        """Release what the gate holds for this task, once. An admitted reservation
-        (``RES_ADMITTED=1``) is first written to ``gate_release_pending`` and only then taken off
-        the ``gate`` mark, so a crash while the end hook runs leaves it recorded; the pending entry
-        goes once the hook confirms the release (``RELEASE_CONFIRMED=1``). A scoped recovery
-        route also needs confirmation. Other non-admitted intents run the end hook once."""
+        """Release the active gate and update the turn's admission and handback state."""
         r = self.runner
         gate = self._call("_gate_of", self.gate_of, a)
         if not gate:
@@ -2815,36 +2811,49 @@ class GateCoordinator:
             admitted = r._limit_admits.pop(a.id, None)
             binding = self._call("_limit_admission_binding", self.limit_admission_binding, a, gate)
             admission = admitted[2] if admitted and admitted[:2] == (a.turns, binding) else None
-        res = str(gate.get("RES_ID") or "")
         att = {k: str(v) for k, v in (getattr(r, "_prechange_end_meta", {}).get(a.id) or {}).items()
                if isinstance(v, str) and v}
+        if not self.end_reservation(a, gate, outcome, marked=True, attestation=att):
+            return
+        if router is not None and runner_env._requires_release_confirmation(gate) and outcome in ("turn-end", "pre-send-quota"):
+            # A pre-send quota retry restores the prior turn count. Its
+            # work intake follows the exact pending prompt through that rollback.
+            work_intake_key = str(a.turns) if outcome == "turn-end" else self._call("_limit_prompt_retry_key", self.limit_prompt_retry_key,
+                a.wait.get("interactive_prompt_intent"), a.turns)
+            r._limit_released[a.id] = runner_env._LimitRelease(release_scope, admission, work_intake_key)
+        if outcome == "turn-end":
+            self._call("_ship_handed_back", self._merge_coord().ship_handed_back, a)
+
+    def end_reservation(self, a: Attempt, gate: dict, outcome: str, *, marked: bool = False,
+                        attestation: dict[str, str] | None = None) -> bool:
+        """Journal the exact reservation before end. A refused resume has no active gate mark.
+
+        Return whether another reservation may proceed. Only a confirmed release clears
+        a pending entry. Ordinary intents run end once and require no confirmation.
+        """
+        r = self.runner
         need_confirm = runner_env._requires_release_confirmation(gate)
         if need_confirm:
             first = store_mod.now()
             entry = {
                 "gate": gate, "mode": a.mode, "attempt": a.id, "outcome": outcome, "tries": 0,
                 "first_at": store_mod.iso(first), "next_at": store_mod.iso(first + dt.timedelta(seconds=runner_env.RELEASE_RETRY_SECONDS[0]))}
-            if att:
-                entry["attestation"] = att
+            if attestation:
+                entry["attestation"] = attestation
             self._call("_put_pending", self.put_pending, a.task_id, entry)
-        self._marks().clear(GATE, a.task_id)
+        if marked:
+            self._marks().clear(GATE, a.task_id)
         confirmed = self._call("_turn_end", self.turn_end, a.task_id, a.mode, a, gate, outcome,
-                                   require_confirmation=need_confirm, attestation=att or None)
-        if need_confirm and confirmed:
-            self._call("_drop_pending", self.drop_pending, a.task_id, res)
-            if router is not None and outcome in ("turn-end", "pre-send-quota"):
-                # A pre-send quota retry restores the prior turn count. Its
-                # work intake follows the exact pending prompt through that rollback.
-                work_intake_key = str(a.turns) if outcome == "turn-end" else self._call("_limit_prompt_retry_key", self.limit_prompt_retry_key,
-                    a.wait.get("interactive_prompt_intent"), a.turns)
-                r._limit_released[a.id] = runner_env._LimitRelease(release_scope, admission, work_intake_key)
-        if not need_confirm or confirmed:
-            if outcome == "turn-end":
-                self._call("_ship_handed_back", self._merge_coord().ship_handed_back, a)      # the writer slot is free: the author may take the card now
-            return                             # (non-admitted intent or no res: nothing was admitted on the server)
+                               require_confirmation=need_confirm, attestation=attestation or None)
+        if not need_confirm:
+            return True
+        if confirmed:
+            self._call("_drop_pending", self.drop_pending, a.task_id, gate["RES_ID"])
+            return True
         r.store.event(a.id, runner_env.GATE_RELEASE_PENDING, outcome)
         log.warning("%s: #%s gate release unconfirmed (%s); reservation kept, retrying",
                     r.agent.name, a.task8, outcome)
+        return False
 
     def pending_releases(self, task_id: str, agent: str | None = None) -> list[dict]:
         """The unconfirmed gate releases of a card, one entry per server reservation."""

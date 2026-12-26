@@ -5034,6 +5034,7 @@ class AttemptLifecycle:
                     reason = held["reason"]
                     runner._gate_task_only = False
                     runner._gate_pool_held = held["pool"]
+                    self._gate_coord().end_reservation(a, gate, "held")
                     break
                 if not a.checkout.get("token") and not self._call("_acquire", self._ws_coord().acquire, a):
                     self._call("_turn_end", self._gate_coord().turn_end, a.task_id, a.mode, a, gate, "not-started")
@@ -5041,9 +5042,11 @@ class AttemptLifecycle:
                     return
                 a = runner.store.get(a.id) or a
                 reason, gate = self._call("_gate", self._gate_coord().gate, "admit", a.task_id, a.mode, a, gate, require_capacity=bool(legacy_candidate or scope_recovery))
-            if not (reason and feed == 1 and runner_env.overflow_requested(gate)):
+            if not reason:
                 break
-            self._call("_turn_end", self._gate_coord().turn_end, a.task_id, a.mode, a, gate, "held")
+            released = self._gate_coord().end_reservation(a, gate, "held")
+            if not (released and feed == 1 and runner_env.overflow_requested(gate)):
+                break
             if a.checkout.get("token"):            # the next feed checks the card out again
                 self._call("_release_checkout", self._ws_coord().release_checkout, a)
             a = runner.store.get(a.id) or a
@@ -5051,7 +5054,6 @@ class AttemptLifecycle:
             self._call("_lift_overflow_hold", self._gate_coord().lift_overflow_hold, a.task_id)
             log.info("%s: #%s slot table full on its profile; overflow fed now", runner.agent.name, a.task8)
         if reason:
-            self._call("_turn_end", self._gate_coord().turn_end, a.task_id, a.mode, a, gate, "held")
             if a.checkout.get("token"):            # nobody heartbeats a held checkout
                 self._call("_release_checkout", self._ws_coord().release_checkout, a)
             self._call("_note_resume_human_hold", self._gate_coord().note_resume_human_hold, a, task, reason, gate)
