@@ -30,20 +30,23 @@ lane applies them. Without the lane write boundary, hot reload supports the foll
   A lower limit constrains creation of further slots. Existing slots and access grants are retained.
 - Updating `paused`, `max_parallel`, `env_file`, `env_command`, or `[agents.env]` on an existing lane.
 - Updating `args` or `alt.<harness>.args`, including `--disallowedTools`.
-- Switching a standalone headless lane between `codex` and `acp`, or updating its
-  `[agents.acp]` settings. Put the Codex model in `args` and the ACP model in
-  `agents.acp.model`. Supply the complete profile for the target harness, including
+- Switching a standalone lane between `codex` and `acp`, or updating its
+  `[agents.acp]` settings. A switch may replace the launch mode, profile directory,
+  preamble and start, limit and turn-end hooks. Put the Codex model in `args` and the
+  ACP model in `agents.acp.model`. For ACP, use headless mode, remove `alt` and supply
   the ACP binary and explicit API opt-in. The usual startup checks apply.
 
 During an adapter change, the lane stays in `applying_lanes` while a turn is starting,
 running or awaiting recovery. The lane settles those turns before replacing the adapter
 and admitting new starts or resumes. Other lanes continue on their own schedules.
-To undo a temporary repository addition, restore the exact bytes of the immediately
+An ACP activation may narrow the lane's repository list. To restore Codex alternates
+and remove temporary inventory additions, restore the exact bytes of the immediately
 preceding accepted file and send `SIGHUP`. Slots keep their registered clone for cleanup.
 
 Restart-only changes include service settings, storage paths, client URLs and credentials,
-lane membership and order, lane identity, other launch changes, alternate harness routing,
-and removal or rebinding of a repository outside an exact rollback. The exact changed paths appear in the top-level
+lane membership and order, lane identity, other launch changes, alternate harness routing
+outside the profile switch, repository rebinding and other repository removals outside an
+exact rollback. The exact changed paths appear in the top-level
 `pending_restart_fields` array. The runner keeps its previous snapshot when any changed field
 requires a restart. After correcting a rejected file or atomically restoring the previous file,
 send `SIGHUP` again.

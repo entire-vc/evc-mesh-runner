@@ -398,6 +398,7 @@ class AgentConfig:
     api_reserve_providers: list[str] = field(default_factory=list)
     decision_wake: str = ""            # "" inherits RunnerConfig.decision_wake; "any" or "answer"
     preamble_file: str = ""
+    reload_preamble: str | None = field(default=None, init=False, compare=False, repr=False)
     paused: bool = False
     lead: str = ""                     # agent name that gets the task when a turn budget runs out
     # agents with the same non-empty ``pool`` are interchangeable for a task that hit a cap
