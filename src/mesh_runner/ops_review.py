@@ -1,14 +1,19 @@
 """Exact subject and admission for review of an operational Result."""
 
 import argparse
+import array
 import json
+import os
 import re
+import socket
 import sqlite3
-from contextlib import closing
+import stat
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import lane_writer_lock, launch_guard
+from .adapters.base import LaunchProbeDenied
 from .adapters.registry import get_spec, launch_family
 from .prechange_verdict import FINISH_REVIEW_RE
 from .selection import parse_time
@@ -20,6 +25,7 @@ GATE_RECEIPT = "RES_OPS_REVIEW"
 PROTECTED_TASK = "7fa4756f-96a5-4fbd-a749-50ffa083a64a"
 PROTECTED_LANE = "relay-reviewer-claude"
 AGY_UNVERIFIED = "lane-write-boundary-agy-review-unverified"
+_SPAWN_GRANT = b"AGY_SPAWN_V1"
 _AGY_PROJECTION = Path("/private/var/db/mesh-runner/agy-review.json")
 _ROUTE_GENERATION = "RES_TASK_ROUTE_GENERATION"
 _ENV_PROFILE = "MESH_RUNNER_OPS_REVIEW_PROFILE"
@@ -280,6 +286,61 @@ def authorize_subscription(runner, attempt, harness, env, gate, policy):
     if receipt is not None:
         return {key: receipt[key] for key in _BINDING}
     return None
+
+
+def _receive_spawn_locks(channel, stack):
+    """Keep the original locked file descriptions alive after the Board hook exits."""
+    fds = array.array("i")
+    data, controls, flags, _ = channel.recvmsg(len(_SPAWN_GRANT) + 1, socket.CMSG_SPACE(3 * fds.itemsize),
+                                              getattr(socket, "MSG_CMSG_CLOEXEC", 0))
+    for level, kind, payload in controls:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            fds.frombytes(payload[:len(payload) - len(payload) % fds.itemsize])
+    for fd in fds:
+        stack.callback(os.close, fd)
+    if data != _SPAWN_GRANT or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(fds) != 3:
+        raise Refused("invalid AGY spawn grant")
+    identities = set()
+    for fd, is_expected in zip(fds, (stat.S_ISDIR, stat.S_ISREG, stat.S_ISDIR)):
+        os.set_inheritable(fd, False)
+        info = os.fstat(fd)
+        if not is_expected(info.st_mode) or not info.st_nlink:
+            raise Refused("invalid AGY spawn lock")
+        identities.add((info.st_dev, info.st_ino))
+    if len(identities) != len(fds):
+        raise Refused("duplicate AGY spawn lock")
+
+
+@contextmanager
+def subscription_spawn(runner, attempt, gate, env, policy, binding):
+    """Recheck the consumed reservation once per start or resume, through native handoff."""
+    with ExitStack() as locks:
+        try:
+            checkout = attempt.checkout or {}
+            generation = checkout.get("generation")
+            if (not runner.agent.start_gate_command or not runner.agent.turn_end_command
+                    or gate.get("RES_BACKEND") != "server" or gate.get("RES_CONSUMED") != "1"
+                    or type(generation) is not int or generation < 1 or gate.get("RES_GENERATION") != str(generation)
+                    or not checkout.get("request_id") or not checkout.get("session_id")
+                    or any(not gate.get(key) for key in ("RES_ID", "RES_RELAY_SERVER_PIN", "RES_RELAY_INTENT"))
+                    or runner._pending_releases(attempt.task_id)):
+                raise Refused("missing or pending AGY reservation")
+            hook_env = runner._hook_env(attempt.task_id, attempt.mode, "agy-spawn", attempt, gate)
+            receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with receiver, sender:
+                hook_env["MESH_RUNNER_AGY_LOCK_SOCKET"] = str(sender.fileno())
+                rc, _, _ = runner._run_hook(runner.agent.start_gate_command, hook_env, timeout=30,
+                                            pass_fds=(sender.fileno(),))
+                if rc != 0:
+                    raise Refused("AGY reservation denied")
+                receiver.setblocking(False)
+                _receive_spawn_locks(receiver, locks)
+            if (runner._gate_of(attempt) != gate or runner._pending_releases(attempt.task_id)
+                    or authorize_subscription(runner, attempt, "agy", env, gate, policy) != binding):
+                raise Refused("AGY admission changed")
+        except (OSError, ValueError, sqlite3.Error, OverflowError):
+            raise LaunchProbeDenied(AGY_UNVERIFIED) from None
+        yield
 
 
 def check_author_provenance(mesh, store, binding):

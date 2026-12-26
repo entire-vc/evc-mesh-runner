@@ -1,4 +1,7 @@
+import hashlib
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -7,7 +10,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from mesh_runner import ops_review, protected_pi_review
+from mesh_runner import lane_write_policy, ops_review, protected_pi_review
+from mesh_runner.adapters.agy import AgyAdapter
 from mesh_runner.store import Store
 from fakes import FakeMesh, calls, task
 from test_runner import Bench
@@ -310,6 +314,252 @@ class OpsReviewTest(unittest.TestCase):
                 self.validate(gate, previous=expected, **context)
 
 
+class SubscriptionSpawnTest(Bench):
+    def setUp(self):
+        super().setUp()
+        tid = ops_review.PROTECTED_TASK
+        reviewer, author, result = (str(uuid4()) for _ in range(3))
+        mesh = FakeMesh([task(1, cat="review", id=tid, assignee_id=reviewer)])
+        mesh.me = lambda: {"id": reviewer, "name": self.agent.name, "workspace_id": "ws1",
+                           "max_concurrent_tasks": 1}
+        self.agent.name = ops_review.PROTECTED_LANE
+        self.agent.harness = "agy"
+        self.agent.repos = []
+        self.lock_paths = [self.root / name for name in ("cleanup", "route", "projection")]
+        self.lock_paths[0].mkdir()
+        self.lock_paths[1].touch()
+        self.lock_paths[2].mkdir()
+        self.agent.start_gate_command = self.agent.turn_end_command = [
+            sys.executable, "-c", """
+import array, fcntl, json, os, socket, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+phase = os.environ["MESH_RUNNER_PHASE"]
+paths = [root / name for name in ("cleanup", "route", "projection")]
+if phase == "end":
+    for path in paths:
+        fcntl.flock(os.open(path, os.O_RDONLY), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    (root / "end").write_text(json.dumps({k: v for k, v in os.environ.items()
+                                         if k.startswith("MESH_RUNNER_GATE_RES_")}))
+    if not (root / "unconfirmed").exists():
+        print("RELEASE_CONFIRMED=1")
+elif phase == "agy-spawn":
+    (root / "checked").touch()
+    if not (root / "grant").exists():
+        sys.exit(76)
+    expected = json.loads((root / "expected").read_text())
+    if any(os.environ.get(k) != v for k, v in expected.items()):
+        sys.exit(76)
+    fds = [os.open(path, os.O_RDONLY) for path in paths]
+    for fd, lock in zip(fds, (fcntl.LOCK_EX, fcntl.LOCK_SH, fcntl.LOCK_SH)):
+        fcntl.flock(fd, lock | fcntl.LOCK_NB)
+    channel = socket.socket(fileno=int(os.environ["MESH_RUNNER_AGY_LOCK_SOCKET"]))
+    grant = (root / "grant").read_bytes()
+    if grant == b"short":
+        fds.pop()
+        grant = b"AGY_SPAWN_V1"
+    if grant:
+        channel.sendmsg([grant], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+    if (root / "failed").exists():
+        sys.exit(76)
+else:
+    sys.exit(1)
+""", str(self.root)]
+        (self.agent.profile_dir / ".mcp.json").write_text(json.dumps({
+            "mcpServers": {"mesh": {"command": "/test/mesh-mcp", "args": []}},
+        }))
+        cli = self.root / "agy"
+        cli.write_text(f'#!/bin/sh\necho "$@" > {self.root / "native"}\n')
+        cli.chmod(0o755)
+        # A concurrent local cleanup, route edit or projection replacement must fail
+        # during the real adapter's pre-launch admission, after the Gate has exited.
+        check = [sys.executable, "-c", """
+import fcntl, os, sys
+from pathlib import Path
+for path in sys.argv[1:]:
+    try:
+        fcntl.flock(os.open(path, os.O_RDONLY), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        continue
+    sys.exit(1)
+Path(sys.argv[1]).parent.joinpath("prepared").touch()
+""", *map(str, self.lock_paths)]
+        self.adapter = AgyAdapter(str(cli), admission_commands=[check])
+        self.r = r = self.runner(mesh)
+        r.refresh_me()
+        self.cfg.guarded_reload = SimpleNamespace(startup_binding="{}")
+        witness = self.root.resolve() / "witness"
+        witness.touch()
+        r._lane_write_policy = lane_write_policy.LaneWritePolicy(lane_write_policy.profile([witness]), witness)
+        source = r.store.create("author", tid, "codex")
+        r.store.event(source.id, "launch", json.dumps({"observed_assignee": author, "harness": "codex", "turn": 1}))
+        now = datetime.now(timezone.utc)
+        mesh.comment_log[tid] = [{
+            "id": result, "task_id": tid, "author_id": author, "author_type": "agent",
+            "created_at": now.isoformat(), "body": "**Result: review**\nLive receipt.",
+            "metadata": {"command": "finish_task", "result_kind": "ops", "to": "review"},
+        }]
+        mesh.outcomes = {tid: [{
+            "id": str(uuid4()), "task_id": tid, "agent_id": author, "kind": "review",
+            "result_kind": "ops", "note": "Live receipt.", "created_at": now.isoformat(),
+            "session_id": source.id, "turn_id": "1",
+        }]}
+        profile = "google/review-fixture-2/subscription"
+        binding = dict(task_id=tid, lane=self.agent.name, profile=profile, result_id=result,
+                       author_id=author, author_attempt_id=source.id, author_family="codex",
+                       reviewer_id=reviewer, reviewer_family="google")
+        home = str(self.root.resolve())
+        # mock: external boundary — operator-owned projection outside the test workspace.
+        self.enterContext(patch.object(ops_review.launch_guard, "read_root_projection",
+                                       return_value=json.dumps(dict(binding, version=1, agy_home=home)).encode()))
+        self.env = {"MESH_RUNNER_OPS_REVIEW_PROFILE": profile, "AGY_HOME": home,
+                    "MESH_RUNNER_TASK_ROUTE_GENERATION": "1234.5"}
+        pin = dict(reservation_id="reservation", lane=self.agent.name, binding_id="binding", task_id=tid,
+                   profile_id=profile, server_id="server", fence=42, checkout_request_id="request",
+                   checkout_generation=4, worker_ref="worker", pools=["pool"])
+        intent = [pin[k] for k in ("reservation_id", "lane", "binding_id", "task_id", "profile_id")]
+        intent.append(now.timestamp())
+        self.gate = {
+            "RES_SPEND_HEAD": "ops-result:" + result, "RES_PROFILE": profile, "RES_TASK_ROUTE": profile,
+            "RES_TASK_ROUTE_GENERATION": "1234.5", "RES_BACKEND": "server", "RES_ID": "reservation",
+            "RES_ADMITTED": "1", "RES_CONSUMED": "1", "RES_GENERATION": "4",
+            "RES_RELAY_SERVER_PIN": json.dumps(pin),
+            "RES_RELAY_INTENT": hashlib.sha256(json.dumps(intent).encode()).hexdigest(),
+            "RES_OPS_REVIEW": json.dumps(dict(binding, checked_at=now.isoformat(),
+                                             expires_at=(now + timedelta(minutes=5)).isoformat())),
+        }
+        self.a = r.store.create(self.agent.name, tid, "agy", mode="review")
+        r.store.update(self.a, checkout={"generation": 4, "request_id": "request", "session_id": "session"})
+        r._remember_gate(self.a, self.gate)
+        expected = {"MESH_RUNNER_GATE_" + k: v for k, v in self.gate.items()}
+        expected.update(MESH_RUNNER_AGENT=self.agent.name, MESH_RUNNER_AGENT_ID=reviewer,
+                        MESH_RUNNER_TASK=tid, MESH_RUNNER_MODE="review", MESH_RUNNER_HARNESS="agy",
+                        MESH_RUNNER_ATTEMPT=self.a.id, MESH_RUNNER_CHECKOUT_GENERATION="4",
+                        MESH_RUNNER_CHECKOUT_REQUEST="request", MESH_RUNNER_CHECKOUT_SESSION="session")
+        (self.root / "expected").write_text(json.dumps(expected))
+
+    def test_grant_holds_all_locks_until_handoff_returns(self):
+        (self.root / "grant").write_bytes(b"AGY_SPAWN_V1")
+        policy = self.r._lane_write_policy
+        binding = ops_review.authorize_subscription(self.r, self.a, "agy", self.env, self.gate, policy)
+        self.assertIsNotNone(binding)
+        with ops_review.subscription_spawn(self.r, self.a, self.gate, self.env, policy, binding):
+            subprocess.run(self.adapter.admission_commands[0], check=True, timeout=10)
+        self.r._release_gate(self.a, "turn-end")
+        self.assertTrue((self.root / "end").exists())
+        self.assertEqual(self.r._pending_releases(self.a.task_id), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_exact_grant_holds_locks_through_start_and_resume(self):
+        (self.root / "grant").write_bytes(b"AGY_SPAWN_V1")
+        for resume in (False, True):
+            with self.subTest(resume=resume):
+                if resume:
+                    self.r.store.update(self.a, state="ready", pid=0, stamp="", wait={})
+                    self.r._remember_gate(self.a, self.gate)
+                    (self.root / "checked").unlink()
+                self.assertTrue(self.r._spawn(self.a, "review", resume, (self.a.state,), env=self.env))
+                self.assertTrue((self.root / "checked").exists())
+                self.assertEqual(self.r.procs.pop(self.a.id).wait(timeout=10), 0)
+                self.assertIn("--print=review", (self.root / "native").read_text())
+                (self.root / "native").unlink()
+                self.r._release_gate(self.a, "turn-end")
+                self.assertEqual(self.r._pending_releases(self.a.task_id), [])
+                (self.root / "end").unlink()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux has no Seatbelt backend")
+    def test_valid_grant_cannot_bypass_missing_confinement(self):
+        (self.root / "grant").write_bytes(b"AGY_SPAWN_V1")
+        self.assert_held()
+        self.assertIn(("launch_probe_denied", "agy-admission-1-unavailable"),
+                      [(kind, detail) for _, kind, detail in self.r.store.events(self.a.id)])
+
+    def assert_held(self, *, resume=False, checked=True):
+        started = self.r._spawn(self.a, "review", resume, (self.a.state,), env=self.env)
+        if started:
+            self.r.procs[self.a.id].wait(timeout=10)
+        self.assertFalse((self.root / "native").exists(), "AGY ran without the final reservation check")
+        self.assertFalse(started)
+        self.assertEqual((self.root / "checked").exists(), checked)
+        self.assertEqual(self.r.procs, {})
+        self.assertEqual(self.r.store.get(self.a.id).state, "ready")
+        self.assertEqual(json.loads((self.root / "end").read_text()),
+                         {"MESH_RUNNER_GATE_" + k: v for k, v in self.gate.items() if k.startswith("RES_")})
+
+    def test_denial_before_spawn_releases_exact_pin(self):
+        self.assert_held()
+
+    def test_failed_hook_cannot_grant_even_with_valid_descriptors(self):
+        (self.root / "grant").write_bytes(b"AGY_SPAWN_V1")
+        (self.root / "failed").touch()
+        self.assert_held()
+
+    def test_pending_release_blocks_even_a_valid_grant(self):
+        (self.root / "grant").write_bytes(b"AGY_SPAWN_V1")
+        previous = {"gate": dict(self.gate, RES_ID="previous")}
+        self.r._save_pending(self.a.task_id, [previous])
+        self.assert_held(checked=False)
+        self.assertEqual(self.r._pending_releases(self.a.task_id), [previous])
+
+    def test_missing_or_malformed_grant_never_authorizes_spawn(self):
+        for data in (b"", b"ALLOW", b"short"):
+            with self.subTest(data=data):
+                (self.root / "grant").write_bytes(data)
+                self.r._remember_gate(self.a, self.gate)
+                self.assert_held()
+                (self.root / "checked").unlink()
+                (self.root / "end").unlink()
+
+    def test_resume_denial_preserves_session_and_retries_unconfirmed_end(self):
+        self.r.store.update(self.a, state="ready", session_id="previous", turns=1, wait={"input": "pending"})
+        (self.root / "unconfirmed").touch()
+        self.assert_held(resume=True)
+        saved = self.r.store.get(self.a.id)
+        self.assertEqual((saved.session_id, saved.turns, saved.wait), ("previous", 1, {"input": "pending"}))
+        pending, = self.r._pending_releases(self.a.task_id)
+        self.assertEqual(pending["gate"], self.gate)
+        pending["next_at"] = None
+        self.r._save_pending(self.a.task_id, [pending])
+        (self.root / "unconfirmed").unlink()
+        (self.root / "end").unlink()
+        self.r.retry_gate_releases()
+        self.assertEqual(self.r._pending_releases(self.a.task_id), [])
+        self.assertEqual(json.loads((self.root / "end").read_text()),
+                         {"MESH_RUNNER_GATE_" + k: v for k, v in self.gate.items()})
+
+    def test_profile_drift_and_missing_pins_are_held_before_hook(self):
+        (self.root / "grant").write_bytes(b"AGY_SPAWN_V1")
+        for key in ("RES_RELAY_SERVER_PIN", "RES_RELAY_INTENT", "RES_GENERATION", "RES_CONSUMED"):
+            with self.subTest(key=key):
+                original = self.gate.pop(key)
+                self.r._remember_gate(self.a, self.gate)
+                self.assert_held(checked=False)
+                self.gate[key] = original
+                (self.root / "end").unlink()
+        self.r._remember_gate(self.a, self.gate)
+        self.env["MESH_RUNNER_OPS_REVIEW_PROFILE"] = "google/review-fixture/subscription"
+        self.assert_held(checked=False)
+
+    def test_expiry_during_gate(self):
+        self.assert_expired_after("checked")
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin Seatbelt")
+    def test_expiry_during_adapter_preparation(self):
+        self.assert_expired_after("prepared")
+
+    def assert_expired_after(self, marker):
+        (self.root / "grant").write_bytes(b"AGY_SPAWN_V1")
+        expiry = datetime.fromisoformat(json.loads(self.gate["RES_OPS_REVIEW"])["expires_at"])
+        # mock: external boundary — advance the clock after the grant or just before native input.
+        with patch.object(ops_review, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = lambda _: (
+                expiry if (self.root / marker).exists() else expiry - timedelta(seconds=1))
+            self.assert_held()
+        self.assertTrue((self.root / marker).exists())
+        self.assertIn(("launch_probe_denied", ops_review.AGY_UNVERIFIED),
+                      [(kind, detail) for _, kind, detail in self.r.store.events(self.a.id)])
+
+
 class OpsReviewStartGateTest(Bench):
     def test_refused_admit_releases_exact_server_pin(self):
         self.check_refused_release("writer:42/7=AgY")
@@ -332,7 +582,7 @@ class OpsReviewStartGateTest(Bench):
             if phase == "admit":
                 # The server consumed the reservation but the Board receipt is missing.
                 output = ("RES_ADMITTED=1\nRES_CONSUMED=1\nRES_GENERATION=4\n"
-                          "RES_SPEND_HEAD=ops-result:missing")
+                          "RES_SPEND_HEAD=ops-result:missing\nRES_RELAY_INTENT=exact-intent")
                 if pin is not None:
                     output += f"\nRES_RELAY_SERVER_PIN={pin}"
                 return 0, output, ""
@@ -348,6 +598,7 @@ class OpsReviewStartGateTest(Bench):
             pending, = runner._pending_releases(task_id)
             gate = pending["gate"]
             self.assertEqual(gate.get("RES_RELAY_SERVER_PIN"), pin)
+            self.assertEqual(gate["RES_RELAY_INTENT"], "exact-intent")
             self.assertNotIn("RES_SPEND_HEAD", gate)
             self.assertEqual(gate["RES_GENERATION"], "4")
             pending["next_at"] = None
@@ -358,6 +609,7 @@ class OpsReviewStartGateTest(Bench):
             for env in ends:
                 self.assertEqual(env["MESH_RUNNER_OUTCOME"], "aborted")
                 self.assertEqual(env.get("MESH_RUNNER_GATE_RES_RELAY_SERVER_PIN"), pin)
+                self.assertEqual(env["MESH_RUNNER_GATE_RES_RELAY_INTENT"], "exact-intent")
                 self.assertEqual(env["MESH_RUNNER_GATE_RES_ID"], "reservation")
 
     def test_admit_requires_a_new_board_receipt_and_keeps_release_generation(self):

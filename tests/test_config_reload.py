@@ -13,15 +13,41 @@ from unittest.mock import patch
 
 from mesh_runner import (config, config_receipt, config_reload, config_reload_admission, interactive,
                          guarded_config_reload, lane_snapshot, launch_guard)
+from mesh_runner.mesh import MeshError
 from mesh_runner.runner import Runner
 from mesh_runner.selection import StatusCategories
 from mesh_runner.store import Store
 
 from acp_config_fixture import write_acp_config
-from fakes import FakeProfileAdapter, mesh_turn, slow
+from fakes import AGENT_ID, FakeProfileAdapter, mesh_turn, slow
 from test_repository_access import access
 from test_runner import Bench, FakeMesh, task, write_replies
 from test_workspace import make_repo
+
+
+class ProfileMesh(FakeMesh):
+    """Mesh API boundary for the builder's profile."""
+
+    def __init__(self):
+        super().__init__([], max_concurrent=6)
+        self.profile_id = AGENT_ID
+        self.updates = []
+        self.read_error = None
+        self.update_error = None
+
+    def me(self):
+        if self.read_error:
+            raise self.read_error
+        return {**super().me(), "id": self.profile_id}
+
+    def request(self, method, path, body=None, query=None, **kwargs):
+        if (method, path) != ("PUT", f"/agents/{AGENT_ID}/profile"):
+            return super().request(method, path, body, query)
+        self.updates.append(body)
+        if self.update_error:
+            raise self.update_error
+        self.max_concurrent = body["max_concurrent_tasks"]
+        return self.me()
 
 
 class ConfigReload(Bench):
@@ -610,6 +636,82 @@ base = {json.dumps(str(self.agent.repos[0].base))}
                     self.assertIsNone(reload.poll(active, None))
                 self.assertEqual(reload.loaded_sha256, before)
                 self.assertEqual(reload.pending_restart_fields, [f"agents.other.{field}", "lane_write_boundary"])
+
+    def start_with_cap(self, cap):
+        source = self.toml().replace('name = "builder"', f'name = "builder"\nmax_parallel = {cap}')
+        self.path.write_text(source)
+        runner = self.idle_runner()
+        lane = runner.agents[0]
+        lane.mesh = ProfileMesh()
+        return runner, lane
+
+    def test_start_publishes_local_cap_once(self):
+        runner, lane = self.start_with_cap(20)
+        self.tick_ok(runner)
+        self.assertEqual(lane.mesh.updates, [{"max_concurrent_tasks": 20}])
+        self.assertEqual(lane.me["max_concurrent_tasks"], 20)
+        lane.mesh.max_concurrent = 5
+        self.tick_ok(runner)
+        self.assertEqual(len(lane.mesh.updates), 1)
+
+    def test_reload_compares_fresh_profile_and_restores_mesh_cap_at_zero(self):
+        runner, lane = self.start_with_cap(6)
+        self.tick_ok(runner)
+        self.assertEqual(lane.mesh.updates, [])
+        source = self.path.read_text()
+        lane.mesh.max_concurrent = 12
+        self.reload_config(runner, source.replace("max_parallel = 6", "max_parallel = 12"))
+        self.assertEqual(lane.mesh.updates, [])
+        self.reload_config(runner, source.replace("max_parallel = 6", "max_parallel = 20"))
+        self.assertEqual(lane.mesh.updates, [{"max_concurrent_tasks": 20}])
+        self.assertEqual(lane.me["max_concurrent_tasks"], 20)
+        lane.mesh.max_concurrent = 5
+        self.reload_config(runner, source.replace("max_parallel = 6", "max_parallel = 0"))
+        self.assertEqual(len(lane.mesh.updates), 1)
+        self.assertEqual(lane.cap(), 5)
+
+    def test_reload_waits_for_fresh_profile_after_failed_read(self):
+        runner, lane = self.start_with_cap(6)
+        self.tick_ok(runner)
+        lane.mesh.read_error = MeshError(0, "offline")
+        self.reload_config(runner, self.path.read_text().replace("max_parallel = 6", "max_parallel = 12"))
+        self.assertEqual(lane.mesh.updates, [])
+        self.assertEqual(lane.cap(), 12)
+        lane.mesh.read_error = None
+        self.tick_ok(runner)
+        self.assertEqual(lane.mesh.updates, [{"max_concurrent_tasks": 12}])
+
+    def test_missing_agent_id_skips_profile_update(self):
+        runner, lane = self.start_with_cap(20)
+        lane.mesh.profile_id = ""
+        with self.assertLogs("mesh_runner", level="WARNING") as logs:
+            self.tick_ok(runner)
+        self.assertIn("agent id", "\n".join(logs.output))
+        self.assertEqual(lane.mesh.updates, [])
+        self.assertEqual(lane.me["max_concurrent_tasks"], 6)
+        self.assertEqual(lane.cap(), 20)
+
+    def test_profile_update_failure_keeps_polling_with_local_cap(self):
+        runner, lane = self.start_with_cap(20)
+        lane.mesh.update_error = MeshError(503, "unavailable")
+        with self.assertLogs("mesh_runner", level="WARNING") as logs:
+            self.tick_ok(runner)
+        self.assertIn("max_concurrent_tasks", "\n".join(logs.output))
+        self.assertEqual(lane.me["max_concurrent_tasks"], 6)
+        self.assertEqual(lane.cap(), 20)
+        self.assertTrue(lane.mesh.my_tasks_calls)
+        lane.mesh.update_error = MeshError(0, "offline")
+        with self.assertLogs("mesh_runner", level="WARNING"):
+            self.reload_config(runner, self.path.read_text().replace("max_parallel = 20", "max_parallel = 12"))
+        self.assertEqual(lane.cap(), 12)
+        self.assertEqual(lane.me["max_concurrent_tasks"], 6)
+
+    def test_plan_does_not_publish_cap(self):
+        runner, lane = self.start_with_cap(20)
+        lane.plan()
+        self.assertEqual(lane.mesh.updates, [])
+        self.tick_ok(runner)
+        self.assertEqual(lane.mesh.updates, [{"max_concurrent_tasks": 20}])
 
     def test_reload_capacity_is_applied_when_mesh_restores_access(self):
         def inventory(max_slots, base=self.agent.repos[0].base):

@@ -82,8 +82,10 @@ def review_wake(runner, attempt, task, wait: dict, comments: list[dict]) -> str:
 
 def record_verifier_failure(runner, attempt, wait: dict, result: dict) -> None:
     config = runner.agent.acp if attempt.harness == "acp" else None
-    if (not config or not runner.gitlab or wait.get("kind") != "mr"
-            or not acp_bridge.verifier_failed(config.routing_verifier_job, result)):
+    if not config or not runner.gitlab or wait.get("kind") != "mr":
+        return
+    job = next((name for name in config.verifier_jobs if acp_bridge.verifier_failed(name, result)), None)
+    if not job:
         return
     try:
         linked = gitlab_mr_targets(runner.mesh.vcs_links(attempt.task_id), runner.gitlab.base_url)
@@ -92,7 +94,7 @@ def record_verifier_failure(runner, attempt, wait: dict, result: dict) -> None:
         return
     target = wait.get("target")
     if target in linked:
-        wait["acp_routing_verdict"] = {"turn": attempt.turns + 1, "job": config.routing_verifier_job,
+        wait["acp_routing_verdict"] = {"turn": attempt.turns + 1, "job": job,
                                        "target": target, "sha": result["row"]["sha"]}
 
 

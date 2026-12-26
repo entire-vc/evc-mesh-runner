@@ -513,13 +513,24 @@ class AttemptLifecycle:
         turn = f"{a.id}:{a.turns}"
         if runner.cfg.session_reports:
             self._call("_report_native_spend", self.report_native_spend, a, r)
-            if r.usage_receipts and not r.unreceipted_usage:
+            if r.usage_receipts and not r.unreceipted_usage and (
+                    not getattr(runner, "tokenledger", None) or a.harness == "acp"):
                 return None
         if r.cost_is_turn:
             cost, u, base = r.cost_usd, r.unreceipted_usage if r.usage_receipts else r.usage, None
         else:
             cost, u, base = spend.turn_spend(runner.store, runner.agent.name, a.task_id, a.id,
                                              r.session_id or a.session_id, turn, r.cost_usd, r.model_usage, r.usage)
+        if getattr(runner, "tokenledger", None) and a.harness != "acp":
+            try:
+                launch = self._marks().get(runner_env.TURN_LAUNCH_MARK, a.task_id) or {}
+                if launch.get("attempt") != a.id or launch.get("turn") != a.turns:
+                    launch = {}
+                runner.tokenledger.turn(runner, a, r, r.usage if r.usage_receipts else u, launch)
+            except Exception as exc:
+                log.warning("tokenledger drop reason=turn error=%s count=1", type(exc).__name__)
+        if runner.cfg.session_reports and r.usage_receipts and not r.unreceipted_usage:
+            return None
         if not runner.cfg.session_reports:
             return base
         mark_store = self._marks()
@@ -1055,6 +1066,10 @@ class AttemptLifecycle:
         try:
             facts = turn_usage.launch_facts(routed, auth_env, api_route.account if api_route else "",
                                             r.cfg.account_refs, r.agent.profile_dir)
+            if getattr(r, "tokenledger", None) and routed != "acp":
+                from .execution_observations import launch_route
+                route = launch_route(routed, list(argv))
+                facts.update(model=route.model, effort=route.effort)
         except Exception as e:                      # a label never costs the turn its launch
             log.warning("%s: #%s turn launch facts skipped: %s", r.agent.name, a.task8, type(e).__name__)
             facts = {}
@@ -1292,6 +1307,9 @@ class AttemptLifecycle:
 
         def claim_start_probe():
             nonlocal probe_slot, held
+            if subscription_review and ops_review.authorize_subscription(
+                    r, a, routed, launch_env, current_gate, native_policy) != protected_review:
+                raise LaunchProbeDenied(review_unverified)
             held = start_hold.covers(r.store, a.harness, intent["start_fp"])
             if held:
                 probe_slot = start_hold.probe(r.store, a.harness, held)
@@ -1339,7 +1357,7 @@ class AttemptLifecycle:
                     if current != protected_review or wrapper_pin is not None:
                         raise ValueError(review_unverified)
                     if subscription_review:
-                        if native_policy is None:
+                        if native_policy is None or current_gate != gate:
                             raise ValueError(review_unverified)
                         ops_review.check_author_provenance(r.mesh, r.store, current)
                     else:
@@ -1386,7 +1404,10 @@ class AttemptLifecycle:
                                       native_cli_admission.UNVERIFIED, before_spawn if reserved else None)
             ops_guard = (config_ops_start.runner_phase(r, recovery, a.task_id, fresh_task=True)
                          if recovery and "directory" in recovery else nullcontext())
-            with ops_guard:
+            reservation_guard = (ops_review.subscription_spawn(
+                r, a, current_gate, launch_env, native_policy, protected_review)
+                if subscription_review else nullcontext())
+            with ops_guard, reservation_guard:
                 proc = adapter.spawn(adapters_base.Launch(argv, r.agent.profile_dir,
                                            launch_env, prompt_text,
                                            registered, None if interactive_driver else interactive.delivery_path(

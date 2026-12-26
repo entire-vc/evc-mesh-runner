@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import collections
 from copy import copy
+from functools import partial
 import datetime as dt
 import fcntl
 import json
@@ -30,6 +31,7 @@ import threading
 import time
 import types
 from collections.abc import Mapping
+from http.client import HTTPException
 from pathlib import Path
 
 from . import (
@@ -80,6 +82,7 @@ from . import (
 )
 from . import prompt as prompts
 from . import store as store_mod
+from . import tokenledger
 from . import work_slots
 from .adapters import base as adapters_base
 from .adapters.base import Adapter, TurnResult
@@ -255,6 +258,7 @@ class AgentRunner:
     def _initialize(self, cfg: RunnerConfig, agent: AgentConfig, store: Store, mesh: MeshClient | None,
                     adapter: Adapter | None, gitlab: GitLab | None):
         self.cfg, self.agent, self.store = cfg, agent, store
+        self.tokenledger = tokenledger.publisher(cfg)
         self.mesh = mesh or MeshClient(cfg.mesh_url, agent.key, basic_auth=cfg.mesh_basic_auth,
                                        bearer=cfg.extension_token)
         self.mesh.idempotency_keys = cfg.idempotency_keys
@@ -387,6 +391,7 @@ class AgentRunner:
                                identical_no_reopen=cfg.decision_identical_no_reopen)
         self.procs: dict[str, subprocess.Popen] = {}
         self.me: dict = {}
+        self._cap_sync_pending = agent.max_parallel > 0
         self.owners = TaskOwners()               # shared with the Runner: task id -> agent name
         self.lanes: list | None = None           # every lane of this process (set by the Runner): None = unknown
         self.ship_due = ShipDue()                # shared with the Runner: cards handed back, looked at between steps
@@ -463,7 +468,8 @@ class AgentRunner:
         """The attempt state machine over the current ``store``: every state write goes through it. Built on
         each access, so it always writes to the store this runner holds now (a lane may be handed the
         runner's shared store after construction)."""
-        return lifecycle.AttemptStateMachine(self.store)
+        ledger = getattr(self, "tokenledger", None)
+        return lifecycle.AttemptStateMachine(self.store, partial(ledger.ended, self) if ledger else None)
 
     # ------------------------------------------------------------------ helpers
     def paused(self) -> bool:
@@ -1758,8 +1764,8 @@ class AgentRunner:
     def _launch_hold_reason(self, obs: launch_probe.Observation) -> str:
         return _coord_for(self, "gate").launch_hold_reason(obs)
 
-    def _run_hook(self, argv: list[str], env: dict, timeout: int) -> tuple[int, str, str]:
-        return _coord_for(self, "gate").run_hook(argv, env, timeout)
+    def _run_hook(self, argv: list[str], env: dict, timeout: int, *, pass_fds=()) -> tuple[int, str, str]:
+        return _coord_for(self, "gate").run_hook(argv, env, timeout, pass_fds=pass_fds)
 
     @staticmethod
     def _kv(text: str) -> dict:
@@ -2141,7 +2147,8 @@ class AgentRunner:
         return _coord_for(self, "ws").retire_ownership_snapshots()
 
     # ------------------------------------------------------------------ tick
-    def refresh_me(self) -> None:
+    def refresh_me(self) -> bool:
+        """Return whether this read supplied a fresh profile."""
         try:
             fresh = self.mesh.me()
             self.me = fresh.get("agent", fresh)
@@ -2149,10 +2156,28 @@ class AgentRunner:
         except MeshError:
             if not self.me:
                 raise
-            return                               # outage: the last valid repository access stands
+            return False                         # outage: the last valid repository access stands
         # first action of every tick, before resume_ready/start_new: a changed grant applies now
         if self.access.observe(self.me):
             self._apply_access()
+        return True
+
+    def _sync_profile_cap(self) -> None:
+        # Compare once per config, never on a cached read.
+        self._cap_sync_pending = False
+        cap = self.agent.max_parallel
+        if self.me.get("max_concurrent_tasks") == cap:
+            return
+        if not self.agent_id:
+            log.warning("%s: cannot publish max_concurrent_tasks: missing agent id in /agents/me", self.agent.name)
+            return
+        try:
+            self.mesh.request("PUT", f"/agents/{self.agent_id}/profile", {"max_concurrent_tasks": cap}, retry=False)
+        except (MeshError, OSError, HTTPException) as exc:
+            reason = f"HTTP {exc.status}" if isinstance(exc, MeshError) and exc.status else type(exc).__name__
+            log.warning("%s: could not publish max_concurrent_tasks=%d to Mesh (%s)", self.agent.name, cap, reason)
+        else:
+            self.me["max_concurrent_tasks"] = cap
 
     @property
     def lane_repos(self) -> list:
@@ -2228,6 +2253,8 @@ class AgentRunner:
                                      lane=self.agent.name, reason=why)
 
     def tick(self) -> dict:
+        if getattr(self, "tokenledger", None):
+            self.tokenledger.tick()
         with workspace_execution_policy(getattr(self, "_lane_write_policy", None)):
             return self._tick()
 
@@ -2237,7 +2264,8 @@ class AgentRunner:
         # inside a long phase, and a slow tick is logged with the phases that took its time
         self._settle_armed = False                 # the mid-tick passes wait for this tick's settle step
         progress.step("refresh")
-        self.refresh_me()
+        if self.refresh_me() and self._cap_sync_pending:
+            self._sync_profile_cap()
         progress.ready()          # the cap is known: a lane without a row of its own publishes one now
         source_review.manifest_review.advertise(self)
         self.heartbeat()
@@ -2629,6 +2657,7 @@ class Runner:
                        for a in cfg.agents]
         if self.agents:                    # one host, one memory and one load gate for every agent thread
             for ar in self.agents[1:]:
+                ar.tokenledger = self.agents[0].tokenledger
                 ar.memgate = self.agents[0].memgate
                 ar.loadgate = self.agents[0].loadgate
                 ar.ramp = self.agents[0].ramp          # its gates are the shared ones above

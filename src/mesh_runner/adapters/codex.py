@@ -297,7 +297,7 @@ class CodexAdapter(Adapter):
         worked = False
         for ev in read_events(log_path):
             t = ev.get("type", "")
-            r.peak_context = max(r.peak_context, self._call_context(ev))
+            self._record_context(r, ev)
             if t == "thread.started" and ev.get("thread_id"):
                 r.session_id = ev["thread_id"]
             elif t == "item.completed":
@@ -330,14 +330,18 @@ class CodexAdapter(Adapter):
         return r
 
     @staticmethod
-    def _call_context(ev: dict) -> int:
+    def _record_context(r: TurnResult, ev: dict) -> None:
         if ev.get("type") != "token_usage_record":
-            return 0
+            return
         payload = ev.get("payload")
         usage = payload.get("usage") if isinstance(payload, dict) else None
         value = usage.get("input_tokens") if isinstance(usage, dict) else None
         # input_tokens already includes cache; neither cached_input_tokens nor totals are added.
-        return value if type(value) is int and value >= 0 else 0
+        if type(value) is int and value >= 0:
+            r.peak_context = max(r.peak_context, value)
+        cached = usage.get("cached_input_tokens") if isinstance(usage, dict) else None
+        if type(cached) is int and cached >= 0:
+            r.peak_cache_read = max(r.peak_cache_read or 0, cached)
 
     def parse_turn(self, log_path: Path, env: dict, started_at: str = "") -> TurnResult:
         r = self.parse(log_path)
@@ -351,11 +355,11 @@ class CodexAdapter(Adapter):
         # home and latest task. The time fence also excludes earlier calls after a fast failed resume.
         try:
             since = datetime.fromisoformat(started_at.replace("Z", "+00:00")) if started_at else None
-            peak = 0
+            context = TurnResult()
             for ev in self._context_records(max(found, key=lambda p: p.stat().st_mtime)):
                 payload = ev.get("payload")
                 if ev.get("type") == "event_msg" and isinstance(payload, dict) and payload.get("type") == "task_started":
-                    peak = 0
+                    context = TurnResult()
                 if ev.get("type") != "token_usage_record":
                     continue
                 if since is not None:
@@ -364,8 +368,8 @@ class CodexAdapter(Adapter):
                             continue
                     except (ValueError, TypeError):
                         continue
-                peak = max(peak, self._call_context(ev))
-            r.peak_context = peak
+                self._record_context(context, ev)
+            r.peak_context, r.peak_cache_read = context.peak_context, context.peak_cache_read
         except (OSError, ValueError):
             pass
         return r

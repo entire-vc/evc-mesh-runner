@@ -1957,6 +1957,9 @@ assert msg["params"]["sandbox"] == "read-only"
 assert msg["params"]["approvalPolicy"] == "never"
 reply(msg, {"thread": {"id": session}})
 msg = request("thread/inject_items")
+if (root / "interrupt").exists():
+    sys.stdin.buffer.read()
+    sys.exit(1)
 assert msg["params"]["threadId"] == session
 parts = []
 for item in msg["params"]["items"]:
@@ -2008,6 +2011,8 @@ if phase == "reserve":
     print("RES_BACKEND=local\nRES_PROFILE=codex/subscription\nACCOUNT_CAPACITY_READY=1")
 elif phase == "admit":
     print("RES_CONSUMED=1\nRES_GENERATION=" + lease)
+elif phase == "renew" and Path(__file__).with_name("interrupt").exists():
+    raise SystemExit(3)
 elif phase == "end":
     if not Path(__file__).with_suffix(".held").exists():
         print("RELEASE_CONFIRMED=1")
@@ -2113,6 +2118,78 @@ HOME={json.dumps(str(self.root))}
         self.assert_delivery(result)
         self.assertEqual(self.call("dispatch", *self.pins), result)
         self.assertEqual((self.root / "launches").read_text().splitlines(), ["native"])
+
+    def test_cli_retries_interrupted_split_transport_once(self):
+        interrupt = self.root / "interrupt"
+        interrupt.touch()
+        self.held.touch()
+        cfg = load(self.config_path)
+        ledger = self.native_ledger
+        row = review.dispatch(cfg, cfg.agents[0], self.mesh, ledger, TASK, self.repo, self.commit,
+                              self.files, self.CRITERIA, base_commit=self.base)
+        rid = row["id"]
+        with patch.object(worker, "HEARTBEAT_SECONDS", 1):
+            with self.assertRaisesRegex(review.Refused, "native-account-gate-refused"):
+                worker.run(cfg, self.config_path, ledger, row)
+        interrupt.unlink()
+        log = self.root / "logs" / ("ops-prechange-" + rid + ".jsonl")
+        stderr = log.with_suffix(".stderr")
+        startup = log.read_bytes()
+        self.assertEqual(len(startup), 77)
+        self.assertEqual(stderr.read_bytes(), b"")
+        retry = ["--retry-interrupted-native", rid]
+
+        def refused(reason, *extra):
+            result = self.call("dispatch", *self.pins, *retry, *extra, expected=3)
+            self.assertEqual(result["reason"], reason)
+            self.assertEqual([r["id"] for r in ledger.history(TASK)], [rid])
+            self.assertEqual((self.root / "launches").read_text().splitlines(), ["native"])
+
+        refused("retry-requires-settled-codex-interruption")
+        self.held.unlink()
+        admission.execute(cfg, ledger, rid, "end")
+        original = self.call("receipt", "--request", rid)
+        self.assertEqual(original["error"], "native-execution-refused")
+        # Exercise the actual process-group check with a live fixture PID.
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        try:
+            ledger.db.execute("UPDATE native_leases SET pid=? WHERE request_id=?", (proc.pid, rid))
+            refused("retry-requires-settled-codex-interruption")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+            ledger.db.execute("UPDATE native_leases SET pid=? WHERE request_id=?", (original["native"]["pid"], rid))
+        for output in (startup[:-1], startup + startup, startup + b'{"type":"turn.started"}\n',
+                       startup + b'{"type":"item.completed"}\n'):
+            log.write_bytes(output)
+            refused("retry-native-interruption-not-proven")
+        log.write_bytes(startup)
+        stderr.write_bytes(b"ambiguous")
+        refused("retry-native-interruption-not-proven")
+        stderr.write_bytes(b"")
+        refused("retry-requires-released-unlaunched-request", "--base-commit", self.older_base)
+        refused("retry-requires-released-unlaunched-request", "--criteria", "Changed scope.")
+        continued = self.call("dispatch", *self.pins, *retry)
+        self.assertEqual(continued["unit"]["retry_of"], rid)
+        proof = continued["unit"]["interrupted_native"]
+        self.assertEqual(proof["classification"], "codex-split-thread-only-v1")
+        self.assertEqual(proof["stdout_sha256"], hashlib.sha256(startup).hexdigest())
+        self.assertEqual(proof["stderr_sha256"], hashlib.sha256(b"").hexdigest())
+        self.assertEqual(proof["runtime_sha256"], review.digest(original["native"]["runtime"]))
+        self.assertEqual({k: v for k, v in continued["unit"].items() if k not in {"retry_of", "interrupted_native"}},
+                         original["unit"])
+        self.assertNotEqual(continued["native"]["lease_id"], original["native"]["lease_id"])
+        self.assertNotEqual(continued["native"]["gate"]["RES_ID"], original["native"]["gate"]["RES_ID"])
+        self.assertEqual(self.call("dispatch", *self.pins, *retry), continued)
+        self.assertEqual(self.call("receipt", "--request", rid), original)
+        self.assertEqual(log.read_bytes(), startup)
+        self.assertEqual((self.root / "launches").read_text().splitlines(), ["native", "native"])
+        self.assert_delivery(continued)
+        # A different valid thread record must not mint another retry.
+        log.write_bytes(startup.replace(b"00000002", b"00000003"))
+        result = self.call("dispatch", *self.pins, *retry, expected=3)
+        self.assertEqual(result["reason"], "retry-native-interruption-already-used")
+        self.assertEqual([r["id"] for r in ledger.history(TASK)], [rid, continued["id"]])
 
     def legacy_refusal(self):
         cfg = load(self.config_path)

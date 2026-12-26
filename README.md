@@ -700,6 +700,28 @@ Spend reports (`session_reports`, default `true`): after each turn the runner re
 cost on the agent's Mesh record. The separate `[spend_report]` table (`turn_fields`, default `false`)
 adds the turn's id, times, provider, account, billing mode and cache split: [spend report](docs/spend-report.md).
 
+TokenLedger delivery is off until you add this table and restart the runner.
+
+```toml
+[tokenledger]
+url = "https://ledger.example.com"
+token_file = "~/.config/tokenledger/ingest"
+send_calls = true
+send_diagnostics = true
+```
+
+Use a private file (mode `0600`) with the workspace ingest token or a `TOKENLEDGER_INGEST_TOKEN`
+assignment. Alternatively set `token_env` to the name of the environment variable holding the token.
+TokenLedger selects the workspace from the token. Set `host` to a stable, unique host label if the
+default hostname contains characters outside ASCII letters, digits, dots and hyphens.
+
+The runner sends one usage row per metered turn and computes six diagnostics locally at attempt end.
+Both switches default to true and work independently of `session_reports`. Use one source per lane
+to avoid counting the same usage twice. The background sender retries pending batches from
+`state_dir/tokenledger/` on later turns or ticks. Defaults are a 3-second socket timeout and a spool
+of 1024 rows or 4 MiB (`timeout_seconds`, `spool_max_rows`, `spool_max_bytes`). A full spool drops
+the new row. HTTP 4xx drops the rejected batch. Both cases log a warning.
+
 `deploy_inventory` (path, default unset = off): the deploy inventory JSON a deploy marker reads
 (`{"repos": {"<group>/<project>": {"components": {"<name>": {"source": {"type": ...}}}}}}`). Mesh
 releases a card wait `until=deployed` only once every open or merged merge request of the target carries
@@ -792,9 +814,11 @@ reconciliation. It uses the same session and next turn number after a confirmed 
 
 Optional `skill_file` names a `SKILL.md` mounted at `/etc/evc/SKILL.md` in read-only mode.
 Optional `routing_policy_file` names a version 2 policy with one base route and at most one
-escalation route. Both paths can be relative to `runner.toml`. Set `routing_verifier_job` to the
-exact verifier job name to enable escalation on a named-job wait for the task's linked GitLab MR.
-The Runner requires a script failure observed on the current head. Set `routing_reviewer_ids`
+escalation route. Both paths can be relative to `runner.toml`. Set `routing_verifier_job` to a
+single exact GitLab job name or an array of distinct names, including spaces within a name.
+For example, `routing_verifier_job = ["frontend:check-test", "test:backend 1/3", "test:backend 2/3", "test:backend 3/3"]`.
+On a named-job wait for the task's linked GitLab MR, a script failure in any listed job on
+the current head enables escalation. Set `routing_reviewer_ids`
 to the Mesh agent UUIDs of the designated reviewers to allow escalation after a fresh
 `Verify: DO-NOT-SHIP @<full SHA>` on the first line of a review comment. The reviewed SHA must
 be both the MR wait baseline and the current head of the linked, open GitLab MR. A newer

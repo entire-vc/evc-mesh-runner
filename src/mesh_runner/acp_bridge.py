@@ -11,7 +11,7 @@ from .selection import parse_time
 
 _IMAGE = re.compile(r"sha256:[a-f0-9]{64}")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
-_JOB = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_JOB = re.compile(r"[A-Za-z0-9._:/ -]{1,128}")
 _SHA = re.compile(r"[a-f0-9]{40}(?:[a-f0-9]{24})?")
 _UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 _REVIEW = re.compile(r"Verify: (SHIP|DO-NOT-SHIP) @([a-f0-9]{40}(?:[a-f0-9]{24})?)")
@@ -49,7 +49,7 @@ def mesh_mcp_url(mesh_url: str) -> str:
 
 def lane_config(fields: dict, directory: Path) -> "Config":
     options = dict(fields)
-    for field in ("submodule_paths", "routing_reviewer_ids"):
+    for field in ("submodule_paths", "routing_reviewer_ids", "routing_verifier_job"):
         if isinstance(options.get(field), list):
             options[field] = tuple(options[field])
     for field in ("routing_policy_file", "skill_file"):
@@ -132,12 +132,19 @@ class Config:
     tokenledger_token_env: str = ""
     routing_policy_file: str = ""
     skill_file: str = ""
-    routing_verifier_job: str = ""
+    routing_verifier_job: str | tuple[str, ...] = ""
     routing_reviewer_ids: tuple[str, ...] = ()
     submodule_paths: tuple[str, ...] = ()
     mesh_checkout_fence: bool = False
     gitlab_publish: bool = False
     cached_input_usd_per_mtok: float | None = None
+
+    @property
+    def verifier_jobs(self) -> tuple[str, ...]:
+        value = self.routing_verifier_job
+        if isinstance(value, str):
+            return (value,) if value else ()
+        return value
 
     def __post_init__(self):
         if type(self.mesh_checkout_fence) is not bool:
@@ -164,9 +171,11 @@ class Config:
                     valid = False
                 if not valid or (field == "skill_file" and path.name != "SKILL.md"):
                     raise ValueError(f"ACP {field} must name a regular file")
-        if (not isinstance(self.routing_verifier_job, str) or (self.routing_verifier_job and
-                (not self.routing_policy_file or not _JOB.fullmatch(self.routing_verifier_job)))):
-            raise ValueError("ACP routing_verifier_job requires a routing policy and an exact GitLab job name")
+        jobs = self.verifier_jobs
+        if (not isinstance(jobs, tuple) or (jobs and not self.routing_policy_file)
+                or any(not isinstance(job, str) or job != job.strip() or not _JOB.fullmatch(job) for job in jobs)
+                or len(set(jobs)) != len(jobs)):
+            raise ValueError("ACP routing_verifier_job requires a routing policy and distinct exact GitLab job names")
         reviewers = self.routing_reviewer_ids
         if (not isinstance(reviewers, tuple) or (reviewers and not self.routing_policy_file)
                 or len(reviewers) > 16 or any(not isinstance(reviewer, str) or not _UUID.fullmatch(reviewer)

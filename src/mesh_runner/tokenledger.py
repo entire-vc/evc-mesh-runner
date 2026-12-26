@@ -1,0 +1,235 @@
+"""Opt-in turn and attempt telemetry. Only closed, validated rows enter the outbox."""
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import logging
+import os
+import queue
+import re
+import threading
+import time
+import uuid
+from dataclasses import replace
+from urllib.parse import urlsplit
+
+from . import __version__, store, turn_usage
+from . import tokenledger_diagnostics as diagnostics
+
+log = logging.getLogger(__name__)
+_CLI = {"agy": "gemini", "zcode": "glm"}
+_ENDPOINT = {"calls": "batches", "diagnostics": "diagnostics"}
+
+
+def _label(value, pattern):
+    return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+
+
+def _uuid(value):
+    return _label(value, r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _identity(a, agent_id, model, effort):
+    return {
+        "attempt_id": _label(a.id, r"[A-Za-z0-9._:-]{1,64}"),
+        "task_id": _uuid(a.task_id),
+        "agent_id": _uuid(agent_id),
+        "lane": _label(a.agent, r"[A-Za-z0-9._-]{1,64}"),
+        "role_class": None,
+        "cli": _label(_CLI.get(a.harness, a.harness), r"[a-z][a-z0-9-]{0,31}") or "unknown",
+        "model": _label(model, r"[A-Za-z0-9._:/@+\[\]-]{1,128}") or "unknown",
+        "effort": _label(effort, r"[a-z][a-z0-9_-]{0,15}"),
+    }
+
+
+def call_row(cfg, a, agent_id, result, launch, usage=None):
+    identity = _identity(a, agent_id, result.model or launch.get("model"), launch.get("effort"))
+    tokens = turn_usage.ledger_tokens(a.harness, result.usage if usage is None else usage)
+    if tokens is None or not identity["attempt_id"] or not 1 <= a.turns <= 2147483647:
+        return None
+    key = f"runner:{cfg.host}:{a.id}:{a.turns}"
+    if len(key) > 200:
+        key = "runner:" + hashlib.sha256(key.encode()).hexdigest()
+    session = _label(result.session_id or a.session_id, r"[A-Za-z0-9._:-]{1,128}")
+    ref = launch.get("account_ref") or ""
+    account = _label(ref.partition("/")[2] if "/" in ref else ref, r"[A-Za-z0-9._@+-]{1,128}")
+    started = turn_usage._time(launch.get("started_at")) or turn_usage._time(a.turn_started_at)
+    return dict(identity, session_id=session or a.id, account=account, message_id=key, turn=a.turns,
+                ts=turn_usage._rfc3339(started) if started else store.iso(),
+                tokens=tokens, parser_version=__version__)
+
+
+def diagnostic_row(a, agent_id, events, usage):
+    latest = usage[max(usage)] if usage else {}
+    row = _identity(a, agent_id, latest.get("model"), latest.get("effort"))
+    if not row["attempt_id"] or not row["lane"]:
+        return None
+    return dict(row, **diagnostics.analyze(a, events, usage), mast_flags=None, judge_model=None)
+
+
+def _read_diagnostics(path, a, agent_id):
+    # A worker must own its SQLite connection. Never queue a transcript or event history.
+    db = store.Store(path, initialize=False, readonly=True)
+    try:
+        events = db.events(a.id)
+    finally:
+        db.close()
+    usage = {}
+    for _, kind, detail in events:
+        if kind == "tokenledger_usage":
+            counters = json.loads(detail)
+            usage[counters["turn"]] = counters
+    return diagnostic_row(a, agent_id, events, usage)
+
+
+def batch(cfg, kind, row):
+    return {
+        "schema_version": "1.2" if kind == "calls" else "1.0",
+        "batch_id": str(uuid.uuid4()),
+        "sent_at": store.iso(),
+        "collector": {"host": cfg.host, "version": f"{__version__}-runner"},
+        kind: [row],
+    }
+
+
+def post(cfg, kind, body):
+    """Use a direct HTTPS connection. Redirects never receive the ingest credential."""
+    url = urlsplit(cfg.url)
+    conn = http.client.HTTPSConnection(url.hostname, url.port, timeout=cfg.timeout_seconds)
+    try:
+        conn.request("POST", f"{url.path}/api/ingest/v1/{_ENDPOINT[kind]}", body, {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + cfg.credential(),
+        })
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+class Spool:
+    """One writer per runner. Rename publishes a complete batch; retries replay its exact bytes."""
+
+    def __init__(self, cfg, state_dir):
+        self.cfg = cfg
+        self.root = state_dir / "tokenledger"
+        # A reconfigured destination must never drain a previous workspace's pending rows.
+        route = f"{cfg.url}\0{cfg.host}\0{cfg.token_file}\0{cfg.token_env}"
+        self.route = hashlib.sha256(route.encode()).hexdigest()[:24]
+
+    def put(self, kind, row):
+        body = json.dumps(batch(self.cfg, kind, row), separators=(",", ":"), allow_nan=False).encode()
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        files = list(self.root.glob("*.json"))
+        if (len(files) >= self.cfg.spool_max_rows
+                or sum(p.stat().st_size for p in files) + len(body) > self.cfg.spool_max_bytes):
+            log.warning("tokenledger drop reason=spool_full kind=%s count=1", kind)
+            return
+        path = self.root / f"{time.time_ns():020d}-{self.route}-{kind}-{uuid.uuid4().hex}.json"
+        pending = self.root / ".pending"
+        pending.unlink(missing_ok=True)
+        with pending.open("xb") as fh:
+            fh.write(body)
+        os.replace(pending, path)
+
+    def drain(self):
+        blocked = set()
+        for path in sorted(self.root.glob(f"*-{self.route}-*.json")):
+            kind = path.name.split("-")[2]
+            if kind not in _ENDPOINT or kind in blocked or not getattr(self.cfg, "send_" + kind):
+                continue
+            try:
+                status = post(self.cfg, kind, path.read_bytes())
+            except Exception as exc:
+                log.warning("tokenledger retry kind=%s error=%s", kind, type(exc).__name__)
+                blocked.add(kind)
+                continue
+            if 200 <= status < 300:
+                path.unlink()
+            elif 400 <= status < 500:
+                path.unlink()
+                log.warning("tokenledger drop reason=http status=%d kind=%s count=1", status, kind)
+            else:
+                log.warning("tokenledger retry kind=%s status=%d", kind, status)
+                blocked.add(kind)
+
+
+def publisher(cfg):
+    settings = getattr(cfg, "tokenledger", None)
+    if settings and (settings.send_calls or settings.send_diagnostics):
+        return Publisher(settings, cfg.state_dir)
+    return None
+
+
+class Publisher:
+    """One bounded queue shared by the lanes. Network and transcript reads run off the tick."""
+
+    def __init__(self, cfg, state_dir):
+        self.spool = Spool(cfg, state_dir)
+        self.jobs = queue.Queue(maxsize=min(256, cfg.spool_max_rows))
+        self.lock = threading.Lock()
+        self.worker = None
+
+    def turn(self, runner, a, result, usage, launch):
+        cfg = self.spool.cfg
+        # Mesh uses the session delta for Claude. Preserve the turn-only details
+        # (thinking and cache lifetimes) that are absent from modelUsage.
+        row = call_row(cfg, a, runner.agent_id, result, launch, {**result.usage, **usage})
+        if row is None:
+            return
+        if cfg.send_calls:
+            self.submit("calls", lambda: row)
+        if cfg.send_diagnostics:
+            counters = {key: row["tokens"][key] for key in ("cache_read", "output", "reasoning")}
+            counters.update(turn=a.turns, model=row["model"], effort=row["effort"],
+                            cache_peak=result.peak_cache_read)
+            runner.store.event(a.id, "tokenledger_usage", json.dumps(counters))
+
+    def ended(self, runner, a):
+        if not self.spool.cfg.send_diagnostics or a.harness == "acp":
+            return
+        try:
+            path = runner.store.path
+            agent_id = runner.agent_id
+            snapshot = replace(a)
+            self.submit("diagnostics", lambda: _read_diagnostics(path, snapshot, agent_id))
+        except Exception as exc:
+            log.warning("tokenledger drop reason=diagnostics error=%s count=1", type(exc).__name__)
+
+    def submit(self, kind, build):
+        try:
+            self.jobs.put_nowait((kind, build))
+        except queue.Full:
+            log.warning("tokenledger drop reason=queue_full kind=%s count=1", kind)
+        self.tick()
+
+    def tick(self):
+        try:
+            with self.lock:
+                if self.worker and self.worker.is_alive():
+                    return
+                if self.jobs.empty() and not self.spool.root.exists():
+                    return
+                self.worker = threading.Thread(target=self._flush, name="tokenledger", daemon=True)
+                self.worker.start()
+        except Exception as exc:
+            log.warning("tokenledger retry error=%s", type(exc).__name__)
+
+    def _flush(self):
+        try:
+            while True:
+                try:
+                    kind, build = self.jobs.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    row = build()
+                    if row is not None:
+                        self.spool.put(kind, row)
+                except Exception as exc:
+                    log.warning("tokenledger drop kind=%s error=%s count=1", kind, type(exc).__name__)
+            self.spool.drain()
+            if self.spool.root.exists() and not any(self.spool.root.iterdir()):
+                self.spool.root.rmdir()
+        except Exception as exc:
+            log.warning("tokenledger retry error=%s", type(exc).__name__)

@@ -57,6 +57,7 @@ class TurnResult:
     # The largest context one model call of this turn carried (fresh input + cache read), as the harness
     # reported it per call; 0 = not reported. ``usage`` sums every call of the turn, this does not.
     peak_context: int = 0
+    peak_cache_read: int | None = None  # largest individual call, distinct from the turn sum
     error_details: str = field(default="", repr=False)  # full local-only cause, never a display summary
     auth_failed: bool = False       # an adapter-verified terminal authentication banner
     auth_only: bool = False         # no assistant/tool work preceded that banner
@@ -523,7 +524,10 @@ class Adapter:
 
 def read_events(log_path: Path, *, decoder=json.loads,
                 max_line_bytes: int = MAX_EVENT_LINE_BYTES) -> list[dict]:
-    events = []
+    return list(iter_events(log_path, decoder=decoder, max_line_bytes=max_line_bytes))
+
+
+def iter_events(log_path: Path, *, decoder=json.loads, max_line_bytes: int = MAX_EVENT_LINE_BYTES):
     try:
         with open(log_path, "rb") as fh:
             while True:
@@ -541,12 +545,11 @@ def read_events(log_path: Path, *, decoder=json.loads,
                 if not raw.startswith(b"{"):
                     continue
                 try:
-                    events.append(decoder(raw))
+                    yield decoder(raw)
                 except ValueError:
                     continue
     except FileNotFoundError:
         pass
-    return events
 
 
 from mesh_runner.proc_stamp import (

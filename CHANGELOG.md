@@ -1,3 +1,20 @@
+## 0.2.273 — 2026-12-26
+
+- ACP routing accepts a single exact GitLab job name or an array of names in `routing_verifier_job`. Names can include spaces and shard suffixes such as `test:backend 1/3`. A script failure in any listed job on the current MR head can trigger escalation.
+
+## 0.2.272 — 2026-12-26
+
+- Add optional TokenLedger delivery for turn usage and attempt diagnostics. Configure `[tokenledger]` to enable it. Retries use a bounded local spool and network requests run outside agent turns.
+
+## 0.2.271 — 2026-12-26
+
+- **Recheck protected AGY reservations at launch.** Start and resume require a live Board confirmation and locks held through native handoff. A failed check holds the turn and returns the exact reservation through the existing release path.
+
+## 0.2.270 — 2026-12-26
+
+- At startup and after a config reload, the runner publishes a positive `max_parallel` to the agent's Mesh profile when `max_concurrent_tasks` differs. A failed update logs a warning and the lane keeps its local limit. With `max_parallel = 0`, the lane uses the Mesh limit.
+- Allow one `ops-prechange dispatch --retry-interrupted-native` retry for a released ordinary Codex split-transport review with only its canonical thread record and empty stderr. The retry preserves the original pins and requires a fresh reservation.
+
 ## 0.2.269 — 2026-12-26
 
 - **Pin a Codex and ACP profile pair for hot reload.** On an unguarded host, a private startup file can authorize an exact switch and rollback of the environment helper and human gate for one lane. The permission is off by default. See [Config receipt](docs/config-receipt.md#pinning-a-codex-and-acp-profile-pair).

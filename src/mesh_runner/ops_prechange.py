@@ -39,8 +39,9 @@ HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 BINDING_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
 CODEX_TURN_INPUT_LIMIT = 1_048_576
-CODEX_THREAD_STARTED = (rb'\{"type":"thread\.started",'
-                        rb'"thread_id":"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"\}\n')
+CODEX_THREAD_ID = rb'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+CODEX_THREAD_STARTED = rb'\{"type":"thread\.started","thread_id":"' + CODEX_THREAD_ID + rb'"\}\n'
+SPLIT_THREAD_STARTED = rb'\{"thread_id":"' + CODEX_THREAD_ID + rb'","type":"thread\.started"\}\n'
 CODEX_INPUT_LIMIT_ERROR = re.compile(
     rb'Error: turn/start: turn/start failed: Input exceeds the maximum length of (\d+) characters\. '
     rb'\(code -32602\), data: \{"input_error_code":"input_too_large","max_chars":(\d+),'
@@ -789,9 +790,22 @@ class Ledger:
                         or gate.get("ACCOUNT_CAPACITY_READY") != "1" or not gate.get("RES_ID")):
                     raise Refused("retry-native-admission-unproven")
             if key == "interrupted_native":
-                if error or not re.fullmatch(CODEX_THREAD_STARTED + rb'\{"type":"turn\.started"\}\n', output):
+                from .ops_prechange_codex import TRANSPORT
+
+                # The split transport records the thread and then only a complete result.
+                # Its startup record cannot establish whether turn/start reached Codex.
+                transport = native["runtime"].get("input_transport")
+                if (transport == TRANSPORT and "final_review" not in previous["unit"]
+                        and not previous["unit"].get("protected_completion")):
+                    pattern = SPLIT_THREAD_STARTED
+                    classification = "codex-split-thread-only-v1"
+                elif "input_transport" not in native["runtime"]:
+                    pattern = CODEX_THREAD_STARTED + rb'\{"type":"turn\.started"\}\n'
+                    classification = "codex-startup-only-v1"
+                else:
                     raise Refused("retry-native-interruption-not-proven")
-                classification = "codex-startup-only-v1"
+                if error or not re.fullmatch(pattern, output):
+                    raise Refused("retry-native-interruption-not-proven")
             elif key == "input_limit":
                 match = CODEX_INPUT_LIMIT_ERROR.fullmatch(error)
                 if (not match or not re.fullmatch(CODEX_THREAD_STARTED, output)
@@ -856,6 +870,11 @@ class Ledger:
                     return prior
             # Check history and insert under the same writer lock. Repository path is not a subject pin.
             history = self.history(unit["source"]["id"])
+            if unit.get("interrupted_native", {}).get("classification") == "codex-split-thread-only-v1":
+                previous = self.get(unit["retry_of"])
+                if "interrupted_native" in previous["unit"] or any(
+                        row["unit"].get("retry_of") == previous["id"] for row in history):
+                    raise Refused("retry-native-interruption-already-used")
             if "input_limit" in unit and any(
                     row["unit"].get("retry_of") == unit["retry_of"] and "input_limit" in row["unit"]
                     for row in history):
@@ -1403,7 +1422,7 @@ def command(argv=None):
     retry = p.add_mutually_exclusive_group()
     retry.add_argument("--retry-request", help="explicit new request after a settled refusal before native launch")
     retry.add_argument("--retry-config-refusal", help="explicit new request after a proven, released Codex transport config refusal")
-    retry.add_argument("--retry-interrupted-native", help="explicit new request after a released Codex turn with only startup events")
+    retry.add_argument("--retry-interrupted-native", help="explicit new request after a released Codex launch with only transport-specific startup events")
     retry.add_argument("--retry-input-too-large", metavar="REQUEST_SHA256",
                        help="continue a released Codex request with a proven turn/start input limit refusal")
     retry.add_argument("--retry-blocked-decision", metavar="comment:UUID",

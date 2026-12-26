@@ -53,7 +53,7 @@ class ACPAdapter(Adapter):
                 or verdict.get("turn") != attempt.turns + 1
                 or routing_head != (verdict.get("target"), verdict.get("sha"))):
             return argv
-        if self.config.routing_verifier_job and verdict.get("job") == self.config.routing_verifier_job:
+        if verdict.get("job") in self.config.verifier_jobs:
             return [*argv, "--routing-verdict", "verifier_failed"]
         if verdict.get("reviewer") in self.config.routing_reviewer_ids:
             return [*argv, "--routing-verdict", "review_failed"]

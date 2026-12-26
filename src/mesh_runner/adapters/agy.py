@@ -492,6 +492,9 @@ class AgyAdapter(Adapter):
                     context = sum(v for v in (step["usage"].get("input_tokens"),
                                               step["usage"].get("cache_read_tokens")) if type(v) is int)
                     r.peak_context = max(r.peak_context, context)
+                    cached = step["usage"].get("cache_read_tokens")
+                    if type(cached) is int and cached >= 0:
+                        r.peak_cache_read = max(r.peak_cache_read or 0, cached)
             elif kind == "result":
                 result = payload
         try:

@@ -321,7 +321,8 @@ class ACPWaitSettlement(Bench):
                 self.cfg.comment_wake = "addressed"
                 runner = self.runner(mesh, gitlab)
                 runner.refresh_me()
-                runner.agent.acp = SimpleNamespace(routing_reviewer_ids=(REVIEWER,), routing_verifier_job="")
+                runner.agent.acp = load_acp_lane(pilot_files=True, reviewers=json.dumps([REVIEWER]),
+                                                 verifier_job='""').acp
                 attempt = runner.store.create(self.agent.name, source["id"], "acp")
                 now = dt.datetime.now(dt.timezone.utc)
                 since = (now - dt.timedelta(seconds=10)).isoformat()
@@ -378,6 +379,45 @@ class ACPWaitSettlement(Bench):
 
 
 class ACPConfigTests(unittest.TestCase):
+    def test_verifier_job_names_are_exact_and_distinct(self):
+        load_acp_lane(pilot_files=True, verifier_job='"test:backend 1/3"')
+        for value in ([""], [" "], [" test"], ["test "], ["a\tb"], ["a\nb"], ["a*"], ["a", "a"],
+                      ["a", 1], ["a" * 129], 123):
+            with self.subTest(value=value), self.assertRaisesRegex(ConfigError, "routing_verifier_job"):
+                load_acp_lane(pilot_files=True, verifier_job=json.dumps(value))
+        with self.assertRaisesRegex(ValueError, "routing_verifier_job"):
+            replace(load_acp_lane().acp, routing_verifier_job=("test:backend 1/3",))
+
+    def test_verifier_failure_records_the_matching_job_and_rechecks_it_on_resume(self):
+        names = ["frontend:check-test", "test:backend 1/3", "test:backend 2/3", "test:backend 3/3"]
+        lane = load_acp_lane(pilot_files=True, verifier_job=json.dumps(names))
+        adapter = make_adapter(lane)
+        head = ("g/app!8", "a" * 40)
+        link = {"url": "https://git.test/g/app/-/merge_requests/8"}
+        runner = SimpleNamespace(agent=lane, gitlab=SimpleNamespace(base_url="https://git.test"),
+                                 mesh=SimpleNamespace(vcs_links=lambda task_id: [link]))
+        attempt = SimpleNamespace(task_id=TASK, turns=1, harness="acp")
+        result = {"row": {"state": "opened", "sha": head[1]}, "pipeline": {"sha": head[1]}}
+        for name in [*names, "test:backend", "test:backend 1/30", "other"]:
+            with self.subTest(job=name):
+                attempt.wait = {"kind": "mr", "target": head[0]}
+                result["jobs"] = [{"name": "unrelated", "status": "failed", "failure_reason": "script_failure"},
+                                  {"name": name, "status": "failed", "failure_reason": "script_failure"}]
+                acp_lifecycle.record_verifier_failure(runner, attempt, attempt.wait, result)
+                flags = adapter.route_resume_argv([], attempt, head)
+                if name in names:
+                    self.assertEqual(attempt.wait["acp_routing_verdict"]["job"], name)
+                    self.assertEqual(flags, ["--routing-verdict", "verifier_failed"])
+                    attempt.wait["acp_routing_verdict"]["job"] = "other"
+                    self.assertEqual(adapter.route_resume_argv([], attempt, head), [])
+                else:
+                    self.assertNotIn("acp_routing_verdict", attempt.wait)
+                    self.assertEqual(flags, [])
+
+        result["jobs"] = [dict(result["jobs"][0], name=names[1])] * 2
+        acp_lifecycle.record_verifier_failure(runner, attempt, attempt.wait, result)
+        self.assertNotIn("acp_routing_verdict", attempt.wait)
+
     def test_acp_routing_requires_the_configured_verifier_on_the_current_mr_head(self):
         sha = "a" * 40
         job = {"id": 90, "name": "verify:app", "status": "failed", "failure_reason": "script_failure"}

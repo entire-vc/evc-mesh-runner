@@ -211,6 +211,37 @@ def cache_fields(usage: dict | None) -> tuple[dict, list[str]]:
     return out, unknown
 
 
+def ledger_tokens(harness: str, usage: dict) -> dict | None:
+    """TokenLedger 1.2 counts each token once. Missing primary counters cannot form a call."""
+    inp, out = _count(usage, "input_tokens"), _count(usage, "output_tokens")
+    if inp is None or out is None:
+        return None
+    cache, _ = cache_fields(usage)
+    read, created = cache.get("cache_read"), cache.get("cache_write")
+    if "cached_input_tokens" in usage:
+        if read is None:
+            return None
+        inp -= read
+    if harness == "agy":
+        read = read if read is not None else _count(usage, "cache_read_tokens")
+        created = 0
+    reasoning = _count(usage, "reasoning_output_tokens")
+    if harness == "agy":
+        reasoning = _count(usage, "thinking_tokens")
+    elif harness == "claude":
+        reasoning = _count(usage.get("output_tokens_details"), "thinking_tokens")
+    if reasoning is not None:
+        out -= reasoning
+    hour = cache.get("cache_write_1h")
+    split = usage.get("cache_creation")
+    five = _count(split, "ephemeral_5m_input_tokens") if hour is not None else None
+    tokens = dict(input=inp, output=out, cache_read=read, cache_creation=created, reasoning=reasoning,
+                  cache_write_5m=five, cache_write_1h=hour if _count(split, "ephemeral_1h_input_tokens") is not None else None)
+    if any(v is not None and not 0 <= v <= 100_000_000 for v in tokens.values()):
+        return None
+    return tokens
+
+
 def wall_start(events, turn: int) -> str:
     """Use this turn's launch fence, even if a late ACK repeats `running`."""
     running_at = launch_at = ""

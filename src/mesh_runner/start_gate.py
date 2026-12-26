@@ -102,7 +102,8 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
                 self._gate_task_only = True
                 if phase == "admit":
                     # The reservation may already be consumed. Carry its release receipt.
-                    release_keys = ("RES_ADMITTED", "RES_CONSUMED", "RES_GENERATION", "RES_RELAY_SERVER_PIN")
+                    release_keys = ("RES_ADMITTED", "RES_CONSUMED", "RES_GENERATION", "RES_RELAY_SERVER_PIN",
+                                    "RES_RELAY_INTENT")
                     gate.update({key: fresh[key] for key in release_keys if key in fresh})
                 else:
                     gate.update(fresh)
