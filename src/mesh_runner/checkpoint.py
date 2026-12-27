@@ -23,10 +23,13 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import io
 import json
 import logging
+import math
 import os
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -35,23 +38,27 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import progress
 from .lane_write_policy import LaneWritePolicy, PolicyNotApplied
 from .platform_boundary import PlatformBoundary, default_platform
-from .workspace import (RESTORE_MARKER, RestoreRefused, TimedLock, WorkspaceError, git,
-                        workspace_execution_policy, workspace_write_policy)
+from .workspace import (RESTORE_MARKER, RestoreRefused, TimedLock, WorkspaceCommandTimeout, WorkspaceError, git,
+                        defer_git_lock_recovery, workspace_execution_policy, workspace_write_policy)
 
 log = logging.getLogger("mesh_runner")
 
 
 def _popen(args, *, timeout: float, env=None, **kwargs):
+    if timeout <= 0:
+        raise WorkspaceCommandTimeout("checkpoint command timed out before launch")
+    kwargs.setdefault('stdin', subprocess.DEVNULL)
+    kwargs['start_new_session'] = True
     policy = workspace_write_policy()
     if policy is None:
         return subprocess.Popen(args, env=env, **kwargs)
-    kwargs.setdefault('stdin', subprocess.DEVNULL)
     try:
         return policy.spawn(args, dict(os.environ) if env is None else env, timeout=min(timeout, 10),
                             **kwargs)
@@ -60,26 +67,24 @@ def _popen(args, *, timeout: float, env=None, **kwargs):
 
 
 def _run(args, *, timeout=600, input=None, capture_output=False, check=False, **kwargs):
-    """subprocess.run with a deadline that also holds when the child is stuck in uninterruptible IO.
-
-    subprocess.run kills the child on timeout and then waits for it to exit; a process blocked in
-    the kernel never does, so the caller (and the lock it holds) would stay pinned. Here the kill is
-    followed by a short bounded wait and the child is abandoned."""
+    """Run within one budget, then kill the group and reap without draining its pipes."""
+    deadline = time.monotonic() + timeout
     if capture_output:
         kwargs['stdout'] = kwargs['stderr'] = subprocess.PIPE
     if input is not None:
         kwargs['stdin'] = subprocess.PIPE
     proc = _popen(args, timeout=timeout, **kwargs)
     try:
-        out, err = progress.communicate(proc, input, timeout)
+        out, err = progress.communicate(proc, input, deadline - time.monotonic())
     except subprocess.TimeoutExpired as e:
-        proc.kill()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass                    # unkillable (uninterruptible IO): leave it, free the caller
+        progress.kill_process(proc, group=True)
         name = args[0] if isinstance(args, (list, tuple)) and args else args
-        raise WorkspaceError(f"{name} timed out after {timeout:.0f}s") from e
+        raise WorkspaceCommandTimeout(f"{name} timed out after {timeout:g}s") from e
+    except BaseException:
+        progress.kill_process(proc, group=True)
+        raise
+    finally:
+        progress.close_pipes(proc)
     result = subprocess.CompletedProcess(args, proc.returncode, out, err)
     if check and result.returncode:
         raise subprocess.CalledProcessError(result.returncode, args, out, err)
@@ -90,10 +95,35 @@ class CheckpointNestedTooLarge(WorkspaceError):
     """A repository nested in an untracked path is bigger than the per-repository cap. Retrying cannot help."""
 
 
+class _CheckpointIOLock(TimedLock):
+    """Keep synchronous status publication and Git lock recovery out of checkpoint IO."""
+
+    def __init__(self):
+        super().__init__("checkpoint-io")
+        self._scope = threading.local()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        nested = self._is_owned()
+        if not super().acquire(blocking, timeout):
+            return False
+        if not nested:
+            scope = self._scope.cleanup = ExitStack()
+            scope.enter_context(defer_git_lock_recovery())
+            scope.enter_context(progress.defer_publication())
+        return True
+
+    def release(self) -> None:
+        super().release()
+        if not self._is_owned():
+            scope = self._scope.cleanup
+            del self._scope.cleanup
+            scope.close()
+
+
 # Agent threads can checkpoint different repositories on the same filesystem.
 # Serialize admission through publication/cleanup, including scratch replay,
 # so they do not all spend the same observed free-space budget.
-_IO_LOCK = TimedLock("checkpoint-io")
+_IO_LOCK = _CheckpointIOLock()
 
 # Scratch a verify, compaction or bundle proof makes in the checkpoint root; created and removed under
 # _IO_LOCK. A process killed in the middle leaves it behind. One that predates this process (no scratch
@@ -304,6 +334,8 @@ def _stash_create(repo: Path) -> str:
     """
     try:
         return git(repo, 'stash', 'create')
+    except WorkspaceCommandTimeout:
+        raise
     except WorkspaceError:
         # read the NUL-separated list raw: git() strips its output, which would cut a
         # leading space from the first path
@@ -1192,6 +1224,8 @@ def base_objects_dir(repo: Path, env: dict | None = None) -> Path | None:
     """Object directory of a repository (a worktree resolves to its common one); None when unreadable."""
     try:
         objects = Path(git(repo, 'rev-parse', '--git-path', 'objects', env=env))
+    except WorkspaceCommandTimeout:
+        raise
     except (WorkspaceError, OSError):
         return None
     return objects if objects.is_absolute() else Path(repo) / objects
@@ -1314,60 +1348,73 @@ def _parents(name: str) -> list:
     return ['/'.join(parts[:i]) for i in range(1, len(parts))]
 
 
+class _DeadlineReader(io.RawIOBase):
+    """BufferedReader's raw input, bounded even if another process retains the write end."""
+
+    def __init__(self, fd: int, deadline: float):
+        super().__init__()
+        self.fd, self.deadline = fd, deadline
+        os.set_blocking(fd, False)
+        self.poller = select.poll()
+        self.poller.register(fd, select.POLLIN)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        progress.beat()
+        for budget in progress.slices(self.deadline - time.monotonic()):
+            if self.poller.poll(math.ceil(budget * 1000)):
+                try:
+                    return os.readv(self.fd, [buffer])
+                except BlockingIOError:
+                    pass
+        raise TimeoutError
+
+
 def _blob_digests(repo: Path, oids: list, keep: set, timeout: float = 600, env: dict | None = None) -> dict:
-    """oid -> (size, sha256 of the raw content, the content itself when the oid is in `keep`), read
-    through one `git cat-file --batch`: no file is written and nothing is held in memory but `keep`."""
+    """Stream the raw blobs through one git process, retaining only the content in `keep`."""
     if not oids:
         return {}
-    proc = _popen(['git', '-C', str(repo), 'cat-file', '--batch'], timeout=timeout,
-                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                  env=env if env is not None else dict(os.environ, **_READ_ONLY_GIT))
-    timer = threading.Timer(timeout, proc.kill)     # a killed reader ends the stream: the proof fails
-    timer.daemon = True
-    timer.start()
-
-    def feed():
-        try:
-            for oid in oids:
-                proc.stdin.write(oid.encode('ascii') + b'\n')
-            proc.stdin.close()
-        except (BrokenPipeError, OSError, ValueError):
-            pass
-    writer = threading.Thread(target=feed, daemon=True)
-    writer.start()
+    deadline = time.monotonic() + timeout
     out = {}
-    try:
+    with tempfile.TemporaryFile() as batch:
         for oid in oids:
-            header = proc.stdout.readline().split()
-            if len(header) != 3 or header[0].decode('ascii', 'replace') != oid or header[1] != b'blob':
-                raise _NotProvable('object')
-            size = remaining = int(header[2])
-            digest, kept = hashlib.sha256(), [] if oid in keep else None
-            while remaining:
-                chunk = proc.stdout.read(min(remaining, 1 << 20))
-                if not chunk:
-                    raise _NotProvable('object')
-                digest.update(chunk)
-                if kept is not None:
-                    kept.append(chunk)
-                remaining -= len(chunk)
-            if proc.stdout.read(1) != b'\n':
-                raise _NotProvable('object')
-            out[oid] = (size, digest.hexdigest(), b''.join(kept) if kept is not None else None)
-        return out
-    finally:
-        timer.cancel()
-        proc.kill()
+            batch.write(oid.encode('ascii') + b'\n')
+        batch.seek(0)
+        proc = _popen(['git', '-C', str(repo), 'cat-file', '--batch'], timeout=deadline - time.monotonic(),
+                      stdin=batch, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                      env=env if env is not None else dict(os.environ, **_READ_ONLY_GIT))
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        for stream in (proc.stdin, proc.stdout):
-            try:
-                stream.close()
-            except OSError:
-                pass
-
+            with io.BufferedReader(_DeadlineReader(proc.stdout.fileno(), deadline)) as stream:
+                for oid in oids:
+                    header = stream.readline(128).split()
+                    if len(header) != 3 or header[0] != oid.encode('ascii') or header[1] != b'blob':
+                        raise _NotProvable('object')
+                    size = remaining = int(header[2])
+                    digest, kept = hashlib.sha256(), [] if oid in keep else None
+                    while remaining:
+                        chunk = stream.read(min(remaining, 1 << 20))
+                        if not chunk:
+                            raise _NotProvable('object')
+                        digest.update(chunk)
+                        if kept is not None:
+                            kept.append(chunk)
+                        remaining -= len(chunk)
+                    if stream.read(1) != b'\n':
+                        raise _NotProvable('object')
+                    out[oid] = (size, digest.hexdigest(), b''.join(kept) if kept is not None else None)
+                if stream.read(1) or proc.wait(timeout=max(0.0, deadline - time.monotonic())):
+                    raise _NotProvable('object')
+        except (TimeoutError, subprocess.TimeoutExpired) as e:
+            progress.kill_process(proc, group=True)
+            raise WorkspaceCommandTimeout(f"git cat-file timed out after {timeout:g}s") from e
+        except BaseException:
+            progress.kill_process(proc, group=True)
+            raise
+        finally:
+            progress.close_pipes(proc)
+    return out
 
 
 class Checkpoints:
@@ -1405,7 +1452,7 @@ class Checkpoints:
         try:
             return self._create(key, source, metadata, slim=True)
         except WorkspaceError as e:
-            if (isinstance(e, CheckpointNestedTooLarge) or 'insufficient disk' in str(e)
+            if (isinstance(e, (CheckpointNestedTooLarge, WorkspaceCommandTimeout)) or 'insufficient disk' in str(e)
                     or 'source changed' in str(e) or 'unsupported' in str(e)):
                 raise
             cause = slim_failure_cause(e, getattr(_TRACE, 'stage', None))
@@ -2265,7 +2312,7 @@ class Checkpoints:
         _mark('verify-proof')
         try:
             self._predict_replay(checkpoint, data)
-        except _NotProvable:
+        except (_NotProvable, WorkspaceCommandTimeout):
             raise
         except (WorkspaceError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             raise _NotProvable(f'error-{type(e).__name__}') from None

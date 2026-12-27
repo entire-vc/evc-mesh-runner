@@ -9,7 +9,8 @@ The lane thread binds a callback for the duration of its tick (``bind``/``unbind
 operations call ``beat()`` between their units of work: a git command, a repository, an
 attempt, a slice of a subprocess or lock wait. The callback recomputes and republishes the
 lane's row at most once per ``interval`` seconds. ``step(name)`` also marks a phase boundary of
-the tick, so a slow tick can name the phases that took its time.
+the tick, so a slow tick can name the phases that took its time. While holding checkpoint IO a
+beat only updates an in-memory marker, which the status writer uses to refresh the cached row.
 
 Everything here is per thread. A beat on any other thread (cleanup workers, gate workers, the
 status writer) is a no-op: the callback reads the lane's own database connection, which belongs
@@ -18,7 +19,12 @@ on goes on.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 import logging
+import os
+import selectors
+import signal
 import subprocess
 import threading
 import time
@@ -32,11 +38,30 @@ _wait_clock = time.monotonic     # real waits keep real deadlines, whatever a te
 SLICE_SECONDS = 10.0             # longest single wait of a sliced subprocess wait between two beats
 
 
-def bind(callback: Callable[[], None] | None, interval: float, *, eager: bool = False) -> None:
-    """Start a tick on this thread. ``callback`` republishes the lane's row (None: steps are
-    still timed, nothing is published). ``eager``: the lane has no row of its own yet, so
-    ``ready()`` publishes one at once instead of after ``interval``."""
+@dataclass
+class CheckpointBeat:
+    """A lane writes one in-memory heartbeat that the status writer can read."""
+    started: float
+    latest: tuple[float, str] | None = None
+
+
+@contextmanager
+def defer_publication():
+    """While holding checkpoint-io, record progress without calling the lane's status reader."""
+    previous = getattr(_local, "defer_publication", False)
+    _local.defer_publication = True
+    try:
+        yield
+    finally:
+        _local.defer_publication = previous
+
+
+def bind(callback: Callable[[], None] | None, interval: float, *, eager: bool = False,
+         checkpoint_beat: CheckpointBeat | None = None) -> None:
+    """Start a tick on this thread. The callback republishes the lane's row. An eager tick
+    with no row of its own calls it on ``ready()`` instead of waiting for ``interval``."""
     _local.callback = callback
+    _local.checkpoint_beat = checkpoint_beat
     _local.interval = max(0.0, float(interval))
     _local.last = _local.started = _local.step_at = _clock()
     _local.step = "start"
@@ -63,7 +88,7 @@ def unbind() -> dict[str, float]:
         return {}
     _close_step()
     steps = dict(_local.steps)
-    _local.callback = _local.steps = None
+    _local.callback = _local.checkpoint_beat = _local.steps = None
     return steps
 
 
@@ -98,6 +123,12 @@ def beat() -> None:
     now = _clock()
     if now - _local.last < _local.interval:
         return
+    if getattr(_local, "defer_publication", False):
+        marker = _local.checkpoint_beat
+        if marker is not None:
+            marker.latest = (time.time(), _local.step)
+            _local.last = now
+        return
     _local.last = now           # before the call: a failing callback is not retried in a loop
     _local.busy = True          # the callback's own reads never beat into themselves
     try:
@@ -117,36 +148,117 @@ def slices(total: float, size: float | None = None):
         if remaining <= 0:
             return
         yield min(SLICE_SECONDS if size is None else size, remaining)
-        beat()
+        if _wait_clock() < deadline:
+            beat()
 
 
 def communicate(proc: subprocess.Popen, input=None, timeout: float | None = None):
-    """``proc.communicate`` cut into ``slices``: the same deadline, a beat between slices. A retried
-    communicate loses no output; the input is sent by the first call only. Raises
-    ``subprocess.TimeoutExpired`` at the deadline and leaves the process to the caller."""
+    """Pump POSIX pipes without blocking, with one deadline for I/O and child exit.
+
+    Repeating Popen.communicate(None) after a partial write stops monitoring stdin. A blocking
+    pipe write can also strand the caller after readiness was reported. Own the input offset
+    and put all the pipes in nonblocking mode so the next deadline check is always reachable.
+    The caller owns cleanup if the operation fails.
+    """
     if timeout is None:
         return proc.communicate(input)
-    for budget in slices(timeout):
+    deadline = _wait_clock() + timeout
+    chunks = {stream: bytearray() for stream in (proc.stdout, proc.stderr) if stream is not None}
+    if isinstance(input, str) and proc.stdin is not None and proc.text_mode:
+        input = input.encode(proc.stdin.encoding, proc.stdin.errors)
+    pending = memoryview(b"" if input is None else input)
+    with selectors.PollSelector() as selector:
+        for stream in chunks:
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ)
+        if proc.stdin is not None:
+            if pending:
+                os.set_blocking(proc.stdin.fileno(), False)
+                selector.register(proc.stdin, selectors.EVENT_WRITE)
+            else:
+                proc.stdin.close()
+        for budget in slices(deadline - _wait_clock()):
+            if not selector.get_map():
+                break
+            for key, event in selector.select(budget):
+                stream = key.fileobj
+                try:
+                    if event & selectors.EVENT_WRITE:
+                        try:
+                            pending = pending[os.write(key.fd, pending[:65536]):]
+                        except BrokenPipeError:
+                            pending = pending[:0]
+                        if pending:
+                            continue
+                    else:
+                        data = os.read(key.fd, 65536)
+                        if data:
+                            chunks[stream].extend(data)
+                            continue
+                except BlockingIOError:
+                    continue
+                selector.unregister(stream)
+                stream.close()
+        if selector.get_map():
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+
+    for budget in slices(deadline - _wait_clock()):
         try:
-            return proc.communicate(input, timeout=budget)
+            proc.wait(timeout=budget)
+            break
         except subprocess.TimeoutExpired:
-            input = None
-    raise subprocess.TimeoutExpired(proc.args, timeout)
+            pass
+    else:
+        raise subprocess.TimeoutExpired(proc.args, timeout)
+
+    def output(stream):
+        if stream is None:
+            return None
+        data = bytes(chunks[stream])
+        if not proc.text_mode:
+            return data
+        return data.decode(stream.encoding, stream.errors).replace("\r\n", "\n").replace("\r", "\n")
+
+    return output(proc.stdout), output(proc.stderr)
+
+
+def kill_process(proc: subprocess.Popen, *, group: bool) -> bool:
+    """Signal the child (or its new session's process group) and give it a bounded reap window."""
+    try:
+        if group:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=0.25)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
+def close_pipes(proc: subprocess.Popen) -> None:
+    """Close only the pipe ends opened by Popen, with no drain or implicit wait."""
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
 
 
 def run(argv, *, timeout: float, input=None, **kwargs) -> subprocess.CompletedProcess:
     """``subprocess.run(argv, capture_output=True, timeout=timeout, input=input, **kwargs)`` with the
-    wait cut into slices, so a lane whose tick runs a slow command keeps publishing its row. Same
-    deadline; on timeout the child is killed and reaped and ``TimeoutExpired`` raised, as
-    ``subprocess.run`` does."""
+    wait cut into slices, so a lane whose tick runs a slow command keeps publishing its row. On timeout,
+    signal the child and bound the reap separately before raising ``TimeoutExpired``."""
     beat()
     if input is not None:
         kwargs["stdin"] = subprocess.PIPE
-    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs) as proc:
-        try:
-            out, err = communicate(proc, input, timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            raise
+    deadline = _wait_clock() + timeout
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+    try:
+        out, err = communicate(proc, input, deadline - _wait_clock())
+    except BaseException:
+        kill_process(proc, group=kwargs.get("start_new_session", False))
+        raise
+    finally:
+        close_pipes(proc)
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)

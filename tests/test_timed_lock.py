@@ -1,3 +1,4 @@
+import signal
 import subprocess
 import threading
 import unittest
@@ -43,13 +44,16 @@ class TimedLockTests(unittest.TestCase):
             checkpoint._run(["sleep", "30"], timeout=0.3)
 
     def test_checkpoint_run_returns_when_the_child_cannot_be_reaped(self):
-        proc = mock.Mock()
-        proc.communicate.side_effect = subprocess.TimeoutExpired("x", 1)
-        proc.wait.side_effect = subprocess.TimeoutExpired("x", 5)
-        with mock.patch.object(checkpoint.subprocess, "Popen", return_value=proc):
+        proc = mock.Mock(pid=1234, stdin=None, stdout=None, stderr=None)
+        proc.wait.side_effect = subprocess.TimeoutExpired("du", 0.25)
+        with (mock.patch.object(checkpoint.subprocess, "Popen", return_value=proc),
+              mock.patch.object(checkpoint.progress, "communicate",
+                                side_effect=subprocess.TimeoutExpired("du", 1)),
+              mock.patch.object(checkpoint.os, "killpg") as kill_group):
             with self.assertRaisesRegex(WorkspaceError, "timed out"):
                 checkpoint._run(["du"], timeout=1)
-        proc.kill.assert_called_once()
+        kill_group.assert_called_once_with(proc.pid, signal.SIGKILL)
+        proc.wait.assert_called_once_with(timeout=0.25)
 
     def test_checkpoint_run_keeps_run_semantics(self):
         r = checkpoint._run(["cat"], input=b"hi", capture_output=True)

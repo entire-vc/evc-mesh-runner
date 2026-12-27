@@ -8,7 +8,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from mesh_runner import op_pause
+from mesh_runner import checkpoint, op_pause
+from mesh_runner.runner import Runner
 from test_runner import Bench
 from fakes import FakeMesh, task, write_replies, FUTURE_AT, wait_time
 
@@ -247,6 +248,47 @@ class RunnerPause(Bench):
         written = json.loads((self.cfg.state_dir / "status.json").read_text())["agents"][0]
         self.assertTrue(written["paused"])
         self.assertEqual(written["pause_tokens"], ["_all/z", "builder/a"])
+
+    def test_status_refreshes_pause_tokens_while_checkpoint_holds_io_lock(self):
+        lane = self._start(FakeMesh([], max_concurrent=1))
+        runner = Runner(self.cfg, lock=False)
+        runner.agents = [lane]
+        runner._tick_agent(lane)
+        before = runner.snapshot()[0]
+        self.assertFalse(before["paused"])
+        held, release = threading.Event(), threading.Event()
+
+        def checkpoint_io():
+            with checkpoint._IO_LOCK:
+                held.set()
+                release.wait(5)
+
+        worker = threading.Thread(target=checkpoint_io, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(held.wait(2))
+            op_pause.take(self.cfg.state_dir, "builder", "one")
+            op_pause.take(self.cfg.state_dir, "_all", "two")
+            runner.write_status(runner.snapshot())
+            status = self.cfg.state_dir / "status.json"
+            row = json.loads(status.read_text())["agents"][0]
+            self.assertEqual(row["tick_at"], before["tick_at"])
+            self.assertTrue(row["paused"])
+            self.assertEqual(row["pause_tokens"], ["_all/two", "builder/one"])
+            self.assertEqual([d["token"] for d in row["pause_token_details"]], row["pause_tokens"])
+            op_pause.release(self.cfg.state_dir, "builder", "one")
+            runner.write_status(runner.snapshot())
+            row = json.loads(status.read_text())["agents"][0]
+            self.assertTrue(row["paused"])
+            self.assertEqual(row["pause_tokens"], ["_all/two"])
+            op_pause.release(self.cfg.state_dir, "_all", "two")
+            runner.write_status(runner.snapshot())
+            row = json.loads(status.read_text())["agents"][0]
+            self.assertFalse(row["paused"])
+            self.assertEqual(row["pause_tokens"], [])
+        finally:
+            release.set()
+            worker.join(2)
 
     def test_status_and_metrics_show_token_metadata_and_expiry(self):
         ns = self.cfg.state_dir / op_pause.DIRNAME / "builder"

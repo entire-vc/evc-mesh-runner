@@ -11,7 +11,6 @@ import math
 import os
 import re
 import shlex
-import signal
 import sqlite3
 import tempfile
 import uuid
@@ -2662,12 +2661,10 @@ class GateCoordinator:
             # in slices: a gate that takes minutes must not freeze the lane's status row meanwhile
             out, err = progress.communicate(proc, None, timeout)
         except subprocess.TimeoutExpired:
-            adapters_base.interrupt_group(proc.pid, signal.SIGKILL)
-            try:
-                proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:      # a descendant that left the group holds the pipe
-                pass
+            progress.kill_process(proc, group=True)
             return -1, "", "timed out"
+        finally:
+            progress.close_pipes(proc)
         return proc.returncode, out, err
 
     @staticmethod

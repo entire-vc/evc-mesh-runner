@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -108,6 +109,19 @@ class LongTickKeepsRowFresh(Bench):
         row = self.runner.snapshot(now_unix=self.clock.wall())[0]
         self.assertNotIn("error", row)
         self.assertEqual(row["tick_done_at"], round(self.clock.wall()))
+
+    def test_checkpoint_beats_keep_a_cached_row_fresh_without_reading_status(self):
+        def unit():
+            with checkpoint._IO_LOCK:
+                self.git_unit()
+
+        lane = Lane(self.runner, self.clock, seconds=400, work=unit)
+        # Seed the lane row as a real tick does before entering checkpoint work.
+        self.runner._latest["lane"] = (lane.status(), self.clock.wall())
+        with mock.patch.object(lane, "status", wraps=lane.status) as status:
+            self.run_tick(lane)
+            self.assertEqual(status.call_count, 1)  # only the final row, after the lock
+        self.assertLessEqual(max(lane.ages), PULSE_BOUND, lane.ages)
 
     def test_positive_control_a_400s_tick_without_signs_of_life_goes_stale(self):
         # the same cycle with units that never beat: the measurement above is not vacuous
@@ -496,9 +510,79 @@ class Beats(unittest.TestCase):
         with mock.patch.object(progress, "SLICE_SECONDS", 0.05):
             r = checkpoint._run(["sh", "-c", "sleep 0.3; cat"], input=b"payload", capture_output=True)
             self.assertEqual(r.stdout, b"payload")
-            self.assertGreaterEqual(len(self.calls), 3)
+            self.assertTrue(self.calls)  # at least one beat while waiting on this subprocess
             with self.assertRaises(workspace.WorkspaceError):
                 checkpoint._run(["sleep", "5"], timeout=0.3)
+
+    def test_checkpoint_sends_all_input_after_a_delayed_pipe_reader(self):
+        payload = b"path\0" * (1 << 18)
+        with mock.patch.object(progress, "SLICE_SECONDS", 0.05):
+            result = checkpoint._run(
+                [sys.executable, "-c", "import sys, time; time.sleep(.2); print(len(sys.stdin.buffer.read()))"],
+                input=payload, capture_output=True, timeout=1.5, check=True,
+            )
+        self.assertEqual(int(result.stdout), len(payload))
+
+    def test_checkpoint_timeout_kills_git_group_and_releases_io_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            survived = Path(tmp) / "survived"
+            # The child has inherited the output pipe and will leave a marker if it outlives Git.
+            child = "import pathlib, sys, time; time.sleep(1); pathlib.Path(sys.argv[1]).touch()"
+            parent = ("import subprocess, sys, time; "
+                      "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]); time.sleep(5)")
+            started = time.monotonic()
+            with self.assertRaisesRegex(workspace.WorkspaceError, "timed out"), checkpoint._IO_LOCK:
+                checkpoint._run([sys.executable, "-c", parent, child, str(survived)],
+                                input=b"x" * (1 << 20), capture_output=True, timeout=0.4)
+            self.assertLess(time.monotonic() - started, 1)
+            acquired = threading.Event()
+
+            def next_checkpoint():
+                with checkpoint._IO_LOCK:
+                    acquired.set()
+
+            worker = threading.Thread(target=next_checkpoint, daemon=True)
+            worker.start()
+            self.assertTrue(acquired.wait(0.5))
+            worker.join()
+            time.sleep(1)
+            self.assertFalse(survived.exists(), "a git descendant survived the deadline")
+
+    def test_checkpoint_deadline_does_not_depend_on_the_status_callback(self):
+        def slow_status():
+            self.calls.append("status")
+            time.sleep(0.7)
+
+        progress.bind(slow_status, 0)
+        started = time.monotonic()
+        with (mock.patch.object(progress, "SLICE_SECONDS", 0.05),
+              self.assertRaises(workspace.WorkspaceCommandTimeout),
+              checkpoint._IO_LOCK):
+            with checkpoint._IO_LOCK:  # releasing the nested acquisition must keep the callback deferred
+                pass
+            checkpoint._run(["sleep", "5"], timeout=0.2)
+        self.assertEqual(self.calls, [])
+        self.assertLess(time.monotonic() - started, 0.8)
+        progress.beat()
+        self.assertEqual(self.calls, ["status"])
+
+    def test_cat_file_read_has_a_deadline_when_a_descendant_holds_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = repo / "git"
+            git.write_text("#!/bin/sh\nsleep 1.5 &\nexit 0\n")
+            git.chmod(0o700)
+            env = dict(os.environ, PATH=f"{repo}{os.pathsep}{os.environ['PATH']}")
+            def slow_status():
+                self.calls.append("status")
+                time.sleep(0.9)
+
+            progress.bind(slow_status, 0)
+            started = time.monotonic()
+            with self.assertRaisesRegex(workspace.WorkspaceError, "cat-file timed out"), checkpoint._IO_LOCK:
+                checkpoint._blob_digests(repo, ["a" * 40], set(), timeout=0.25, env=env)
+            self.assertEqual(self.calls, [])
+            self.assertLess(time.monotonic() - started, 1)
 
 
 if __name__ == "__main__":

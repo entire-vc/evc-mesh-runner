@@ -30,7 +30,7 @@ Safety rules:
 from __future__ import annotations
 
 import copy
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import datetime as dt
 import hashlib
@@ -40,7 +40,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import stat
 import sqlite3
 import subprocess
@@ -155,6 +154,10 @@ class WorkspaceError(Exception):
 LOCK_WAIT_SLICE = 10.0       # seconds a TimedLock waits between two signs of life of its lane
 
 
+class WorkspaceCommandTimeout(WorkspaceError):
+    """A command exhausted its deadline. Abort the current workspace operation."""
+
+
 class CheckpointSuspendError(WorkspaceError):
     """A failed suspension, bound to the exact generation it tried to release."""
 
@@ -233,16 +236,15 @@ class TimedLock:
         # The wait is cut into slices so a lane waiting on another lane's repository still shows
         # it is alive; the total budget is unchanged.
         deadline = time.monotonic() + self._timeout
-        while not self._lock.acquire(timeout=max(0.0, min(LOCK_WAIT_SLICE, deadline - time.monotonic()))):
+        while not self.acquire(timeout=max(0.0, min(LOCK_WAIT_SLICE, deadline - time.monotonic()))):
             if time.monotonic() >= deadline:
                 raise WorkspaceError(f"lock {self._name} not acquired in {self._timeout:.0f}s; "
                                      f"last holder: {self._holder or 'unknown'}")
             progress.beat()
-        self._holder = threading.current_thread().name
         return self
 
     def __exit__(self, *exc) -> None:
-        self._lock.release()
+        self.release()
 
 
 @dataclass(frozen=True)
@@ -307,31 +309,48 @@ def _run_git(argv: list[str], *, env: dict[str, str], timeout: float,
              write_policy: LaneWritePolicy | None = None) -> subprocess.CompletedProcess:
     """One git process: its wait is cut into slices, so a lane whose tick runs a slow git command
     (a fetch, a checkpoint of a large worktree) keeps publishing its status row."""
-    if write_policy is None:
-        return progress.run(argv, timeout=timeout, text=True, errors="surrogateescape", env=env)
-
-    progress.beat()
     deadline = time.monotonic() + timeout
-    try:
-        proc = write_policy.spawn(argv, env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, start_new_session=True, timeout=min(timeout, 10))
-    except PolicyNotApplied as exc:
-        raise WorkspaceError("workspace git refused: lane write policy did not apply") from exc
-    with proc:
+    progress.beat()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise WorkspaceCommandTimeout("git timed out before launch")
+    kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                  start_new_session=True, text=True, errors="surrogateescape")
+    if write_policy is None:
+        proc = subprocess.Popen(argv, env=env, **kwargs)
+    else:
         try:
-            out, err = progress.communicate(proc, timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-            raise
-    return subprocess.CompletedProcess(argv, proc.returncode, out.decode(errors="surrogateescape"),
-                                       err.decode(errors="surrogateescape"))
+            proc = write_policy.spawn(argv, env, timeout=min(remaining, 10), **kwargs)
+        except PolicyNotApplied as exc:
+            raise WorkspaceError("workspace git refused: lane write policy did not apply") from exc
+    try:
+        out, err = progress.communicate(proc, timeout=deadline - time.monotonic())
+    except subprocess.TimeoutExpired:
+        if not progress.kill_process(proc, group=True):
+            # The process can still own its index/ref locks. Do not recover them in git().
+            raise WorkspaceCommandTimeout("git timed out and did not exit after SIGKILL") from None
+        raise
+    except BaseException:
+        progress.kill_process(proc, group=True)
+        raise
+    finally:
+        progress.close_pipes(proc)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 _KILLED_GIT_LOCKS = ("index.lock", "HEAD.lock")
+_DEFERRED_GIT_RECOVERY: ContextVar[ExitStack | None] = ContextVar("deferred_git_recovery", default=None)
+
+
+@contextmanager
+def defer_git_lock_recovery():
+    """Queue git timeout recovery while holding checkpoint-io. Exit after releasing the lock."""
+    with ExitStack() as pending:
+        token = _DEFERRED_GIT_RECOVERY.set(pending)
+        try:
+            yield
+        finally:
+            _DEFERRED_GIT_RECOVERY.reset(token)
 
 
 def _killed_git_dir(cwd: Path, args: tuple[str, ...], env: dict[str, str]) -> Path | None:
@@ -368,8 +387,12 @@ def _killed_git_dir(cwd: Path, args: tuple[str, ...], env: dict[str, str]) -> Pa
     return None
 
 
-def _git_locks_before(gitdir: Path | None) -> dict[str, tuple[int, int, int] | None]:
-    """Which of the gitdir's index/HEAD locks exist right before a git starts: name -> (dev, ino,
+def _git_lock_identity(st: os.stat_result) -> tuple[int, int, int]:
+    return st.st_dev, st.st_ino, st.st_mtime_ns
+
+
+def _git_lock_snapshot(gitdir: Path | None) -> dict[str, tuple[int, int, int] | None]:
+    """Which of the gitdir's index/HEAD locks exist at this instant: name -> (dev, ino,
     mtime_ns), None for absent. A name that could not be read is left out (= never touched)."""
     seen: dict[str, tuple[int, int, int] | None] = {}
     if gitdir is None:
@@ -382,7 +405,7 @@ def _git_locks_before(gitdir: Path | None) -> dict[str, tuple[int, int, int] | N
         except OSError:
             continue
         else:
-            seen[name] = (st.st_dev, st.st_ino, st.st_mtime_ns)
+            seen[name] = _git_lock_identity(st)
     return seen
 
 
@@ -406,7 +429,7 @@ def _lock_held(lock: Path, *, platform: PlatformBoundary | None = None) -> bool 
 
 # Kernel file timestamps may trail the wall clock by a coarse tick (Linux: a few ms): a lock made right
 # after the start must not read as older than it. The slack only applies to a lock proven absent at the
-# start (`_git_locks_before`); a lock that existed then is never touched, however close its timestamp.
+# start (`before`); a lock that existed then is never touched, however close its timestamp.
 _LOCK_CLOCK_SLACK_NS = 100_000_000
 
 
@@ -431,11 +454,10 @@ def _park_git_lock(gitdir: Path, name: str, expected: os.stat_result, parked: st
         _rename_exchange(dfd, name, dfd, parked)
         swapped = True
         taken = os.stat(parked, dir_fd=dfd, follow_symlinks=False)
-        def identity(st):
-            return st.st_dev, st.st_ino, st.st_mtime_ns
-        if (not stat.S_ISREG(taken.st_mode) or identity(taken) != identity(expected)
+        identity = _git_lock_identity(expected)
+        if (not stat.S_ISREG(taken.st_mode) or _git_lock_identity(taken) != identity
                 or _lock_held(gitdir / parked) is not False
-                or identity(os.stat(parked, dir_fd=dfd, follow_symlinks=False)) != identity(expected)):
+                or _git_lock_identity(os.stat(parked, dir_fd=dfd, follow_symlinks=False)) != identity):
             log.warning("git timeout recovery: %s was replaced, changed or has a holder; returning it",
                         gitdir / name)
             return False
@@ -468,7 +490,8 @@ def _park_git_lock(gitdir: Path, name: str, expected: os.stat_result, parked: st
 
 
 def _reclaim_killed_git_locks(cwd: Path, args: tuple[str, ...], gitdir: Path | None,
-                              before: dict[str, tuple[int, int, int] | None], started_ns: int) -> None:
+                              before: dict[str, tuple[int, int, int] | None], started_ns: int, *,
+                              candidates: dict[str, tuple[int, int, int] | None] | None = None) -> None:
     """A git the Runner killed on its timeout cannot remove its index.lock/HEAD.lock, and every later
     git write in that gitdir then fails with "File exists". Set such a lock aside, never
     delete it: exchange it with a directory barrier and validate the moved inode and holder before
@@ -492,6 +515,10 @@ def _reclaim_killed_git_locks(cwd: Path, args: tuple[str, ...], gitdir: Path | N
                 log.warning("git %s in %s timed out: %s already existed when it started (or was unreadable), "
                             "left in place", what, cwd, lock)
                 continue
+            if candidates is not None and candidates.get(name) != _git_lock_identity(st):
+                log.warning("git %s in %s timed out: %s changed before deferred recovery, left in place",
+                            what, cwd, lock)
+                continue
             born = st.st_mtime_ns
             if getattr(st, "st_birthtime", None) is not None:
                 born = min(born, int(st.st_birthtime * 1_000_000_000))
@@ -505,7 +532,7 @@ def _reclaim_killed_git_locks(cwd: Path, args: tuple[str, ...], gitdir: Path | N
                             "is held by a live process" if held else "holder unknown (lsof failed)")
                 continue
             again = os.lstat(lock)
-            if (again.st_ino, again.st_dev, again.st_mtime_ns) != (st.st_ino, st.st_dev, st.st_mtime_ns):
+            if _git_lock_identity(again) != _git_lock_identity(st):
                 log.warning("git %s in %s timed out: %s changed while checked, left in place", what, cwd, lock)
                 continue
             parked = f"{name}.killed-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{started_ns}"
@@ -534,26 +561,32 @@ def git(cwd: Path, *args: str, check: bool = True, env: dict[str, str] | None = 
     deadline = time.monotonic() + timeout
     for attempt in range(2):
         try:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired("git", timeout)
             started_ns = time.time_ns()
             gitdir, before = None, {}
             if recover_locks:
                 try:                                # bookkeeping for a timeout; never fails the git itself
                     gitdir = _killed_git_dir(cwd, args, env)
-                    before = _git_locks_before(gitdir)
+                    before = _git_lock_snapshot(gitdir)
                 except Exception:
                     gitdir, before = None, {}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("git", timeout)
             try:
                 res = _run_git(["git", "-C", str(cwd), *args], env=env, timeout=remaining, **policy_args)
             except subprocess.TimeoutExpired:
                 # the process is killed and reaped: a lock it took can never be released by it
                 if recover_locks:
-                    _reclaim_killed_git_locks(cwd, args, gitdir, before, started_ns)
+                    pending = _DEFERRED_GIT_RECOVERY.get()
+                    if pending is None:
+                        _reclaim_killed_git_locks(cwd, args, gitdir, before, started_ns)
+                    else:
+                        # Pin the orphan identity before another checkpoint can replace it.
+                        pending.callback(_reclaim_killed_git_locks, cwd, args, gitdir, before, started_ns,
+                                         candidates=_git_lock_snapshot(gitdir))
                 raise
         except subprocess.TimeoutExpired:
-            raise WorkspaceError(f"git {' '.join(args[:2])} in {cwd}: timed out") from None
+            raise WorkspaceCommandTimeout(f"git {' '.join(args[:2])} in {cwd}: timed out") from None
         if (attempt == 0 and check and args and args[0] == "fetch"
                 and res.returncode != 0 and _fetch_ref_cas_only(res.stderr)):
             # base_lock serialises our threads; an external writer can still win
