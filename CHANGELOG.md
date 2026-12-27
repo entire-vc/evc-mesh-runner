@@ -1,3 +1,7 @@
+## 0.2.277 — 2026-12-27
+
+- **Bound checkpoint Git commands even when a pipe stalls.** The Runner kills the process group on timeout and releases the checkpoint lock after bounded subprocess cleanup. Status snapshots show current operator pause tokens during long lane operations.
+
 ## 0.2.276 — 2026-12-27
 
 - **Reclaim sleeping interactive windows under memory pressure.** The runner closes the oldest idle card windows first and retains native session IDs for resumption. Optional `interactive_evict_free_pct` and `interactive_evict_swap_mb` thresholds can reclaim memory before a hold. `interactive_close_on_wait_kinds` configures which waits close windows at settlement. The reaper also closes owned windows left by removed lanes.

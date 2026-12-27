@@ -485,9 +485,18 @@ class AgentRunner:
         and is read only where that failed). Paused agents start and resume nothing; waits are still tracked."""
         return self._restart_drain is not None or self._name_paused(self.agent)
 
-    def _name_paused(self, agent: AgentConfig) -> bool:
-        return (agent.paused or op_pause.any_token(self.cfg.state_dir, agent.name)
+    def _name_paused(self, agent: AgentConfig, *, has_token: bool | None = None) -> bool:
+        if has_token is None:
+            has_token = op_pause.any_token(self.cfg.state_dir, agent.name)
+        return (agent.paused or has_token
                 or op_pause.legacy_paused(self.cfg.state_dir, agent.name, self.legacy_pause))
+
+    def pause_status(self) -> dict:
+        """Publish the current pause state without the lane's store or workspace locks."""
+        agent = self.agent
+        details = op_pause.details(self.cfg.state_dir, agent.name)
+        return {"paused": self._restart_drain is not None or self._name_paused(agent, has_token=bool(details)),
+                "pause_tokens": [d["token"] for d in details], "pause_token_details": details}
 
     def emit(self, kind: str, a: Attempt | None = None, **detail) -> None:
         """One JSON line per lifecycle event, for metrics and audits."""
@@ -2479,12 +2488,9 @@ class AgentRunner:
         waiting = [a for a in rows if a.state == "waiting"]
         temperatures = self._coord("wake").wait_temperatures(waiting)
         cold = sum(temp == "cold" for temp in temperatures.values())
-        pause_details = op_pause.details(self.cfg.state_dir, self.agent.name)
-        out = {"agent": self.agent.name, "cap": self.cap(), "paused": self.paused(),
+        out = {"agent": self.agent.name, "cap": self.cap(), **self.pause_status(),
                "waiting_counts": {"hot": len(waiting) - cold, "cold": cold, "total": len(waiting)},
                "launch_mode": self.launch_mode,
-               "pause_tokens": [d["token"] for d in pause_details],
-               "pause_token_details": pause_details,
                "repository_access": {**self.access.describe(),
                                      "lane_repos": sorted(r.name for r in self.lane_repos)},
                "auth_holds": auth.status(self.store, profiles=self._own_profiles()),
@@ -2693,6 +2699,7 @@ class Runner:
                 ar.loadgate = self.agents[0].loadgate
                 ar.ramp = self.agents[0].ramp          # its gates are the shared ones above
         self._latest: dict[str, tuple[dict, float]] = {}
+        self._checkpoint_beats: dict[str, progress.CheckpointBeat] = {}
         self._tick_done: dict[str, float] = {}       # per agent: when its last tick returned
         self._tick_failed: dict[str, str] = {}       # per agent: the error of its last tick, if it raised
         self._ignored_next = 0.0
@@ -2901,10 +2908,12 @@ class Runner:
     def _tick_agent(self, ar: AgentRunner) -> dict:
         status = getattr(ar, "status", None)
         started, started_wall = time.monotonic(), time.time()
+        checkpoint_beat = progress.CheckpointBeat(started_wall)
         with self._latest_lock:   # no row of its own yet (first tick, or the last one raised): publish early
             eager = not _lane_row(self._latest.get(ar.agent.name, ({}, 0.0))[0])
+            self._checkpoint_beats[ar.agent.name] = checkpoint_beat
         progress.bind((lambda: self._pulse(ar, status, started_wall)) if callable(status) else None,
-                      PULSE_SECONDS, eager=eager)
+                      PULSE_SECONDS, eager=eager, checkpoint_beat=checkpoint_beat)
         try:
             config_reload.sync_lane(self, ar)
             out = ar.tick()
@@ -2919,6 +2928,7 @@ class Runner:
             log.warning("%s: tick took %.0fs (%s)", ar.agent.name, took,
                         ", ".join(f"{name} {secs:.0f}s" for name, secs in slow if secs >= 1) or "no phase over 1s")
         with self._latest_lock:
+            self._checkpoint_beats.pop(ar.agent.name, None)
             self._latest[ar.agent.name] = (out, time.time())
             self._tick_done[ar.agent.name] = time.time()
             failed = "error" in out and "attempts" not in out      # the row of a tick that raised
@@ -3004,7 +3014,8 @@ class Runner:
     def snapshot(self, now_unix: float | None = None) -> list[dict]:
         """Latest row per agent. ``tick_at`` is when that row was computed: at the end of a tick or,
         inside a long one, by its last progress beat (then ``tick_running_since`` and ``tick_step``
-        say which tick and phase); ``tick_done_at`` is when the last tick returned. An agent with
+        say which tick and phase). During checkpoint IO a beat refreshes the cached row without a status
+        read. ``tick_done_at`` is when the last tick returned. An agent with
         neither a finished tick nor a beat for STALL_TICKS polls (and at least STALL_MIN_SECONDS)
         is reported as an error, so a wedged thread shows in status and metrics instead of a
         frozen healthy row; a long tick that keeps making progress is not wedged."""
@@ -3014,9 +3025,18 @@ class Runner:
         with self._latest_lock:
             latest = dict(self._latest)
             done = dict(self._tick_done)
+            beats = dict(self._checkpoint_beats)
         for ar in self.agents:
             row, at = latest.get(ar.agent.name, ({"agent": ar.agent.name}, self._started))
+            beat = beats.get(ar.agent.name)
+            pulse = beat.latest if beat is not None else None
+            if pulse is not None and pulse[0] > at and _lane_row(row):
+                at, step = pulse
+                row = dict(row, tick_running_since=round(beat.started), tick_step=step)
             row = dict(row, tick_at=round(at))
+            pause_status = getattr(ar, "pause_status", None)
+            if pause_status is not None:
+                row.update(pause_status())
             if ar.agent.name in done:
                 row["tick_done_at"] = round(done[ar.agent.name])
             if now_unix - at > limit:

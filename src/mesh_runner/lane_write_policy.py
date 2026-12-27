@@ -391,11 +391,12 @@ class LaneWritePolicy:
                 failed = None
             if failed == b"":
                 return proc
+            from . import progress
+
+            progress.kill_process(proc, group=start_new_session)
+            progress.close_pipes(proc)
             if failed and failed.strip().isdigit():
-                proc.wait(timeout=10)
                 raise OSError(int(failed), "native-exec-denied")
-            proc.kill()
-            proc.communicate(timeout=10)
             raise PolicyNotApplied
 
 

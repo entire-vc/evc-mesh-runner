@@ -11,13 +11,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from mesh_runner import workspace
+from mesh_runner import checkpoint, workspace
 from mesh_runner.workspace import WorkspaceError, git
 from test_workspace import make_repo
 
@@ -114,6 +115,51 @@ class KilledGitLock(unittest.TestCase):
             make_lock()
             raise subprocess.TimeoutExpired(argv, timeout)
         return patch("mesh_runner.workspace._run_git", side_effect=run)
+
+    def test_checkpoint_io_is_released_before_timed_out_git_lock_recovery(self):
+        base = make_repo(self.root)
+        lock = gitdir_of(base) / "index.lock"
+        checking_holder, finish_check = threading.Event(), threading.Event()
+
+        def slow_holder_check(path):
+            checking_holder.set()
+            finish_check.wait(5)
+            return False
+
+        def run_checkpoint():
+            with checkpoint._IO_LOCK:
+                try:
+                    git(base, "-c", "alias.stall=!touch .git/index.lock; exec sleep 15", "stall", timeout=1)
+                except workspace.WorkspaceCommandTimeout:
+                    pass
+
+        worker = threading.Thread(target=run_checkpoint, daemon=True)
+        with patch.object(workspace, "_lock_held", side_effect=slow_holder_check):
+            worker.start()
+            try:
+                self.assertTrue(checking_holder.wait(5), "timeout did not reach lock recovery")
+                if not checkpoint._IO_LOCK.acquire(timeout=0.3):
+                    self.fail("another lane cannot checkpoint while lsof checks the killed git's lock")
+                checkpoint._IO_LOCK.release()
+            finally:
+                finish_check.set()
+                worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(lock.exists(), "recovery must still park the orphaned lock")
+
+    def test_deferred_recovery_leaves_a_lock_replaced_after_git_timed_out(self):
+        base = make_repo(self.root)
+        lock = gitdir_of(base) / "index.lock"
+        original = lock.with_suffix(".original")
+        with checkpoint._IO_LOCK:
+            with self._timeout_after(lambda: lock.write_text("orphan")):
+                with self.assertRaises(workspace.WorkspaceCommandTimeout):
+                    with checkpoint._IO_LOCK:
+                        git(base, "reset", "--hard", "--quiet", timeout=5)
+            lock.rename(original)
+            lock.write_text("replacement")
+        self.assertEqual(lock.read_text(), "replacement")
+        self.assertEqual(original.read_text(), "orphan")
 
     def test_control_lock_older_than_the_killed_git_stays(self):
         base = make_repo(self.root)
