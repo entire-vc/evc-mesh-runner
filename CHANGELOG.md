@@ -1,3 +1,7 @@
+## 0.2.278 — 2026-12-27
+
+- **Carry allowlisted Streamable HTTP MCP servers in the agy adapter.** The agy harness now forwards allowlisted HTTP MCP entries alongside stdio servers, filtering `mcp_allow` names before URL validation and rejecting malformed URLs and URLs with schemes other than HTTP or HTTPS.
+
 ## 0.2.277 — 2026-12-27
 
 - **Bound checkpoint Git commands even when a pipe stalls.** The Runner kills the process group on timeout and releases the checkpoint lock after bounded subprocess cleanup. Status snapshots show current operator pause tokens during long lane operations.
