@@ -22,6 +22,7 @@ from .store import OPEN, Store, iso
 OWNER = "_task_start_fence"
 KEY = "single_start"
 OPS_VERSION = 7
+BOUND_OPS_VERSION = 8
 HOLD = "single-start permission exhausted; operator recovery required"
 
 
@@ -91,7 +92,8 @@ def read(store, task):
         return None
     try:
         rec = json.loads(row[0])
-        if (type(rec["version"]) is int and rec["version"] in (1, 2, 4, OPS_VERSION) and _uuid(rec["id"])
+        if (type(rec["version"]) is int and rec["version"] in (1, 2, 4, OPS_VERSION, BOUND_OPS_VERSION)
+                and _uuid(rec["id"])
                 and isinstance(rec["agent"], str) and rec["agent"]
                 and _authorization(rec["authorization"]) and isinstance(rec["reason"], str)
                 and rec["state"] in ("armed", "claimed")
@@ -106,9 +108,11 @@ def read(store, task):
                     raise Denied("invalid recovery archive version")
             elif "recovery" in rec:
                 raise Denied("invalid recovery permission version")
-            if rec["version"] == OPS_VERSION:
+            if rec["version"] in (OPS_VERSION, BOUND_OPS_VERSION):
                 config_ops_start.validate_scope(rec["ops"])
                 config_ops_start.check_binding(rec["ops"], task, rec["id"], rec["authorization"])
+                if (rec["version"] == BOUND_OPS_VERSION) != ("expected_harness" in rec["ops"]):
+                    raise Denied("invalid config ops harness binding version")
             elif "ops" in rec:
                 raise Denied("invalid config ops permission version")
             if rec["state"] == "armed" and not rec["attempt"] and not rec["launched"]:
@@ -198,7 +202,7 @@ def request(store, agent, task, request_id, authorization, *, reason, previous=N
             op_marks = (("ops_directory", ops["directory"]), ("ops_fence", ops["fence"]))
             if any(store.mark(OWNER, value, key) is not None for key, value in op_marks):
                 raise Denied("config ops phase already registered")
-            rec.update(version=OPS_VERSION, ops=ops)
+            rec.update(version=BOUND_OPS_VERSION if "expected_harness" in ops else OPS_VERSION, ops=ops)
             if apply:
                 for key, value in op_marks:
                     store.mark(OWNER, value, key, request_id)

@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import marks
+from . import config_ops_start, marks
 from .adapters import registry as adapters_registry
 from .adapters.base import Adapter
 from .adapters.registry import (
@@ -159,7 +159,7 @@ _RECEIPT_WAIT_RETIRED_GUIDANCE = (
 TYPED_UNREADABLE = object()
 
 PROFILE_VAR = "MESH_RUNNER_PROFILE"
-TASK_ROUTE_PREFIX = "runner-harness:"       # card label selecting a permitted alt harness for that card only
+TASK_ROUTE_PREFIX = config_ops_start.HARNESS_LABEL_PREFIX
 HARNESS_VAR = "MESH_RUNNER_HARNESS"         # env command: the harness this agent is routed to now
 TASK_HARNESS_VAR = "MESH_RUNNER_TASK_HARNESS"   # to the env command: the harness this one card is routed to
 TASK_PROFILE_VAR = "MESH_RUNNER_TASK_PROFILE"   # from env command: task-scoped profile resolved for this card

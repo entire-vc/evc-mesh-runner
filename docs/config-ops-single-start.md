@@ -25,7 +25,7 @@ authorized checkout requirements.
 
 | Field | Value |
 | --- | --- |
-| `schema` | Integer `1` |
+| `schema` | Integer `2` for a harness-bound start. Integer `1` for the original lane routing contract |
 | `request_id`, `task_id` | Canonical UUIDs for the one authorization and the work unit |
 | `lane`, `assignee_id` | Exact Runner lane name and Mesh assignee ID |
 | `authorization` | HTTPS link to the owner decision for this operation, task and lane |
@@ -33,6 +33,15 @@ authorized checkout requirements.
 | `raw_sha256`, `binding_sha256` | SHA-256 of the installed config and activation binding bytes |
 | `runner_pid`, `runner_started_unix` | PID and process start time from the new Runner's config receipt |
 | `expires_at` | Authorization expiry as Unix seconds |
+| `expected_harness` | Schema `2` only. Exact name of an already configured lane alternate, e.g. `agy` |
+
+For schema `2`, the owner decision must name the expected harness in addition to the task,
+lane, assignee, request ID, configuration digest and expiry. The work unit must carry exactly
+one `runner-harness:*` label, equal to `runner-harness:<expected_harness>`, and `kind:ops`.
+Runner resolves the alternate for this single use even if `task_route_harnesses` is empty.
+The operator must read back the same values before arming. A schema `1` receipt containing
+`expected_harness` is refused. The schema `2` permission uses a new durable record version
+so older Runners refuse it during rollback.
 
 Release the phase lock, keeping the config operation lock and pause token. Preview or arm
 against the existing Runner database, using the same installed release and config:
@@ -47,13 +56,17 @@ Omit `--apply` for preview. If an earlier single-start record exists on the task
 and pass its ID with `--previous`. Reusing the same operation or fence for a different request
 is refused. Runner uses the paused lane's regular scheduler tick. It holds a shared phase
 lock from before reservation through launch registration and revalidates the live task
-and receipt before spawning. A reserve refusal, admit refusal, later pause or crash leaves
+and receipt before spawning. For schema `2`, it also requires the routed harness, persisted
+attempt harness and selected adapter to match `expected_harness` under the lock immediately
+before spawning. An unreadable task or a missing, foreign, or duplicate routing label blocks
+the launch. A reserve refusal, admit refusal, later pause or crash leaves
 an already claimed permission spent. The durable claim prohibits retry or resume.
 
 ## Prove, close and roll back
 
 Correlate the single-start record's attempt ID with the Runner's `launch` event (fresh
-intent, turn 1, same task and lane) or the native harness launch receipt. A registered
+intent, turn 1, same task and lane) or the native harness launch receipt. Verify the event's
+`harness` against `expected_harness` for schema `2`. A registered
 permission, claimed execution, or pre-exec `turn_launch` mark is insufficient evidence.
 
 Before rollback or watchdog recovery, take the phase lock exclusively and revoke the ready

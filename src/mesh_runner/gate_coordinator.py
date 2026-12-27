@@ -180,9 +180,9 @@ class GateCoordinator:
         except (ValueError, lane_transfer.Refused) as exc:
             raise TaskEnvHeld(str(exc)) from None
 
-    def fresh_env(self, task_id: str = "", reason: str = "") -> dict[str, str]:
+    def fresh_env(self, task_id: str = "", reason: str = "", *, scoped_harness: str = "") -> dict[str, str]:
         self._call("_check_runtime_identity", self.check_runtime_identity, os.environ)
-        route = self._call("_task_route", self.task_route, task_id) if task_id else ""
+        route = scoped_harness or (self._call("_task_route", self.task_route, task_id) if task_id else "")
         if task_id and not route:
             self._call("_start_route_back", self.start_route_back, task_id)     # before the read: account routing reads the lane's record
         env = self._call("_read_env", self.read_env, task_id, route, reason=reason or ("start" if task_id else "lane"))

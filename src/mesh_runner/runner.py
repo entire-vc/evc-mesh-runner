@@ -567,8 +567,8 @@ class AgentRunner:
     def _check_runtime_identity(self, env) -> None:
         _coord_for(self, "gate").check_runtime_identity(env)
 
-    def _fresh_env(self, task_id: str = "", reason: str = "") -> dict[str, str]:
-        return _coord_for(self, "gate").fresh_env(task_id, reason)
+    def _fresh_env(self, task_id: str = "", reason: str = "", *, scoped_harness: str = "") -> dict[str, str]:
+        return _coord_for(self, "gate").fresh_env(task_id, reason, scoped_harness=scoped_harness)
 
 
     def _task_route(self, task_id: str) -> str:
