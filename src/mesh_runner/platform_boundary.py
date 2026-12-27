@@ -471,16 +471,24 @@ def physical_path(path: Path, *, socket_path: bool = False) -> Path:
 
 def parse_swapusage(text: str) -> float | None:
     """``sysctl -n vm.swapusage`` -> free swap MB, or None."""
+    return _swapusage(text)[0]
+
+
+def _swapusage(text: str) -> tuple[float | None, float | None]:
     vals = {}
     for k, num, unit in _SWAP_FIELD.findall(text or ""):
         vals[k.lower()] = float(num.replace(",", ".")) * _UNIT_MB[unit.upper()]
     if vals.get("total", 0) <= 0 or "used" not in vals:
-        return None
-    return max(0.0, vals["total"] - vals["used"])
+        return None, None
+    return max(0.0, vals["total"] - vals["used"]), vals["used"]
 
 
 def parse_meminfo(text: str) -> tuple[float | None, float | None]:
     """``/proc/meminfo`` -> (free %, free swap MB)."""
+    return _meminfo_sample(text)[:2]
+
+
+def _meminfo_sample(text: str) -> tuple[float | None, float | None, float | None]:
     kb = {}
     for line in (text or "").splitlines():
         m = re.match(r"(\w+):\s+(\d+)", line)
@@ -489,8 +497,9 @@ def parse_meminfo(text: str) -> tuple[float | None, float | None]:
     free = None
     if kb.get("MemTotal"):
         free = 100.0 * kb.get("MemAvailable", kb.get("MemFree", 0)) / kb["MemTotal"]
-    swap = kb["SwapFree"] / 1024 if kb.get("SwapTotal") else None
-    return free, swap
+    if not kb.get("SwapTotal") or "SwapFree" not in kb:
+        return free, None, None
+    return free, kb["SwapFree"] / 1024, max(0.0, (kb["SwapTotal"] - kb["SwapFree"]) / 1024)
 
 
 def _run_stdout(argv: list[str]) -> str:
@@ -498,26 +507,34 @@ def _run_stdout(argv: list[str]) -> str:
 
 
 def darwin_host_memory(run_cmd: Callable[[list[str]], str] | None = None) -> tuple[float | None, float | None]:
+    return _darwin_memory_sample(run_cmd)[:2]
+
+
+def _darwin_memory_sample(run_cmd=None) -> tuple[float | None, float | None, float | None]:
     run = _run_stdout if run_cmd is None else run_cmd
-    free = swap = None
+    free = swap = used = None
     try:
         v = float(run(["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"]).strip())
         free = v if 0 <= v <= 100 else None
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     try:
-        swap = parse_swapusage(run(["/usr/sbin/sysctl", "-n", "vm.swapusage"]))
+        swap, used = _swapusage(run(["/usr/sbin/sysctl", "-n", "vm.swapusage"]))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    return free, swap
+    return free, swap, used
 
 
 def linux_host_memory(meminfo_path: str = "/proc/meminfo") -> tuple[float | None, float | None]:
+    return _linux_memory_sample(meminfo_path)[:2]
+
+
+def _linux_memory_sample(meminfo_path: str = "/proc/meminfo") -> tuple[float | None, float | None, float | None]:
     try:
         with open(meminfo_path) as fh:
-            return parse_meminfo(fh.read())
+            return _meminfo_sample(fh.read())
     except OSError:
-        return None, None
+        return None, None, None
 
 
 @runtime_checkable
@@ -607,11 +624,15 @@ class PlatformBoundary(Protocol):
     def require_no_acl_fd(self, fd: int) -> None: ...
 
     def host_memory(self) -> tuple[float | None, float | None]: ...
+    def memory_sample(self) -> tuple[float | None, float | None, float | None]: ...
     def confinement_backend(self) -> ConfinementBackend: ...
 
 
 class _PlatformBase:
     name: str = "unsupported"
+
+    def host_memory(self) -> tuple[float | None, float | None]:
+        return self.memory_sample()[:2]
 
     def clonefile_fn(self) -> Callable[[bytes, bytes, int], int] | None:
         return None
@@ -694,8 +715,8 @@ class DarwinPlatform(_PlatformBase):
     def require_no_acl_fd(self, fd: int) -> None:
         darwin_require_no_acl_fd(fd)
 
-    def host_memory(self) -> tuple[float | None, float | None]:
-        return darwin_host_memory()
+    def memory_sample(self) -> tuple[float | None, float | None, float | None]:
+        return _darwin_memory_sample()
 
     def confinement_backend(self) -> ConfinementBackend:
         return DarwinConfinementBackend()
@@ -763,8 +784,8 @@ class LinuxPlatform(_PlatformBase):
     def require_no_acl_fd(self, fd: int) -> None:
         _check_linux_acl(os.listxattr(fd))
 
-    def host_memory(self) -> tuple[float | None, float | None]:
-        return linux_host_memory()
+    def memory_sample(self) -> tuple[float | None, float | None, float | None]:
+        return _linux_memory_sample()
 
 
 @dataclass(frozen=True)
@@ -808,8 +829,8 @@ class UnsupportedPlatform(_PlatformBase):
     def require_no_acl_fd(self, fd: int) -> None:
         raise AclCheckError("unsafe_lane_writer_anchor")
 
-    def host_memory(self) -> tuple[float | None, float | None]:
-        return None, None
+    def memory_sample(self) -> tuple[float | None, float | None, float | None]:
+        return None, None, None
 
 
 def default_platform(platform_name: str | None = None) -> PlatformBoundary:

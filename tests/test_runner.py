@@ -1344,6 +1344,7 @@ class Operations(Bench):
         from mesh_runner.runner import Runner as R
         runner = R.__new__(R)
         runner.cfg, runner.store, runner._lock = self.cfg, Store(self.root / "state" / "r.sqlite"), None
+        runner._orphan_reap_due = 0.0
         runner.agents = [self.runner(mesh)]
         runner.agents[0].store = runner.store
         runner.tick()
@@ -2944,6 +2945,157 @@ class Hardening(Bench):
         r.tick()
         self.settle_all(r)
         self.assertEqual(len(calls(self.calls)), 1)
+
+    def test_memory_pressure_reclaims_lru_before_the_gate_holds(self):
+        from mesh_runner import interactive
+
+        self.cfg.memory_hold_free_pct = 10
+        self.cfg.interactive_evict_free_pct = 20
+        self.cfg.interactive_evict_swap_mb = 1000
+        r = self.runner(FakeMesh([]))
+        tmux = r._tmux = mock.Mock()
+        session = interactive.session_name(r.agent.name)
+        directory = interactive.agent_dir(self.cfg.state_dir, r.agent.name)
+        windows = []
+
+        def window(label, last_end, *, pid=0, intent=False, delivery=False, owned=True, state="waiting"):
+            a = r.store.create(r.agent.name, task(len(windows) + 1)["id"], "claude")
+            r.store.update(a, state=state, session_id=label, wait={"interactive_prompt_intent": True} if intent else {})
+            key = "chat-keep" if label == "chat" else a.id
+            windows.append((session, key))
+            if owned:
+                interactive.write_meta(directory, key, {"last_end": last_end, "busy_pid": pid})
+            if delivery:
+                interactive.delivery_path(directory, key).write_text('{"phase":"send-intent"}')
+            return a
+
+        oldest = window("oldest", 10)
+        newer = window("newer", 20)
+        newest = window("newest", 30)
+        window("busy", 1, pid=os.getpid())
+        window("chat", 2)
+        window("intent", 3, intent=True)
+        window("foreign", 4, owned=False)
+        window("journal", 5, delivery=True)
+        window("running", 6, state="running")
+        tmux.windows_strict.side_effect = lambda: list(windows)
+        killed = []
+
+        def kill(session, key):
+            windows.remove((session, key))
+            killed.append(key)
+            return True
+
+        tmux.kill_window.side_effect = kill
+        r.memgate._read = lambda: (5, 800, 2000) if not killed else ((35, 800, 1500) if len(killed) == 1
+                                                                  else (35, 800, 300))
+        with self.assertLogs("mesh_runner", "INFO") as logs:
+            self.assertFalse(r.host_hold())
+        self.assertEqual(killed, [oldest.id, newer.id])
+        self.assertTrue(all("reason=memory_pressure" in line for line in logs.output))
+        self.assertFalse(interactive.meta_path(directory, oldest.id).exists())
+        self.assertEqual(r.store.get(oldest.id).session_id, "oldest")
+        self.assertEqual(r.store.get(oldest.id).state, "waiting")
+
+        r.memgate._read = lambda: (5, 800, 2000)
+        self.assertTrue(r.memgate.check(fresh=True))
+        self.assertEqual(killed, [oldest.id, newer.id, newest.id])
+
+    def test_lane_reap_defers_memory_reclaim_while_the_start_lock_is_held(self):
+        from concurrent.futures import ThreadPoolExecutor, wait
+        from mesh_runner import interactive
+
+        self.cfg.memory_hold_free_pct = 10
+        self.cfg.interactive_evict_free_pct = 20
+        r = self.runner(FakeMesh([]))
+        tmux = r._tmux = mock.Mock()
+        session = interactive.session_name(r.agent.name)
+        state = self.cfg.state_dir
+        a = r.store.create(r.agent.name, task(1)["id"], "claude")
+        r.store.update(a, state="waiting", session_id="resumable")
+        interactive.write_meta(interactive.agent_dir(state, r.agent.name), a.id, {"last_end": time.time()})
+        tmux.windows_strict.return_value = [(session, a.id)]
+        tmux.kill_window.return_value = True
+        r.memgate._read = lambda: (30 if tmux.kill_window.called else 5, None, None)
+
+        def lane_reap():
+            r.reap_interactive()
+            return r.memgate.check()
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with interactive.start_lock(interactive.state_root(state)):
+                tick = worker.submit(lane_reap)
+                done, _ = wait([tick], timeout=0.5)
+                listed_while_locked = tmux.windows_strict.called
+        self.assertIn(tick, done, "lane reap blocked behind the start lock under memory pressure")
+        self.assertFalse(listed_while_locked)
+        self.assertTrue(tick.result())  # admission defers at the hard threshold
+        self.assertFalse(r.memgate.holding)
+        tmux.kill_window.assert_not_called()
+
+        self.assertFalse(r.memgate.check())  # a regular check retries immediately
+        tmux.kill_window.assert_called_once_with(session, a.id)
+        self.assertEqual(r.store.get(a.id).session_id, "resumable")
+
+    def test_contended_memory_reclaim_restarts_the_release_settle_below_the_release_threshold(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from mesh_runner import interactive
+
+        self.cfg.memory_hold_free_pct = 15
+        self.cfg.memory_release_free_pct = 20
+        self.cfg.memory_hold_swap_mb = 300
+        self.cfg.memory_release_swap_mb = 600
+        self.cfg.interactive_evict_free_pct = 25
+        self.cfg.host_release_settle_seconds = 120
+        root = interactive.state_root(self.cfg.state_dir)
+        for between_thresholds in ((18, 800, None), (21, 450, None)):
+            with self.subTest(reading=between_thresholds):
+                r = self.runner(FakeMesh([]))
+                tmux = r._tmux = mock.Mock()
+                tmux.windows_strict.return_value = []
+                now, reading = 0, (10, 800, None)
+                r.memgate._clock = lambda: now
+                r.memgate._read = lambda: reading
+                self.assertTrue(r.memgate.check(fresh=True))
+
+                now, reading = 10, (33, 800, None)
+                self.assertTrue(r.memgate.check(fresh=True))
+                tmux.reset_mock()
+                now, reading = 100, between_thresholds
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    with interactive.start_lock(root):
+                        check = worker.submit(r.memgate.check, fresh=True)
+                        self.assertTrue(check.result(timeout=0.5))
+                        tmux.windows_strict.assert_not_called()
+
+                now, reading = 110, (33, 800, None)
+                self.assertTrue(r.memgate.check())
+                for now in (130, 229):
+                    self.assertTrue(r.memgate.check(fresh=True))
+                    self.assertIsNone(r.memgate.released_at)
+                now = 230
+                self.assertFalse(r.memgate.check(fresh=True))
+                self.assertEqual(r.memgate.released_at, 230)
+
+    def test_configured_card_wait_closes_at_settlement_before_the_next_reap(self):
+        from mesh_runner import interactive
+
+        self.cfg.interactive_close_on_wait_kinds = ("card",)
+        t, other = task(1), task(2, cat="in_progress")
+        r = self.runner(FakeMesh([t, other], max_concurrent=1))
+        r._tmux = tmux = mock.Mock()
+        r._reap_due = float("inf")
+        write_replies(self.replies, {t["id"][:8]: wait_card(other["id"])})
+        r.tick()
+        a, = r.store.by_state(r.agent.name, ("running",))
+        directory = interactive.agent_dir(self.cfg.state_dir, r.agent.name)
+        interactive.write_meta(directory, a.id, {"last_end": time.time()})
+        tmux.kill_window.return_value = True
+        self.settle_all(r)
+        tmux.kill_window.assert_called_once_with(interactive.session_name(r.agent.name), a.id)
+        self.assertFalse(interactive.meta_path(directory, a.id).exists())
+        self.assertTrue(r.store.get(a.id).session_id)
+        self.assertEqual(r.store.get(a.id).state, "waiting")
 
     def test_load_gate_holds_new_sessions(self):
         t = task(1)

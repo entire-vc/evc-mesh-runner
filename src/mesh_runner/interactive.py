@@ -27,13 +27,16 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .adapters.base import Adapter, Launch, LaunchProbeDenied, TurnResult
+from .host_admission import AdmissionTimeout, start_lock
 from .platform_boundary import PlatformBoundary, default_platform
 
 if TYPE_CHECKING:
@@ -58,7 +61,7 @@ HOST_WAIT_EVENT = "mesh_runner.host_wait"
 # how long a turn's prompt waits for the session's running background agents (see tui_driver)
 BACKGROUND_WAIT_MINUTES = 45.0
 # waits a warm session is not kept for: someone else's decision, a human, a timer
-LONG_WAIT_KINDS = ("decision", "blocking", "human", "gate")
+DEFAULT_CLOSE_ON_WAIT_KINDS = ("decision", "blocking", "human", "gate")
 
 
 def session_name(agent: str) -> str:
@@ -78,12 +81,17 @@ def meta_path(directory: Path, key: str) -> Path:
     return directory / f"{key}.json"
 
 
-def read_meta(directory: Path, key: str) -> dict:
+def read_own_meta(directory: Path, key: str) -> dict | None:
+    """A readable record under this runner's state root proves window ownership."""
     try:
         data = json.loads(meta_path(directory, key).read_text())
-        return data if isinstance(data, dict) else {}
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
-        return {}
+        return None
+
+
+def read_meta(directory: Path, key: str) -> dict:
+    return read_own_meta(directory, key) or {}
 
 
 def write_meta(directory: Path, key: str, meta: dict) -> None:
@@ -102,6 +110,41 @@ def read_delivery(directory: Path, key: str) -> dict:
     if not isinstance(data, dict):
         raise ValueError("invalid interactive delivery journal")
     return data
+
+
+def delivery_unresolved(directory: Path, key: str) -> bool:
+    try:
+        return read_delivery(directory, key).get("phase") == "send-intent"
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def native_work(tmux: Tmux, session: str, directory: Path, key: str, meta: dict) -> bool:
+    """Claude may keep running work after the driver releases its busy claim."""
+    if meta.get("harness") != "claude":
+        return False
+    from .adapters.interactive_dialect import CLAUDE_DIALECT, background_agents, is_busy
+
+    try:
+        with (directory / f"{key}.events.jsonl").open("rb") as events:
+            size = os.fstat(events.fileno()).st_size
+            events.seek(max(0, size - 64 * 1024))
+            lines = events.read(min(size, 64 * 1024)).splitlines()
+        if lines:
+            event = json.loads(lines[-1])
+            if not isinstance(event, dict) or event.get("hook_event_name") == "UserPromptSubmit":
+                return True
+            if CLAUDE_DIALECT.running_background_tasks(event, lambda _: False):
+                return True
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        return True
+    # Older hooks don't report background tasks. The live UI can also show autonomous work.
+    pane = tmux.run("capture-pane", "-p", "-t", f"={session}:={key}", timeout=1)
+    return pane.returncode != 0 or bool(background_agents(pane.stdout)) or is_busy(pane.stdout)
 
 
 def _full_fsync(fd: int, *, platform: PlatformBoundary | None = None) -> None:
@@ -243,8 +286,8 @@ class Tmux:
         return [(s, w) for line in res.stdout.splitlines()
                 for s, _, w in [line.partition("\t")] if s.startswith(SESSION_PREFIX) and w]
 
-    def kill_window(self, session: str, window: str) -> None:
-        self.run("kill-window", "-t", f"={session}:={window}")
+    def kill_window(self, session: str, window: str) -> bool:
+        return self.run("kill-window", "-t", f"={session}:={window}").returncode == 0
 
 
 def native_tail(argv: list[str]) -> list[str]:
@@ -264,6 +307,7 @@ class InteractiveAdapter(Adapter):
                  max_sessions: int = 20, python: str | None = None,
                  background_wait_minutes: float = BACKGROUND_WAIT_MINUTES,
                  memory_floor: tuple[float, float] = (0.0, 0.0), *,
+                 memory_evict_at: tuple[float, float] = (0.0, 0.0),
                  write_policy: LaneWritePolicy | None = None, tmux_socket: Path | None = None,
                  fresh_pane: bool = False):
         super().__init__(base.binary, base.extra_args)
@@ -280,6 +324,7 @@ class InteractiveAdapter(Adapter):
         self.python = python or sys.executable
         self.background_wait_minutes = background_wait_minutes
         self.memory_floor = memory_floor
+        self.memory_evict_at = memory_evict_at
         self.write_policy = write_policy
         self.tmux_socket = tmux_socket
         self.fresh_pane = fresh_pane
@@ -319,6 +364,8 @@ class InteractiveAdapter(Adapter):
                 "--background-wait-minutes", "%g" % self.background_wait_minutes,
                 *(("--memory-hold-free-pct", "%g" % self.memory_floor[0],
                    "--memory-hold-swap-mb", "%g" % self.memory_floor[1]) if self.memory_floor[0] > 0 else ()),
+                *(("--memory-evict-free-pct", "%g" % self.memory_evict_at[0],
+                   "--memory-evict-swap-mb", "%g" % self.memory_evict_at[1]) if any(self.memory_evict_at) else ()),
                 *(("--lane-write-profile", self.write_policy.profile, "--lane-write-witness",
                    str(self.write_policy.witness), "--tmux-socket", str(self.tmux_socket))
                   if self.write_policy is not None else ()),
@@ -405,19 +452,27 @@ def with_host_reserve(argv: list[str], reserve: int, work_class: str = "standard
 def wrap(base: Adapter, agent: str, mode: str, state_dir: Path, tmux: str, max_sessions: int,
          background_wait_minutes: float = BACKGROUND_WAIT_MINUTES,
          memory_floor: tuple[float, float] = (0.0, 0.0), *,
+         memory_evict_at: tuple[float, float] = (0.0, 0.0),
          write_policy: LaneWritePolicy | None = None, tmux_socket: Path | None = None,
          fresh_pane: bool = False) -> Adapter:
     if mode == "headless" or not hasattr(base, "interactive_argv"):
         return base
     return InteractiveAdapter(base, agent, state_dir, tmux, max_sessions,
                               background_wait_minutes=background_wait_minutes, memory_floor=memory_floor,
+                              memory_evict_at=memory_evict_at,
                               write_policy=write_policy, tmux_socket=tmux_socket, fresh_pane=fresh_pane)
 
 
 # ---------------------------------------------------------------------- reaper
-def _wait_is_long(wait: dict, now: float, idle_seconds: float) -> bool:
+def closes_on_wait(wait: dict, kinds: tuple[str, ...]) -> bool:
+    kind = wait.get("kind")
+    # Mesh stores a CI pipeline wait as "pipeline".
+    return kind in kinds or (kind == "pipeline" and "ci" in kinds)
+
+
+def _wait_is_long(wait: dict, now: float, idle_seconds: float, kinds: tuple[str, ...]) -> bool:
     kind = str(wait.get("kind") or "")
-    if kind in LONG_WAIT_KINDS:
+    if closes_on_wait(wait, kinds):
         return True
     if kind == "time":
         until = wait.get("until") or ""
@@ -430,8 +485,148 @@ def _wait_is_long(wait: dict, now: float, idle_seconds: float) -> bool:
     return False
 
 
+def _attempt_wait(attempt) -> dict:
+    wait = attempt.wait if attempt is not None else None
+    if isinstance(wait, str):
+        try:
+            wait = json.loads(wait)
+        except ValueError:
+            return {}
+    return wait if isinstance(wait, dict) else {}
+
+
+def _can_close(directory: Path, window: str, meta: dict | None, attempt) -> bool:
+    return (meta is not None and not window.startswith(CHAT_PREFIX)
+            and not pid_alive(int(meta.get("busy_pid") or 0))
+            and "interactive_prompt_intent" not in _attempt_wait(attempt)
+            and not delivery_unresolved(directory, window))
+
+
+def _close_owned(tmux: Tmux, session: str, directory: Path, window: str, reason: str, meta: dict, *,
+                 alive: bool = True, report=log.info) -> bool:
+    if alive and native_work(tmux, session, directory, window, meta):
+        return False
+    if not tmux.kill_window(session, window):
+        return False
+    forget(directory, window)
+    report("interactive session closed agent=%s window=%s reason=%s",
+           session.removeprefix(SESSION_PREFIX), window[:8], reason)
+    return True
+
+
+def close_waiting(tmux: Tmux, store, state_dir: Path, agent: str, window: str,
+                  kinds: tuple[str, ...]) -> None:
+    """Close a configured wait at settlement, retaining its native ID in the attempt store."""
+    directory = agent_dir(state_dir, agent)
+    try:
+        with start_lock(state_root(state_dir), give_up=lambda: True):
+            a = store.get(window)
+            wait = _attempt_wait(a)
+            if a is None or a.state != "waiting" or not closes_on_wait(wait, kinds):
+                return
+            meta = read_own_meta(directory, window)
+            if _can_close(directory, window, meta, a):
+                _close_owned(tmux, session_name(agent), directory, window, f"long wait ({wait['kind']})", meta)
+    except AdmissionTimeout:
+        # The next lane reap handles a configured wait once the lock is free.
+        return
+
+
+def reap_orphans(tmux: Tmux, store, state_dir: Path, agents) -> None:
+    """Close owned windows of lanes absent from the current host inventory."""
+    root = state_root(state_dir)
+    if not root.is_dir():
+        return
+    configured = {session_name(agent) for agent in agents}
+    try:
+        # A driver holding the start lock can retry startup. Leave the host tick free to publish status.
+        with start_lock(root, give_up=lambda: True):
+            for (session, window), alive in (tmux.panes_strict() or {}).items():
+                if session in configured or window.startswith(CHAT_PREFIX):
+                    continue
+                directory = root / session.removeprefix(SESSION_PREFIX)
+                meta = read_own_meta(directory, window)
+                if meta is not None and _can_close(directory, window, meta, store.get(window)):
+                    _close_owned(tmux, session, directory, window, "orphaned_lane", meta, alive=alive)
+    except AdmissionTimeout:
+        return
+
+
+def reclaim_memory(tmux: Tmux, registry_path: Path, state_dir: Path, reading, read, under_pressure, *,
+                   own_key: str = "", locked: bool = False, report=log.info):
+    """Close sleeping cards in ascending last_end order and read memory after each close.
+
+    The start lock serializes eviction with driver claims and window creation. The
+    attempt store is only read here, so a warm eviction leaves the native session resumable.
+    Return None if the lock is occupied and the caller must retry on its next check.
+    """
+    from .store import ACTIVE, Store
+
+    root = state_root(state_dir)
+    if not root.is_dir() or not registry_path.is_file():
+        return reading
+    try:
+        # A fresh connection sees committed prompt intents from every lane.
+        with (nullcontext() if locked else start_lock(root, give_up=lambda: True),
+              closing(Store(registry_path, initialize=False, readonly=True)) as registry):
+            if not locked:
+                # A driver may have relieved the pressure since the first sample.
+                try:
+                    sample = read()
+                except Exception:
+                    return reading
+                if all(value is None for value in sample):
+                    return reading
+                reading = sample
+                if not under_pressure(reading):
+                    return reading
+            idle = []
+            for session, window in tmux.windows_strict() or ():
+                if window == own_key or window.startswith(CHAT_PREFIX):
+                    continue
+                directory = root / session.removeprefix(SESSION_PREFIX)
+                meta = read_own_meta(directory, window)
+                if meta is not None:
+                    idle.append((float(meta.get("last_end") or 0), session, window, directory, meta))
+            for _, session, window, directory, meta in sorted(idle):
+                # The controller may have reserved a new attempt while the driver waits for the start lock.
+                a = registry.get(window)
+                if a is not None and a.state in ACTIVE:
+                    continue
+                if not _can_close(directory, window, meta, a):
+                    continue
+                if not _close_owned(tmux, session, directory, window, "memory_pressure", meta, report=report):
+                    continue
+                try:
+                    sample = read()
+                except Exception:
+                    break
+                if all(value is None for value in sample):
+                    break
+                reading = sample
+                if not under_pressure(reading):
+                    break
+    except AdmissionTimeout:
+        return None
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as e:
+        log.warning("interactive memory reclaim: %s", e)
+    return reading
+
+
 def reap(tmux: Tmux, store, state_dir: Path, agent: str, idle_minutes: float,
-         open_states: tuple[str, ...], active_states: tuple[str, ...], now: float | None = None) -> list[tuple[str, str]]:
+         open_states: tuple[str, ...], active_states: tuple[str, ...], now: float | None = None, *,
+         close_on_wait_kinds: tuple[str, ...] = DEFAULT_CLOSE_ON_WAIT_KINDS) -> list[tuple[str, str]]:
+    if not agent_dir(state_dir, agent).is_dir():
+        return []
+    try:
+        with start_lock(state_root(state_dir), give_up=lambda: True):
+            return _reap_lane(tmux, store, state_dir, agent, idle_minutes, open_states, active_states, now,
+                              close_on_wait_kinds)
+    except AdmissionTimeout:
+        return []
+
+
+def _reap_lane(tmux, store, state_dir, agent, idle_minutes, open_states, active_states, now, close_on_wait_kinds):
     """Close the agent's windows nobody will use warm: the attempt is gone or closed,
     the window sat idle longer than ``idle_minutes``, or the attempt waits on something
     slow (a person, a decision, a timer beyond the idle limit). A window whose driver is
@@ -441,15 +636,21 @@ def reap(tmux: Tmux, store, state_dir: Path, agent: str, idle_minutes: float,
     session = session_name(agent)
     idle_seconds = idle_minutes * 60
     closed = []
-    for window, alive in tmux.windows(session).items():
+    panes = tmux.panes_strict()
+    if panes is None:
+        return closed
+    live = {window for owner, window in panes if owner == session}
+    for (owner, window), alive in panes.items():
+        if owner != session:
+            continue
         if window.startswith(CHAT_PREFIX):              # a chat's window: the chat pool ends it, not a card
             continue
-        meta = read_meta(directory, window)
-        if pid_alive(int(meta.get("busy_pid") or 0)):
+        meta = read_own_meta(directory, window)
+        if meta is None:
             continue
         a = store.get(window)
-        if a is not None and (a.wait or {}).get("interactive_prompt_intent"):
-            continue                    # preserve native evidence while delivery is unresolved
+        if not _can_close(directory, window, meta, a):
+            continue
         if not alive:
             reason = "session exited"
         elif a is None or a.state not in open_states:
@@ -458,29 +659,23 @@ def reap(tmux: Tmux, store, state_dir: Path, agent: str, idle_minutes: float,
             continue
         else:
             last = float(meta.get("last_end") or meta.get("started") or 0)
-            try:
-                wait = json.loads(a.wait or "{}") if isinstance(a.wait, str) else dict(a.wait or {})
-            except ValueError:
-                wait = {}
+            wait = _attempt_wait(a)
             if now - last > idle_seconds:
                 reason = f"idle {int((now - last) // 60)} min"
-            elif a.state == "waiting" and _wait_is_long(wait, now, idle_seconds):
+            elif a.state == "waiting" and _wait_is_long(wait, now, idle_seconds, close_on_wait_kinds):
                 reason = f"long wait ({wait.get('kind', '?')})"
             else:
                 continue
-        tmux.kill_window(session, window)
-        forget(directory, window)
-        closed.append((window, reason))
+        if _close_owned(tmux, session, directory, window, reason, meta, alive=alive):
+            live.discard(window)
+            closed.append((window, reason))
     # metadata of windows that no longer exist (a killed tmux server, a reboot)
-    live = set(tmux.windows(session))
     if directory.is_dir():
         for f in directory.glob("*.json"):
             key = f.name[:-len(".json")]
             if "." in key or key.startswith(CHAT_PREFIX):   # settings files; a chat keeps its session id to resume
                 continue
-            a = store.get(key)
-            pending = a is not None and (a.wait or {}).get("interactive_prompt_intent")
-            if not pending and key not in live and not pid_alive(int(read_meta(directory, key).get("busy_pid") or 0)):
+            if key not in live and _can_close(directory, key, read_own_meta(directory, key), store.get(key)):
                 forget(directory, key)
         for f in directory.glob("*.progress.json"):          # a driver that died without cleaning up
             key = f.name[:-len(".progress.json")]

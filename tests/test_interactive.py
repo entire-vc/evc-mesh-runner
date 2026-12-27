@@ -23,7 +23,7 @@ from mesh_runner.adapters.base import Adapter, Launch
 from mesh_runner.adapters.claude import ClaudeAdapter
 from mesh_runner.adapters.codex import CodexAdapter
 from mesh_runner.config import ConfigError, load
-from mesh_runner.store import ACTIVE, OPEN
+from mesh_runner.store import ACTIVE, OPEN, Store
 from mesh_runner.tui_driver import Driver
 from tmux_support import TMUX, needs_tmux
 
@@ -1104,6 +1104,66 @@ class DriverTurns(unittest.TestCase):
         self.addCleanup(setattr, td, "write_progress", real)
         return seen
 
+    def test_memory_eviction_keeps_claude_with_background_work_after_stop(self):
+        state = self.state.parent.parent
+        store = Store(state / "runner.sqlite")
+        self.addCleanup(store.close)
+        card = store.create("builder", "background-task", "claude")
+        store.update(card, state="waiting", session_id="background-session", wait={"kind": "card"})
+        background, _ = self.driver("claude", key=card.id, sid=card.session_id,
+                                    FAKE_BG_TASK="never", FAKE_BG_CMD="accepted")
+        self.assertEqual(background.run("start a background check and wait"), 0)
+        self.assertEqual(interactive.read_meta(self.state, card.id)["busy_pid"], 0)
+        self.assertEqual(background.read_events()[-1]["background_tasks"][0]["status"], "running")
+        session = interactive.session_name("builder")
+        idle, _ = self.driver("claude", key="idle", sid="idle-session")
+        self.assertEqual(idle.run("idle card"), 0)
+
+        def read():
+            return (8, 100, 1800) if len(self.tmux.windows(session)) == 2 else (40, 1000, 100)
+
+        interactive.reclaim_memory(self.tmux, store.path, state, read(), read, lambda sample: sample[0] < 20)
+        self.assertEqual(set(self.tmux.windows(session)), {card.id})
+        idle.max_sessions = 1
+        with idle.host_lock():
+            self.assertFalse(idle.make_room())
+        interactive.close_waiting(self.tmux, store, state, "builder", card.id, ("card",))
+        interactive.reap_orphans(self.tmux, store, state, [])
+        self.assertEqual(set(self.tmux.windows(session)), {card.id})
+
+        # The native hooks outlive the driver. Its next completed Stop makes the pane eligible again.
+        with background.events.open("a") as events:
+            events.write(json.dumps({"hook_event_name": "Stop", "background_tasks": []}) + "\n")
+        interactive.reap_orphans(self.tmux, store, state, [])
+        self.assertEqual(self.tmux.windows(session), {})
+
+    def test_driver_reclaims_under_the_cap_and_the_evicted_session_resumes(self):
+        state = self.state.parent.parent
+        store = Store(state / "runner.sqlite")
+        self.addCleanup(store.close)
+        old = store.create("builder", "old-task", "claude")
+        store.update(old, state="waiting", session_id="old-session")
+        sleeper, _ = self.driver("claude", key=old.id, sid=old.session_id)
+        self.assertEqual(sleeper.run("first turn"), 0)
+        session = interactive.session_name("builder")
+
+        def read():
+            return (8, 100, 1800) if old.id in self.tmux.windows(session) else (40, 1000, 100)
+
+        new, _ = self.driver("claude", key="new", sid="new-session",
+                             kw={"memory_floor": (10, 200), "memory_evict_at": (20, 1000), "memory_reader": read})
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(new.run("new card"), 0)
+        self.assertIn("reason=memory_pressure", stderr.getvalue())
+        self.assertEqual(set(self.tmux.windows(session)), {"new"})
+        self.assertFalse(interactive.meta_path(self.state, old.id).exists())
+        kept = store.get(old.id)
+        resumed, out = self.driver("claude", key=kept.id, sid=kept.session_id, mode="resume")
+        self.assertEqual(resumed.run("second turn"), 0)
+        args = json.loads(self.starts()[-1])
+        self.assertEqual(args[args.index("--resume") + 1], "old-session")
+        self.assertEqual(self.events(out)[-1]["session_id"], "old-session")
+
     def test_the_driver_reports_where_the_turn_stands(self):
         d, out = self.driver("claude", sid="s-1", FAKE_SLOW="2")
         d.t["beat"] = 0.2
@@ -1369,6 +1429,124 @@ class DriverTurns(unittest.TestCase):
         self.assertEqual(set(closed), {"closed", "idle", "longwait"})
         self.assertEqual(set(self.tmux.windows(interactive.session_name("builder"))), {"running", "cimr"})
         self.assertFalse(interactive.meta_path(self.state, "closed").exists())
+
+
+class HostReaping(unittest.TestCase):
+    def test_orphan_reap_returns_while_the_start_lock_is_held(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            removed = interactive.agent_dir(state, "removed")
+            interactive.write_meta(removed, "idle", {"last_end": 1})
+            tmux = mock.Mock()
+            tmux.panes_strict.return_value = {("mr-removed", "idle"): True}
+            store = FakeStore({})
+            finished = threading.Event()
+
+            def reap():
+                interactive.reap_orphans(tmux, store, state, [])
+                finished.set()
+
+            with interactive.start_lock(interactive.state_root(state)):
+                worker = threading.Thread(target=reap, daemon=True)
+                worker.start()
+                returned_while_locked = finished.wait(0.5)
+                listed_while_locked = tmux.panes_strict.called
+            worker.join(timeout=3)
+            self.assertTrue(returned_while_locked)
+            self.assertFalse(listed_while_locked)
+            tmux.panes_strict.assert_not_called()
+            interactive.reap_orphans(tmux, store, state, [])
+            tmux.kill_window.assert_called_once_with("mr-removed", "idle")
+
+    def test_close_waiting_defers_to_the_reaper_while_the_start_lock_is_held(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            directory = interactive.agent_dir(state, "builder")
+            interactive.write_meta(directory, "idle", {"last_end": time.time()})
+            tmux = mock.Mock()
+            tmux.panes_strict.return_value = {("mr-builder", "idle"): True}
+            store = FakeStore({"idle": A("waiting", {"kind": "card"})})
+            finished = threading.Event()
+
+            def close_waiting():
+                interactive.close_waiting(tmux, store, state, "builder", "idle", ("card",))
+                finished.set()
+
+            with interactive.start_lock(interactive.state_root(state)):
+                worker = threading.Thread(target=close_waiting, daemon=True)
+                worker.start()
+                returned_while_locked = finished.wait(0.5)
+            worker.join(timeout=3)
+            self.assertTrue(returned_while_locked)
+            tmux.kill_window.assert_not_called()
+            self.assertTrue(interactive.meta_path(directory, "idle").exists())
+
+            interactive.reap(tmux, store, state, "builder", 60, OPEN, ACTIVE, close_on_wait_kinds=("card",))
+            tmux.kill_window.assert_called_once_with("mr-builder", "idle")
+            self.assertFalse(interactive.meta_path(directory, "idle").exists())
+
+    def test_orphans_close_only_owned_idle_windows_without_delivery_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            removed = interactive.agent_dir(state, "removed")
+            tmux = mock.Mock()
+            tmux.panes_strict.return_value = {
+                ("mr-removed", key): True for key in ("idle", "busy", "chat-keep", "intent", "journal", "foreign", "failed")
+            } | {("mr-active_lane", "configured"): True}
+            for key in ("idle", "busy", "chat-keep", "intent", "journal", "failed"):
+                interactive.write_meta(removed, key, {"busy_pid": os.getpid() if key == "busy" else 0})
+            interactive.write_meta(interactive.agent_dir(state, "active lane"), "configured", {"last_end": 1})
+            interactive.delivery_path(removed, "journal").write_text('{"phase":"send-intent"}')
+            store = FakeStore({"intent": A("archived-unknown", {"interactive_prompt_intent": True})})
+            tmux.kill_window.side_effect = lambda session, window: window != "failed"
+
+            with self.assertLogs("mesh_runner", "INFO") as logs:
+                interactive.reap_orphans(tmux, store, state, ["active lane"])
+            self.assertEqual(tmux.kill_window.call_args_list, [mock.call("mr-removed", "idle"),
+                                                               mock.call("mr-removed", "failed")])
+            self.assertFalse(interactive.meta_path(removed, "idle").exists())
+            self.assertTrue(interactive.meta_path(removed, "failed").exists())
+            self.assertIn("reason=orphaned_lane", logs.output[0])
+
+    def test_reaper_closes_only_configured_wait_kinds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            directory = interactive.agent_dir(state, "builder")
+            tmux = mock.Mock()
+            kinds = ("mr", "merge", "card", "pipeline", "decision")
+            tmux.panes_strict.return_value = {("mr-builder", kind): True for kind in kinds}
+            for kind in kinds:
+                interactive.write_meta(directory, kind, {"last_end": 100})
+            store = FakeStore({kind: A("waiting", {"kind": kind}) for kind in kinds})
+            closed = interactive.reap(tmux, store, state, "builder", 60, OPEN, ACTIVE, now=101,
+                                      close_on_wait_kinds=("mr", "merge", "card", "ci"))
+            self.assertEqual(list(dict(closed)), ["mr", "merge", "card", "pipeline"])
+            self.assertTrue(interactive.meta_path(directory, "decision").exists())
+
+    def test_config_uses_safe_defaults_and_validates_operator_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = root / "key"
+            key.write_text("fixture")
+            key.chmod(0o600)
+            path = root / "runner.toml"
+            base = (f'[runner]\nmesh_url = "http://m"\nstate_dir = "{root}"\n{{options}}'
+                    f'[[agents]]\nname = "builder"\nkey_file = "{key}"\nprofile_dir = "{root}"\n')
+            path.write_text(base.format(options=""))
+            cfg = load(path)
+            self.assertEqual(cfg.interactive_close_on_wait_kinds, ("decision", "blocking", "human", "gate"))
+            self.assertEqual((cfg.interactive_evict_free_pct, cfg.interactive_evict_swap_mb), (0, 0))
+            path.write_text(base.format(options='interactive_close_on_wait_kinds = []\n'
+                                               'interactive_evict_free_pct = 25.5\n'
+                                               'interactive_evict_swap_mb = 2048\n'))
+            cfg = load(path)
+            self.assertEqual(cfg.interactive_close_on_wait_kinds, ())
+            self.assertEqual((cfg.interactive_evict_free_pct, cfg.interactive_evict_swap_mb), (25.5, 2048))
+            for value in ('interactive_close_on_wait_kinds = "mr"', "interactive_evict_free_pct = 101",
+                          "interactive_evict_swap_mb = nan"):
+                with self.subTest(value=value), self.assertRaises(ConfigError):
+                    path.write_text(base.format(options=value + "\n"))
+                    load(path)
 
 
 # Claude Code 2.1.330, captured 24.11 at 120 columns: --add-dir of a worktree of a bare repository

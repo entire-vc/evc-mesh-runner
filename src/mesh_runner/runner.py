@@ -304,7 +304,9 @@ class AgentRunner:
         # one gate per runner process (Runner shares it); a lone AgentRunner builds its own
         self.memgate = MemoryGate(Thresholds(cfg.memory_hold_free_pct, cfg.memory_release_free_pct,
                                              cfg.memory_hold_swap_mb, cfg.memory_release_swap_mb),
-                                  settle_seconds=cfg.host_release_settle_seconds)
+                                  settle_seconds=cfg.host_release_settle_seconds,
+                                  evict_at=(cfg.interactive_evict_free_pct, cfg.interactive_evict_swap_mb),
+                                  reclaim=self.reclaim_interactive_memory)
         self.loadgate = LoadGate(LoadThresholds(cfg.load_hold_per_cpu, cfg.load_release_per_cpu),
                                  settle_seconds=cfg.host_release_settle_seconds)
         self.ramp = StartRamp(cfg.host_ramp_start_interval_seconds, cfg.host_ramp_seconds,
@@ -521,6 +523,7 @@ class AgentRunner:
                                 self.cfg.tmux_binary, self.cfg.interactive_max_sessions,
                                 background_wait_minutes=self.cfg.background_wait_minutes,
                                 memory_floor=(self.cfg.memory_hold_free_pct, self.cfg.memory_hold_swap_mb),
+                                memory_evict_at=(self.cfg.interactive_evict_free_pct, self.cfg.interactive_evict_swap_mb),
                                 write_policy=self._lane_write_policy, tmux_socket=self._lane_tmux_socket,
                                 fresh_pane=fresh_pane)
 
@@ -531,13 +534,27 @@ class AgentRunner:
             return
         self._reap_due = time.monotonic() + interactive.REAP_EVERY_SECONDS
         try:
-            closed = interactive.reap(self._tmux, self.store, self.cfg.state_dir, self.agent.name,
-                                      self.cfg.interactive_idle_minutes, OPEN, ACTIVE)
+            interactive.reap(self._tmux, self.store, self.cfg.state_dir, self.agent.name,
+                             self.cfg.interactive_idle_minutes, OPEN, ACTIVE,
+                             close_on_wait_kinds=self.cfg.interactive_close_on_wait_kinds)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             log.warning("%s: interactive sessions: %s", self.agent.name, e)
+        self.memgate.check()
+
+    def reclaim_interactive_memory(self, reading, read, under_pressure):
+        return interactive.reclaim_memory(self._tmux, self.store.path, self.cfg.state_dir,
+                                          reading, read, under_pressure)
+
+    def close_interactive_wait(self, a: Attempt) -> None:
+        kinds = self.cfg.interactive_close_on_wait_kinds
+        if not interactive.closes_on_wait(a.wait, kinds):
             return
-        for window, reason in closed:
-            log.info("%s: interactive session %s closed: %s", self.agent.name, window[:8], reason)
+        if not interactive.agent_dir(self.cfg.state_dir, self.agent.name).is_dir():
+            return
+        try:
+            interactive.close_waiting(self._tmux, self.store, self.cfg.state_dir, self.agent.name, a.id, kinds)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            log.warning("%s: interactive wait closure: %s", self.agent.name, e)
 
     def headless_task_route(self, task_id: str):
         admission = self.cfg.artifact_peer_admission
@@ -2656,6 +2673,7 @@ class Runner:
             # a read-mostly tool beside the service moves nothing: it reads any marker still there
             legacy_pause = {op_pause.EVERY}
         self.store = Store(cfg.state_dir / "runner.sqlite")
+        self._orphan_reap_due = 0.0
         # Refuse the full old configuration before constructing any lane or
         # invoking its account environment helper. A removed lane's historical
         # rows and fence can remain in this registry without disabling others.
@@ -2759,6 +2777,7 @@ class Runner:
 
     def tick(self) -> list[dict]:
         config_reload.poll_runner(self)
+        self.reap_interactive_orphans()
         out = []
         for ar in self.agents:
             try:
@@ -2769,6 +2788,23 @@ class Runner:
                 out.append({"agent": ar.agent.name, "error": str(e)[:300]})
         self.write_status(out)
         return out
+
+    def reap_interactive_orphans(self) -> None:
+        now = time.monotonic()
+        if now < self._orphan_reap_due:
+            return
+        self._orphan_reap_due = now + interactive.REAP_EVERY_SECONDS
+        cfg = self.cfg
+        agents = [agent.name for agent in cfg.agents]
+        sockets = [None]
+        if cfg.lane_write_boundary:
+            sockets.append(cfg.lane_write_boundary.tmux_socket)
+        for socket in sockets:
+            try:
+                interactive.reap_orphans(interactive.Tmux(cfg.tmux_binary, socket_path=socket),
+                                         self.store, cfg.state_dir, agents)
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                log.warning("interactive orphan reap: %s", e)
 
     def outcome_sources(self) -> dict[str, dict[str, int]]:
         """How settled turns ended since start, all agents: {source: {harness: turns}}, source typed
@@ -3098,6 +3134,7 @@ class Runner:
                 if config_reload.poll_runner(self):
                     break
                 self._prune_ignored_if_due()
+                self.reap_interactive_orphans()
                 self.roots.refresh_if_due()
                 self.write_status(self.snapshot())
                 config_reload.wait_runner(self, stop, self.cfg.poll_seconds)

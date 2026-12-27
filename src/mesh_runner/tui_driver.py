@@ -90,21 +90,11 @@ _exact = exact_text
 
 from mesh_runner.interactive import (BACKGROUND_WAIT_MINUTES, CHAT_PREFIX, GUARD, HOOK, HOST_WAIT_EVENT,  # noqa: E402
                                      PATH_GUARD_ENV, Tmux, forget, pid_alive,
-                                     meta_path, read_meta, session_name, write_meta, write_progress,
-                                     read_delivery, write_delivery)
+                                     read_own_meta, read_meta, session_name, write_meta, write_progress,
+                                     read_delivery, write_delivery, reclaim_memory)
 from mesh_runner import path_guard  # noqa: E402
 from mesh_runner import limit_hold  # noqa: E402
 from mesh_runner.lane_write_policy import LaneWritePolicy  # noqa: E402
-
-def read_own_meta(directory: Path, key: str) -> dict | None:
-    """The window's metadata under this runner's state root, or None when the file is absent or
-    unreadable (the window is then not provably this runner's)."""
-    try:
-        data = json.loads(meta_path(directory, key).read_text())
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
 
 ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # markers of a parent Claude Code session: inherited, they make the child think it is a
@@ -150,12 +140,14 @@ class Driver:
                  session_id: str, mode: str, key: str, argv: list[str], out=None, env: dict | None = None,
                  python: str | None = None, clock=time.time, sleep=time.sleep, timeouts: dict | None = None,
                  memory_floor: tuple[float, float] = (0.0, 0.0), memory_reader=None,
+                 memory_evict_at: tuple[float, float] = (0.0, 0.0),
                  pane_policy: LaneWritePolicy | None = None, fresh_pane: bool = False,
                  fast_reserve: int = 0, work_class: str = "standard"):
         self.harness, self.agent, self.dir = harness, agent, Path(state)
         _ = self.dialect
         # (hold free %, hold swap MB) of the runner's memory gate: no window starts while the host is under it
         self.memory_floor = (float(memory_floor[0]), float(memory_floor[1]))
+        self.memory_evict_at = memory_evict_at
         self.memory_reader = memory_reader
         self.tmux, self.max_sessions, self.cwd = tmux, max_sessions, Path(cwd)
         self.fast_reserve, self.work_class = fast_reserve, work_class
@@ -657,10 +649,25 @@ class Driver:
         exhausted swap is slower than the prompt's accept wait: resumed sessions could miss
         their prompt and leave their delivery unproven."""
         free_pct, swap_mb = self.memory_floor
-        if free_pct <= 0:
+        if free_pct <= 0 and not any(self.memory_evict_at):
             return ""
         from mesh_runner import hostmem
-        return hostmem.short_now(free_pct, swap_mb, self.memory_reader or hostmem.read_host)
+        read = self.memory_reader or hostmem.read_memory_sample
+        try:
+            reading = read()
+        except Exception:
+            return ""
+        thresholds = hostmem.Thresholds(hold_free_pct=free_pct, hold_swap_mb=swap_mb)
+
+        def under_pressure(sample):
+            return hostmem.eviction_pressure(sample, thresholds, self.memory_evict_at)
+
+        if under_pressure(reading):
+            state = self.dir.parent.parent
+            reading = reclaim_memory(self.tmux, state / "runner.sqlite", state, reading, read, under_pressure,
+                                     own_key=self.key, locked=True,
+                                     report=lambda msg, *args: print(msg % args, file=sys.stderr, flush=True))
+        return hostmem.short_reading(reading[0], reading[1], thresholds)
 
     def new_window(self, command: list[str], *, event_file: Path | None = None) -> None:
         """Create the window; a session another driver creates or kills meanwhile is retried."""
@@ -1684,7 +1691,8 @@ def main(argv: list[str] | None = None) -> int:
                     key=opts["key"], argv=harness,
                     timeouts=timeouts_from(opts),
                     env=env, pane_policy=pane_policy, fresh_pane=opts.get("fresh_pane") == "1",
-                    memory_floor=(float(opts.get("memory_hold_free_pct", 0)), float(opts.get("memory_hold_swap_mb", 0))))
+                    memory_floor=(float(opts.get("memory_hold_free_pct", 0)), float(opts.get("memory_hold_swap_mb", 0))),
+                    memory_evict_at=(float(opts.get("memory_evict_free_pct", 0)), float(opts.get("memory_evict_swap_mb", 0))))
 
     def interrupt(signum, frame):
         driver.cancelled = True
