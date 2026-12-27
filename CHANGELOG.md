@@ -1,3 +1,7 @@
+## 0.2.276 — 2026-12-27
+
+- **Reclaim sleeping interactive windows under memory pressure.** The runner closes the oldest idle card windows first and retains native session IDs for resumption. Optional `interactive_evict_free_pct` and `interactive_evict_swap_mb` thresholds can reclaim memory before a hold. `interactive_close_on_wait_kinds` configures which waits close windows at settlement. The reaper also closes owned windows left by removed lanes.
+
 ## 0.2.275 — 2026-12-26
 
 - Bind a scoped configuration operation's single start to an exact alternate harness and verify the live route before spawn.

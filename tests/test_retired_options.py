@@ -45,14 +45,16 @@ RETIRED = ("mention_requests", "turn_cap_continue_on_progress", "queue_wait_fres
 # control admission independently (README.md#work-slots).
 # 63-64: cold_wait_poll_seconds sets the fallback interval for passive waits and
 # time_wait_hot_lead_seconds sets when a timed wait returns to regular polling.
-MAX_RUNNER_OPTIONS = 64
+# 65-67: configured waits close warm windows and soft RAM/used-swap thresholds free them under pressure.
+MAX_RUNNER_OPTIONS = 67
 RUNNER_OPTIONS = frozenset("""
 agy_context_rotate_tokens announce_controllers archive_require_mount archive_root basic_auth_file cardless_question_lanes checkout_fence
 cold_wait_poll_seconds comment_wake completion_comment context_rotate_tokens
 comment_wake_always_from daily_next_budget daily_start_cap daily_step_budget daily_wait_budget
 decision_request_metadata_only_recipients deploy_inventory fast_reserve_slots
 gmail_watch_reader gmail_watch_v1 hold_labels host_ramp_seconds host_ramp_start_interval_seconds
-host_release_settle_seconds idempotency_keys interactive_fast_reserve_sessions interactive_idle_minutes
+host_release_settle_seconds idempotency_keys interactive_close_on_wait_kinds interactive_evict_free_pct
+interactive_evict_swap_mb interactive_fast_reserve_sessions interactive_idle_minutes
 interactive_max_sessions load_hold_per_cpu load_release_per_cpu login_ask_check long_max_slots
 max_compactions memory_hold_free_pct memory_hold_swap_mb
 memory_release_free_pct memory_release_swap_mb merge_command merge_command_cwd merge_rerun_minutes mesh_url
@@ -107,6 +109,9 @@ def _settable(tmp: str) -> dict:
         "host_ramp_seconds": ("240", "host_ramp_seconds", 240.0),
         "host_ramp_start_interval_seconds": ("15", "host_ramp_start_interval_seconds", 15.0),
         "host_release_settle_seconds": ("90", "host_release_settle_seconds", 90.0),
+        "interactive_close_on_wait_kinds": ('["mr", "merge"]', "interactive_close_on_wait_kinds", ("mr", "merge")),
+        "interactive_evict_free_pct": ("20", "interactive_evict_free_pct", 20.0),
+        "interactive_evict_swap_mb": ("1024", "interactive_evict_swap_mb", 1024.0),
         "interactive_fast_reserve_sessions": ("3", "interactive_fast_reserve_sessions", 3),
         "interactive_idle_minutes": ("61.5", "interactive_idle_minutes", 61.5),
         "interactive_max_sessions": ("21", "interactive_max_sessions", 21),
@@ -295,7 +300,7 @@ class RunnerOptions(Base):
 
     def test_the_option_count_is_capped(self):
         self.assertLessEqual(len(RUNNER_OPTIONS), MAX_RUNNER_OPTIONS)
-        self.assertEqual(len(RUNNER_OPTIONS), 64)
+        self.assertEqual(len(RUNNER_OPTIONS), 67)
 
     def test_retired_and_settable_do_not_overlap(self):
         retired = set(config_mod.RETIRED_RUNNER_OPTIONS)

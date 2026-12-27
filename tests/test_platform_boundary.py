@@ -311,6 +311,7 @@ class HostMemAndConfinementTests(unittest.TestCase):
             meminfo = Path(tmp) / "meminfo"
             meminfo.write_text("MemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 2048 kB\nSwapFree: 512 kB\n")
             self.assertEqual(pb.linux_host_memory(str(meminfo)), (40.0, 0.5))
+            self.assertEqual(pb._linux_memory_sample(str(meminfo)), (40.0, 0.5, 1.5))
         self.assertEqual(pb.linux_host_memory("/nonexistent/meminfo"), (None, None))
 
         def fake_sysctl(argv):
@@ -321,6 +322,7 @@ class HostMemAndConfinementTests(unittest.TestCase):
             raise AssertionError(argv)
 
         self.assertEqual(pb.darwin_host_memory(fake_sysctl), (42.0, 768.0))
+        self.assertEqual(pb._darwin_memory_sample(fake_sysctl), (42.0, 768.0, 256.0))
         self.assertEqual(pb.UnsupportedPlatform().host_memory(), (None, None))
         fake_plat = mock.Mock(spec=pb.PlatformBoundary)
         fake_plat.host_memory.return_value = (77.0, 128.0)

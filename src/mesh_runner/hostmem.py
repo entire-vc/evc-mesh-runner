@@ -44,6 +44,11 @@ def read_host(*, platform: PlatformBoundary | None = None) -> tuple[float | None
     return (platform or default_platform(sys.platform)).host_memory()
 
 
+def read_memory_sample() -> tuple[float | None, float | None, float | None]:
+    """Free RAM percent, free swap MB and used swap MB, from the same observation."""
+    return default_platform(sys.platform).memory_sample()
+
+
 @dataclass
 class Thresholds:
     hold_free_pct: float = 0.0          # 0 = gate off
@@ -65,6 +70,15 @@ def decide(holding: bool, free: float | None, swap: float | None, t: Thresholds)
     released = ((free is None or free >= max(t.release_free_pct, t.hold_free_pct))
                 and (swap is None or swap >= max(t.release_swap_mb, t.hold_swap_mb)))
     return not released
+
+
+def eviction_pressure(reading, hard: Thresholds, soft: tuple[float, float]) -> bool:
+    free, swap, *used = reading
+    evict_free_pct, evict_swap_mb = soft
+    swap_used = used[0] if used else None
+    return (decide(False, free, swap, hard)
+            or (evict_free_pct > 0 and free is not None and free < evict_free_pct)
+            or (evict_swap_mb > 0 and swap_used is not None and swap_used >= evict_swap_mb))
 
 
 class _Settling:
@@ -107,13 +121,14 @@ class _Settling:
 
 class MemoryGate(_Settling):
     """Shared by every agent thread of one runner; reads the host at most every
-    `cache_seconds`, logs only on a state change."""
+    `cache_seconds` between completed checks, logs only on a state change."""
 
     _what = "memory"
 
-    def __init__(self, t: Thresholds, reader=read_host, cache_seconds: float = 30.0, clock=time.monotonic,
-                 settle_seconds: float = 0.0):
+    def __init__(self, t: Thresholds, reader=read_memory_sample, cache_seconds: float = 30.0, clock=time.monotonic,
+                 settle_seconds: float = 0.0, *, evict_at: tuple[float, float] = (0.0, 0.0), reclaim=None):
         self.t, self._read, self._cache, self._clock = t, reader, cache_seconds, clock
+        self.evict_at, self._reclaim = evict_at, reclaim
         self.settle_seconds = settle_seconds
         self._lock = threading.Lock()
         self.holding = False
@@ -130,16 +145,30 @@ class MemoryGate(_Settling):
         """True = hold new sessions now. ``fresh`` reads the host now instead of the cached reading:
         the last look right before a session starts (a 30 s old reading could let starts through into an
         exhausted swap)."""
-        if self.t.hold_free_pct <= 0:
+        if self.t.hold_free_pct <= 0 and not any(self.evict_at):
             return False
         with self._lock:
             now = self._clock()
             if fresh or self._at is None or now - self._at >= self._cache:
                 self._at = now
                 try:
-                    self.free, self.swap = self._read()
+                    reading = self._read()
                 except Exception:
-                    self.free = self.swap = None
+                    reading = (None, None)
+                if self._reclaim is not None and eviction_pressure(reading, self.t, self.evict_at):
+                    reclaimed = self._reclaim(reading, self._read,
+                                              lambda sample: eviction_pressure(sample, self.t, self.evict_at))
+                    if reclaimed is None:
+                        # Recheck on the next call. Defer starts at the hard threshold while another
+                        # driver owns the start lock, leaving the gate transition to a completed sweep.
+                        self._at = None
+                        self.free, self.swap = reading[:2]
+                        want = decide(self.holding, self.free, self.swap, self.t)
+                        if want:
+                            self._release_since = None
+                        return self.holding or want
+                    reading = reclaimed
+                self.free, self.swap = reading[:2]
                 was = self.holding
                 self.holding = self._settle(was, decide(was, self.free, self.swap, self.t), now,
                                             seen=self.free is not None or self.swap is not None)
@@ -158,7 +187,11 @@ def short_now(hold_free_pct: float, hold_swap_mb: float, reader=read_host) -> st
         free, swap = reader()
     except Exception:
         return ""
-    if not decide(False, free, swap, Thresholds(hold_free_pct, 0.0, hold_swap_mb, 0.0)):
+    return short_reading(free, swap, Thresholds(hold_free_pct, 0.0, hold_swap_mb, 0.0))
+
+
+def short_reading(free: float | None, swap: float | None, thresholds: Thresholds) -> str:
+    if not decide(False, free, swap, thresholds):
         return ""
     f = "?" if free is None else f"{free:.0f}%"
     s = "?" if swap is None else f"{swap:.0f}MB"

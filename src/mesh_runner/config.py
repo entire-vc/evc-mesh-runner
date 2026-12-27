@@ -78,6 +78,7 @@ from . import artifact_peer, asks, catalog_launch, effort_policy, lane_write_pol
 from . import isolated_operation as isolated_operation_ipc
 from . import runtime_identity
 from . import work_slots
+from .interactive import DEFAULT_CLOSE_ON_WAIT_KINDS
 from .limit_router_activation import VerifiedAdapter
 from . import acp_bridge
 from . import api_mode as _api_mode
@@ -800,6 +801,9 @@ class RunnerConfig:
     interactive_idle_minutes: float = 60.0  # a warm session idle this long is closed
     interactive_max_sessions: int = 20      # live interactive sessions on this host, all agents
     interactive_fast_reserve_sessions: int = 0
+    interactive_close_on_wait_kinds: tuple[str, ...] = DEFAULT_CLOSE_ON_WAIT_KINDS
+    interactive_evict_free_pct: float = 0.0
+    interactive_evict_swap_mb: float = 0.0
     work_class_rules: tuple[work_slots.Rule, ...] = work_slots.DEFAULT_RULES
     fast_reserve_slots: int = 0
     long_max_slots: int = 0
@@ -1307,6 +1311,15 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         raise ConfigError(str(exc)) from None
     _warn_retired(r)
     import math
+    close_on_wait = r.get("interactive_close_on_wait_kinds", list(DEFAULT_CLOSE_ON_WAIT_KINDS))
+    if not isinstance(close_on_wait, list) or not all(isinstance(kind, str) and kind.strip() for kind in close_on_wait):
+        raise ConfigError("interactive_close_on_wait_kinds must be an array of nonempty strings")
+    evict_free = r.get("interactive_evict_free_pct", 0.0)
+    if type(evict_free) not in (int, float) or not 0 <= evict_free <= 100:
+        raise ConfigError("interactive_evict_free_pct must be between 0 and 100")
+    evict_swap = r.get("interactive_evict_swap_mb", 0.0)
+    if type(evict_swap) not in (int, float) or not 0 <= evict_swap < math.inf:
+        raise ConfigError("interactive_evict_swap_mb must be finite and nonnegative")
     floor = float(r.get("min_free_gb", 0.0))
     if not math.isfinite(floor) or floor < 0:
         raise ConfigError("min_free_gb must be finite and nonnegative")
@@ -1577,6 +1590,9 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         interactive_idle_minutes=float(r.get("interactive_idle_minutes", 60.0)),
         interactive_max_sessions=host_cap,
         interactive_fast_reserve_sessions=host_reserve,
+        interactive_close_on_wait_kinds=tuple(close_on_wait),
+        interactive_evict_free_pct=float(evict_free),
+        interactive_evict_swap_mb=float(evict_swap),
         work_class_rules=_work_rules(r.get("work_class_rules"), work_slots.DEFAULT_RULES),
         fast_reserve_slots=fast_reserve,
         long_max_slots=_slot_count(r.get("long_max_slots", 0), "long_max_slots"),

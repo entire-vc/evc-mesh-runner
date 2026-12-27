@@ -56,9 +56,12 @@ on one agent, or to roll one back); `[runner] launch_mode` is a retired option (
   headless format, and exits. Parsing, outcomes and waits are therefore unchanged. The
   window outlives the turn: the next turn of the task goes into a warm session. The
   agent's tick closes windows whose attempt is closed, that sat idle longer than
-  `interactive_idle_minutes`, or whose attempt waits on a person, a decision or a timer
-  beyond that; `interactive_max_sessions` caps live windows on the host (the one idle
-  longest is closed). A screen that shows a limit or login banner without an end-of-turn
+  `interactive_idle_minutes`, or whose attempt waits on a configured kind or a timer
+  beyond that. Configured waits can close at turn settlement. The host reaper clears
+  owned windows for lanes removed from its configuration. Admission and the reaper
+  free the oldest sleeping card windows under memory pressure. The attempt store
+  retains the native session ID for resumption. `interactive_max_sessions` also
+  caps live windows on the host. A screen that shows a limit or login banner without an end-of-turn
   hook ends the turn with that text, so the quota and authentication rules apply.
   A Claude Code session whose background agents still run (listed under its prompt box)
   has a free prompt box, but a prompt pasted then only gets a "still waiting" turn; when

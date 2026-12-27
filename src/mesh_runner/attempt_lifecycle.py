@@ -2582,6 +2582,7 @@ class AttemptLifecycle:
         else:
             runner.life.to_waiting(a, wait=wait, no_outcome=0)
         if a.state == "waiting":
+            runner.close_interactive_wait(a)
             waiting_worktrees.release(runner, a)
         runner.emit("wait", a, wait=wait["kind"], target=wait.get("target") or wait.get("handle") or wait.get("until"))
         log.info("%s: #%s waits: %s %s", runner.agent.name, a.task8, wait["kind"],

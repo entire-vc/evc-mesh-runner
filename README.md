@@ -562,6 +562,9 @@ state_dir = "~/.local/state/mesh-runner"
 
 # interactive_idle_minutes = 60           # a warm interactive session idle this long is closed
 # interactive_max_sessions = 20           # live interactive sessions on this host, all agents
+# interactive_close_on_wait_kinds = ["decision", "blocking", "human", "gate"]
+# interactive_evict_free_pct = 0          # soft eviction below this free RAM percentage
+# interactive_evict_swap_mb = 0           # soft eviction at or above this used swap in MiB
 # turn_first_output_minutes = 0           # end a turn whose harness has not replied this long (0 = off)
 # turn_idle_minutes = 0                   # end a turn with no progress this long (0 = off)
 # basic_auth_file = "~/.config/mesh-runner/mesh-basic-auth"   # "user:pass", a Mesh behind HTTP basic auth
@@ -624,7 +627,7 @@ The Bob installation policy is described in [Operator-confirmed checkout scope](
 | Mesh and state | `mesh_url`, `state_dir`, `workspace_pool_root`, `basic_auth_file`, `poll_seconds`, `announce_controllers`, `idempotency_keys` ([repeat-safe writes](docs/idempotent-writes.md)), `checkout_fence` ([checkout fence](docs/checkout-fence.md)), `completion_comment` (below) |
 | Daily budgets and caps | `daily_start_cap`, `daily_next_budget`, `daily_wait_budget`, `daily_step_budget`, `max_compactions`, `context_rotate_tokens`, `agy_context_rotate_tokens` (below) |
 | Work slots | `work_class_rules`, `fast_reserve_slots`, `long_max_slots`, `interactive_fast_reserve_sessions` ([work slots](#work-slots)) |
-| Interactive sessions | `tmux_binary`, `interactive_idle_minutes`, `interactive_max_sessions`, `turn_first_output_minutes`, `turn_idle_minutes` ([turn watchdog](docs/turn-watchdog.md)) |
+| Interactive sessions | `tmux_binary`, `interactive_idle_minutes`, `interactive_max_sessions`, `interactive_close_on_wait_kinds`, `interactive_evict_free_pct`, `interactive_evict_swap_mb`, `turn_first_output_minutes`, `turn_idle_minutes` ([turn watchdog](docs/turn-watchdog.md)) |
 | Waits and wakes | `comment_wake`, `comment_wake_always_from`, `hold_labels` (below), `time_wait_ignore_names`, `deploy_inventory` (below), `workspace_wait_release_minutes`, `gmail_watch_v1`, `gmail_watch_reader` ([Gmail watch](docs/gmail-watch.md)), `named_result_wait_prompts` ([named results](docs/named-result-wait.md)) |
 | Questions and reviews | `login_ask_check`, `repo_access_contacts` ([repository access](docs/repository-access.md)), `decision_request_metadata_only_recipients` ([metadata producer](docs/decision-metadata-producer.md)), `cardless_question_lanes` (answer desk, below), `review_own_hold_hours`, `review_label_prefix`, `review_verdict_pattern`, `reviewer_select_command` ([reviewer merge](docs/reviewer-merge.md)) |
 | Merge waits | `merge_command`, `merge_command_cwd`, `merge_rerun_minutes` |
@@ -1089,6 +1092,21 @@ as above: a chat command never starts with another harness's env.
 Host memory gate (`[runner] memory_hold_free_pct = 15`, `memory_release_free_pct = 20`,
 `memory_hold_swap_mb`, `memory_release_swap_mb`): no new or resumed sessions while
 the host is short of memory; running turns are never touched. Off by default.
+
+On a reaper tick and before admitting a new turn, the runner closes sleeping card
+windows in order of oldest completed turn until memory pressure subsides or there are
+no eligible windows. It checks memory after each close and logs `reason=memory_pressure`.
+Windows with running Claude background tasks are kept until the native work ends.
+The eviction thresholds are the memory gate's hold thresholds plus any configured
+soft thresholds. `interactive_evict_free_pct` triggers below that percentage of
+free RAM. `interactive_evict_swap_mb` triggers at or above that amount of **used** swap in
+MiB. The memory gate's swap thresholds measure **free** swap. A soft threshold of
+`0` disables that threshold. The next turn can resume the same native session from disk.
+
+`interactive_close_on_wait_kinds` lists the wait kinds that close a window as soon as the
+turn parks. It defaults to `["decision", "blocking", "human", "gate"]`. For a host
+where CI waits usually outlast the benefit of a warm window, append `"mr"`, `"merge"`,
+`"card"`, or `"ci"` (`"ci"` covers pipeline waits). A restart applies these settings.
 
 Host load gate (`[runner] load_hold_per_cpu = 4.0`, `load_release_per_cpu`): the same hold
 for CPU. No new or resumed sessions while the 5-minute load average divided by the CPU count
