@@ -18,10 +18,12 @@ from types import SimpleNamespace
 from unittest import mock
 from uuid import uuid4
 
-from fakes import FakeGitLab, FakeMesh, calls, task, wait_card, write_replies
+from fakes import FakeGitLab, FakeMesh, calls, finish, task, wait_card, write_replies
 from mesh_runner import config, config_receipt, lifecycle, op_pause, single_start
-from mesh_runner.store import Store
+from mesh_runner.mesh import MeshError
+from mesh_runner.store import ACTIVE, Store
 from mesh_runner.workspace import InventoryError, RepoSpec, git
+from test_agy_adapter import FRESH
 from test_runner import Bench
 from test_workspace import make_repo
 
@@ -346,27 +348,65 @@ class RunnerFence(Bench):
 
 
 class ConfigOpsFence(Bench):
+    scoped_lane = "operator"
+    agy_args = ("--settings", '{"permissions":{"allow":["read_url(*)"],"deny":["run_command(*)"]}}')
+    agy_mcp_allow = ()
+
     def runner(self, mesh, gitlab=None):
         with mock.patch("test_runner.Store", side_effect=lambda _: Store(self.cfg.state_dir / "runner.sqlite")):
             return super().runner(mesh, gitlab)
 
-    def setup_phase(self, *, start_gate_command=()):
+    def setup_phase(self, *, start_gate_command=(), expected_harness=None):
         state = self.cfg.state_dir
         config_path = self.root / "runner.toml"
         key_file = self.root / "fixture-key"
         key_file.write_text("fixture")
         key_file.chmod(0o600)
         installed = self.root / "runner.toml.candidate"
+        alt = ""
+        lane = self.agent.name
+        env_command = []
+        labels = ["kind:ops"]
+        self.ordinary = task(2, labels=["kind:ops", "runner-harness:agy"])
+        if expected_harness:
+            lane = self.scoped_lane
+            env_command = [sys.executable, "-c", "print('MESH_RUNNER_HARNESS=claude')"]
+            binary = self.root / "agy-fixture"
+            self.agy_calls = self.root / "agy-calls.jsonl"
+            binary.write_text(f"#!{sys.executable}\n"
+                              "import json, sys\nfrom pathlib import Path\n"
+                              f"with Path({str(self.agy_calls)!r}).open('a') as out:\n"
+                              "    print(json.dumps(sys.argv[1:]), file=out)\n"
+                              f"print({chr(10).join(map(json.dumps, FRESH))!r})\n")
+            binary.chmod(0o700)
+            (self.agent.profile_dir / ".mcp.json").write_text(json.dumps({
+                "mcpServers": {"mesh": {"command": "mesh-mcp"}},
+            }))
+            settings_arg = self.agy_args.index("--settings") + 1
+            self.original_settings = json.loads(self.agy_args[settings_arg])
+            self.scoped_settings = json.loads(self.agy_args[settings_arg])
+            allowed = self.scoped_settings["permissions"]["allow"]
+            self.assertEqual(allowed.count("read_url(*)"), 1)
+            index = allowed.index("read_url(*)")
+            allowed[index:index + 1] = ["read_url(spark.entire.vc)", "read_url(login.entire.vc)"]
+            alt = ("\n[agents.alt.agy]\n"
+                   f"binary = {json.dumps(str(binary))}\n"
+                   f"args = {json.dumps(self.agy_args)}\n"
+                   f"mcp_allow = {json.dumps(self.agy_mcp_allow)}\n"
+                   f"admission_commands = {json.dumps([['/usr/bin/true']])}\n")
+            labels.append(f"runner-harness:{expected_harness}")
         installed.write_text(f"""[runner]
 mesh_url = "http://mesh.invalid"
 state_dir = {json.dumps(str(state))}
 load_hold_per_cpu = 0
 
 [[agents]]
-name = {json.dumps(self.agent.name)}
+name = {json.dumps(lane)}
 key_file = {json.dumps(str(key_file))}
 profile_dir = {json.dumps(str(self.agent.profile_dir))}
 start_gate_command = {json.dumps(start_gate_command)}
+env_command = {json.dumps(env_command)}
+task_route_harnesses = []
 
 [[agents.repos]]
 name = "app"
@@ -374,21 +414,29 @@ base = {json.dumps(str(self.agent.repos[0].base))}
 max_slots = 4
 
 [agents.env]
-""" + "".join(f"{key} = {json.dumps(value)}\n" for key, value in self.agent.env.items()) + f"""
+""" + "".join(f"{key} = {json.dumps(value)}\n" for key, value in self.agent.env.items()) + alt + f"""
 [[agents]]
 name = "foreign"
 key_file = {json.dumps(str(key_file))}
 profile_dir = {json.dumps(str(self.agent.profile_dir))}
 """)
+        self.original_config = installed.read_bytes()
+        if expected_harness:
+            original = json.dumps(self.agy_args[settings_arg]).encode()
+            scoped = json.dumps(json.dumps(self.scoped_settings)).encode()
+            self.assertEqual(self.original_config.count(original), 1)
+            installed.write_bytes(self.original_config.replace(original, scoped))
         installed.replace(config_path)
         self.cfg = config.load(config_path)
         self.agent = self.cfg.agents[0]
-        t = task(1, labels=["kind:ops"])
-        mesh = FakeMesh([t, task(2, labels=["kind:ops"])])
+        t = task(1, labels=labels)
+        mesh = FakeMesh([t, self.ordinary])
         self.foreign = self.cfg.agents[1]
         r = self.runner(mesh)
         r.me = mesh.me()
         marker = state / "activated-release.json"
+        marker.write_bytes(b'{"fixture":"before"}\n')
+        self.original_binding = marker.read_bytes()
         marker.write_bytes(b'{"fixture":true}')
         self.operation = self.root / "fixture-operation"
         self.operation.mkdir(mode=0o700)
@@ -427,6 +475,8 @@ profile_dir = {json.dumps(str(self.agent.profile_dir))}
                 "expires_at": time.time() + 120,
             },
         }
+        if expected_harness:
+            self.receipt["ops_start"].update(schema=2, expected_harness=expected_harness)
         self.write_phase()
         return mesh, r, t
 
@@ -463,6 +513,169 @@ profile_dir = {json.dumps(str(self.agent.profile_dir))}
                          [(t["id"], r.agent.name, attempt, 1)])
         self.runner(mesh).tick()
         self.assertEqual(len(calls(self.calls)), 1)
+
+    def test_scoped_harness_launch_receipt_without_card_routing(self):
+        mesh, r, t = self.setup_phase(expected_harness="agy")
+        self.assertEqual(r.agent.harness, "claude")
+        self.assertFalse(r.agent.task_route_harnesses)
+        self.assertEqual(r._task_route(t["id"]), "")
+        self.arm_phase(r, t)
+        self.settle_all(r)
+        args, = [json.loads(line) for line in self.agy_calls.read_text().splitlines()]
+        self.assertEqual(json.loads(args[args.index("--settings") + 1]), self.scoped_settings)
+        self.assertEqual(calls(self.calls), [])
+        attempt = single_start.read(r.store, t["id"])["attempt"]
+        launch, = [json.loads(detail) for _, kind, detail in r.store.events(attempt) if kind == "launch"]
+        self.assertEqual((launch["task"], launch["lane"], launch["attempt"], launch["harness"], launch["turn"]),
+                         (t["id"], r.agent.name, attempt, "agy", 1))
+        self.runner(mesh).tick()
+        self.assertEqual(len(self.agy_calls.read_text().splitlines()), 1)
+
+        scoped_ack = self.publish_config_ack()
+        with (self.operation / "ops-start.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.receipt["phase"] = "OPS_START_CLOSED"
+            self.write_phase()
+        cfg_path = Path(self.cfg.config_path)
+        binding = self.cfg.state_dir / "activated-release.json"
+        rollback_started = time.time()
+        cfg_path.write_bytes(self.original_config)
+        binding.write_bytes(self.original_binding)
+        self.cfg = config.load(cfg_path)
+        self.agent = self.cfg.agents[0]
+        ack = self.publish_config_ack()
+        self.assertEqual((cfg_path.read_bytes(), binding.read_bytes()), (self.original_config, self.original_binding))
+        self.assertGreater(ack["unix"], rollback_started)
+        self.assertGreater(ack["receipt"]["started_unix"], rollback_started)
+        self.assertNotEqual(ack["receipt"]["pid"], scoped_ack["receipt"]["pid"])
+        self.assertEqual(ack["receipt"]["cfg_sha256"], config_receipt.digest(self.cfg))
+        self.assertNotEqual(ack["receipt"]["cfg_sha256"], scoped_ack["receipt"]["cfg_sha256"])
+        original_args = self.agent.alt["agy"]["args"]
+        self.assertEqual(json.loads(original_args[original_args.index("--settings") + 1]), self.original_settings)
+        token = self.receipt["token"]
+        for status in (scoped_ack, ack):
+            for lane in status["agents"]:
+                self.assertTrue(lane["paused"])
+                self.assertEqual(lane["pause_tokens"], [f"{token['ns']}/{token['name']}"])
+                for row in lane["attempts"]:
+                    self.assertNotIn(row["state"], ACTIVE)
+                    self.assertNotIn("pid", row)
+                    self.assertNotIn("prompt_delivery", row)
+        self.assertTrue(op_pause.release(self.cfg.state_dir, token["ns"], token["name"]))
+        ordinary = self.ordinary["id"]
+        write_replies(self.replies, {ordinary[:8]: finish()})
+        restored = self.runner(mesh)
+        self.settle_all(restored)
+        normal, = calls(self.calls)
+        self.assertIn(self.ordinary["title"], normal["prompt"])
+        self.assertEqual(mesh.category(mesh.tasks[ordinary]), "done")
+        self.assertEqual(len(self.agy_calls.read_text().splitlines()), 1)
+
+    def publish_config_ack(self):
+        script = """
+import sys
+from pathlib import Path
+from mesh_runner.config import load
+from mesh_runner.runner import Runner
+
+runner = Runner(load(Path(sys.argv[1])), lock=False)
+runner.write_status([agent.status() for agent in runner.agents])
+"""
+        subprocess.run([sys.executable, "-c", script, str(self.cfg.config_path)], check=True, timeout=15)
+        return json.loads((self.cfg.state_dir / "status.json").read_bytes())
+
+    def test_scoped_harness_refuses_foreign_label(self):
+        self._scoped_route_drift(["runner-harness:codex"])
+
+    def test_scoped_harness_refuses_missing_label(self):
+        self._scoped_route_drift([])
+
+    def test_scoped_harness_refuses_conflicting_labels(self):
+        self._scoped_route_drift(["runner-harness:agy", "runner-harness:codex"])
+
+    def test_scoped_harness_refuses_duplicate_label(self):
+        self._scoped_route_drift(["runner-harness:agy", "runner-harness:agy"])
+
+    def test_scoped_harness_refuses_conflicting_kind(self):
+        self._scoped_route_drift(["runner-harness:agy", {"name": "kind:change"}])
+
+    def test_scoped_harness_refuses_malformed_label(self):
+        self._scoped_route_drift(["runner-harness:agy", {"id": "unknown"}])
+
+    def test_scoped_harness_refuses_unreadable_task(self):
+        self._scoped_route_drift(None)
+
+    def _scoped_route_drift(self, labels):
+        mesh, r, t = self.setup_phase(expected_harness="agy")
+        self.arm_phase(r, t)
+        spawn = r._spawn
+
+        def late_change(*args, **kwargs):
+            if labels is None:
+                with mock.patch.object(mesh, "task", side_effect=MeshError(503, "fixture unavailable")):
+                    return spawn(*args, **kwargs)
+            changed = {**mesh.tasks[t["id"]], "labels": ["kind:ops", *labels]}
+            with mock.patch.object(mesh, "task", return_value=changed):
+                return spawn(*args, **kwargs)
+
+        with mock.patch.object(r, "_spawn", side_effect=late_change) as launch:
+            r.tick()
+        launch.assert_called_once()
+        self.assert_scoped_no_exec(r, t)
+
+    def test_scoped_harness_refuses_actual_fallback(self):
+        _, r, t = self.setup_phase(expected_harness="agy")
+        self.arm_phase(r, t)
+        spawn = r._spawn
+
+        def fall_back(*args, **kwargs):
+            r._routed_harness = "claude"
+            return spawn(*args, **kwargs)
+
+        with mock.patch.object(r, "_spawn", side_effect=fall_back) as launch:
+            r.tick()
+        launch.assert_called_once()
+        self.assert_scoped_no_exec(r, t)
+
+    def test_scoped_harness_rejects_receipt_downgrade_and_unknown_alt(self):
+        _, r, t = self.setup_phase(expected_harness="agy")
+        start = self.receipt["ops_start"]
+        for changes in ({"schema": 1}, {"expected_harness": "codex"}, {"expected_harness": ""}):
+            with self.subTest(changes=changes):
+                self.receipt["ops_start"] = {**start, **changes}
+                self.write_phase()
+                self.arm_phase(r, t, code=2)
+                self.assertIsNone(single_start.read(r.store, t["id"]))
+        self.receipt["ops_start"] = start
+        self.write_phase()
+        self.arm_phase(r, t)
+        record = single_start.read(r.store, t["id"])
+        self.assertEqual(record["version"], single_start.BOUND_OPS_VERSION)
+        r.store.mark(single_start.OWNER, t["id"], single_start.KEY,
+                     json.dumps({**record, "version": single_start.OPS_VERSION}))
+        with self.assertRaises(single_start.Denied):
+            single_start.read(r.store, t["id"])
+        del record["ops"]["expected_harness"]
+        r.store.mark(single_start.OWNER, t["id"], single_start.KEY, json.dumps(record))
+        with self.assertRaises(single_start.Denied):
+            single_start.read(r.store, t["id"])
+
+    def test_scoped_harness_refuses_substituted_adapter(self):
+        mesh, r, t = self.setup_phase(expected_harness="agy")
+        self.arm_phase(r, t)
+        with mock.patch.object(r, "task_adapter", return_value=r.adapter) as select:
+            r.tick()
+        select.assert_called()
+        self.assert_scoped_no_exec(r, t)
+        self.runner(mesh).tick()
+        self.assert_scoped_no_exec(r, t)
+
+    def assert_scoped_no_exec(self, r, t):
+        record = single_start.read(r.store, t["id"])
+        self.assertTrue(record["launched"])
+        self.assertFalse(any(kind == "launch" for _, kind, _ in r.store.events(record["attempt"])))
+        self.assertFalse(self.agy_calls.exists())
+        self.assertEqual(calls(self.calls), [])
 
     def test_incomplete_or_wrong_binding_does_not_arm(self):
         mesh, r, t = self.setup_phase()

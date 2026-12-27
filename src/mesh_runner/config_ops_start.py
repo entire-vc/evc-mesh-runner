@@ -16,6 +16,7 @@ from . import config_receipt, op_pause
 from .mesh import MeshError
 
 PHASE = "OPS_START_READY"
+HARNESS_LABEL_PREFIX = "runner-harness:"
 LIMIT = 1024 * 1024
 
 
@@ -40,9 +41,17 @@ def _positive_number(value):
     return type(value) in (float, int) and 0 < value < math.inf
 
 
+def _validate_harness(harness):
+    _require(isinstance(harness, str) and re.fullmatch(r"[a-z][a-z0-9-]*", harness))
+
+
 def validate_scope(scope):
-    _require(set(scope) == {"directory", "receipt_sha256", "owner_sha256", "fence", "phase_lock",
-                            "task", "request_id", "authorization"})
+    fields = {"directory", "receipt_sha256", "owner_sha256", "fence", "phase_lock",
+              "task", "request_id", "authorization"}
+    if "expected_harness" in scope:
+        _validate_harness(scope["expected_harness"])
+        fields.add("expected_harness")
+    _require(set(scope) == fields)
     _require(isinstance(scope["directory"], str) and Path(scope["directory"]).is_absolute()
              and all(_digest(scope[key]) for key in ("receipt_sha256", "owner_sha256", "fence")))
     lock = scope["phase_lock"]
@@ -122,7 +131,7 @@ def _receipt(cfg, directory, lane, phase_fd):
         _same(fd, source)
         _same(fd, path)
     start = receipt["ops_start"]
-    _require(type(start["schema"]) is int and start["schema"] == 1
+    _require(type(start["schema"]) is int and start["schema"] in (1, 2)
              and start["lane"] == lane and _positive_number(start["expires_at"])
              and time.time() < start["expires_at"]
              and type(start["runner_pid"]) is int and start["runner_pid"] > 0
@@ -135,6 +144,13 @@ def _receipt(cfg, directory, lane, phase_fd):
              "fence": _sha(token_raw + f"{dev}:{ino}".encode()), "task": start["task_id"],
              "request_id": start["request_id"], "authorization": start["authorization"],
              "phase_lock": "{}:{}".format(*_identity(os.fstat(phase_fd)))}
+    if start["schema"] == 2:
+        harness = start["expected_harness"]
+        _validate_harness(harness)
+        _require(any(agent.name == lane and harness in agent.alt for agent in cfg.agents))
+        scope["expected_harness"] = harness
+    else:
+        _require("expected_harness" not in start)
     return start, scope
 
 
@@ -178,7 +194,8 @@ def check_config(cfg, start):
 
 
 @contextmanager
-def runner_phase(runner, scope, task_id, *, fresh_task=False):
+def runner_phase(runner, scope, task_id, *, fresh_task=False,
+                 selected_harnesses: tuple[str, str, str] | None = None):
     _require(not runner.agent.paused
              and not op_pause.legacy_paused(runner.cfg.state_dir, runner.agent.name, runner.legacy_pause))
     with phase(runner.cfg, scope["directory"], runner.agent.name) as (start, current):
@@ -186,12 +203,22 @@ def runner_phase(runner, scope, task_id, *, fresh_task=False):
         loaded = check_config(runner.cfg, start)
         _require((start["runner_pid"], start["runner_started_unix"])
                  == (loaded["pid"], loaded["started_unix"]))
+        expected = scope.get("expected_harness")
         if fresh_task:
             try:
                 task = runner._task(task_id)
             except MeshError as exc:
                 raise InvalidPhase("config ops task readback unavailable") from exc
             _require(eligible(runner, task_id, task))
+            if expected:
+                _require(isinstance(task.get("labels"), list))
+                names = [label.get("name") if isinstance(label, dict) else label for label in task["labels"]]
+                _require(all(isinstance(name, str) and name for name in names))
+                _require([name for name in names if name.startswith("kind:")] == ["kind:ops"])
+                _require([name for name in names if name.startswith(HARNESS_LABEL_PREFIX)]
+                         == [HARNESS_LABEL_PREFIX + expected])
+        if expected and selected_harnesses is not None:
+            _require(selected_harnesses == (expected, expected, expected))
         yield
 
 

@@ -1,3 +1,7 @@
+## 0.2.275 — 2026-12-26
+
+- Bind a scoped configuration operation's single start to an exact alternate harness and verify the live route before spawn.
+
 ## 0.2.274 — 2026-12-26
 
 - **The runner retires orphaned decision and mention requests.** It checks assigned work cards against their source and links the closed source in a comment. A human gate or an active checkout protects the request.

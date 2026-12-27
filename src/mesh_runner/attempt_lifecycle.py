@@ -1403,12 +1403,14 @@ class AttemptLifecycle:
                 except (OSError, ValueError, launch_guard.GuardRefused, lane_writer_lock.Refused):
                     return self._call("_deny_launch", self.deny_launch, a, intent, pending_wait,
                                       native_cli_admission.UNVERIFIED, before_spawn if reserved else None)
-            ops_guard = (config_ops_start.runner_phase(r, recovery, a.task_id, fresh_task=True)
+            ops_guard = (config_ops_start.runner_phase(
+                             r, recovery, a.task_id, fresh_task=True,
+                             selected_harnesses=(r._routed_harness, a.harness, adapter.name))
                          if recovery and "directory" in recovery else nullcontext())
             reservation_guard = (ops_review.subscription_spawn(
                 r, a, current_gate, launch_env, native_policy, protected_review)
                 if subscription_review else nullcontext())
-            with ops_guard, reservation_guard:
+            with reservation_guard, ops_guard:
                 proc = adapter.spawn(adapters_base.Launch(argv, r.agent.profile_dir,
                                            launch_env, prompt_text,
                                            registered, None if interactive_driver else interactive.delivery_path(
@@ -6007,7 +6009,8 @@ class AttemptLifecycle:
             a.task_id,
         )
         try:
-            env = self._call("_fresh_env", self._gate_coord().fresh_env, a.task_id)
+            route_options = {"scoped_harness": ops["expected_harness"]} if ops and "expected_harness" in ops else {}
+            env = self._call("_fresh_env", self._gate_coord().fresh_env, a.task_id, **route_options)
             self._call("_start_mark", self.start_mark, "env")
             if mismatch := self._call("_prechange_env_mismatch", self._gate_coord().prechange_env_mismatch,
                     self._call("_gate_of", self._gate_coord().gate_of, a), env, runner._routed_harness, task_id=a.task_id, mode=a.mode):
