@@ -42,9 +42,10 @@ limit nor an authentication failure.
 Permissions are explicit per session (``--settings``, never saved): every action a lane turn needs is
 allowed and nothing asks, since print mode cannot answer a question. Mesh MCP comes from the
 workspace file ``<cwd>/.agents/mcp_config.json`` (``--settings`` does not take MCP servers), which the
-adapter writes before each start from the lane's ``.mcp.json``: the Mesh servers, plus the stdio servers
-the lane names in ``mcp_allow`` (exact names; none by default). A read-only turn denies the tools of
-those named servers in its own ``--settings``: the workspace file is shared by every session of the lane.
+adapter writes before each start from the lane's ``.mcp.json``: the Mesh servers, plus the stdio and
+Streamable HTTP servers the lane names in ``mcp_allow`` (exact names; none by default). A read-only turn
+denies the tools of those named servers in its own ``--settings``: the workspace file is shared by every
+session of the lane.
 
 Admission: before every start each configured ``admission_commands`` entry (an argv; ``{gemini_dir}``
 = the Gemini home of the launch environment) must exit 0, e.g. the secret guard check of that home and
@@ -63,6 +64,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ..lane_write_policy import LaneWritePolicy, PolicyNotApplied
 from .base import Adapter, Launch, LaunchProbeDenied, TurnResult, classify_quota, read_events
@@ -77,7 +79,7 @@ _LIMIT_RE = re.compile(r"RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacit
 _AUTH_RE = re.compile(r"authentication required|unauthenticated|not (?:logged|signed) in|\b401\b|"
                       r"invalid[_ ]grant|UNAUTHENTICATED", re.I)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-MESH_MCP_COMMANDS = ("mesh-mcp-agent", "mesh-mcp")
+MESH_MCP_COMMANDS = ("mesh-mcp-agent", "mesh-mcp", "mesh-mcp-basicauth")
 # exec wrappers that run their first argument as the server (stderr capture), nothing else
 MCP_WRAPPERS = ("mcp-wrap",)
 # a server name a lane may allow (exact, no pattern): also safe inside a permission rule mcp(<name>/*)
@@ -176,7 +178,7 @@ def _is_mesh(spec: dict) -> bool:
     return Path(executable).name in MESH_MCP_COMMANDS
 
 
-def _stdio_servers(path: Path) -> dict:
+def _stdio_servers(path: Path, *, names: set[str] | None = None) -> dict:
     """The enabled stdio servers of an MCP config file (``mcpServers``), each reduced to ``command``,
     ``args``, ``env``, ``cwd``; {} when none or unreadable. A remote (``url``) server is not one."""
     try:
@@ -186,9 +188,63 @@ def _stdio_servers(path: Path) -> dict:
     servers = data.get("mcpServers") if isinstance(data, dict) else None
     out = {}
     for name, spec in (servers.items() if isinstance(servers, dict) else ()):
+        sname = str(name)
+        if names is not None and sname not in names:
+            continue
         if (isinstance(spec, dict) and isinstance(spec.get("command"), str) and spec["command"]
                 and not spec.get("disabled") and not spec.get("url") and not spec.get("serverUrl")):
-            out[str(name)] = {k: spec[k] for k in ("command", "args", "env", "cwd") if k in spec}
+            out[sname] = {k: spec[k] for k in ("command", "args", "env", "cwd") if k in spec}
+    return out
+
+
+def _http_url(spec: dict) -> tuple[str, str] | None:
+    """Return ``(key, url)`` for a valid Streamable HTTP endpoint (``url`` or legacy ``serverUrl``),
+    else ``None``. Rejects non-HTTP(S) schemes, missing host, invalid URLs, or whitespace/control chars."""
+    key = "url" if spec.get("url") else "serverUrl" if spec.get("serverUrl") else ""
+    if not key:
+        return None
+    raw = spec.get(key)
+    if not isinstance(raw, str) or not raw or any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return key, raw
+
+
+def _http_servers(path: Path, *, names: set[str] | None = None) -> dict:
+    """The enabled Streamable HTTP servers of an MCP config file (``mcpServers``), each reduced to
+    ``url``/``serverUrl``, optional ``headers`` (str->str), and optional ``type``; {} when none or
+    unreadable. Ambiguous specs that also set ``command`` are rejected."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    out = {}
+    for name, spec in (servers.items() if isinstance(servers, dict) else ()):
+        sname = str(name)
+        if names is not None and sname not in names:
+            continue
+        if not isinstance(spec, dict) or spec.get("disabled") or spec.get("command"):
+            continue
+        endpoint = _http_url(spec)
+        if endpoint is None:
+            continue
+        key, url = endpoint
+        entry: dict = {key: url}
+        headers = spec.get("headers")
+        if isinstance(headers, dict):
+            clean = {str(k): v for k, v in headers.items() if isinstance(k, str) and isinstance(v, str)}
+            if clean:
+                entry["headers"] = clean
+        transport = spec.get("type")
+        if isinstance(transport, str) and transport in ("http", "streamable-http"):
+            entry["type"] = transport
+        out[sname] = entry
     return out
 
 
@@ -198,10 +254,12 @@ def mesh_servers(path: Path) -> dict:
 
 
 def allowed_servers(path: Path, allow) -> dict:
-    """The stdio servers of ``path`` whose names ``allow`` lists exactly (no pattern, no reading of the
-    executable: the name in the lane's own ``.mcp.json`` is what the lane config allows)."""
+    """The stdio and Streamable HTTP servers of ``path`` whose names ``allow`` lists exactly (no pattern,
+    no reading of the executable: the name in the lane's own ``.mcp.json`` is what the lane config allows)."""
     names = {n for n in allow or () if isinstance(n, str) and MCP_NAME_RE.fullmatch(n)}
-    return {name: spec for name, spec in _stdio_servers(path).items() if name in names}
+    if not names:
+        return {}
+    return {**_http_servers(path, names=names), **_stdio_servers(path, names=names)}
 
 
 def _spare_mesh(argv: list[str], mesh) -> list[str]:
@@ -232,11 +290,11 @@ def _spare_mesh(argv: list[str], mesh) -> list[str]:
 
 def write_workspace_mcp(cwd: Path, allow=()) -> bool:
     """``<cwd>/.agents/mcp_config.json`` holds the Mesh servers of the lane's ``<cwd>/.mcp.json`` plus
-    the stdio servers of that ``.mcp.json`` named in ``allow`` (written 0600, atomically, only when it
-    differs). Without a Mesh server there, the Mesh servers of an existing workspace file are kept; an
-    allowed server comes from ``.mcp.json`` only, never from the existing file, and every other server is
-    dropped: the session never sees a server the filter refused. True when the workspace has a Mesh
-    server; an allowed server alone is not one."""
+    the stdio and Streamable HTTP servers of that ``.mcp.json`` named in ``allow`` (written 0600,
+    atomically, only when it differs). Without a Mesh server there, the Mesh servers of an existing
+    workspace file are kept; an allowed server comes from ``.mcp.json`` only, never from the existing
+    file, and every other server is dropped: the session never sees a server the filter refused. True
+    when the workspace has a Mesh server; an allowed server alone is not one."""
     target = cwd / ".agents" / "mcp_config.json"
     source = cwd / ".mcp.json"
     mesh = mesh_servers(source) or mesh_servers(target)

@@ -433,12 +433,39 @@ class Launching(unittest.TestCase):
         self.assertTrue(write_workspace_mcp(self.profile, []))
         self.assertEqual(sorted(self.workspace()), ["evc-mesh"])
 
-    def test_disabled_and_remote_allowed_servers_are_not_carried(self):
+    def test_disabled_and_ambiguous_allowed_servers_are_not_carried(self):
         self.write_mcp({"evc-mesh": self.mesh, "playwright": {**self.PLAYWRIGHT, "disabled": True},
-                        "remote": {"url": "https://mcp.example/mcp"},
-                        "both": {"command": "/u/bin/x", "url": "https://mcp.example/mcp"}})
-        self.assertTrue(write_workspace_mcp(self.profile, ["playwright", "remote", "both"]))
+                        "disabled-http": {"type": "http", "url": "https://mcp.example/mcp", "disabled": True},
+                        "both": {"command": "/u/bin/x", "url": "https://mcp.example/mcp"},
+                        "bad-scheme": {"url": "file:///etc/passwd"},
+                        "bad-ipv6": {"url": "https://[::1/mcp"}})
+        # Unlisted malformed IPv6 URL must not break Mesh-only launch
+        self.assertTrue(write_workspace_mcp(self.profile, []))
         self.assertEqual(sorted(self.workspace()), ["evc-mesh"])
+        # Even when allowlisted, malformed IPv6 URL is dropped without raising
+        self.assertTrue(write_workspace_mcp(self.profile, ["playwright", "disabled-http", "both", "bad-scheme", "bad-ipv6"]))
+        self.assertEqual(sorted(self.workspace()), ["evc-mesh"])
+
+    def test_remote_http_allowed_server_is_carried_with_safe_fields_only(self):
+        spark = {"type": "http", "url": "https://gate.example/spark/mcp",
+                 "headers": {"Authorization": "Bearer tok", "X-Bad": 123}, "deferred": True, "extra": "drop"}
+        legacy = {"serverUrl": "https://gate.example/tavily/mcp", "type": "sse"}
+        unlisted = {"type": "http", "url": "https://gate.example/secret/mcp"}
+        self.write_mcp({"evc-mesh": self.mesh, "spark": spark, "tavily": legacy, "unlisted": unlisted})
+        ad = AgyAdapter(str(self.root / "agy"), admission_commands=[["true"]], mcp_allow=["spark", "tavily"])
+        self.spawn(ad)
+        servers = self.workspace()
+        self.assertEqual(sorted(servers), ["evc-mesh", "spark", "tavily"])
+        self.assertEqual(servers["spark"], {"type": "http", "url": "https://gate.example/spark/mcp",
+                                            "headers": {"Authorization": "Bearer tok"}})
+        self.assertEqual(servers["tavily"], {"serverUrl": "https://gate.example/tavily/mcp"})
+        target = self.profile / ".agents" / "mcp_config.json"
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_remote_http_allowed_server_alone_is_no_mesh_server(self):
+        self.write_mcp({"spark": {"type": "http", "url": "https://gate.example/spark/mcp"}})
+        self.assertFalse(write_workspace_mcp(self.profile, ["spark"]))
+        self.assertFalse((self.profile / ".agents" / "mcp_config.json").exists())
 
     def test_an_allowed_server_alone_is_no_mesh_server(self):
         self.write_mcp({"playwright": self.PLAYWRIGHT})
