@@ -20,6 +20,9 @@ from . import tokenledger_diagnostics as diagnostics
 log = logging.getLogger(__name__)
 _CLI = {"agy": "gemini", "zcode": "glm"}
 _ENDPOINT = {"calls": "batches", "diagnostics": "diagnostics"}
+_ACCOUNT_RE = r"[A-Za-z0-9._+-]{1,128}"
+_MODEL_RE = r"[A-Za-z0-9._:/+\[\]-]{1,128}(?:@(?:[0-9]{1,16}|sha256:[0-9a-f]{16,64}))?"
+_JUDGE_MODEL_RE = r"[A-Za-z0-9._:/+\[\]-]{1,128}"
 
 
 def _label(value, pattern):
@@ -38,7 +41,7 @@ def _identity(a, agent_id, model, effort):
         "lane": _label(a.agent, r"[A-Za-z0-9._-]{1,64}"),
         "role_class": None,
         "cli": _label(_CLI.get(a.harness, a.harness), r"[a-z][a-z0-9-]{0,31}") or "unknown",
-        "model": _label(model, r"[A-Za-z0-9._:/@+\[\]-]{1,128}") or "unknown",
+        "model": (_label(model, _MODEL_RE) if isinstance(model, str) and len(model) <= 128 else None) or "unknown",
         "effort": _label(effort, r"[a-z][a-z0-9_-]{0,15}"),
     }
 
@@ -53,7 +56,7 @@ def call_row(cfg, a, agent_id, result, launch, usage=None):
         key = "runner:" + hashlib.sha256(key.encode()).hexdigest()
     session = _label(result.session_id or a.session_id, r"[A-Za-z0-9._:-]{1,128}")
     ref = launch.get("account_ref") or ""
-    account = _label(ref.partition("/")[2] if "/" in ref else ref, r"[A-Za-z0-9._@+-]{1,128}")
+    account = _label(ref.partition("/")[2] if "/" in ref else ref, _ACCOUNT_RE)
     started = turn_usage._time(launch.get("started_at")) or turn_usage._time(a.turn_started_at)
     return dict(identity, session_id=session or a.id, account=account, message_id=key, turn=a.turns,
                 ts=turn_usage._rfc3339(started) if started else store.iso(),
@@ -93,8 +96,42 @@ def batch(cfg, kind, row):
     }
 
 
+def _valid_model(value):
+    return isinstance(value, str) and len(value) <= 128 and _label(value, _MODEL_RE) is not None
+
+
+def _sanitize_body(kind, body):
+    """Strip invalid account/model/judge_model labels (including emails) before spool/network egress."""
+    if kind not in _ENDPOINT:
+        return body
+    try:
+        data = json.loads(body)
+    except Exception:
+        return body
+    rows = data.get(kind) if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return body
+    changed = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if kind == "calls" and row.get("account") is not None and _label(row["account"], _ACCOUNT_RE) is None:
+            row["account"] = None
+            changed = True
+        if row.get("model") is not None and not _valid_model(row["model"]):
+            row["model"] = "unknown"
+            changed = True
+        if kind == "diagnostics" and row.get("judge_model") is not None and _label(row["judge_model"], _JUDGE_MODEL_RE) is None:
+            row["judge_model"] = None
+            changed = True
+    if not changed:
+        return body
+    return json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+
+
 def post(cfg, kind, body):
     """Use a direct HTTPS connection. Redirects never receive the ingest credential."""
+    body = _sanitize_body(kind, body)
     url = urlsplit(cfg.url)
     conn = http.client.HTTPSConnection(url.hostname, url.port, timeout=cfg.timeout_seconds)
     try:
@@ -118,7 +155,7 @@ class Spool:
         self.route = hashlib.sha256(route.encode()).hexdigest()[:24]
 
     def put(self, kind, row):
-        body = json.dumps(batch(self.cfg, kind, row), separators=(",", ":"), allow_nan=False).encode()
+        body = _sanitize_body(kind, json.dumps(batch(self.cfg, kind, row), separators=(",", ":"), allow_nan=False).encode())
         self.root.mkdir(mode=0o700, exist_ok=True)
         files = list(self.root.glob("*.json"))
         if (len(files) >= self.cfg.spool_max_rows
@@ -139,7 +176,7 @@ class Spool:
             if kind not in _ENDPOINT or kind in blocked or not getattr(self.cfg, "send_" + kind):
                 continue
             try:
-                status = post(self.cfg, kind, path.read_bytes())
+                status = post(self.cfg, kind, _sanitize_body(kind, path.read_bytes()))
             except Exception as exc:
                 log.warning("tokenledger retry kind=%s error=%s", kind, type(exc).__name__)
                 blocked.add(kind)

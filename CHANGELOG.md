@@ -1,3 +1,9 @@
+## 0.2.279 — 2026-12-27
+
+- **Persist Runner emergency stops across restarts.** Active attempts must stop before their agents acknowledge the emergency marker. Release verifies the acknowledged generation and keeps launches paused under a recovery hold.
+- **Keep interactive Codex prompts framed when tmux's bracketed-paste flag is off.** A delayed redraw no longer repeats the paste, and the delivery journal still requires native acceptance evidence.
+- **Forbid `@` in TokenLedger `account` labels.** `call_row()` no longer accepts `@` in `account`, and `_sanitize_body()` strips invalid `account` values before spooling, before draining pre-spooled batches, and before HTTPS egress.
+
 ## 0.2.278 — 2026-12-27
 
 - **Carry allowlisted Streamable HTTP MCP servers in the agy adapter.** The agy harness now forwards allowlisted HTTP MCP entries alongside stdio servers, filtering `mcp_allow` names before URL validation and rejecting malformed URLs and URLs with schemes other than HTTP or HTTPS.

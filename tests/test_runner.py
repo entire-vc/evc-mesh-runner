@@ -16,6 +16,7 @@ from mesh_runner.outcome import Outcome
 import fakes
 from fakes import AGENT_ID, FAKE_AGENT, HarnessGate, FakeAdapter, FakeProfileAdapter, FakeGitLab, FakeMesh, calls, task, write_replies, FUTURE_AT, turn_rows, ask_agent, ask_human, finish, hand_off, next_turn, wait_card, wait_mr, wait_pipeline, wait_time, slow
 from test_workspace import make_repo
+from tmux_support import needs_tmux
 
 from mesh_runner.adapters.base import group_alive, proc_stamp
 from mesh_runner.config import AgentConfig, RunnerConfig
@@ -1306,6 +1307,116 @@ class TypedTurnCommands(Bench):
 
 
 class Operations(Bench):
+    def test_fleet_estop_command_requires_fresh_lane_ack_before_release(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from mesh_runner import cli, config
+
+        runner = self.runner(FakeMesh([]))
+        publisher = Runner(self.cfg, lock=False)
+        self.addCleanup(publisher.store.close)
+
+        def command(verb, *extra):
+            output = StringIO()
+            with mock.patch.object(config, "load", return_value=self.cfg), redirect_stdout(output):
+                result = cli.main(["fleet-estop", verb, "--config", "runner.toml", *extra])
+            return result, json.loads(output.getvalue())
+
+        result, engaged = command("engage")
+        self.assertEqual(result, 0)
+        marker = str(engaged["marker_ns"])
+        self.assertEqual(engaged["acknowledged_agents"], [])
+        self.assertEqual(command("release", "--marker-ns", marker)[0], 1)
+
+        published = [runner.tick()]
+        with mock.patch("time.time", return_value=time.time() - 61):
+            publisher.write_status(published)
+        self.assertFalse(command("status")[1]["status_fresh"])
+        self.assertEqual(command("release", "--marker-ns", marker)[0], 1)
+
+        publisher.write_status(published)
+        self.assertEqual(command("status")[1]["acknowledged_agents"], [self.agent.name])
+        result, released = command("release", "--marker-ns", marker)
+        self.assertEqual(result, 0)
+        self.assertIsNone(released["marker_ns"])
+        self.assertTrue(released["recovery_hold"])
+
+    @needs_tmux
+    def test_fleet_estop_closes_only_the_lanes_task_panes(self):
+        from mesh_runner import interactive, runner_estop
+
+        self.cfg.launch_mode = "interactive"
+        runner = self.runner(FakeMesh([]))
+        socket_dir = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(socket_dir.cleanup)
+        tmux = interactive.Tmux(socket_path=Path(socket_dir.name) / "tmux.sock")
+        self.addCleanup(tmux.run, "kill-server")
+        runner._tmux = tmux  # external tmux server on an isolated test socket
+
+        lane = interactive.session_name("builder")
+        unrelated = interactive.session_name("unrelated")
+        for session in (lane, unrelated):
+            result = tmux.run("new-session", "-d", "-s", session, "-n", "turn", "sleep", "30")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(tmux.windows_strict()), {(lane, "turn"), (unrelated, "turn")})
+
+        marker = runner_estop.engage(self.cfg.state_dir)
+        self.assertEqual(runner.tick()["fleet_estop"]["acknowledged_ns"], marker)
+        self.assertEqual(tmux.windows_strict(), [(unrelated, "turn")])
+
+    def test_fleet_estop_release_keeps_queued_work_paused(self):
+        from mesh_runner import runner_estop
+
+        self.cfg.launch_mode = "headless"
+        queued = task(1)
+        runner = self.runner(FakeMesh([queued]))
+        publisher = Runner(self.cfg, lock=False)
+        publisher.agents = [runner]
+        self.addCleanup(publisher.store.close)
+        agents = {self.agent.name}
+        marker = runner_estop.engage(self.cfg.state_dir)
+        self.assertEqual(runner_estop.engage(self.cfg.state_dir), marker)
+        self.assertFalse(runner_estop.release(self.cfg.state_dir, marker, agents))
+        publisher.write_status([runner.tick()])
+
+        self.assertTrue(runner_estop.release(self.cfg.state_dir, marker, agents))
+        self.assertFalse(runner_estop.release(self.cfg.state_dir, marker, agents))
+        restarted = self.runner(runner.mesh)
+        observed = restarted.tick()
+        self.assertNotIn("fleet_estop", observed)
+        self.assertTrue(observed["paused"])
+        self.assertIn("_all/fleet-estop-recovery", observed["pause_tokens"])
+        self.assertEqual(self.states(restarted), {})
+
+        next_marker = runner_estop.engage(self.cfg.state_dir)
+        self.assertNotEqual(next_marker, marker)
+        self.assertFalse(runner_estop.release(self.cfg.state_dir, marker, agents))
+        self.assertEqual(restarted.tick()["fleet_estop"]["acknowledged_ns"], next_marker)
+
+    def test_fleet_estop_stops_running_turn_and_acknowledges_after_restart(self):
+        from mesh_runner import op_pause
+
+        self.cfg.launch_mode = "headless"
+        first, queued = task(1), task(2)
+        mesh = FakeMesh([first, queued], max_concurrent=1)
+        write_replies(self.replies, {first["id"][:8]: slow("SLEEP:30:", wait_time(why="test"))})
+        runner = self.runner(mesh)
+        runner.tick()
+        attempt, = runner.store.by_state("builder", ("running",))
+        self.assertTrue(group_alive(attempt.pid, attempt.stamp))
+
+        token = op_pause.take(self.cfg.state_dir, op_pause.ALL, "fleet-estop")
+        observed = runner.tick()
+        self.assertFalse(group_alive(attempt.pid, attempt.stamp))
+        self.assertEqual(observed["fleet_estop"]["acknowledged_ns"], token.stat().st_mtime_ns)
+        self.assertTrue(observed["paused"])
+
+        restarted = self.runner(mesh)
+        observed = restarted.tick()
+        self.assertEqual(observed["fleet_estop"]["acknowledged_ns"], token.stat().st_mtime_ns)
+        self.assertNotIn(queued["id"][:8], self.states(restarted))
+
     def test_pause_token_stops_starts_and_resumes(self):
         from mesh_runner import op_pause
         t1, t2 = task(1), task(2)

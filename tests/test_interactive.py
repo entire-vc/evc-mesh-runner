@@ -5,6 +5,7 @@ a raw terminal with bracketed paste, Claude Code's command hooks from --settings
 (SessionStart, UserPromptSubmit, Stop) and transcript file, Codex's ``notify`` program.
 Everything runs on a private tmux server (-L), never the host's sessions.
 """
+import hashlib
 import io
 import json
 import os
@@ -285,7 +286,9 @@ if kind == "claude" and os.environ.get("FAKE_ADD_DIR_MENU"):
 if kind == "claude" and "--resume" in args and os.environ.get("FAKE_HISTORY"):
     # a resumed session draws its history: here it ends with the limit notice of the account it last ran on
     sys.stdout.write("\r\n> earlier prompt\r\n" + os.environ["FAKE_HISTORY"] + "\r\n")
-sys.stdout.write("\x1b[?2004h\r\n" + ("› Ask Codex to do anything\r\n" if kind == "codex" else "> \r\n"))
+require_frame = os.environ.get("FAKE_NO_BRACKET_MODE")
+sys.stdout.write(("" if require_frame else "\x1b[?2004h") + "\r\n" +
+                 ("› Ask Codex to do anything\r\n" if kind == "codex" else "> \r\n"))
 sys.stdout.flush()
 if kind == "codex" and os.environ.get("FAKE_UPDATE"):   # Codex's startup update menu
     choice = 0
@@ -328,6 +331,9 @@ while True:
         continue
     if pasting:
         buf += data.decode(errors="replace")
+        data = b""
+        continue
+    if require_frame and not buf:   # raw paste has no staged input to submit
         data = b""
         continue
     if data in (b"\r", b"\n"):
@@ -455,6 +461,37 @@ class DriverTurns(unittest.TestCase):
         d2, _ = self.driver("codex", sid=r.session_id, mode="resume")
         self.assertEqual(d2.run("again"), 0)
         self.assertEqual(len(self.starts()), 1)
+
+    def test_codex_delivery_when_tmux_has_no_bracketed_paste_flag(self):
+        thread = ""
+        prompts = []
+        for mode in ("start", "resume"):
+            with self.subTest(mode=mode):
+                d, _ = self.driver("codex", sid=thread, mode=mode, key=mode, FAKE_NO_BRACKET_MODE="1")
+                d.t.update(paste=0.2, accept=2)
+                prompt = f"Read the {mode} build report\nthen state the result."
+                prompts.append(prompt)
+                d.private_dir()
+                d.prompt_intent = f"intent-{mode}"
+                d.prompt_sha256 = hashlib.sha256(prompt.encode()).hexdigest()
+                interactive.write_delivery(d.dir, d.key, {
+                    "phase": "received", "token": d.prompt_intent, "sha256": d.prompt_sha256,
+                })
+                with tempfile.TemporaryFile(mode="w+") as out:
+                    d.out = out
+                    result = d.run(prompt)
+                    out.seek(0)
+                    events = [json.loads(line) for line in out]
+                self.assertEqual(result, 0, events)
+                journal = interactive.read_delivery(d.dir, d.key)
+                self.assertEqual(journal["phase"], "accepted")
+                self.assertEqual([e for e in events if e["type"] == "mesh_runner.prompt_ack"], [{
+                    "type": "mesh_runner.prompt_ack", "token": d.prompt_intent, "sha256": d.prompt_sha256,
+                }])
+                self.assertEqual(d.rollout_user_texts(journal["rollout"]), prompts)
+                if mode == "resume":
+                    self.assertEqual(journal["session_id"], thread)
+                thread = journal["session_id"]
 
     def test_codex_usage_tip_does_not_fail_an_accepted_turn(self):
         tip = ("└ Tip: When signed in with ChatGPT, use /usage to check your account usage\r\n"
