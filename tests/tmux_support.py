@@ -10,8 +10,14 @@ runs when the test runs, not at import, so the requirement follows the environme
 import functools
 import inspect
 import os
+import select
 import shutil
+import signal
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 REQUIRE_ENV = "MESH_RUNNER_REQUIRE_TMUX"
 SKIP_REASON = "tmux not installed"
@@ -30,6 +36,57 @@ def check_tmux(testcase):
     if tmux_required():
         testcase.fail(f"{SKIP_REASON} but {REQUIRE_ENV}=1: install tmux before the suite runs")
     testcase.skipTest(SKIP_REASON)
+
+
+class PrivateTmux:
+    """Keep cleanup outside the test process so a timeout or SIGKILL cannot strand a server."""
+    def __init__(self, case):
+        # A long TMPDIR can exceed sockaddr_un on macOS.
+        self.tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        case.addCleanup(self.tmp.cleanup)
+        self.socket = Path(self.tmp.name) / "tmux.sock"
+        self.guard = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), str(os.getpid()), TMUX, str(self.socket)],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True)
+        case.addCleanup(self.close)
+
+    def close(self):
+        if not self.guard.stdin.closed:
+            self.guard.stdin.close()
+            if self.guard.wait(timeout=10):
+                raise RuntimeError("private tmux cleanup failed")
+
+    def track(self, pid, *, group=True):
+        """Record actual children at creation, including those spawned by a forked controller."""
+        from mesh_runner.proc_stamp import proc_stamp
+
+        stamp = proc_stamp(pid)
+        if stamp:
+            kind = "group" if group else "controller"
+            (self.socket.parent / f"{kind}-{pid}").write_text(stamp)
+
+
+def _guard(owner, tmux, socket):
+    from mesh_runner.adapters.base import group_alive, interrupt_group, proc_stamp
+
+    # A forked crash fixture may still have the pipe open when its parent dies.
+    while os.getppid() == owner and not select.select([sys.stdin], [], [], 0.25)[0]:
+        pass
+    try:
+        for path in socket.parent.glob("controller-*"):
+            pid = int(path.name.split("-")[1])
+            if proc_stamp(pid) == path.read_text():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        for path in socket.parent.glob("group-*"):
+            pid = int(path.name.split("-")[1])
+            if group_alive(pid, path.read_text()):
+                interrupt_group(pid, signal.SIGKILL)
+    finally:
+        subprocess.run([tmux, "-S", str(socket), "kill-server"], capture_output=True, timeout=5)
+        shutil.rmtree(socket.parent, ignore_errors=True)
 
 
 def needs_tmux(obj):
@@ -53,3 +110,7 @@ def needs_tmux(obj):
         return obj(self, *args, **kwargs)
 
     return test
+
+
+if __name__ == "__main__":
+    _guard(int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))

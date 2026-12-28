@@ -25,7 +25,10 @@ class Terminal:
         self.busy_captures = 0
 
     def run(self, *args):
-        if args[0] == "send-keys" and args[-1] == "Enter":
+        if args[0] == "load-buffer":
+            self.buffer = Path(args[-1]).read_bytes()
+        if (args[0] == "paste-buffer" and self.buffer.endswith(b"\x1b[201~\r")
+                or args[0] == "send-keys" and args[-1] == "Enter"):
             self.enters += 1
             if self.enters == 1:
                 self.case.on_send()

@@ -1,3 +1,17 @@
+## 0.2.282 — 2026-12-28
+
+- **Submit Codex prompts with one tmux paste.** The Enter key now follows the closing paste
+  delimiter in the same buffer, so tmux copy mode cannot intercept a separate submit key.
+
+## 0.2.281 — 2026-12-28
+
+- Codex recovery tests now wait for the terminal to redraw after the completion notification.
+
+## 0.2.280 — 2026-12-28
+
+- **The runner now prunes settled task history hourly.** It keeps 30 days of diagnostics and protects live tasks, pending deliveries and workspace references. Existing registries reuse freed pages. New registries also reclaim disk space through incremental vacuum.
+- **Interactive tests use a private tmux socket per fixture.** A separate cleanup process stops the server and tracked drivers even if the test process is killed.
+
 ## 0.2.279 — 2026-12-27
 
 - **Persist Runner emergency stops across restarts.** Active attempts must stop before their agents acknowledge the emergency marker. Release verifies the acknowledged generation and keeps launches paused under a recovery hold.

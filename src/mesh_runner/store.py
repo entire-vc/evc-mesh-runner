@@ -38,7 +38,9 @@ OPEN = ACTIVE + ("waiting", "ready")                  # hold the task for this a
 REVIEW_ROUND_EVENTS = ("readable_outcome", "no_outcome", "late_outcome_refused")
 assert set(OPEN) == set(lifecycle.LIVE)
 
-SCHEMA = """
+# Use the same literal predicate when a query needs the partial index.
+OPEN_FILTER = "state IN ('starting','running','unknown','waiting','ready')"
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY,
     agent TEXT NOT NULL,
@@ -50,8 +52,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     pid INTEGER NOT NULL DEFAULT 0,
     log_path TEXT NOT NULL DEFAULT '',
     workspaces TEXT NOT NULL DEFAULT '[]',
-    checkout TEXT NOT NULL DEFAULT '{}',
-    wait TEXT NOT NULL DEFAULT '{}',
+    checkout TEXT NOT NULL DEFAULT '{{}}',
+    wait TEXT NOT NULL DEFAULT '{{}}',
     wake_text TEXT NOT NULL DEFAULT '',
     turns INTEGER NOT NULL DEFAULT 0,
     no_outcome INTEGER NOT NULL DEFAULT 0,
@@ -69,7 +71,7 @@ CREATE TABLE IF NOT EXISTS attempts (
 CREATE INDEX IF NOT EXISTS attempts_agent_state ON attempts(agent, state);
 CREATE INDEX IF NOT EXISTS attempts_task ON attempts(task_id);
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_open_per_task
-    ON attempts(agent, task_id) WHERE state IN ('starting','running','unknown','waiting','ready');
+    ON attempts(agent, task_id) WHERE {OPEN_FILTER};
 CREATE TABLE IF NOT EXISTS marks (
     agent TEXT NOT NULL, task_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, at TEXT NOT NULL,
     PRIMARY KEY (agent, task_id, key)
@@ -163,6 +165,10 @@ class Store:
         self.db.row_factory = sqlite3.Row
         if not initialize:
             return
+        # SQLite needs the pointer map before the first table. An existing registry
+        # without it can reuse freed pages, but enabling it there requires a full VACUUM.
+        if not self.db.execute("PRAGMA page_count").fetchone()[0]:
+            self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         from .maintenance import SCHEMA as MAINTENANCE_SCHEMA

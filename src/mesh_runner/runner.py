@@ -84,6 +84,7 @@ from . import (
     workspace_requests,
 )
 from . import prompt as prompts
+from . import retention
 from . import store as store_mod
 from . import tokenledger
 from . import work_slots
@@ -3137,6 +3138,9 @@ class Runner:
         self._started = time.time()
         threads = [threading.Thread(target=self._agent_loop, args=(ar, stop), name=f"agent-{ar.agent.name}",
                                     daemon=True) for ar in self.agents]
+        if self._lock is not None:
+            threads.append(threading.Thread(target=retention.run, args=(self.store.path, stop),
+                                            name="registry-retention", daemon=True))
         for ar in self.agents:
             if self.cfg.merge_command and ar.merge_enabled:
                 ar._merge_job_service = True

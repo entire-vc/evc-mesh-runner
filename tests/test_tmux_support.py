@@ -2,6 +2,11 @@
 import io
 import os
 import re
+import select
+import signal
+import subprocess
+import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -82,6 +87,62 @@ class RequireTmux(unittest.TestCase):
         self.assertEqual(len(results[0].failures), 1)
         _, results = self.outcome(None, {})
         self.assertEqual(len(results[0].skipped), 1)
+
+
+@tmux_support.needs_tmux
+class PrivateServer(unittest.TestCase):
+    def test_setup_failure_runs_cleanup(self):
+        from test_interactive_spawn_gate import InteractiveSpawnGate
+
+        case = InteractiveSpawnGate()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        socket = Path(case.socket)
+        self.assertEqual(socket.name, "tmux.sock")
+        subprocess.run([case.tmux, "new-session", "-d", "sleep 30"], check=True)
+        driver = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],
+                                  start_new_session=True)
+        self.addCleanup(driver.wait, timeout=5)
+        self.addCleanup(driver.kill)
+        case.private.track(driver.pid)
+        self.assertIsNone(driver.poll())
+        self.assertTrue(socket.is_socket())
+        self.assertTrue(case.doCleanups())
+        self.assertEqual(driver.wait(timeout=5), -signal.SIGKILL)
+        self.assertFalse(socket.exists())
+
+    def test_sigkill_reaps_private_server_and_pane(self):
+        from mesh_runner.adapters.base import group_alive
+
+        script = """
+from test_interactive import DriverTurns
+import os, signal
+case = DriverTurns()
+case.setUp()
+case.tmux.run("new-session", "-d", "exec sleep 30")
+print(case.sock, case.tmux.run("display-message", "-p", "#{pane_pid}").stdout.strip(), flush=True)
+signal.pause()
+"""
+        child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait, timeout=5)
+        self.addCleanup(child.kill)
+        self.assertTrue(select.select([child.stdout], [], [], 10)[0])
+        path, pid = child.stdout.readline().split()
+        socket = Path(path)
+        self.assertEqual(socket.name, "tmux.sock")
+        self.addCleanup(subprocess.run, [tmux_support.TMUX, "-S", str(socket), "kill-server"],
+                        capture_output=True, timeout=5)
+        pane = int(pid)
+        self.assertTrue(socket.is_socket())
+        self.assertTrue(group_alive(pane))
+        child.send_signal(signal.SIGKILL)
+        child.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and (socket.exists() or group_alive(pane)):
+            time.sleep(0.05)
+        self.assertFalse(socket.exists())
+        self.assertFalse(group_alive(pane))
 
 
 class EveryTmuxTestUsesTheHelper(unittest.TestCase):

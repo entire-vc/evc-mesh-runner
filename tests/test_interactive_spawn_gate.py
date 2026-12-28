@@ -10,7 +10,6 @@ import os
 import shlex
 import signal
 import sqlite3
-import subprocess
 import sys
 import time
 import uuid
@@ -22,7 +21,7 @@ from mesh_runner.adapters.claude import ClaudeAdapter
 from mesh_runner.delivery_recovery import explain as explain_delivery
 from fakes import FakeMesh, task
 from test_interactive import FAKE_HARNESS
-from tmux_support import TMUX, check_tmux
+from tmux_support import TMUX, PrivateTmux, check_tmux
 from test_runner import Bench
 
 
@@ -35,28 +34,29 @@ class BoundaryInteractiveAdapter(interactive.InteractiveAdapter):
     def spawn(self, launch, log_path):
         callback = launch.on_created
         stage = getattr(self, 'crash_stage', '')
-        if stage == 'capture':
-            def capture(proc):
+        def created(proc):
+            self.private.track(proc.pid)
+            if stage == 'capture':
                 self.created = proc
-                callback(proc)
-            launch.on_created = capture
-        elif stage:
-            def stopped(proc):
+            elif stage:
                 if stage == 'after-register':
                     callback(proc)
                 self.witness.write_text(json.dumps({'pid': proc.pid, 'stamp': proc_stamp(proc.pid)}))
                 os.kill(os.getpid(), signal.SIGSTOP)
-                if stage == 'before-register':
-                    callback(proc)
-            launch.on_created = stopped
+                if stage != 'before-register':
+                    return
+            callback(proc)
+        launch.on_created = created
         return super().spawn(launch, log_path)
 
 
 class InteractiveSpawnGate(Bench):
     def setUp(self):
         super().setUp()
+        self.addCleanup(self.tmp.cleanup)
         check_tmux(self)
-        self.socket = 'mr-spawn-gate-%s-%s' % (os.getpid(), id(self))
+        self.private = PrivateTmux(self)
+        self.socket = self.private.socket
         self.native = self.root / 'native.py'
         # The fixture's diagnostic prompt echo contains Runner instructions, including
         # busy-screen phrases; real final replies do not echo this whole contract.
@@ -70,24 +70,30 @@ class InteractiveSpawnGate(Bench):
         self.native.write_text('#!%s\n%s' % (sys.executable, native))
         self.native.chmod(0o700)
         self.tmux = self.root / 'private-tmux'
-        self.tmux.write_text('#!/bin/sh\nexec %s -L %s -f /dev/null "$@"\n' %
-                             (shlex.quote(TMUX), shlex.quote(self.socket)))
+        self.tmux.write_text('#!/bin/sh\nexec %s -S %s -f /dev/null "$@"\n' %
+                             (shlex.quote(TMUX), shlex.quote(str(self.socket))))
         self.tmux.chmod(0o700)
         self.cfg.tmux_binary = str(self.tmux)
         self.agent.env.update(HOME=str(self.root), CLAUDE_CONFIG_DIR=str(self.root / 'claude-config'), FAKE_ROOT=str(self.root), FAKE_KIND='claude', FAKE_REPLY='turn done', FAKE_SLOW='0.3')
         self.agent.inline_env = dict(self.agent.env)
         self.agent.declared_env = dict(self.agent.env)
-        self.adapter = BoundaryInteractiveAdapter(ClaudeAdapter(str(self.native)), 'builder', self.cfg.state_dir,
-                                                  tmux=str(self.tmux), max_sessions=3)
-        self.adapter.witness = self.root / 'boundary.json'
+        self.adapter = self.boundary_adapter(ClaudeAdapter(str(self.native)))
         self.fixture_runners = []
+        self.addCleanup(self.stop_runners)
+
+    def boundary_adapter(self, base):
+        adapter = BoundaryInteractiveAdapter(base, 'builder', self.cfg.state_dir,
+                                             tmux=str(self.tmux), max_sessions=3)
+        adapter.witness = self.root / 'boundary.json'
+        adapter.private = self.private
+        return adapter
 
     def runner(self, mesh, gitlab=None):
         runner = super().runner(mesh, gitlab)
         self.fixture_runners.append(runner)
         return runner
 
-    def tearDown(self):
+    def stop_runners(self):
         # Only direct Popen children created by this fixture are eligible for cleanup.
         for runner in self.fixture_runners:
             for proc in runner.procs.values():
@@ -95,9 +101,18 @@ class InteractiveSpawnGate(Bench):
                     interrupt_group(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
             runner.store.db.close()
-        if hasattr(self, 'socket'):
-            subprocess.run([TMUX, '-L', self.socket, 'kill-server'], capture_output=True)
+        self.fixture_runners.clear()
+
+    def tearDown(self):
+        self.stop_runners()
+        self.private.close()
         super().tearDown()
+
+    def fork_controller(self):
+        pid = os.fork()
+        if pid == 0:
+            self.private.track(os.getpid(), group=False)
+        return pid
 
     def wait_for(self, check):
         deadline = time.monotonic() + 20
@@ -155,7 +170,7 @@ class InteractiveSpawnGate(Bench):
         t = task(903, cat='in_progress')
         self.adapter.crash_stage = stage
         self.agent.inline_env['FAKE_SLOW'] = '3'
-        pid = os.fork()
+        pid = self.fork_controller()
         if pid == 0:
             try:
                 original = self.runner(FakeMesh([t]))
@@ -267,7 +282,7 @@ class InteractiveSpawnGate(Bench):
     def test_unresolved_pending_delivery_keeps_its_lease_heartbeat_and_is_not_cut_by_the_watchdog(self):
         t = task(907, cat='in_progress')
         self.agent.inline_env['FAKE_SLOW'] = '3'
-        pid = os.fork()
+        pid = self.fork_controller()
         if pid == 0:
             try:
                 original = self.runner(FakeMesh([t]))
@@ -319,7 +334,7 @@ class InteractiveSpawnGate(Bench):
     def test_native_accepted_but_driver_died_before_ack_retains_pending_without_replay(self):
         t = task(906, cat='in_progress')
         self.agent.inline_env['FAKE_SLOW'] = '3'
-        pid = os.fork()
+        pid = self.fork_controller()
         if pid == 0:
             try:
                 original = self.runner(FakeMesh([t]))
@@ -419,7 +434,7 @@ class InteractiveSpawnGate(Bench):
         t = task(904, cat='in_progress')
         # Keep the real fixture turn alive while the replacement Runner ticks.
         self.agent.inline_env['FAKE_SLOW'] = '3'
-        pid = os.fork()
+        pid = self.fork_controller()
         if pid == 0:
             try:
                 original = self.runner(FakeMesh([t]))
