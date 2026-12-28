@@ -1760,7 +1760,7 @@ class AttemptLifecycle:
         if isolated is not None:
             isolated.revoke(a.id)
 
-    def kill(self, a: Attempt) -> None:
+    def kill(self, a: Attempt, *, grace: float = 10) -> None:
         r = self.runner
         self._call("_revoke_artifact_peer", self.revoke_artifact_peer, a)
         proc = r.procs.get(a.id)
@@ -1780,7 +1780,7 @@ class AttemptLifecycle:
                         a.id, a.pid, a.stamp)
             return
         adapters_base.interrupt_group(a.pid, signal.SIGTERM)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + grace
         while time.monotonic() < deadline and alive():
             time.sleep(0.2)
         if alive():

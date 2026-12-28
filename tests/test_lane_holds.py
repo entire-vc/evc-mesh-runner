@@ -88,7 +88,7 @@ class UnprivilegedOutboxesAndHolds(unittest.TestCase):
             root.chmod(0o755)
             shutil.copytree(Path(lane_transfer.__file__).parent, root / 'mesh_runner',
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-            for name in ('fakes', 'test_workspace', 'test_runner', 'test_lane_transfer',
+            for name in ('fakes', 'tmux_support', 'test_workspace', 'test_runner', 'test_lane_transfer',
                          'test_lane_native', 'test_lane_retire', 'test_lane_return',
                          'test_lane_decisions', 'test_lane_holds'):
                 shutil.copyfile(Path(__file__).with_name(name + '.py'), root / (name + '.py'))

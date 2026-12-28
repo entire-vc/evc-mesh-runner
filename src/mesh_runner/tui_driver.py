@@ -889,23 +889,37 @@ class Driver:
     # ------------------------------------------------------------------ turn
     def paste(self, prompt: str) -> None:
         self.require_pane_policy()
+        codex = self.dialect is CODEX_DIALECT
+        text = prompt
+        if codex:
+            start, end = "\x1b[200~", "\x1b[201~"
+            if start in prompt or end in prompt:
+                raise DriverError("Codex prompt contains a bracketed paste delimiter")
+            # tmux -p silently sends raw keys when the pane's bracketed-paste flag is
+            # off. Codex recognizes explicit frames, and raw paste can absorb Enter.
+            text = start + prompt + end
         buf = self.dir / f"{self.key}.prompt"
         fd = os.open(buf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(prompt)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
         name = f"mr-{self.key}"
         try:
-            for attempt in (1, 2):
+            for _ in range(1 if codex else 2):
                 if self.tmux.run("load-buffer", "-b", name, str(buf)).returncode != 0:
                     raise DriverError("prompt could not be loaded into tmux")
-                if self.tmux.run("paste-buffer", "-p", "-d", "-b", name, "-t", self.target).returncode != 0:
+                if self.tmux.run("paste-buffer", "-r" if codex else "-p", "-d",
+                                 "-b", name, "-t", self.target).returncode != 0:
                     raise DriverError("prompt could not be pasted into the session", close=True)
+                # The redraw is only a pacing hint. A missing redraw cannot prove
+                # that another paste into the Codex composer is safe.
                 if self.pasted(prompt):
                     break
         finally:
             buf.unlink(missing_ok=True)
         self.require_pane_policy()
-        self.tmux.run("send-keys", "-t", self.target, "Enter")
+        submit = self.tmux.run("send-keys", "-t", self.target, "Enter")
+        if codex and submit.returncode != 0:
+            print("interactive: tmux did not confirm the Codex Enter key", file=sys.stderr, flush=True)
 
     def pasted(self, prompt: str) -> bool:
         """The paste shows in the input box: a collapsed "[Pasted …" chip or the prompt's start."""

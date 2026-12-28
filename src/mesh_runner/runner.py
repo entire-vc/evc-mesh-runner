@@ -71,6 +71,7 @@ from . import (
     repo_admission,
     repo_requirements,
     runner_env,
+    runner_estop,
     runner_status,
     runtime_identity,
     services,
@@ -297,6 +298,7 @@ class AgentRunner:
         self._config_reload_draining = False
         self._restart_drain = None
         self._drain_seen = None
+        self._fleet_estop_ack = None
         self._api_routed = ""                    # the API profile the last env read routed to (api_mode)
         self.gitlab = gitlab
         self.env = runner_env.agent_env(agent)
@@ -2289,10 +2291,14 @@ class AgentRunner:
                                      lane=self.agent.name, reason=why)
 
     def tick(self) -> dict:
-        if getattr(self, "tokenledger", None):
-            self.tokenledger.tick()
-        with workspace_execution_policy(getattr(self, "_lane_write_policy", None)):
-            return self._tick()
+        try:
+            runner_estop.checkpoint(self)
+            if getattr(self, "tokenledger", None):
+                self.tokenledger.tick()
+            with workspace_execution_policy(getattr(self, "_lane_write_policy", None)):
+                return self._tick()
+        except runner_estop.Engaged:
+            return self.status()
 
     def _tick(self) -> dict:
         self._coord("gate").check_lane_admission()
@@ -2363,6 +2369,7 @@ class AgentRunner:
         """The next phase of the tick. A turn that ended since the settle step gives its reservation
         back first (``_release_ended_pass``), and a card handed back with a reviewer's SHIP since the
         last step gets its merge wait (``_ship_due_pass``): a step of a busy lane takes up to minutes."""
+        runner_estop.checkpoint(self)
         self._between(step=True)
         progress.step(name)
 
@@ -2513,6 +2520,11 @@ class AgentRunner:
                                 if isinstance(a.wait.get("interactive_prompt_intent"), dict) else {}),
                              **({"wait_observation": a.wait.get("observation_state", "unknown")}
                                 if typed_wait(a.wait) else {})} for a in rows]}
+        estop_generation = runner_estop.generation(self.cfg.state_dir)
+        if estop_generation is not None:
+            ack = self._fleet_estop_ack
+            out["fleet_estop"] = {"marker_ns": estop_generation,
+                                  "acknowledged_ns": ack if ack == estop_generation else None}
         if self._start_error and time.monotonic() < self._starts_paused_until:
             out["error"] = f"starts paused: {self._start_error}"   # alerting reads this field
         elif out["slots_by_class"]["fast"]["reserve"] >= out["cap"]:

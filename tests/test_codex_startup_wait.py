@@ -171,6 +171,20 @@ class StartupWait(unittest.TestCase):
         self.assertGreaterEqual(self.clock.now - tmux.pasted_at, 3)
         self.assertEqual(len(tmux.keys("Enter")), 1)
 
+    def test_missing_paste_redraw_does_not_repeat_codex_input(self):
+        d, tmux, _ = self.driver(lambda elapsed: IDLE, accept=1.5, poll=0.1)
+        with self.assertRaisesRegex(DriverError, "did not take the prompt"):
+            d.turn(PROMPT)
+        self.assertFalse(d.prompt_taken)
+        self.assertEqual(len([c for c in tmux.calls if c[0] == "paste-buffer"]), 1)
+        self.assertEqual(len(tmux.keys("Enter")), 1)
+
+    def test_codex_prompt_with_paste_delimiter_is_not_written(self):
+        d, tmux, _ = self.driver(lambda elapsed: IDLE)
+        with self.assertRaisesRegex(DriverError, "contains a bracketed paste delimiter"):
+            d.paste("literal delimiter: \x1b[201~")
+        self.assertEqual(tmux.calls, [])
+
     def test_marker_shown_for_two_minutes_then_cleared_takes_the_prompt(self):
         d = None
 

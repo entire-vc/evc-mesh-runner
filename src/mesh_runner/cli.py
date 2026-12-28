@@ -4,6 +4,7 @@
     mesh-runner once   --config runner.toml     # one tick, print status
     mesh-runner service chat|gmail --config runner.toml   # one side service as its own process (service_processes)
     mesh-runner status --config runner.toml     # attempts from the local registry, no Mesh calls
+    mesh-runner fleet-estop engage|status|release --config runner.toml
     mesh-runner clear-start-hold pi --config runner.toml [--dry-run]
     mesh-runner plan   --config runner.toml     # dry run: what would start, and why not
     mesh-runner slots  --config runner.toml     # worktree pool, with reasons for held slots
@@ -366,6 +367,9 @@ def _lifecycle_wait(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args_in = sys.argv[1:] if argv is None else argv
+    if args_in and args_in[0] == "fleet-estop":
+        from .runner_estop import command
+        return command(args_in[1:])
     if args_in and args_in[0] == "ops-prechange":
         from .ops_prechange import command
         return command(args_in[1:])

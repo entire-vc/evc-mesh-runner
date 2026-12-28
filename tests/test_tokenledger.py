@@ -114,6 +114,69 @@ class TokenLedgerTest(unittest.TestCase):
         assert "PRIVATE_PROMPT" not in json.dumps(row)
         assert len(call(self.load(SECTION.replace("node-1", "x" * 128)), a)["message_id"]) <= 200
 
+    def test_account_forbids_at_before_network_and_for_spooled_batches(self):
+        cfg = self.load()
+        a = attempt("agy")
+        result = TurnResult(model="gemini-4-neon", session_id="session",
+                            usage={"input_tokens": 42, "output_tokens": 10})
+        for ref in ("agy/alice@example.test", "alice@example.test"):
+            row = tokenledger.call_row(cfg, a, ID, result, {"account_ref": ref, "started_at": TIME})
+            assert row is not None and row["account"] is None
+
+        bad_model = TurnResult(model="alice@example.test", session_id="session",
+                               usage={"input_tokens": 10, "output_tokens": 5})
+        assert tokenledger.call_row(cfg, a, ID, bad_model, {"started_at": TIME})["model"] == "unknown"
+        ok_pin = TurnResult(model="gemini-1.5-pro@002", session_id="session",
+                            usage={"input_tokens": 10, "output_tokens": 5})
+        assert tokenledger.call_row(cfg, a, ID, ok_pin, {"started_at": TIME})["model"] == "gemini-1.5-pro@002"
+
+        # Pre-spooled calls & diagnostics batches carrying emails in account/model/judge_model are sanitized before network egress.
+        spool = tokenledger.Spool(cfg, self.tmp_path)
+        spooled_row = call(cfg, a)
+        spooled_row["account"] = "alice@example.test"
+        spooled_row["model"] = "alice@example.test"
+        spool.root.mkdir(mode=0o700, exist_ok=True)
+        raw_batch = json.dumps(tokenledger.batch(cfg, "calls", spooled_row), separators=(",", ":")).encode()
+        spooled_file = spool.root / f"00000000000000000001-{spool.route}-calls-{ID.replace('-', '')}.json"
+        spooled_file.write_bytes(raw_batch)
+
+        spooled_diag = diagnostic(self.tmp_path)
+        spooled_diag["model"] = "alice@example.test"
+        spooled_diag["judge_model"] = "bob@example.test"
+        raw_diag_batch = json.dumps(tokenledger.batch(cfg, "diagnostics", spooled_diag), separators=(",", ":")).encode()
+        spooled_diag_file = spool.root / f"00000000000000000002-{spool.route}-diagnostics-{ID.replace('-', '')}.json"
+        spooled_diag_file.write_bytes(raw_diag_batch)
+
+        with patch.object(tokenledger.http.client, "HTTPSConnection") as https:
+            conn = https.return_value
+            conn.getresponse.return_value.status = 200
+            spool.drain()
+            sent_bodies = [c.args[2] for c in conn.request.call_args_list]
+        assert len(sent_bodies) == 2
+        for body in sent_bodies:
+            assert b"alice@example.test" not in body and b"bob@example.test" not in body and b"@" not in body
+        sent_calls = json.loads(sent_bodies[0])["calls"][0]
+        assert sent_calls["account"] is None and sent_calls["model"] == "unknown"
+        sent_diag = json.loads(sent_bodies[1])["diagnostics"][0]
+        assert sent_diag["model"] == "unknown" and sent_diag["judge_model"] is None
+
+        # Spool.put() also strips emails before writing to disk, and direct post() strips before wire egress.
+        spool.put("calls", spooled_row)
+        written = next(spool.root.glob("*.json")).read_bytes()
+        assert b"alice@example.test" not in written
+        assert json.loads(written)["calls"][0]["account"] is None
+        assert json.loads(written)["calls"][0]["model"] == "unknown"
+        with patch.object(tokenledger.http.client, "HTTPSConnection") as https:
+            conn = https.return_value
+            conn.getresponse.return_value.status = 200
+            assert tokenledger.post(cfg, "calls", raw_batch) == 200
+            assert tokenledger.post(cfg, "diagnostics", raw_diag_batch) == 200
+            direct_calls, direct_diag = [c.args[2] for c in conn.request.call_args_list]
+        assert b"alice@example.test" not in direct_calls and json.loads(direct_calls)["calls"][0]["model"] == "unknown"
+        assert b"alice@example.test" not in direct_diag and b"bob@example.test" not in direct_diag
+        assert json.loads(direct_diag)["diagnostics"][0]["model"] == "unknown"
+        assert json.loads(direct_diag)["diagnostics"][0]["judge_model"] is None
+
     def test_detectors(self):
         row = diagnostic(self.tmp_path)
         assert all(row["flags"].values())
