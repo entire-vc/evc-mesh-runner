@@ -36,9 +36,7 @@ class CodexDeliveryRecovery(shared.InteractiveSpawnGate):
         self.agent.env.update(FAKE_KIND='codex', CODEX_HOME=str(self.root / 'codex-home'), FAKE_ROLLOUT='full')
         self.agent.inline_env = dict(self.agent.env)
         self.agent.declared_env = dict(self.agent.env)
-        self.adapter = shared.BoundaryInteractiveAdapter(CodexAdapter(str(self.native)), 'builder',
-            self.cfg.state_dir, tmux=str(self.tmux), max_sessions=3)
-        self.adapter.witness = self.root / 'boundary.json'
+        self.adapter = self.boundary_adapter(CodexAdapter(str(self.native)))
 
     def prepare(self, r, t):
         r.refresh_me()
@@ -47,9 +45,20 @@ class CodexDeliveryRecovery(shared.InteractiveSpawnGate):
                        wake_text=self.mandatory, wait=dict(self.pending))
         return a
 
+    def wait_for_native_completion(self, directory, key):
+        events_path = directory / (key + '.events.jsonl')
+        self.wait_for(lambda: any(e.get('type') == 'agent-turn-complete' for e in read_events(events_path)))
+        # The CLI sends notify before clearing the busy banner. The idle prompt
+        # can already be visible above it, so wait for the fixture's final reply.
+        tmux = interactive.Tmux(str(self.tmux))
+        target = f'={interactive.session_name(self.agent.name)}:={key}'
+        reply = 'done: ' + self.agent.env['FAKE_REPLY']
+        self.wait_for(lambda: reply in tmux.run('capture-pane', '-p', '-t', target).stdout)
+        return events_path
+
     def test_driver_death_recovers_only_bound_terminal_notify_and_rollout(self):
         t = task(908, cat='in_progress')
-        pid = os.fork()
+        pid = self.fork_controller()
         if pid == 0:
             try:
                 r = self.runner(FakeMesh([t]))
@@ -84,8 +93,7 @@ class CodexDeliveryRecovery(shared.InteractiveSpawnGate):
             self.assertTrue(marker.exists())
             self.assert_pending(r, a)
             self.assertEqual(self.starts(), 1)
-            events_path = directory / (key + '.events.jsonl')
-            self.wait_for(lambda: any(e.get('type') == 'agent-turn-complete' for e in read_events(events_path)))
+            events_path = self.wait_for_native_completion(directory, key)
             original = events_path.read_bytes()
             events = read_events(events_path)
             for missing in ('turn-id', 'input-messages', 'thread-id'):
@@ -127,7 +135,7 @@ class CodexDeliveryRecovery(shared.InteractiveSpawnGate):
 
     def test_fresh_codex_session_is_bound_in_the_journal_before_the_native_result_is_accepted(self):
         t = task(909)
-        pid = os.fork()
+        pid = self.fork_controller()
         if pid == 0:
             try:
                 r = self.runner(FakeMesh([t]))
@@ -166,8 +174,7 @@ class CodexDeliveryRecovery(shared.InteractiveSpawnGate):
             self.wait_for(lambda: not group_alive(receipt['pid'], receipt['stamp']))
             r = self.recovered_runner(t)
             r.tick()
-            events_path = directory / (key + '.events.jsonl')
-            self.wait_for(lambda: any(e.get('type') == 'agent-turn-complete' for e in read_events(events_path)))
+            self.wait_for_native_completion(directory, key)
             r.settle_finished()
             done = r.store.get(key)
             self.assertNotIn('interactive_prompt_intent', done.wait)

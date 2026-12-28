@@ -897,7 +897,9 @@ class Driver:
                 raise DriverError("Codex prompt contains a bracketed paste delimiter")
             # tmux -p silently sends raw keys when the pane's bracketed-paste flag is
             # off. Codex recognizes explicit frames, and raw paste can absorb Enter.
-            text = start + prompt + end
+            # In copy mode tmux forwards paste-buffer to the PTY but consumes
+            # send-keys Enter itself. Send one CR outside the frame in the same write.
+            text = start + prompt + end + "\r"
         buf = self.dir / f"{self.key}.prompt"
         fd = os.open(buf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -910,16 +912,14 @@ class Driver:
                 if self.tmux.run("paste-buffer", "-r" if codex else "-p", "-d",
                                  "-b", name, "-t", self.target).returncode != 0:
                     raise DriverError("prompt could not be pasted into the session", close=True)
-                # The redraw is only a pacing hint. A missing redraw cannot prove
-                # that another paste into the Codex composer is safe.
+                if codex:
+                    return
                 if self.pasted(prompt):
                     break
         finally:
             buf.unlink(missing_ok=True)
         self.require_pane_policy()
-        submit = self.tmux.run("send-keys", "-t", self.target, "Enter")
-        if codex and submit.returncode != 0:
-            print("interactive: tmux did not confirm the Codex Enter key", file=sys.stderr, flush=True)
+        self.tmux.run("send-keys", "-t", self.target, "Enter")
 
     def pasted(self, prompt: str) -> bool:
         """The paste shows in the input box: a collapsed "[Pasted …" chip or the prompt's start."""

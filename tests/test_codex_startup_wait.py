@@ -41,6 +41,7 @@ class ScriptedTmux:
     def __init__(self, clock, screen):
         self.clock, self.screen = clock, screen
         self.pasted_at = None
+        self.pastes = []
         self.calls = []
 
     def run(self, *args, **kw):
@@ -51,7 +52,10 @@ class ScriptedTmux:
             out = self.screen(None if self.pasted_at is None else self.clock.now - self.pasted_at)
         elif cmd == "list-panes":
             out = "0 \n"
+        elif cmd == "load-buffer":
+            self.buffer = Path(args[-1]).read_bytes()
         elif cmd == "paste-buffer":
+            self.pastes.append(self.buffer)
             self.pasted_at = self.clock.now
         return subprocess.CompletedProcess(args, 0, out, "")
 
@@ -63,6 +67,10 @@ class ScriptedTmux:
 
 
 class StartupWait(unittest.TestCase):
+    def assert_submitted_once(self, tmux):
+        self.assertEqual(tmux.pastes, [b"\x1b[200~" + PROMPT.encode() + b"\x1b[201~\r"])
+        self.assertEqual(tmux.keys("Enter"), [])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -138,8 +146,7 @@ class StartupWait(unittest.TestCase):
         self.assertEqual(done["event"]["last-assistant-message"], "ok")
         self.assertLess(tmux.pasted_at - start, 2)
         self.assertLess(self.clock.now - start, 30)
-        self.assertEqual(len([c for c in tmux.calls if c[0] == "paste-buffer"]), 1)
-        self.assertEqual(len(tmux.keys("Enter")), 1)
+        self.assert_submitted_once(tmux)
 
 
     def test_ack_after_first_deadline_uses_grace_without_second_enter(self):
@@ -159,7 +166,7 @@ class StartupWait(unittest.TestCase):
         done = d.turn(PROMPT)
         self.assertEqual(done["event"]["last-assistant-message"], "ok")
         self.assertGreater(self.clock.now - tmux.pasted_at, 2)
-        self.assertEqual(len(tmux.keys("Enter")), 1)
+        self.assert_submitted_once(tmux)
 
     def test_no_ack_does_not_resubmit_pending_codex_prompt(self):
         d, tmux, _ = self.driver(lambda elapsed: IDLE if elapsed is None else "› [Pasted Content 34 chars]\n",
@@ -169,15 +176,14 @@ class StartupWait(unittest.TestCase):
         self.assertTrue(raised.exception.close)
         self.assertFalse(d.prompt_taken)
         self.assertGreaterEqual(self.clock.now - tmux.pasted_at, 3)
-        self.assertEqual(len(tmux.keys("Enter")), 1)
+        self.assert_submitted_once(tmux)
 
     def test_missing_paste_redraw_does_not_repeat_codex_input(self):
         d, tmux, _ = self.driver(lambda elapsed: IDLE, accept=1.5, poll=0.1)
         with self.assertRaisesRegex(DriverError, "did not take the prompt"):
             d.turn(PROMPT)
         self.assertFalse(d.prompt_taken)
-        self.assertEqual(len([c for c in tmux.calls if c[0] == "paste-buffer"]), 1)
-        self.assertEqual(len(tmux.keys("Enter")), 1)
+        self.assert_submitted_once(tmux)
 
     def test_codex_prompt_with_paste_delimiter_is_not_written(self):
         d, tmux, _ = self.driver(lambda elapsed: IDLE)
@@ -201,7 +207,7 @@ class StartupWait(unittest.TestCase):
         done = d.turn(PROMPT)
         self.assertEqual(done["event"]["last-assistant-message"], "ok")
         self.assertTrue(d.prompt_taken)
-        self.assertEqual(len(tmux.keys("Enter")), 1)        # the paste's own Enter: no retry, no failure
+        self.assert_submitted_once(tmux)
         self.assertGreaterEqual(self.clock.now - tmux.pasted_at, 120)
 
     def test_marker_past_the_cap_fails_retryably_and_keeps_the_window(self):

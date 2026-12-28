@@ -3,13 +3,12 @@
 The harnesses here are fakes that behave like the interactive programs where it matters:
 a raw terminal with bracketed paste, Claude Code's command hooks from --settings
 (SessionStart, UserPromptSubmit, Stop) and transcript file, Codex's ``notify`` program.
-Everything runs on a private tmux server (-L), never the host's sessions.
+Everything runs on a private tmux server (-S), never the host's sessions.
 """
 import hashlib
 import io
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -26,7 +25,7 @@ from mesh_runner.adapters.codex import CodexAdapter
 from mesh_runner.config import ConfigError, load
 from mesh_runner.store import ACTIVE, OPEN, Store
 from mesh_runner.tui_driver import Driver
-from tmux_support import TMUX, needs_tmux
+from tmux_support import TMUX, PrivateTmux, needs_tmux
 
 
 FAKE_HARNESS = r'''
@@ -369,19 +368,16 @@ class A:
 class DriverTurns(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.sock = f"mr-itest-{os.getpid()}-{id(self)}"
-        self.tmux = interactive.Tmux([TMUX, "-L", self.sock, "-f", "/dev/null"])
+        self.sock = PrivateTmux(self).socket
+        self.tmux = interactive.Tmux(TMUX, socket_path=self.sock)
         self.fake = self.root / "harness.py"
         self.fake.write_text(f"#!{sys.executable}\n" + FAKE_HARNESS)
         self.fake.chmod(0o755)
         self.state = self.root / "state" / "interactive" / "builder"
         self.cwd = self.root / "profile"
         self.cwd.mkdir()
-
-    def tearDown(self):
-        subprocess.run([TMUX, "-L", self.sock, "kill-server"], capture_output=True)
-        self.tmp.cleanup()
 
     def driver(self, kind, key="att-1", sid="", mode="start", kw=None, extra=(), **env):
         kw = kw or {}
@@ -492,6 +488,35 @@ class DriverTurns(unittest.TestCase):
                 if mode == "resume":
                     self.assertEqual(journal["session_id"], thread)
                 thread = journal["session_id"]
+
+    def test_codex_resume_submits_once_in_tmux_copy_mode(self):
+        first, _ = self.driver("codex")
+        self.assertEqual(first.run("First turn"), 0)
+        self.assertEqual(self.tmux.run("copy-mode", "-t", first.target).returncode, 0)
+        mode = self.tmux.run("display-message", "-p", "-t", first.target, "#{pane_in_mode}")
+        self.assertEqual(mode.stdout.strip(), "1")
+
+        d, _ = self.driver("codex", sid=first.meta["session_id"], mode="resume")
+        d.t.update(paste=0.25, accept=1.5)
+        prompt = "Continue the build\n/work/one\n/work/two\n".ljust(2356, "x") + "\n"
+        d.prompt_intent = "resume-intent"
+        d.prompt_sha256 = hashlib.sha256(prompt.encode()).hexdigest()
+        interactive.write_delivery(d.dir, d.key, {
+            "phase": "received", "token": d.prompt_intent, "sha256": d.prompt_sha256,
+        })
+        with tempfile.TemporaryFile(mode="w+") as out:
+            d.out = out
+            result = d.run(prompt)
+            out.seek(0)
+            events = [json.loads(line) for line in out]
+        self.assertEqual(result, 0, events)
+        self.assertEqual(len(self.starts()), 1)
+        journal = interactive.read_delivery(d.dir, d.key)
+        self.assertEqual(journal["phase"], "accepted")
+        self.assertEqual(d.rollout_user_texts(journal["rollout"]), ["First turn", prompt])
+        types = [e["type"] for e in events]
+        self.assertEqual(types.count("mesh_runner.prompt_ack"), 1)
+        self.assertEqual(types.count("turn.completed"), 1)
 
     def test_codex_usage_tip_does_not_fail_an_accepted_turn(self):
         tip = ("└ Tip: When signed in with ChatGPT, use /usage to check your account usage\r\n"
