@@ -5235,18 +5235,6 @@ class AttemptLifecycle:
                     targets |= needed_on_wake
             if merge_scoped:
                 checkout_scope.validate_merge_inventory(runner, a, attempt_repos, journal, runner.pool.rows())
-            if targets is not None or needed_on_wake:
-                # Slots already verified for this attempt stay in its plan even when links change.
-                owned = {r["pool"].split("/", 1)[1] for r in runner.pool.rows()
-                         if r["attempt"] == a.id and r["state"] == "leased"}
-                snapshots = {r["repo"] for r in journal}
-                if any(runner.pool.full(name) and (name in snapshots
-                       or not runner.pool.inheritable(carried.get(name), carried_from))
-                       for name in (targets or needed_on_wake) - owned):
-                    self._call("_release_gate", self._gate_coord().release_gate, a, "workspace-admission-held")
-                    self._call("_release_checkout", self._ws_coord().release_checkout, a)
-                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "no free worktree")
-                    return
             normal_rows = runner.pool.rows() if not journal else []
             normal_leased_rows = [r for r in normal_rows
                                   if r["attempt"] == a.id and r["state"] == "leased"]
@@ -5259,6 +5247,22 @@ class AttemptLifecycle:
             local = normal_configured_repos - {r.name for r in runner.lane_repos}
             preserved = normal_leased_repos if merge_scoped else normal_leased_repos | normal_held_repos | local
             plan = repo_admission.workspace_plan(attempt_repos, targets, preserved)
+            if ordinary and (reason := neurohub_work_mod.workspace_limit_reason(
+                    runner._routed_harness, env, len(plan))):
+                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, reason, ("ready",))
+                return
+            if targets is not None or needed_on_wake:
+                # Slots already verified for this attempt stay in its plan even when links change.
+                owned = {r["pool"].split("/", 1)[1] for r in runner.pool.rows()
+                         if r["attempt"] == a.id and r["state"] == "leased"}
+                snapshots = {r["repo"] for r in journal}
+                if any(runner.pool.full(name) and (name in snapshots
+                       or not runner.pool.inheritable(carried.get(name), carried_from))
+                       for name in (targets or needed_on_wake) - owned):
+                    self._call("_release_gate", self._gate_coord().release_gate, a, "workspace-admission-held")
+                    self._call("_release_checkout", self._ws_coord().release_checkout, a)
+                    self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "no free worktree")
+                    return
             planned_repos = {r.name for r in plan}
             needs_normal_admission = (
                 not a.workspaces
@@ -6116,6 +6120,9 @@ class AttemptLifecycle:
             plan = repo_admission.workspace_plan(inventory, targets, snapshots | set(carried))
             if recovery and (targets is None or {repo.name for repo in plan} != targets):
                 self._call("_finish", self.finish, a, "aborted", "recovery workspace scope changed")
+                return False
+            if reason := neurohub_work_mod.workspace_limit_reason(runner._routed_harness, env, len(plan)):
+                self._call("_hold_task_env", self._gate_coord().hold_task_env, a, reason, ("starting",))
                 return False
             inheritable = {name: p for name, p in carried.items()
                            if name not in snapshots and runner.pool.inheritable(p, carried_from)}

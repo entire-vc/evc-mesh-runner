@@ -18,7 +18,7 @@ from uuid import uuid4
 import fakes
 
 from fakes import FakeMesh, task
-from mesh_runner import (auth, delivery_requests, delivery_resolution, host_bridge_admission, interactive, lane_write_policy,
+from mesh_runner import (auth, checkout_scope, delivery_requests, delivery_resolution, host_bridge_admission, interactive, lane_write_policy,
                          neurohub_work, op_resolve, spend_attribution, start_hold)
 from mesh_runner.adapters import base as adapters_base, neurohub
 from mesh_runner.adapters.base import LaunchProbeDenied
@@ -28,6 +28,7 @@ from mesh_runner.store import Store
 from mesh_runner.runner_messages import UNKNOWN_QUIET_MINUTES
 from mesh_runner.turn_usage import launch_facts
 from test_runner import Bench
+from test_workspace import make_repo
 
 
 WRAPPER = r'''
@@ -713,6 +714,119 @@ raise SystemExit(spawn_gate.main([gate, *sys.argv[1:]]))
                                     MESH_RUNNER_NEUROHUB_ROLE_CONTEXT='{"synthetic_role":true}')
         self.repo_lane()
         self.r.store.update(self.current(), state="aborted")
+
+    def configure_repos(self, count):
+        for i in range(1, count):
+            root = self.root / f"repo-{i}"
+            root.mkdir()
+            self.configured_repos.append(replace(self.configured_repos[0], name=root.name, base=make_repo(root)))
+
+    def multi_repo_review(self, count):
+        self.enterContext(patch.object(fakes, "AGENT_ID", str(uuid4())))
+        card = self.mesh.tasks[self.a.task_id]
+        card.update(task(995, cat="review"), _mode="review")
+        self.agent.harness = "pi"
+        self.route.write_text("pi")
+        self.gate_variant.write_text("pi:neurohub/gemini")
+        self.agent.inline_env.update({
+            neurohub.ACCOUNT_VAR: "neurohub/gemini",
+            neurohub.ROUTE_GENERATION_VAR: "1234.6",
+            "FIXTURE_MODEL": "gemini-4-neon",
+            "FIXTURE_EXPECT_READ_ONLY": "1",
+        })
+        self.adapter = make_adapter(self.agent)
+        self.configure_repos(count)
+        self.working_repo_lane()
+        return card
+
+    def test_pi_review_at_workspace_limit(self):
+        card = self.multi_repo_review(16)
+        self.assertTrue(self.r._start_one(card), self.r.store.on_task(card["id"]))
+        started, = self.r.store.by_state(self.agent.name, ("running",))
+        self.assertEqual(self.r.procs[started.id].wait(timeout=10), 0)
+        record = json.loads((self.root / "sessions.jsonl").read_text())
+        scope = json.loads(record["scope"])
+        self.assertTrue(record["read_only"])
+        self.assertEqual(record["dirs"], scope["workspaces"])
+        self.assertEqual(len(record["dirs"]), 16)
+        self.assertEqual(scope["git_scopes"], [self.r.pool.native_scope(started.id, p) for p in started.workspaces])
+
+    def assert_workspace_hold(self, attempt, count):
+        current = self.r.store.get(attempt.id)
+        self.assertEqual((current.state, current.turns, current.no_outcome), ("ready", 0, 0))
+        self.assertTrue(current.note.startswith(neurohub_work.NEUROHUB_ENV_HOLD))
+        self.assertIn(f"{count} workspaces", current.note)
+        self.assertIn("limit 16", current.note)
+        self.assertFalse(current.checkout.get("token"))
+        self.assertFalse(self.r._neurohub_admits)
+        self.assertFalse(self.r.procs)
+        self.assertFalse((self.root / "sessions.jsonl").exists())
+        self.assertFalse(self.mesh.reports)
+        self.assertEqual(self.r.store.review_starts_today(self.agent.name, current.task_id), 0)
+        self.assertFalse(any("RUNNER GAVE UP" in c["body"] for c in self.mesh.comments(current.task_id)))
+
+    def test_pi_review_over_workspace_limit(self):
+        card = self.multi_repo_review(17)
+        self.assertFalse(self.r._start_one(card), "Pi launched with 17 workspaces")
+        held, = self.r.store.by_state(self.agent.name, ("ready",))
+        for retry in range(3):
+            if retry:
+                self.r._clear_resume_hold(held.id)
+                self.r._resume_one(self.r.store.get(held.id))
+            self.assert_workspace_hold(held, 17)
+            self.assertFalse(self.r.pool.leased_to(held.id))
+
+    def test_pi_review_resume_checks_scope_before_pool_capacity(self):
+        self.configured_repos[0] = replace(self.configured_repos[0], max_slots=1)
+        card = self.multi_repo_review(17)
+        self.assertFalse(self.r._start_one(card))
+        held, = self.r.store.by_state(self.agent.name, ("ready",))
+        other = self.r.store.create(self.agent.name, task(996)["id"], "claude")
+        self.r.store.update(other, state="waiting")
+        busy = self.configured_repos[0].name
+        path = self.r.pool.lease(other.id, busy)
+        self.assertTrue(self.r.pool.full(busy))
+        targets = {repo.name for repo in self.configured_repos}
+        with patch.object(checkout_scope.Scope, "targets", return_value=targets):
+            for _ in range(2):
+                self.r._clear_resume_hold(held.id)
+                self.r._resume_one(self.r.store.get(held.id))
+                self.assertIn("requires 17 workspaces, bridge limit 16", self.r._resume_hold_reason[held.id])
+                self.assert_workspace_hold(held, 17)
+            targets.remove(self.configured_repos[-1].name)
+            self.r._clear_resume_hold(held.id)
+            self.r._resume_one(self.r.store.get(held.id))
+            self.assertEqual(self.r._resume_hold_reason[held.id], "no free worktree")
+        self.assertEqual(self.r.pool.leased_to(other.id), [str(path)])
+        self.assertFalse(self.r.pool.leased_to(held.id))
+
+    def test_pi_review_resume_preserves_existing_lease_when_scope_grows_to_24(self):
+        card = self.multi_repo_review(24)
+        held = self.r.store.create(self.agent.name, card["id"], "pi", mode="review")
+        path = str(self.r.pool.lease(held.id, self.configured_repos[0].name))
+        self.r.store.update(held, state="ready", workspaces=[path], wake_text="Resume review.")
+        self.r.store.mark(held.agent, held.task_id, f"neurohub_work_rule:{held.id}", "1")
+        for _ in range(2):
+            self.r._clear_resume_hold(held.id)
+            self.r._resume_one(self.r.store.get(held.id))
+            self.assert_workspace_hold(held, 24)
+            self.assertEqual(self.r.pool.leased_to(held.id), [path])
+
+    def test_ordinary_route_keeps_all_24_workspaces(self):
+        self.configure_repos(24)
+        card = self.mesh.tasks[self.a.task_id]
+        (self.root / "ordinary-card").write_text(card["id"])
+        self.agent.harness = "claude"
+        self.agent.inline_env = self.ordinary_env
+        self.adapter = self.ordinary_adapter
+        self.repo_lane()
+        self.r.store.update(self.current(), state="aborted")
+        self.assertTrue(self.r._start_one(card), self.r.store.on_task(card["id"]))
+        started, = self.r.store.by_state(self.agent.name, ("running",))
+        self.assertEqual(self.r.procs[started.id].wait(timeout=10), 0)
+        self.assertEqual(started.harness, "claude")
+        self.assertEqual({Path(p).parent.name for p in started.workspaces}, {r.name for r in self.configured_repos})
+        self.assertCountEqual(self.r.pool.leased_to(started.id), started.workspaces)
 
     def test_working_start_passes_only_writer_issued_git_scope(self):
         self.working_repo_lane()

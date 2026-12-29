@@ -10,6 +10,14 @@ from .adapters import neurohub
 from .store import OPEN, Attempt
 
 NEUROHUB_ENV_HOLD = "NeuroHub pilot route held"
+MAX_WORKSPACES = 16  # The bridge bounds both --add-dir and the matching Git scopes.
+
+
+def workspace_limit_reason(harness: str, env: dict, count: int) -> str:
+    if (count > MAX_WORKSPACES and env.get(neurohub.WORK_VAR) == "1"
+            and neurohub.account_ref(harness, env)):
+        return f"{NEUROHUB_ENV_HOLD}: requires {count} workspaces, bridge limit {MAX_WORKSPACES}"
+    return ""
 
 
 class TaskEnvHeld(chat_diag.EnvDenied):
@@ -88,6 +96,8 @@ def scope_allowed(runner, a: Attempt, env: dict) -> bool:
             or a.mode not in ('work', 'review', 'source-review')
             or not isinstance(role, str) or not role or len(role.encode()) > 131072):
         raise TaskEnvHeld('NeuroHub working scope no longer admitted')
+    if reason := workspace_limit_reason(harness, env, len(a.workspaces)):
+        raise TaskEnvHeld(reason)
     return True
 
 
