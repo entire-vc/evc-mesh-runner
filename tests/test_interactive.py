@@ -561,7 +561,9 @@ class DriverTurns(unittest.TestCase):
 
         def nap(x):
             naps.append(x)
-            time.sleep(min(x, 0.05))
+            # Only shorten backoff. The fake TUI exits 1.5 s after drawing the composer,
+            # so the driver must get its real idle settle before deciding whether to paste.
+            time.sleep(0.05 if x >= 7.0 else x)
 
         d, out = self.driver("codex", FAKE_BOOTSTRAP_FAIL="9", kw={"sleep": nap})
         d.t["bootstrap_backoff"] = 7.0
