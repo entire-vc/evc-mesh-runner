@@ -406,9 +406,10 @@ class InteractiveAdapter(Adapter):
         head, tail = self._split(argv)
         return head + self.base.with_instructions(tail, text)
 
-    def with_mcp(self, argv: list[str], name: str, command: list[str], env: dict) -> list[str]:
+    def with_mcp(self, argv: list[str], name: str, command: list[str], env: dict, *,
+                 launch_env: dict | None = None) -> list[str]:
         head, tail = self._split(argv)
-        return head + self.base.with_mcp(tail, name, command, env)
+        return head + self.base.with_mcp(tail, name, command, env, launch_env=launch_env)
 
     def with_runner_env(self, argv: list[str], env: dict) -> list[str]:
         head, tail = self._split(argv)

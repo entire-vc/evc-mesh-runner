@@ -1,7 +1,11 @@
 import hashlib
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -840,11 +844,25 @@ class LostTranscript(unittest.TestCase):
         self.assertEqual(self.history_calls(), [])
 
 
+HTTP_PROFILE = """
+[mcp_servers.evc-mesh]
+url = "http://127.0.0.1:18081/mcp"
+bearer_token_env_var = "MESH_AGENT_KEY"
+env_http_headers = { "X-Example" = "EXAMPLE" }
+startup_timeout_sec = 30
+disabled_tools = ["delete_task"]
+[mcp_servers.evc-mesh.tools.move_task]
+approval_mode = "approve"
+"""
+
+
 class ChatMcp(unittest.TestCase):
     """The chat session's Mesh MCP runs with the thread's token, never the agent key (real adapters)."""
 
     def setUp(self):
         self.state = Path(tempfile.mkdtemp())
+        self.home = self.state / "codex"
+        self.home.mkdir()
         self.client = ChatClient("https://mesh.test", "secret", opener=FakeChatMesh())
         self.turn = {"turn_id": "t", "thread_id": "th-1", "message": {"body": "hi"}, "settings": {}}
         from mesh_runner.chat_machine import chat_dir
@@ -855,7 +873,8 @@ class ChatMcp(unittest.TestCase):
         ad = wrap(base, "a", "interactive", self.state, "tmux", 4)
         ar = runner(self.state, ad)
         ar._routed_harness = base.name
-        ar._fresh_env = lambda: {"HOME": "/h", "MESH_AGENT_KEY": "agent-secret"}
+        ar._read_chat_env = lambda: {"HOME": "/h", "CODEX_HOME": str(self.home), "MESH_AGENT_KEY": "agent-secret"}
+        ar._route_env = lambda raw: (dict(raw), base.name, None)
         ar.cfg = SimpleNamespace(state_dir=self.state, mesh_url="https://mesh.test",
                                  chat_mcp_command=tuple(command), chat_mcp_url="")
         return make_plan(ar, self.client, "read")(self.turn)
@@ -874,8 +893,68 @@ class ChatMcp(unittest.TestCase):
         self.assertNotIn("agent-secret", " ".join(argv))
         self.assertIn("--disallowedTools", tail)            # read-only still applies
 
+    def chat_args(self):
+        from mesh_runner.adapters.codex import CodexAdapter
+        argv, _, env, *_ = self.plan(CodexAdapter(profile="p"), command=("mesh-mcp", "--transport", "stdio"))
+        self.assertNotIn("MESH_AGENT_KEY", env)
+        return argv[argv.index("--") + 1:]
+
+    def test_http_chat_has_only_scoped_stdio_and_retains_tool_policy(self):
+        (self.home / "config.toml").write_text(HTTP_PROFILE)
+        (self.home / "p.config.toml").write_text('[mcp_servers.evc-mesh.tools.move_task]\noutput_token_limit = 512\n')
+        argv = self.chat_args()
+        overrides = {}
+        for i, arg in enumerate(argv):
+            if arg == "-c":
+                for name, spec in tomllib.loads(argv[i + 1]).get("mcp_servers", {}).items():
+                    overrides.setdefault(name, {}).update(spec)
+        self.assertEqual(overrides["evc-mesh"], {"enabled": False})
+        scoped = overrides["evc-mesh-chat"]
+        self.assertEqual(scoped["command"], "mesh-mcp")
+        self.assertEqual(scoped["args"], ["--transport", "stdio"])
+        self.assertEqual(scoped["env"], {"MESH_API_URL": "https://mesh.test", "MESH_CHAT_TOKEN_FILE": self.token})
+        self.assertEqual(scoped["tools"]["move_task"], {"approval_mode": "approve", "output_token_limit": 512})
+        self.assertEqual(scoped["disabled_tools"], ["delete_task"])
+        self.assertEqual(scoped["startup_timeout_sec"], 30)
+        self.assertFalse({"url", "bearer_token_env_var", "env_http_headers", "env_vars"} & scoped.keys())
+        self.assertNotIn("MESH_AGENT_KEY", " ".join(argv))
+        self.assertIn("evc-mesh-chat", next(x for x in argv if x.startswith("developer_instructions=")))
+
+    def test_scoped_name_collision_refuses_before_launch(self):
+        (self.home / "p.config.toml").write_text(HTTP_PROFILE + '[mcp_servers.evc-mesh-chat]\ncommand = "other"\n')
+        with self.assertRaises(ChatRefused) as cm:
+            self.chat_args()
+        self.assertEqual(cm.exception.code, "chat_mcp_unavailable")
+
+    @unittest.skipUnless(shutil.which("codex"), "requires the Codex CLI")
+    def test_codex_parses_both_transports(self):
+        def server(argv, name):
+            # Only parse local config. No account, subprocess credentials or MCP connection.
+            args = [argv[0], "--profile", "p"]
+            for i, arg in enumerate(argv):
+                if arg == "-c":
+                    args.extend(argv[i:i + 2])
+            result = subprocess.run([*args, "mcp", "get", name, "--json"], cwd=self.home, timeout=10,
+                                    env={"HOME": str(self.home), "CODEX_HOME": str(self.home), "PATH": os.environ["PATH"]},
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        (self.home / "p.config.toml").write_text(HTTP_PROFILE)
+        argv = self.chat_args()
+        self.assertFalse(server(argv, "evc-mesh")["enabled"])
+        scoped = server(argv, "evc-mesh-chat")
+        self.assertTrue(scoped["enabled"])
+        self.assertEqual(scoped["transport"]["type"], "stdio")
+        self.assertEqual(scoped["transport"]["env"]["MESH_CHAT_TOKEN_FILE"], self.token)
+        self.assertEqual(scoped["disabled_tools"], ["delete_task"])
+        (self.home / "p.config.toml").write_text('[mcp_servers.evc-mesh]\ncommand="mesh-mcp-agent"\nargs=["builder"]\n')
+        stdio = server(self.chat_args(), "evc-mesh")
+        self.assertTrue(stdio["enabled"])
+        self.assertEqual(stdio["transport"]["command"], "mesh-mcp")
+        self.assertEqual(stdio["transport"]["args"], ["--transport", "stdio"])
+
     def test_codex_overrides_the_evc_mesh_entry(self):
-        import tomllib
         from mesh_runner.adapters.codex import CodexAdapter
         argv, _, env, *_ = self.plan(CodexAdapter(profile="p"))
         tail = argv[argv.index("--") + 1:]
@@ -901,7 +980,6 @@ class ChatMcp(unittest.TestCase):
         self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", env)
 
     def test_memory_note_names_the_remember_tool_for_claude_and_codex(self):
-        import tomllib
         from mesh_runner.adapters.claude import ClaudeAdapter
         from mesh_runner.adapters.codex import CodexAdapter
         from mesh_runner.chat_host import MEMORY_NOTE

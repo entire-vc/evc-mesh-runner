@@ -167,11 +167,13 @@ def routed_env(ar, clock=time.monotonic, ttl: float = ENV_TTL, *, for_chat: bool
 
 MCP_NAME = "evc-mesh"
 # the model otherwise reads "remember this" as its harness's own memory (seen live: a file write, no Mesh call)
-MEMORY_NOTE = (f"Shared memory in this chat is the `remember` tool of the `{MCP_NAME}` server. "
+MEMORY_NOTE = (f"Shared memory in this chat is the `remember` tool of the active Mesh server "
+               f"(`{MCP_NAME}` or `{MCP_NAME}-chat`). "
                f"When the person asks you to remember something (\"remember this\"), call that tool.")
 
 
-def with_chat_mcp(adapter, argv: list[str], cfg, token_file: str, *, cwd: Path | None = None) -> list[str]:
+def with_chat_mcp(adapter, argv: list[str], cfg, token_file: str, *, launch_env: dict | None = None,
+                  cwd: Path | None = None) -> list[str]:
     """Configure the chat MCP command with the thread's token file in its child environment.
     Interactive harnesses receive argv overrides. Agy reads a config from its chat workspace."""
     command = list(getattr(cfg, "chat_mcp_command", ()) or ())
@@ -179,12 +181,13 @@ def with_chat_mcp(adapter, argv: list[str], cfg, token_file: str, *, cwd: Path |
         return argv
     url = getattr(cfg, "chat_mcp_url", "") or getattr(cfg, "mesh_url", "")
     env = {"MESH_API_URL": url, "MESH_CHAT_TOKEN_FILE": token_file}
-    if cwd is not None:
-        try:
+    try:
+        if cwd is not None:
             return adapter.with_workspace_chat_mcp(argv, cwd, MCP_NAME, command, env)
-        except OSError:
-            raise ChatRefused("chat_mcp_unavailable", "could not configure the scoped chat MCP server") from None
-    return adapter.with_instructions(adapter.with_mcp(argv, MCP_NAME, command, env), MEMORY_NOTE)
+        argv = adapter.with_mcp(argv, MCP_NAME, command, env, launch_env=launch_env)
+    except (OSError, ValueError):
+        raise ChatRefused("chat_mcp_unavailable", "could not configure the scoped chat MCP server") from None
+    return adapter.with_instructions(argv, MEMORY_NOTE)
 
 
 def lease_slot(ar, thread: str) -> Path:
@@ -320,7 +323,7 @@ def make_plan(ar, client: ChatClient, chat_workspace: str = "none"):
             env = adapter.without_local_memory(dict(env))
             env.pop("MESH_AGENT_KEY", None)                 # a chat writes with the scoped token
             env["MESH_CHAT_TOKEN_FILE"] = str(token)
-        argv = with_chat_mcp(adapter, argv, ar.cfg, str(token), cwd=cwd if native else None)
+        argv = with_chat_mcp(adapter, argv, ar.cfg, str(token), launch_env=env, cwd=cwd if native else None)
         history = None
         if not resume:                                      # a new session for an old chat: feed it the past
             try:
