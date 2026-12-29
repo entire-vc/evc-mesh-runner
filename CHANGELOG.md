@@ -1,3 +1,8 @@
+## 0.2.283 — 2026-12-28
+
+- **Fresh Codex starts wait for the first native receipt.** A slow start gets the full startup window even when the queue marker disappears between screen captures. The driver submits the input once and keeps an unconfirmed send on hold.
+- **Unconfirmed Codex input now reports terminal and delivery metadata.** The failure shows the requested frame size, terminal state, pane flags and native progress without copying the terminal text into the error. A tmux success still requires native confirmation.
+
 ## 0.2.282 — 2026-12-28
 
 - **Submit Codex prompts with one tmux paste.** The Enter key now follows the closing paste
