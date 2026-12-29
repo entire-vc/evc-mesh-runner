@@ -1,3 +1,9 @@
+## 0.2.287 — 2026-12-29
+
+- **NeuroHub holds a task that needs more than 16 workspaces before launching the CLI.**
+  The hold reports the required count and the bridge limit. Resumes check the current
+  repository plan and keep existing workspaces. Other routes can use the full scope.
+
 ## 0.2.286 — 2026-12-29
 
 - **Codex chats work with Streamable HTTP Mesh profiles.** The chat disables the profile's HTTP
