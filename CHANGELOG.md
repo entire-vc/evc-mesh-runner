@@ -1,3 +1,7 @@
+## 0.2.288 — 2026-12-29
+
+- **ACP tasks can start again after review.** A returning task opens a fresh ACP session for the new attempt and includes recent comments in the prompt. Resuming within an attempt still requires a verified receipt for the previous turn.
+
 ## 0.2.287 — 2026-12-29
 
 - **NeuroHub holds a task that needs more than 16 workspaces before launching the CLI.**

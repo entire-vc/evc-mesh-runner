@@ -150,17 +150,48 @@ sys.exit(0 if status == "passed" else 1)
         self.assertEqual([call["turn"] for call in self.calls_made()], [1])
 
     def test_restart_cannot_resume_a_legacy_ready_attempt_without_a_receipt(self):
-        runner, attempt = self.start_lane("provider_usage_unavailable")
+        self.assert_resume_held("provider_usage_unavailable")
+
+    def test_restart_cannot_resume_a_ready_attempt_with_a_missing_receipt(self):
+        self.assert_resume_held("passed", remove_log=True)
+
+    def assert_resume_held(self, status, *, remove_log=False):
+        runner, attempt = self.start_lane(status)
         self.assertTrue(runner._reconcile_interactive_prompt(attempt))
+        if remove_log:
+            Path(attempt.log_path).unlink()
         runner.store.update(attempt, state="ready", pid=0, stamp="", wake_text="pending wake")
         runner = self.runner(runner.mesh)
         runner.tick()
         current = runner.store.get(attempt.id)
         self.assertEqual((current.state, current.session_id, current.turns, current.wake_text),
                          ("ready", attempt.session_id, 1, "pending wake"))
-        self.assertIn("receipt", current.note)
+        self.assertIn("ACP resume held: previous turn has no verified session receipt", current.note)
         self.assertNotIn("interactive_prompt_intent", current.wait)
         self.assertEqual([call["turn"] for call in self.calls_made()], [1])
+
+    def test_review_return_starts_a_new_acp_session_after_a_verified_turn(self):
+        runner, first = self.start_lane("passed")
+        mesh = runner.mesh
+        mesh.set_category(first.task_id, "review")
+        runner.tick()
+        first = runner.store.get(first.id)
+        self.assertEqual(first.state, "completed")
+        self.assertTrue(acp_lifecycle.resume_receipt_verified(self.adapter, first))
+
+        mesh.set_category(first.task_id, "in_progress")
+        mesh.add_comment(first.task_id, "Please fix the missing check", author="reviewer")
+        mesh.tasks[first.task_id]["updated_at"] = "2026-12-29T09:00:00Z"
+        runner.tick()
+        returned, = [a for a in runner.store.by_state(self.agent.name, ("running", "aborted", "ready"))
+                     if a.id != first.id]
+        self.assertEqual(returned.state, "running", (returned.note, returned.turns, returned.log_path))
+        runner.procs[returned.id].wait(timeout=10)
+        self.assertNotEqual(returned.session_id, first.session_id)
+        calls = self.calls_made()
+        self.assertEqual([call["turn"] for call in calls], [1, 1])
+        self.assertIn("Please fix the missing check", calls[-1]["prompt"])
+        self.assertIn("ACP starts a new session for each attempt", calls[-1]["prompt"])
 
     def test_passed_receipt_can_resume_and_both_prompts_use_the_container_path(self):
         runner, attempt = self.start_lane("passed")

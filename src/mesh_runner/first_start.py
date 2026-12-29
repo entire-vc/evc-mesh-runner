@@ -32,6 +32,7 @@ FRESH_START_REASONS = {
     "path_changed": "your working copies moved to other paths and this launch cannot guard the old ones",
     "cwd_or_harness_changed": "this lane's harness or profile directory changed since your previous session",
     "ownership_return": "the card was closed (done or cancelled) and reopened since your previous session",
+    "acp_new_attempt": "the card returned to this lane and ACP starts a new session for each attempt",
     "turn_cap": "your previous attempt stopped at the turn cap ({detail})",
     "context_rotation": "one call of your previous session carried more context than this lane's limit, so "
                         "the runner rotated it; the card, its comments and your working copies hold the "

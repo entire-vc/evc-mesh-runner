@@ -409,8 +409,9 @@ class WorkspaceCoordinator:
         this lane's previous attempt on the card ended by ownership/status loss. No record: a real
         first start ("" , "").
 
-        The lane's own session is kept whenever it can be continued: same harness, native root and
-        writable paths, and the card was not closed in between. That covers a status-only roundtrip
+        ACP starts a fresh session on each attempt because its turn sequence restarts at one.
+        Other harnesses keep the lane's own session when the harness, native root and writable paths
+        match and the card was not closed in between. That covers a status-only roundtrip
         (``ownership_return_same_lane``) and a card that another agent held meanwhile and gave back
         (``ownership_return_other_owner``): a review returned with remarks is the common case, and the
         author answering it in the session that wrote the change needs the reviewer's words, not a cold
@@ -443,6 +444,9 @@ class WorkspaceCoordinator:
         # prompt names them. A path it knew and no longer holds is where it would write into other work.
         if not set(note.get("session_workspaces", note.get("workspaces")) or []).issubset(a.workspaces):
             return "", "path_changed", note
+        if r._routed_harness == "acp":
+            # evc-cli binds turn 1 to the original request and only loads a session on later turns.
+            return "", "acp_new_attempt", note
         if reopened_request:
             return sid, "decision_request_reopened", note
         if note.get("observed_assignee") not in ("", r.agent_id):
