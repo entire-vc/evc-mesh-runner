@@ -887,7 +887,8 @@ class Driver:
         self.resumed_history = self.mode == "resume"
 
     # ------------------------------------------------------------------ turn
-    def paste(self, prompt: str) -> None:
+    def paste(self, prompt: str) -> int | None:
+        """Return the size of the Codex frame handed to tmux after a successful paste."""
         self.require_pane_policy()
         codex = self.dialect is CODEX_DIALECT
         text = prompt
@@ -904,6 +905,7 @@ class Driver:
         fd = os.open(buf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
+            frame_bytes = fh.tell()
         name = f"mr-{self.key}"
         try:
             for _ in range(1 if codex else 2):
@@ -913,13 +915,56 @@ class Driver:
                                  "-b", name, "-t", self.target).returncode != 0:
                     raise DriverError("prompt could not be pasted into the session", close=True)
                 if codex:
-                    return
+                    return frame_bytes
                 if self.pasted(prompt):
                     break
         finally:
             buf.unlink(missing_ok=True)
         self.require_pane_policy()
         self.tmux.run("send-keys", "-t", self.target, "Enter")
+        return None
+
+    def codex_input_state(self, screen: str) -> str:
+        """Classify the live composer only. Never return text from a pane or prompt."""
+        if not screen.strip():
+            return "missing"
+        if self.dialect.queued_first_input(screen):
+            return "queued"
+        if self.starting(screen):
+            return "startup"
+        if is_busy(screen):
+            return "busy"
+        lines = screen.splitlines()
+        live = "\n".join(lines[codex_live_start(lines):])
+        if re.search(r"\[Pasted (?:Content|text)", live):
+            return "chip"
+        prompt = _squash(self.prompt)
+        if len(prompt) >= 24:
+            visible = _squash(live)
+            if prompt[-24:] in visible:
+                return "tail"
+            if prompt[:24] in visible:
+                return "head"
+        return "idle" if CODEX_READY_RE.search(live) else "other"
+
+    def codex_timeout_detail(self, frame_bytes: int, before: str, first: str,
+                             bound_path: str, cursor: int | None, native_base: int) -> str:
+        """Observations only. A successful tmux command cannot prove a PTY read or acceptance."""
+        last = self.codex_input_state(self.screen())
+        pane = self.tmux.run("display-message", "-p", "-t", self.target,
+                             "#{pane_in_mode} #{pane_input_off}")
+        flags = pane.stdout.strip() if pane.returncode == 0 else ""
+        mode, off = flags.split() if re.fullmatch(r"[01] [01]", flags) else ("?", "?")
+        delta = "unbound"
+        if bound_path and cursor is not None:
+            try:
+                delta = str(os.path.getsize(bound_path) - cursor)
+            except OSError:
+                delta = "missing"
+        return (f"frame_bytes={frame_bytes} cr_requested=1 paste_rc=0 "
+                f"before={before} first={first} last={last} "
+                f"pane_in_mode={mode} pane_input_off={off} "
+                f"rollout_delta={delta} notify_delta={len(self.read_events()) - native_base}")
 
     def pasted(self, prompt: str) -> bool:
         """The paste shows in the input box: a collapsed "[Pasted …" chip or the prompt's start."""
@@ -1176,7 +1221,9 @@ class Driver:
                     raise DriverError("busy timeout cannot prove this prompt was unsent")
                 self.delivery_phase("pre-send-failed", harness=self.harness, failure_kind="busy")
             raise DriverError("the session stayed busy: " + self.tail())
-        busy_before = self.busy()
+        screen = self.screen()
+        busy_before = is_busy(screen)
+        before = self.codex_input_state(screen) if dialect is CODEX_DIALECT else ""
         # Codex: read the rollout from where it stands before the prompt goes in, never from where it stands
         # once the prompt is accepted: a task that fails fast may already have written its end by then.
         # Records before our prompt belong to turns that ended (the session is idle). A known thread
@@ -1195,11 +1242,23 @@ class Driver:
                             offset=offset, meta=dict(self.meta), rollout=self.rollout, rollout_cursor=cursor,
                             rollout_prefix=rollout_prefix, totals=totals)
         sent_at = self.clock()
-        self.paste(prompt)
+        frame_bytes = self.paste(prompt)
+        first = "missing"
+        saw_queue = False
+
+        def unconfirmed_detail() -> str:
+            if frame_bytes is None:
+                return self.tail()
+            detail = self.codex_timeout_detail(frame_bytes, before, first, bound_path, cursor, len(native))
+            return f"{detail} elapsed_s={self.clock() - sent_at:.1f} queued_seen={int(saw_queue)}"
+
         deadline = self.clock() + self.t["accept"]
         extra_wait = False
         starting_since = None                            # Codex: since when its start-up marker is on screen
-        native_deadline = None
+        # A fresh Codex can dequeue the first input between captures and only write its root
+        # minutes later. Bound that gap from the send, even when no queue marker was visible.
+        fresh = dialect.accepts_via_rollout and self.mode == "start" and not thread
+        native_deadline = sent_at + self.t["startup_wait"] if fresh else None
         while True:
             if dialect.accepts_via_rollout:
                 observation = self.rollout_prompt(
@@ -1219,22 +1278,26 @@ class Driver:
             if self.cancelled:
                 self.interrupt(base)
             if self.window_state() != "alive":
-                raise DriverError("interactive session exited: " + self.tail(), close=True)
-            if native_deadline is None and dialect.detects_queued_first_input and not thread:
-                if dialect.queued_first_input(self.screen()):
-                    # The composer queued Enter, but the first native turn has not been proven.
-                    # Remember the first observation so a stale queue cannot keep extending the wait.
+                raise DriverError("interactive session exited: " + unconfirmed_detail(), close=True)
+            screen = self.screen() if frame_bytes is not None else None
+            if screen is not None and first == "missing":
+                first = self.codex_input_state(screen)
+            if screen is not None and dialect.detects_queued_first_input and not thread:
+                saw_queue = saw_queue or dialect.queued_first_input(screen)
+                if saw_queue and native_deadline is None:
                     native_deadline = self.clock() + self.t["startup_wait"]
             if native_deadline is not None:
                 # Keep the deadline if a record is partially written or the screen goes quiet.
                 if self.clock() > native_deadline:
-                    reason = "after the native turn started" if thread else "while the first input was queued"
-                    raise DriverError(f"the session did not take the prompt {reason}: " + self.tail(), close=True)
+                    reason = "after the native turn started" if thread else "without a first native receipt"
+                    raise DriverError(f"the session did not take the prompt {reason}: " + unconfirmed_detail(),
+                                      close=True)
                 self.sleep(self.t["poll"])
                 continue
-            if self.busy():                              # queued behind running work: not refused
+            busy = is_busy(screen) if screen is not None else self.busy()
+            if busy:
                 deadline = max(deadline, self.clock() + self.t["accept"])
-            if self.starting():
+            if self.starting(screen):
                 # Codex queues the prompt until start-up ends: the full accept time counts from then, but
                 # only for startup_wait. Stalled past it, the prompt is not taken (prompt_taken stays False,
                 # native acceptance evidence decides that) and the window is kept: a start-up that is merely slow
@@ -1243,13 +1306,14 @@ class Driver:
                 starting_since = now if starting_since is None else starting_since
                 if now - starting_since > self.t["startup_wait"]:
                     raise DriverError("%s start-up stalled for %.0fs, the prompt was not taken (host load average "
-                                      "%s): %s" % (self.harness, now - starting_since, load_average(), self.tail()))
+                                      "%s): %s" % (self.harness, now - starting_since, load_average(),
+                                                   unconfirmed_detail()))
                 deadline = max(deadline, now + self.t["accept"])
             else:
                 starting_since = None
             if self.clock() > deadline:
                 if extra_wait:
-                    raise DriverError("the session did not take the prompt: " + self.tail(), close=True)
+                    raise DriverError("the session did not take the prompt: " + unconfirmed_detail(), close=True)
                 # A Codex rollout can lag behind the first Enter. Keep the existing
                 # grace period, but wait for evidence instead of submitting twice.
                 if dialect.resends_enter_on_accept_timeout:

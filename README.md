@@ -1148,6 +1148,11 @@ The driver does not call Codex ready while those lines are on screen (the `ready
 driver's `startup_wait` (300 s). Past that the turn fails with `start-up stalled` and the
 window is kept, not closed.
 
+For a fresh Codex start without a bound thread, the driver waits up to `startup_wait` from
+the single paste for the first native receipt. The queue marker can disappear before Codex
+writes the rollout. Only a matching native turn and prompt confirm delivery. If the receipt
+never arrives, the send remains unresolved and the driver does not submit it again.
+
 A `model:<name>` label on a task runs every turn of that task with
 `--model <name>` (Claude; a Codex agent takes its model from the profile). The label
 is read when the task starts; a value that is not a plain model name is ignored.

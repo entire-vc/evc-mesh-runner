@@ -173,6 +173,8 @@ class StartupWait(unittest.TestCase):
                                  accept=1.5, poll=0.1)
         with self.assertRaisesRegex(DriverError, "did not take the prompt") as raised:
             d.turn(PROMPT)
+        self.assertIn("first=chip last=chip", str(raised.exception))
+        self.assertIn("rollout_delta=unbound", str(raised.exception))
         self.assertTrue(raised.exception.close)
         self.assertFalse(d.prompt_taken)
         self.assertGreaterEqual(self.clock.now - tmux.pasted_at, 3)
@@ -184,6 +186,36 @@ class StartupWait(unittest.TestCase):
             d.turn(PROMPT)
         self.assertFalse(d.prompt_taken)
         self.assert_submitted_once(tmux)
+
+    def test_unconfirmed_codex_input_reports_only_terminal_and_native_metadata(self):
+        prompt = "Synthetic private text — " + "абв" * 1500 + " private-suffix-1234567890"
+
+        def screen(elapsed):
+            if elapsed is None:
+                return "› [Pasted Content 6000 chars]\n" + IDLE
+            if elapsed < 0.2:
+                return "› [Pasted Content 4500 chars]\n"
+            return "› " + prompt[-44:] + "\n  private terminal text\n"
+
+        d, tmux, out = self.driver(screen, accept=0.3, poll=0.1)
+        d.sid = THREAD
+        self.native_root()
+        self.assertEqual(d.run(prompt), 1)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(events[-1]["type"], "turn.failed")
+        self.assertFalse(any(event["type"] == "mesh_runner.prompt_ack" for event in events))
+        message = events[-1]["error"]["message"]
+        self.assertNotIn("private", message)
+        self.assertIn(f"frame_bytes={len(prompt.encode()) + 13}", message)
+        self.assertIn("cr_requested=1", message)
+        self.assertIn("paste_rc=0", message)
+        self.assertIn("before=idle", message)
+        self.assertIn("first=chip", message)
+        self.assertIn("last=tail", message)
+        self.assertIn("rollout_delta=0", message)
+        self.assertIn("notify_delta=0", message)
+        self.assertEqual(tmux.pastes, [b"\x1b[200~" + prompt.encode() + b"\x1b[201~\r"])
+        self.assertEqual(tmux.keys("Enter"), [])
 
     def test_codex_prompt_with_paste_delimiter_is_not_written(self):
         d, tmux, _ = self.driver(lambda elapsed: IDLE)

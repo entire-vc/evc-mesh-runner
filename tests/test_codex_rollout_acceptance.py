@@ -37,8 +37,10 @@ class Terminal:
             self.busy_captures += 1
             return CompletedProcess(args, 0, stdout="Working (1s) · esc to interrupt\n", stderr="")
         if args[0] == "capture-pane" and self.enters == 1 and self.case.case in ("queued", "queued-unknown"):
-            return CompletedProcess(args, 0, stdout="  shift + ← edit last queued message\n"
-                                                   "› Ask Codex to do anything\n", stderr="")
+            if self.case.now - self.case.sent_at < self.case.queue_duration:
+                return CompletedProcess(args, 0, stdout="  ⇧← edit last queued message\n"
+                                                       "› Ask Codex to do anything\n", stderr="")
+            return CompletedProcess(args, 0, stdout="› " + PROMPT[-32:] + "\n", stderr="")
         return CompletedProcess(args, 0, stdout="› [Pasted Content]\n", stderr="")
 
 
@@ -64,6 +66,8 @@ class Caller(unittest.TestCase):
         self.driver.sleep = self.sleep
         self.case = ""
         self.sent_at = None
+        self.queue_duration = float("inf")
+        self.native_delay = 1.05
         self.path = None
         self.hold_polls = 0
 
@@ -81,7 +85,9 @@ class Caller(unittest.TestCase):
 
     def native_turn(self, file, text=PROMPT, start=True, old=False):
         records = []
-        when = self.fixture.now - timedelta(days=1) if old else self.fixture.now + timedelta(seconds=2)
+        when = self.fixture.now - timedelta(days=1) if old else self.fixture.now + timedelta(
+            seconds=max(2, self.now - self.fixture.now.timestamp())
+        )
         if start:
             records.append(self.event("event_msg", {"type": "task_started", "turn_id": NATIVE_TURN}, when))
         records += [
@@ -153,7 +159,8 @@ class Caller(unittest.TestCase):
             journal = read_delivery(self.driver.dir, self.driver.key)
             self.fail(f"Unproven Codex request accepted: {journal['phase']}, turn={self.driver.turn_id!r}")
         self.now += seconds
-        if self.sent_at is not None and self.case == "queued" and self.now - self.sent_at >= 1.05 and self.path is None:
+        if (self.sent_at is not None and self.case == "queued" and self.path is None
+                and self.now - self.sent_at >= self.native_delay):
             self.assertEqual(read_delivery(self.driver.dir, self.driver.key)["phase"], "send-intent")
             self.path = self.root()
             self.native_turn(self.path)
@@ -217,8 +224,30 @@ class Caller(unittest.TestCase):
         result = self.positive("queued")
         self.assertEqual(result["event"]["last-assistant-message"], "Synthetic completion")
 
+    def test_slow_first_input_without_visible_queue(self):
+        self.driver.t.update(poll=1, accept=30, startup_wait=300)
+        self.queue_duration = 0
+        self.native_delay = 185.6
+        result = self.positive("queued")
+        self.assertEqual(result["event"]["last-assistant-message"], "Synthetic completion")
+
+    def test_slow_first_input_after_queue_disappears(self):
+        self.driver.t.update(poll=1, accept=30, startup_wait=300)
+        self.queue_duration = 10
+        self.native_delay = 168.6
+        result = self.positive("queued")
+        self.assertEqual(result["event"]["last-assistant-message"], "Synthetic completion")
+
+    def test_first_input_without_queue_or_native_evidence_is_bounded(self):
+        self.queue_duration = 0
+        self.assertIn("queued_seen=0", self.refused("queued-unknown"))
+        self.assertAlmostEqual(self.now - self.sent_at, self.driver.t["startup_wait"], delta=0.2)
+        self.assertEqual(self.terminal.enters, 1)
+        self.assertEqual(read_delivery(self.driver.dir, self.driver.key)["phase"], "send-intent")
+
     def test_queued_first_prompt_without_rollout_stays_operator_held(self):
-        self.refused("queued-unknown")
+        self.queue_duration = 0.2
+        self.assertIn("queued_seen=1", self.refused("queued-unknown"))
         self.assertGreaterEqual(self.now - self.sent_at, self.driver.t["startup_wait"])
         self.assertLess(self.now - self.sent_at, self.driver.t["startup_wait"] + 0.3)
         self.assertEqual(self.terminal.enters, 1)
@@ -294,10 +323,11 @@ class Caller(unittest.TestCase):
 
     def refused(self, case):
         self.case = case
-        with self.assertRaisesRegex(DriverError, "did not take the prompt"):
+        with self.assertRaisesRegex(DriverError, "did not take the prompt") as error:
             self.driver.turn(PROMPT)
         self.assertFalse(self.driver.prompt_taken)
         self.assertEqual(self.driver.out.getvalue(), "")
+        return str(error.exception)
 
     def test_child(self):
         self.refused("child")
