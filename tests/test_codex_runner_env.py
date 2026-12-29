@@ -16,7 +16,6 @@ CARRIER = {"MESH_RUNNER_TASK": "00000001-0000-4000-8000-000000000001", "MESH_RUN
            "MESH_RUNNER_CHECKOUT_GENERATION": "7713", "MESH_RUNNER_CHECKOUT_REQUEST": "carrier-req-1",
            "MESH_RUNNER_CHECKOUT_SESSION": "00000002-0000-4000-8000-000000000002"}
 
-
 def overrides(argv: list[str]) -> dict[str, list[str]]:
     out = {}
     for i, x in enumerate(argv[:-1]):
@@ -33,6 +32,19 @@ class CodexRunnerEnvTest(unittest.TestCase):
 
     def write(self, name: str, text: str) -> None:
         (self.home / name).write_text(text)
+
+    def test_http_card_keeps_transport_and_sandbox(self):
+        self.write("p.config.toml", '[mcp_servers.evc-mesh]\nurl = "http://127.0.0.1:18081/mcp"\n'
+                                  'bearer_token_env_var = "MESH_AGENT_KEY"\n')
+        adapter = CodexAdapter(profile="p")
+        for sandbox, mode in [(adapter.with_read_only, "read-only"),
+                              (adapter.with_slot_confined, "workspace-write")]:
+            argv = sandbox(adapter.interactive_argv("", self.home, [Path("/extra")], False))
+            self.assertEqual(adapter.with_runner_env(argv, self.env), argv)
+            self.assertEqual(argv[argv.index("--sandbox") + 1], mode)
+            if mode == "workspace-write":
+                self.assertNotIn("--add-dir", argv)
+                self.assertIn("sandbox_workspace_write.writable_roots=[]", argv)
 
     def test_profile_mesh_servers_get_the_carrier_by_name(self):
         self.write("builder.config.toml", """

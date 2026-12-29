@@ -183,7 +183,8 @@ class ClaudeAdapter(Adapter):
     def with_instructions(self, argv: list[str], text: str) -> list[str]:
         return argv + ["--append-system-prompt", text]
 
-    def with_mcp(self, argv: list[str], name: str, command: list[str], env: dict) -> list[str]:
+    def with_mcp(self, argv: list[str], name: str, command: list[str], env: dict, *,
+                 launch_env: dict | None = None) -> list[str]:
         """Only this server: --strict-mcp-config drops the profile's .mcp.json (the agent's own Mesh
         MCP, with the agent key). It also ends the variadic --mcp-config before any later flag."""
         cfg = {"mcpServers": {name: {"command": command[0], "args": list(command[1:]), "env": dict(env)}}}

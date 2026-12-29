@@ -1,3 +1,9 @@
+## 0.2.286 — 2026-12-29
+
+- **Codex chats work with Streamable HTTP Mesh profiles.** The chat disables the profile's HTTP
+  server and starts `evc-mesh-chat` over stdio with the thread token, retaining tool approvals and
+  limits. Reserve that name for the chat server. Card turns continue to use the profile transport.
+
 ## 0.2.285 — 2026-12-29
 
 - **Codex resumes in a new pane now have up to five minutes for native confirmation.** The driver rechecks startup before sending, waits for the exact input on the bound thread and keeps the original delivery intent if the pane exits after the paste. A bootstrap error after submission can no longer trigger another paste.

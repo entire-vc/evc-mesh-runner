@@ -286,9 +286,10 @@ class Adapter:
         such a channel returns argv unchanged."""
         return argv
 
-    def with_mcp(self, argv: list[str], name: str, command: list[str], env: dict) -> list[str]:
-        """argv whose MCP server ``name`` is the stdio ``command`` with ``env``, in place of
-        whatever the profile configures under that name. A harness without MCP returns argv."""
+    def with_mcp(self, argv: list[str], name: str, command: list[str], env: dict, *,
+                 launch_env: dict | None = None) -> list[str]:
+        """Replace the named MCP server with scoped stdio. Only ``env`` configures the child.
+        ``launch_env`` locates the harness profile. A harness without MCP returns argv."""
         return argv
 
     def with_runner_env(self, argv: list[str], env: dict) -> list[str]:

@@ -169,13 +169,55 @@ class CodexAdapter(Adapter):
         """A root ``-c developer_instructions`` override (a JSON string is a valid TOML value)."""
         return [argv[0], "-c", "developer_instructions=" + json.dumps(text), *argv[1:]]
 
-    def with_mcp(self, argv: list[str], name: str, command: list[str], env: dict) -> list[str]:
-        """Root ``-c`` overrides of ``mcp_servers.<name>``: command, args and the whole env table are
-        replaced, so the profile's entry under that name loses its agent key. JSON strings and
-        arrays are valid TOML values."""
+    def _chat_server(self, name: str, launch_env: dict) -> dict:
+        """Codex layers the selected profile over config.toml, including nested tool rules."""
+        home = Path(launch_env.get("CODEX_HOME") or Path(launch_env.get("HOME") or Path.home()) / ".codex")
+        files = ["config.toml"]
+        if self.profile:
+            files.append(f"{self.profile}.config.toml")
+        server = {}
+        tools = {}
+        for filename in files:
+            try:
+                data = tomllib.loads((home / filename).read_text())
+            except FileNotFoundError:
+                continue
+            servers = data.get("mcp_servers", {})
+            if f"{name}-chat" in servers:
+                raise ValueError("reserved chat MCP server name already configured")
+            spec = servers.get(name, {})
+            server.update(spec)
+            for tool, rules in spec.get("tools", {}).items():
+                tools.setdefault(tool, {}).update(rules)
+        if tools:
+            server["tools"] = tools
+        return server
+
+    def with_mcp(self, argv: list[str], name: str, command: list[str], env: dict, *,
+                 launch_env: dict | None = None) -> list[str]:
+        """Codex recursively merges even a whole -c table. A command over a URL fails bootstrap.
+        Disable the HTTP entry and use a fresh name for scoped stdio, carrying only tool policy
+        and timeouts. For stdio the existing name keeps its tool rules in place."""
+        server = self._chat_server(name, os.environ if launch_env is None else launch_env)
+        overrides = []
+        if "url" in server:
+            overrides += ["-c", f"mcp_servers.{name}.enabled=false"]
+            name += "-chat"
+            for key in ("enabled", "required", "startup_timeout_sec", "tool_timeout_sec",
+                        "enabled_tools", "disabled_tools", "default_tools_approval_mode"):
+                if key in server:
+                    overrides += ["-c", f"mcp_servers.{name}.{key}=" + json.dumps(server[key])]
+            policies = []
+            for tool, rules in server.get("tools", {}).items():
+                fields = [f"{key} = {json.dumps(rules[key])}" for key in ("approval_mode", "output_token_limit")
+                          if key in rules]
+                if fields:
+                    policies.append(json.dumps(tool) + " = {" + ", ".join(fields) + "}")
+            if policies:
+                overrides += ["-c", f"mcp_servers.{name}.tools={{" + ", ".join(policies) + "}"]
         table = "{" + ", ".join(f"{k} = {json.dumps(str(v))}" for k, v in env.items()) + "}"
         prefix = f"mcp_servers.{name}."
-        return [argv[0],
+        return [argv[0], *overrides,
                 "-c", prefix + "command=" + json.dumps(command[0]),
                 "-c", prefix + "args=" + json.dumps(list(command[1:])),
                 "-c", prefix + "env=" + table,
@@ -186,8 +228,9 @@ class CodexAdapter(Adapter):
         Mesh MCP of a card turn lost MESH_RUNNER_TASK / MESH_RUNNER_CHECKOUT_*, so its memory
         reads carried no task or session. Root ``-c mcp_servers.<name>.env_vars``
         forwards the carrier by name (values stay in env) to every server of the profile Codex
-        loads whose command is the Mesh MCP. Only a name that file defines: an override of an
-        unknown name makes Codex refuse its config (``invalid transport``)."""
+        loads whose command is the Mesh MCP. HTTP has no child process to inherit these variables.
+        Only a name that file defines: an override of an unknown name makes Codex refuse its
+        config (``invalid transport``)."""
         carried = [k for k in RUNNER_MCP_ENV if env.get(k)]
         if not carried:
             return argv
