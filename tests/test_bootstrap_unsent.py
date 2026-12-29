@@ -53,6 +53,12 @@ class Bootstrap(unittest.TestCase):
         self.log.with_suffix(".stderr").write_text(LINE + "\nwindow dead\n")
         self.assertEqual(self.recover(), "unsent")
 
+    def test_bootstrap_before_a_later_send_intent_cannot_prove_that_send_unsent(self):
+        self.put(bootstrap_error="Error: account/read failed during TUI bootstrap")
+        self.log.with_suffix(".stderr").write_text(LINE + "\nwindow dead\n")
+        self.assertEqual(self.recover(), "session-unbound")
+        self.assertFalse(delivery_recovery.unbound_bootstrap_proof(self.dir, self.key, self.intent))
+
     def test_legacy_stays_pending_without_proof(self):
         self.put()
         self.assertEqual(self.recover(), "session-unbound")                      # no stderr evidence

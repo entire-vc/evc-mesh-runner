@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from mesh_runner.hostmem import LoadGate, LoadThresholds, decide_load
+from mesh_runner.interactive import read_delivery, write_delivery
 from mesh_runner.tui_driver import DriverError, Driver, CODEX_STARTUP_RE
 
 PROMPT = "Continue the card and report back."
@@ -186,6 +187,76 @@ class StartupWait(unittest.TestCase):
             d.turn(PROMPT)
         self.assertFalse(d.prompt_taken)
         self.assert_submitted_once(tmux)
+
+    def test_new_resume_waits_for_exact_input_after_two_idle_intervals(self):
+        def screen(elapsed):
+            if elapsed is not None and elapsed >= 65 and not d.events.exists():
+                d.events.write_text(json.dumps({"type": "agent-turn-complete", "thread-id": THREAD, "turn-id": "x",
+                                                "input-messages": [PROMPT], "last-assistant-message": "ok"}) + "\n")
+            return IDLE
+
+        d, tmux, _ = self.driver(screen)
+        d.sid = THREAD
+        d.resumed_history = True
+        d.rollout = str(self.native_root())
+        done = d.turn(PROMPT)
+        self.assertEqual(done["event"]["last-assistant-message"], "ok")
+        self.assertTrue(d.prompt_taken)
+        self.assertEqual(d.turn_id, "x")
+        self.assertGreaterEqual(self.clock.now - tmux.pasted_at, 65)
+        self.assert_submitted_once(tmux)
+
+    def test_resume_without_evidence_holds_the_single_send(self):
+        for new_pane, limit in ((True, 300), (False, 60)):
+            with self.subTest(new_pane=new_pane):
+                d, tmux, _ = self.driver(lambda elapsed: IDLE)
+                d.sid = THREAD
+                d.resumed_history = new_pane
+                d.rollout = str(self.native_root())
+                with self.assertRaisesRegex(DriverError, "rollout_delta=0 notify_delta=0") as error:
+                    d.turn(PROMPT)
+                self.assertIn(f"new_resume={int(new_pane)}", str(error.exception))
+                if new_pane:
+                    self.assertIn("without a first native receipt", str(error.exception))
+                self.assertFalse(d.prompt_taken)
+                self.assertAlmostEqual(self.clock.now - tmux.pasted_at, limit, delta=2)
+                self.assert_submitted_once(tmux)
+
+    def test_bootstrap_error_after_paste_cannot_authorize_another_send(self):
+        error = "Error: account/read failed during TUI bootstrap: timed out"
+        d, tmux, _ = self.driver(lambda elapsed: IDLE if elapsed is None else error)
+        d.sid = THREAD
+        d.resumed_history = True
+        d.rollout = str(self.native_root())
+        d.prompt_intent = "intent"
+        d.prompt_sha256 = "digest"
+        write_delivery(d.dir, d.key, {"token": "intent", "sha256": "digest", "phase": "received"})
+        d.window_state = lambda: "alive" if tmux.pasted_at is None else "dead"
+        run = tmux.run
+
+        def terminal(*args, **kwargs):
+            if args[0] == "list-panes" and tmux.pasted_at is not None:
+                return subprocess.CompletedProcess(args, 0, "1 1\n", "")
+            return run(*args, **kwargs)
+
+        tmux.run = terminal
+        self.assertEqual(d.run(PROMPT), 1)
+        self.assert_submitted_once(tmux)
+        self.assertEqual(read_delivery(d.dir, d.key)["phase"], "send-intent")
+
+    def test_resume_rechecks_startup_after_the_first_ready_screen(self):
+        start = self.clock.now
+
+        def screen(elapsed):
+            return RESUMING_EMPTY if 0.4 <= self.clock.now - start < 5 else IDLE
+
+        d, tmux, _ = self.driver(screen, poll=0.1, settle=0.5)
+        d.sid = THREAD
+        d.resumed_history = True
+        d.wait_ready()
+        self.assertTrue(d.wait_idle(20))
+        self.assertGreaterEqual(self.clock.now - start, 5)
+        self.assertIsNone(tmux.pasted_at)
 
     def test_unconfirmed_codex_input_reports_only_terminal_and_native_metadata(self):
         prompt = "Synthetic private text — " + "абв" * 1500 + " private-suffix-1234567890"

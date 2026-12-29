@@ -1,3 +1,7 @@
+## 0.2.285 — 2026-12-29
+
+- **Codex resumes in a new pane now have up to five minutes for native confirmation.** The driver rechecks startup before sending, waits for the exact input on the bound thread and keeps the original delivery intent if the pane exits after the paste. A bootstrap error after submission can no longer trigger another paste.
+
 ## 0.2.284 — 2026-12-29
 
 - **agy now recognizes local Streamable HTTP Mesh servers.** Servers named `evc-mesh` or `evc-mesh-<suffix>` at `http://127.0.0.1:<port>/mcp` or `/core` keep their headers and stay available on read-only turns without an `mcp_allow` entry.

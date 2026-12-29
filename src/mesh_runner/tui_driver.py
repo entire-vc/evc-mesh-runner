@@ -163,6 +163,7 @@ class Driver:
         # ensure_session started a new window on a resumed session: until our paste its screen is the
         # session's drawn history, not this account's state (see live_limit_notice)
         self.resumed_history = False
+        self.codex_send_started = False
         self.prompt_sha256 = self.env.pop("_MESH_RUNNER_PROMPT_SHA256", "")
         # The session's working copies moved: the runner kept it only because this launch installs the
         # path guard. Read the map now, before a window rebuild's forget() drops the file; it is written
@@ -331,7 +332,9 @@ class Driver:
         ("" otherwise). Only then is a new window safe: the prompt was never accepted, the
         process exited non-zero and its LAST output line is the start-up error, so the
         phrase inside a prompt or in later output does not count."""
-        if self.prompt_taken:
+        # A bootstrap diagnostic can arrive after the frame has entered the PTY.
+        # From that point even a dead pane cannot prove that the input was lost.
+        if self.prompt_taken or self.codex_send_started:
             return ""
         res = self.tmux.run("list-panes", "-t", self.target, "-F", "#{pane_dead} #{pane_dead_status}")
         dead, _, status = (res.stdout.split("\n")[0] if res.returncode == 0 else "").partition(" ")
@@ -401,8 +404,9 @@ class Driver:
         deadline = self.clock() + seconds
         last = None
         dialect = self.dialect
-        check_post_start_ready = dialect.needs_post_start_ready_check(
-            self.mode, bool(self.meta.get("session_id") or self.sid)
+        check_post_start_ready = (
+            (self.resumed_history and dialect is CODEX_DIALECT)
+            or dialect.needs_post_start_ready_check(self.mode, bool(self.meta.get("session_id") or self.sid))
         )
         while self.clock() < deadline:
             self.check_cancel()
@@ -410,7 +414,7 @@ class Driver:
             if check_post_start_ready:
                 screen = self.screen()
                 # The composer can be drawn before Codex opens its startup trust menu.
-                if TRUST_RE.search(screen) or self.starting(screen):
+                if dialect.startup_menu_open(screen) or self.starting(screen):
                     self.wait_ready()
                     last = None
                     continue
@@ -911,6 +915,8 @@ class Driver:
             for _ in range(1 if codex else 2):
                 if self.tmux.run("load-buffer", "-b", name, str(buf)).returncode != 0:
                     raise DriverError("prompt could not be loaded into tmux")
+                if codex:
+                    self.codex_send_started = True
                 if self.tmux.run("paste-buffer", "-r" if codex else "-p", "-d",
                                  "-b", name, "-t", self.target).returncode != 0:
                     raise DriverError("prompt could not be pasted into the session", close=True)
@@ -1235,6 +1241,10 @@ class Driver:
             sid=self.sid,
         )
         native = self.read_events()
+        # A pane can die during the idle settle or rollout snapshot. Detect a bootstrap
+        # exit while the journal still proves that no paste was attempted.
+        if dialect is CODEX_DIALECT and self.window_state() != "alive":
+            raise DriverError("interactive session exited before sending the prompt", close=True)
         self.delivery_phase("send-intent", harness=self.harness,
                             session_id=self.meta.get("session_id") or self.sid or self.rollout_thread(),
                             cwd=str(self.cwd), codex_home=str(self.env.get("CODEX_HOME") or ""), native_base=len(native),
@@ -1250,15 +1260,17 @@ class Driver:
             if frame_bytes is None:
                 return self.tail()
             detail = self.codex_timeout_detail(frame_bytes, before, first, bound_path, cursor, len(native))
-            return f"{detail} elapsed_s={self.clock() - sent_at:.1f} queued_seen={int(saw_queue)}"
+            return (f"{detail} elapsed_s={self.clock() - sent_at:.1f} queued_seen={int(saw_queue)} "
+                    f"new_resume={int(self.resumed_history)}")
 
         deadline = self.clock() + self.t["accept"]
         extra_wait = False
         starting_since = None                            # Codex: since when its start-up marker is on screen
-        # A fresh Codex can dequeue the first input between captures and only write its root
-        # minutes later. Bound that gap from the send, even when no queue marker was visible.
-        fresh = dialect.accepts_via_rollout and self.mode == "start" and not thread
-        native_deadline = sent_at + self.t["startup_wait"] if fresh else None
+        # A newly opened Codex pane can show an idle composer before its first input
+        # reaches the rollout. A known thread identifies the file, not a ready process.
+        starting_pane = self.resumed_history or (self.mode == "start" and not thread)
+        native_deadline = sent_at + self.t["startup_wait"] if dialect.accepts_via_rollout and starting_pane else None
+        native_started = False
         while True:
             if dialect.accepts_via_rollout:
                 observation = self.rollout_prompt(
@@ -1271,6 +1283,7 @@ class Driver:
                         break
                     # Codex can compact a resumed thread after task_started and before recording
                     # the prompt. Give native preparation a bounded window without acknowledging it.
+                    native_started = True
                     native_deadline = self.clock() + self.t["startup_wait"]
             if self.accepted(base, busy_before):
                 break
@@ -1289,7 +1302,7 @@ class Driver:
             if native_deadline is not None:
                 # Keep the deadline if a record is partially written or the screen goes quiet.
                 if self.clock() > native_deadline:
-                    reason = "after the native turn started" if thread else "without a first native receipt"
+                    reason = "after the native turn started" if native_started else "without a first native receipt"
                     raise DriverError(f"the session did not take the prompt {reason}: " + unconfirmed_detail(),
                                       close=True)
                 self.sleep(self.t["poll"])

@@ -37,6 +37,10 @@ def legacy_bootstrap_unsent(journal: dict, intent: dict, other_sessions: frozens
     rollout bound, the driver's own stderr names typed bootstrap failures and never a finished turn, and no
     codex rollout for this cwd appeared after the send-intent (any candidate leaves it pending). A rollout whose
     id is the bound session of a DIFFERENT attempt (`other_sessions`) belongs to that attempt, not to this send."""
+    # A typed bootstrap error survives the next send-intent. Its stderr belongs to
+    # the previous start and cannot establish that the subsequent paste was unsent.
+    if 'bootstrap_error' in journal:
+        return False
     dialect = _dialect_for(journal.get('harness'))
     if dialect is None or not dialect.supports_bootstrap_unsent or journal.get('session_id') or journal.get('rollout'):
         return False
