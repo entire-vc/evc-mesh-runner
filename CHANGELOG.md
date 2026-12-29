@@ -1,3 +1,7 @@
+## 0.2.284 — 2026-12-29
+
+- **agy now recognizes local Streamable HTTP Mesh servers.** Servers named `evc-mesh` or `evc-mesh-<suffix>` at `http://127.0.0.1:<port>/mcp` or `/core` keep their headers and stay available on read-only turns without an `mcp_allow` entry.
+
 ## 0.2.283 — 2026-12-28
 
 - **Fresh Codex starts wait for the first native receipt.** A slow start gets the full startup window even when the queue marker disappears between screen captures. The driver submits the input once and keeps an unconfirmed send on hold.

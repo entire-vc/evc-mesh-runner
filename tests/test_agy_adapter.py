@@ -462,6 +462,59 @@ class Launching(unittest.TestCase):
         target = self.profile / ".agents" / "mcp_config.json"
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
+    def test_loopback_http_mesh_is_copied_without_an_allowlist(self):
+        mesh = {
+            "evc-mesh": {"url": "http://127.0.0.1:18081/mcp", "type": "http",
+                         "headers": {"X-Agent-Key": "test-key"}},
+            "evc-mesh-subrose": {"serverUrl": "http://127.0.0.1:18082/core", "type": "streamable-http",
+                                 "headers": {"Authorization": "Bearer test-token"}},
+        }
+        self.write_mcp(mesh)
+        self.spawn(self.adapter(["true"]))
+        self.assertEqual(self.workspace(), mesh)
+        self.write_mcp({})
+        self.assertTrue(write_workspace_mcp(self.profile))
+        self.assertEqual(self.workspace(), mesh)
+
+    def test_only_valid_loopback_http_mesh_servers_join_stdio_mesh(self):
+        endpoint = "http://127.0.0.1:18081/mcp"
+        servers = {"local": self.mesh, "evc-mesh": {"url": endpoint}}
+        for i, url in enumerate((
+            "http://192.0.2.1:18081/mcp", "https://127.0.0.1:18081/mcp",
+            "http://127-0-0-1:18081/mcp", "http://127a0b0c1:18081/core",
+            "http://127.0.0.1:18081/other", "http://127.0.0.1/mcp",
+            "http://127.0.0.1:08081/mcp",
+            "http://127.0.0.1:0/mcp", "http://127.0.0.1:65536/core", "http://127.0.0.1:bad/mcp",
+            "http://user@127.0.0.1:18081/mcp", endpoint + "?x=1", endpoint + "#fragment",
+        )):
+            servers[f"evc-mesh-{i}"] = {"url": url}
+        servers.update({
+            "evc-mesh-disabled": {"url": endpoint, "disabled": True},
+            "evc-mesh-hybrid": {"url": endpoint, "command": "mesh-mcp"},
+            "evc-mesh-": {"url": endpoint},
+            "evc-mesh-a/b": {"url": endpoint},
+            "evc-mesh-localhost": {"url": "http://localhost:18081/mcp"},
+            "evc-meshother": {"url": endpoint},
+            "other": {"url": endpoint},
+        })
+        self.write_mcp(servers)
+        self.assertTrue(write_workspace_mcp(self.profile))
+        self.assertEqual(self.workspace(), {"local": self.mesh, "evc-mesh": {"url": endpoint}})
+
+    def test_read_only_keeps_http_mesh_and_denies_other_allowed_servers(self):
+        mesh = {"evc-mesh": {"url": "http://127.0.0.1:18081/mcp"},
+                "evc-mesh-subrose": {"url": "http://127.0.0.1:18081/core"}}
+        self.write_mcp({**mesh, "playwright": self.PLAYWRIGHT})
+        ad = self.adapter(["true"])
+        ad.mcp_allow = ["evc-mesh", "evc-mesh-subrose", "playwright"]
+        self.spawn(ad, ad.with_read_only(ad.start_argv("", self.profile, [])))
+        playwright = {k: self.PLAYWRIGHT[k] for k in ("command", "args", "env", "cwd")}
+        self.assertEqual(self.workspace(), {**mesh, "playwright": playwright})
+        ran = self.native.read_text()
+        settings = json.loads(ran[ran.index("{"):ran.rindex("}") + 1])
+        self.assertEqual(settings["permissions"]["deny"],
+                         READ_ONLY_PERMISSIONS["deny"] + ["mcp(playwright/*)"])
+
     def test_remote_http_allowed_server_alone_is_no_mesh_server(self):
         self.write_mcp({"spark": {"type": "http", "url": "https://gate.example/spark/mcp"}})
         self.assertFalse(write_workspace_mcp(self.profile, ["spark"]))
