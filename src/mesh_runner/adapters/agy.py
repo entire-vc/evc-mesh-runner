@@ -42,10 +42,10 @@ limit nor an authentication failure.
 Permissions are explicit per session (``--settings``, never saved): every action a lane turn needs is
 allowed and nothing asks, since print mode cannot answer a question. Mesh MCP comes from the
 workspace file ``<cwd>/.agents/mcp_config.json`` (``--settings`` does not take MCP servers), which the
-adapter writes before each start from the lane's ``.mcp.json``: the Mesh servers, plus the stdio and
-Streamable HTTP servers the lane names in ``mcp_allow`` (exact names; none by default). A read-only turn
-denies the tools of those named servers in its own ``--settings``: the workspace file is shared by every
-session of the lane.
+adapter writes before each start from the lane's ``.mcp.json``: the stdio and loopback HTTP Mesh servers,
+plus the servers the lane names in ``mcp_allow`` (exact names; none by default). A read-only turn
+denies the tools of the other named servers in its own ``--settings``: the workspace file is shared by
+every session of the lane.
 
 Admission: before every start each configured ``admission_commands`` entry (an argv; ``{gemini_dir}``
 = the Gemini home of the launch environment) must exit 0, e.g. the secret guard check of that home and
@@ -84,6 +84,7 @@ MESH_MCP_COMMANDS = ("mesh-mcp-agent", "mesh-mcp", "mesh-mcp-basicauth")
 MCP_WRAPPERS = ("mcp-wrap",)
 # a server name a lane may allow (exact, no pattern): also safe inside a permission rule mcp(<name>/*)
 MCP_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+MESH_HTTP_URL_RE = re.compile(r"http://127[.]0[.]0[.]1:([1-9][0-9]{0,4})/(?:mcp|core)")
 ADMISSION_TIMEOUT = 30
 # Every action a lane turn takes; deny stays explicit. Read-only turns deny commands and writes.
 LANE_PERMISSIONS = {"allow": ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)",
@@ -249,8 +250,17 @@ def _http_servers(path: Path, *, names: set[str] | None = None) -> dict:
 
 
 def mesh_servers(path: Path) -> dict:
-    """The Mesh MCP servers (stdio) of an MCP config file (``mcpServers``), {} when none or unreadable."""
-    return {name: spec for name, spec in _stdio_servers(path).items() if _is_mesh(spec)}
+    """Recognize stdio Mesh by executable and loopback HTTP Mesh by name and endpoint."""
+    mesh = {name: spec for name, spec in _stdio_servers(path).items() if _is_mesh(spec)}
+    for name, spec in _http_servers(path).items():
+        if not MCP_NAME_RE.fullmatch(name) or name == "evc-mesh-":
+            continue
+        if name != "evc-mesh" and not name.startswith("evc-mesh-"):
+            continue
+        endpoint = MESH_HTTP_URL_RE.fullmatch(spec.get("url") or spec["serverUrl"])
+        if endpoint and int(endpoint[1]) <= 65535:
+            mesh[name] = spec
+    return mesh
 
 
 def allowed_servers(path: Path, allow) -> dict:
