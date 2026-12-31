@@ -412,15 +412,19 @@ added while the wait stands holds the next run.
 
 After a review verdict of someone else (`Verify: SHIP @<sha>`) names the head of the card's one
 open, non-draft GitLab merge request, the runner does not start the author only to declare this wait:
-it declares `wait_for on=merge` for the author itself, through its own checkout, and parks an attempt
-without a session on it. The gate runs on the next wake check; the author's first session starts on
+it first runs the configured `glab-merge` on that exact head with `--check-only`. The gate resolves
+the official review route and any other eligible evidence, including a saved lead acceptance when
+`--use-lead-accept` is configured. The author follows the ordinary session path if the gate cannot
+confirm evidence or its command lacks a supported read-only check. The runner logs the reason.
+When the check admits the head, the runner declares `wait_for on=merge` through its own checkout
+and parks an attempt without a session. The gate runs on the next wake check; the author's first session starts on
 the gate's answer, with that answer as its event. The same applies when the reviewer hands the card
 back to the author (todo / in progress) instead of leaving it in review: the work start declares the
 wait instead of starting the author, and the author's earlier session goes on, when it can, on the
 gate's answer. The author's own verdict, a verdict naming no commit, several open merge requests, a
 draft, `merge_command` unset, a declaration Mesh refuses or a comment of someone other than the
 reviewer after the verdict keep the ordinary path (the author is started with the verdict); each
-verdict is tried once.
+verdict is tried once. Explicit merge waits use the configured merge command directly.
 
 This is an explicit opt-in contract, not a migration of existing stored waits. Stored
 pipeline / MR waits declared without a baseline retain their current completion semantics;

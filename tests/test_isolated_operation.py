@@ -20,7 +20,7 @@ from fakes import task
 from test_artifact_peer import LeaseMesh
 from test_interactive import FAKE_HARNESS
 from test_runner import Bench
-from tmux_support import check_tmux
+from tmux_support import PrivateTmux, check_tmux
 
 from mesh_runner import artifact_peer, interactive, isolated_operation, lane_write_policy, launch_guard
 from mesh_runner.adapters.base import precise_stamp
@@ -169,8 +169,8 @@ class LiveOperation(Bench):
         self.addCleanup(self.lock.close)
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         tmux_socket = base / "tmux"
+        PrivateTmux(self, socket=tmux_socket)
         tmux = interactive.Tmux(tmux_binary, socket_path=tmux_socket)
-        self.addCleanup(tmux.run, "kill-server")
         self.runner._lane_tmux_socket = tmux_socket
         self.runner._tmux = tmux
         protected = [state, base]

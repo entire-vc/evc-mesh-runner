@@ -16,7 +16,7 @@ from mesh_runner.outcome import Outcome
 import fakes
 from fakes import AGENT_ID, FAKE_AGENT, HarnessGate, FakeAdapter, FakeProfileAdapter, FakeGitLab, FakeMesh, calls, task, write_replies, FUTURE_AT, turn_rows, ask_agent, ask_human, finish, hand_off, next_turn, wait_card, wait_mr, wait_pipeline, wait_time, slow
 from test_workspace import make_repo
-from tmux_support import needs_tmux
+from tmux_support import TMUX, PrivateTmux, needs_tmux
 
 from mesh_runner.adapters.base import group_alive, proc_stamp
 from mesh_runner.config import AgentConfig, RunnerConfig
@@ -1348,10 +1348,7 @@ class Operations(Bench):
 
         self.cfg.launch_mode = "interactive"
         runner = self.runner(FakeMesh([]))
-        socket_dir = tempfile.TemporaryDirectory(dir="/tmp")
-        self.addCleanup(socket_dir.cleanup)
-        tmux = interactive.Tmux(socket_path=Path(socket_dir.name) / "tmux.sock")
-        self.addCleanup(tmux.run, "kill-server")
+        tmux = interactive.Tmux(TMUX, socket_path=PrivateTmux(self).socket)
         runner._tmux = tmux  # external tmux server on an isolated test socket
 
         lane = interactive.session_name("builder")

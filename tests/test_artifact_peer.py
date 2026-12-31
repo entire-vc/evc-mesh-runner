@@ -20,7 +20,7 @@ from unittest.mock import patch
 from fakes import FakeAdapter, FakeMesh, task
 from test_interactive import FAKE_HARNESS
 from test_runner import Bench
-from tmux_support import check_tmux
+from tmux_support import PrivateTmux, check_tmux
 
 from mesh_runner import artifact_peer, headless_enrollment, interactive, lane_write_policy
 from mesh_runner.adapters.claude import ClaudeAdapter
@@ -195,8 +195,8 @@ class PeerFixture(Bench):
         tmux_binary = check_tmux(self)
         state = self.cfg.state_dir.resolve()
         tmux_socket = self.endpoint.parent / "tmux"
+        PrivateTmux(self, socket=tmux_socket)
         tmux = interactive.Tmux(tmux_binary, socket_path=tmux_socket)
-        self.addCleanup(tmux.run, "kill-server")
         broker = self.broker_paths["builder"]
         witness = state / "witness"
         witness.touch()
@@ -250,8 +250,8 @@ class PeerFixture(Bench):
         attempt, supervisor_child = self.start()
         root = self.endpoint.parent
         tmux_socket = root / "tmux"
+        PrivateTmux(self, socket=tmux_socket)
         tmux = interactive.Tmux(tmux_binary, socket_path=tmux_socket)
-        self.addCleanup(tmux.run, "kill-server")
         state = root / "state"
         state.mkdir(mode=0o700)
         witness = state / "witness"
