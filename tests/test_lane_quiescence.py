@@ -13,18 +13,17 @@ import uuid
 from mesh_runner import lane_transfer
 from mesh_runner.adapters.base import proc_stamp
 from mesh_runner.store import Store
-from tmux_support import TMUX, check_tmux
+from tmux_support import TMUX, PrivateTmux
 
 
 @unittest.skipUnless(os.geteuid() > 0, 'owner observations require an unprivileged process')
 class SourceContexts(unittest.TestCase):
     def setUp(self):
-        check_tmux(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.state = self.root / 'state'
-        self.socket = self.root / 'tmux.sock'
+        self.socket = PrivateTmux(self, socket=self.root / 'tmux.sock').socket
         self.binary = Path(TMUX).resolve()
         self.binary_sha = hashlib.sha256(self.binary.read_bytes()).hexdigest()
         self.store = Store(self.state / 'runner.sqlite')
@@ -50,7 +49,6 @@ class SourceContexts(unittest.TestCase):
             offline.fence_source('builder', self.transfer)
         # A foreign lane keeps this private server alive while our lane is absent.
         self.tmux('new-session', '-d', '-s', 'mr-other', '/bin/sleep', '120')
-        self.addCleanup(self.tmux, 'kill-server', check=False)
 
     def tmux(self, *args, check=True):
         return subprocess.run([str(self.binary), '-f', '/dev/null', '-S', str(self.socket), *args],

@@ -112,14 +112,23 @@ class PrivateServer(unittest.TestCase):
         self.assertFalse(socket.exists())
 
     def test_sigkill_reaps_private_server_and_pane(self):
-        from mesh_runner.adapters.base import group_alive
+        from mesh_runner.adapters.base import group_alive, interrupt_group
 
         script = """
 from test_interactive import DriverTurns
-import os, signal
+import signal, sys, time
 case = DriverTurns()
 case.setUp()
-case.tmux.run("new-session", "-d", "exec sleep 30")
+result = case.tmux.run("new-session", "-d", sys.executable, "-c",
+                       "import signal; signal.signal(signal.SIGHUP, signal.SIG_IGN); "
+                       "print('pane-ready', flush=True); signal.pause()")
+assert result.returncode == 0, result.stderr
+for _ in range(100):
+    if "pane-ready" in case.tmux.run("capture-pane", "-p").stdout:
+        break
+    time.sleep(0.05)
+else:
+    raise RuntimeError("pane did not install its SIGHUP handler")
 print(case.sock, case.tmux.run("display-message", "-p", "#{pane_pid}").stdout.strip(), flush=True)
 signal.pause()
 """
@@ -134,6 +143,7 @@ signal.pause()
         self.addCleanup(subprocess.run, [tmux_support.TMUX, "-S", str(socket), "kill-server"],
                         capture_output=True, timeout=5)
         pane = int(pid)
+        self.addCleanup(interrupt_group, pane, signal.SIGKILL)
         self.assertTrue(socket.is_socket())
         self.assertTrue(group_alive(pane))
         child.send_signal(signal.SIGKILL)

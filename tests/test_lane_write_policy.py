@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 
-from tmux_support import check_tmux
+from tmux_support import PrivateTmux, check_tmux
 
 from mesh_runner import lane_write_policy, launch_probe
 from mesh_runner.adapters.base import Adapter, Launch, LaunchExecError, LaunchProbeDenied
@@ -490,6 +490,7 @@ print(json.dumps(dict(version=1, nonce=request['nonce'], status='available', rea
             sentinel = state / "sentinel"
             sentinel.touch()
             server = root / "tmux.sock"
+            private = PrivateTmux(self, socket=server)
             tmux = Tmux([binary, "-S", str(server), "-f", "/dev/null"])
             policy = lane_write_policy.LaneWritePolicy(
                 lane_write_policy.profile([state], control_sockets=[server]), sentinel
@@ -498,8 +499,11 @@ print(json.dumps(dict(version=1, nonce=request['nonce'], status='available', rea
                                          write_policy=policy, tmux_socket=server)
             argv = adapter.start_argv("", root, [])
             env = {"PYTHONHOME": str(root / "absent-python-home")}
-            proc = adapter.spawn(Launch(argv, root, env, "disposable fixture"), state / "lane.log")
+            launch = Launch(argv, root, env, "disposable fixture",
+                            on_created=lambda child: private.track(child.pid))
+            proc = None
             try:
+                proc = adapter.spawn(launch, state / "lane.log")
                 # The pane itself is the observable result of the entry point.
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
@@ -512,9 +516,11 @@ print(json.dumps(dict(version=1, nonce=request['nonce'], status='available', rea
                 else:
                     self.fail("no protected pane at the configured tmux endpoint")
             finally:
-                tmux.run("kill-server")
-                proc.terminate()
-                proc.wait(timeout=10)
+                try:
+                    private.close()
+                finally:
+                    if proc is not None:
+                        proc.wait(timeout=10)
 
     def test_headless_gate_reports_native_exec_and_preserves_supervisor_writes(self):
         with tempfile.TemporaryDirectory() as path:
@@ -644,6 +650,7 @@ print(json.dumps(dict(version=1, nonce=request['nonce'], status='available', rea
             sentinel = state / "sentinel"
             sentinel.touch()
             server = root / "tmux.sock"
+            private = PrivateTmux(self, socket=server)
             tmux = Tmux([binary, "-S", str(server), "-f", "/dev/null"])
             policy = lane_write_policy.LaneWritePolicy(
                 lane_write_policy.profile([state], control_sockets=[server]), sentinel
@@ -679,7 +686,7 @@ os.execl('/bin/sleep', 'sleep', '120')
                 self.assertFalse((state / "lane.env").exists())
                 self.assertEqual(0o600, driver.events.stat().st_mode & 0o777)
             finally:
-                tmux.run("kill-server")
+                private.close()
 
     def test_driver_starts_confined_session_and_window_and_refuses_unconfined_pane(self):
         binary = check_tmux(self)
@@ -690,6 +697,7 @@ os.execl('/bin/sleep', 'sleep', '120')
             sentinel = state / "sentinel"
             sentinel.write_text("fixture")
             server = root / "tmux.sock"
+            private = PrivateTmux(self, socket=server)
             policy = lane_write_policy.LaneWritePolicy(
                 lane_write_policy.profile([state], control_sockets=[server]), sentinel
             )
@@ -772,4 +780,4 @@ os.execl('/bin/sleep', 'sleep', '120')
                 self.assertEqual(read_delivery(state, resumed.key), journal)
                 self.assertEqual("fixture", sentinel.read_text())
             finally:
-                tmux.run("kill-server")
+                private.close()

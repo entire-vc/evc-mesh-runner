@@ -32,7 +32,7 @@ from mesh_runner import supervisor_provenance as provenance
 from mesh_runner.config import ConfigError, load
 from mesh_runner.store import Store
 from test_interactive import FAKE_HARNESS
-from tmux_support import check_tmux
+from tmux_support import PrivateTmux, check_tmux
 
 SOURCE = Path(guard.__file__).resolve().parents[2]
 
@@ -40,6 +40,7 @@ SOURCE = Path(guard.__file__).resolve().parents[2]
 class LaunchGuard(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.release = self.root / 'release'
         shutil.copytree(SOURCE / 'src', self.release / 'src', ignore=shutil.ignore_patterns('__pycache__'))
@@ -58,7 +59,6 @@ class LaunchGuard(unittest.TestCase):
                 p.stdout.close()
             if p.stderr:
                 p.stderr.close()
-        self.tmp.cleanup()
 
     def command(self, release=None, *extra):
         return [sys.executable, str(self.program), '--target-release', str(release or self.release),
@@ -972,10 +972,9 @@ _fixture_rendezvous.peer_identity = _synthetic_peer_identity
                           f'binary="{native}"\nprofile_dir="{profile}"\nkey_file="{key}"\npaused=true\n'
                           f'[agents.env]\nCLAUDE_CONFIG_DIR="{profile}"\nFAKE_ROOT="{profile}"\n'
                           f'FAKE_KIND="claude"\nFAKE_REPLY="reply from {name}"\n')
+        PrivateTmux(self, socket=self.state / 'tmux')
         child, _, _, _, _ = self.start_operator_fixture(
             operator_uid=0, dispatch_admission=dispatch, tls_cert=cert, inventory=inventory)
-        self.addCleanup(subprocess.run, [tmux, '-S', str(self.state / 'tmux'), 'kill-server'],
-                        capture_output=True, timeout=5)
         log_path = self.state / 'services/chat.log'
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and child.poll() is None:

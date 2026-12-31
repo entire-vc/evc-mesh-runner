@@ -75,6 +75,38 @@ class MergeLinkMesh(FakeMesh):
 
 
 class ShipBench(MergeBench):
+    def setUp(self):
+        super().setUp()
+        gate = self.gate_dir / "glab-merge"
+        # mock: external boundary — exercise the real command dispatch without the live merge gate.
+        gate.write_text(fr"""#!{sys.executable}
+import os, pathlib, sys
+iid, project, pin, sha, *options = sys.argv[1:]
+assert pin == "--expected-sha"
+assert {{"--use-lead-accept", "--gate"}}.issubset(options)
+root = pathlib.Path(__file__).parent
+if "--check-only" in options:
+    with (root / "review-checks.log").open("a") as out:
+        print(iid, project, sha, file=out)
+    result = root / "review-check.txt"
+    if result.exists():
+        rc, message = result.read_text().split("\n", 1)
+        print(message)
+        sys.exit(int(rc))
+    sys.exit(0)
+os.execv(sys.executable, [sys.executable, str(root / "gate.py"), iid, project, sha])
+""")
+        gate.chmod(0o755)
+        self.cfg.merge_command = ("./glab-merge", "{iid}", "{project}", "--expected-sha", "{sha}",
+                                  "--use-lead-accept", "--gate")
+
+    def review_check(self, rc, message):
+        (self.gate_dir / "review-check.txt").write_text(f"{rc}\n{message}")
+
+    def review_checks(self):
+        path = self.gate_dir / "review-checks.log"
+        return path.read_text().splitlines() if path.exists() else []
+
     def flow(self, links=None, rows=None, *, scoped=False):
         """The author's work turn ended in review; nobody has answered yet."""
         t = task(1)
@@ -236,6 +268,7 @@ class ShipMergeWait(ShipBench):
         self.verdict(r, t)
         a = self.parked(r)
         self.assertEqual(len(mesh.declared), 1)
+        self.assertEqual(self.review_checks(), [f"56 {PROJECT} {SHA}"])
         tid, body, row = mesh.declared[0]
         self.assertEqual(tid, t["id"])
         self.assertEqual({k: body[k] for k in ("on", "project_path", "mr_iid", "after_sha", "session_id")},
@@ -894,6 +927,45 @@ class ExternalHandBack(ShipBench):
         r.ship_due.add([self.agent.name], t["id"])
         r._ship_due_pass()
         self.assert_external_merge(r, t, mesh)
+
+    def test_mesh_fallback_reviewer_without_official_route_does_not_declare_wait(self):
+        r, t, mesh, gl = self.flow_from_external_author(joint_verdict=True)
+        gl.mr_rows[TARGET]["reviewers"] = []
+        self.review_check(2, "ОТКАЗ: HOLD — lead-accept: no structured review verdict to accept")
+
+        with self.assertLogs("mesh_runner", level="INFO") as logs:
+            self.assertFalse(r._ship_merge_wait(t, "work"))
+
+        self.assertIn("no structured review verdict to accept", "\n".join(logs.output))
+        self.assertEqual(self.review_checks(), [f"56 {PROJECT} {SHA}"])
+        self.assertFalse(getattr(mesh, "declared", []))
+        self.assertEqual(self.runs(), [])
+        self.assertFalse(r._ship_merge_wait(t, "work"))          # same verdict is used once
+        self.assertEqual(self.review_checks(), [f"56 {PROJECT} {SHA}"])
+
+    def test_other_admissible_review_evidence_can_queue_ci(self):
+        r, t, mesh, gl = self.flow_from_external_author(joint_verdict=True)
+        gl.mr_rows[TARGET]["reviewers"] = []
+        self.review_check(3, f"⏳ WAIT pipeline:{PROJECT}#10")
+
+        self.assertTrue(r._ship_merge_wait(t, "work"))
+        self.assertEqual(self.review_checks(), [f"56 {PROJECT} {SHA}"])
+        self.assert_external_merge(r, t, mesh)
+
+    def test_head_moving_during_the_read_only_check_prevents_declaration(self):
+        r, t, mesh, gl = self.flow_from_external_author(joint_verdict=True)
+        get_mr = gl.get_mr
+
+        # mock: external boundary — GitLab advances the source while the gate is checking it.
+        def get_moved_mr(target):
+            row = get_mr(target)
+            return {**row, "sha": OTHER} if self.review_checks() else row
+
+        gl.get_mr = get_moved_mr
+        self.assertFalse(r._ship_merge_wait(t, "work"))
+        self.assertEqual(self.review_checks(), [f"56 {PROJECT} {SHA}"])
+        self.assertFalse(getattr(mesh, "declared", []))
+        self.assertEqual(self.runs(), [])
 
     def test_external_ship_can_be_in_the_typed_handoff_itself(self):
         r, t, mesh, _ = self.flow_from_external_author(joint_verdict=True)

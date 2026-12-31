@@ -40,20 +40,22 @@ def check_tmux(testcase):
 
 class PrivateTmux:
     """Keep cleanup outside the test process so a timeout or SIGKILL cannot strand a server."""
-    def __init__(self, case):
+    def __init__(self, case, *, socket=None):
         # A long TMPDIR can exceed sockaddr_un on macOS.
         self.tmp = tempfile.TemporaryDirectory(dir="/tmp")
         case.addCleanup(self.tmp.cleanup)
-        self.socket = Path(self.tmp.name) / "tmux.sock"
+        self.directory = Path(self.tmp.name)
+        self.socket = self.directory / "tmux.sock" if socket is None else Path(socket)
         self.guard = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), str(os.getpid()), TMUX, str(self.socket)],
+            [sys.executable, str(Path(__file__).resolve()), str(os.getpid()), check_tmux(case),
+             str(self.socket), str(self.directory)],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True)
         case.addCleanup(self.close)
 
     def close(self):
         if not self.guard.stdin.closed:
             self.guard.stdin.close()
-            if self.guard.wait(timeout=10):
+            if self.guard.wait(timeout=15):
                 raise RuntimeError("private tmux cleanup failed")
 
     def track(self, pid, *, group=True):
@@ -63,30 +65,42 @@ class PrivateTmux:
         stamp = proc_stamp(pid)
         if stamp:
             kind = "group" if group else "controller"
-            (self.socket.parent / f"{kind}-{pid}").write_text(stamp)
+            (self.directory / f"{kind}-{pid}").write_text(stamp)
 
 
-def _guard(owner, tmux, socket):
+def _guard(owner, tmux, socket, directory):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from mesh_runner.adapters.base import group_alive, interrupt_group, proc_stamp
 
     # A forked crash fixture may still have the pipe open when its parent dies.
     while os.getppid() == owner and not select.select([sys.stdin], [], [], 0.25)[0]:
         pass
+    command = [tmux, "-S", str(socket)]
     try:
-        for path in socket.parent.glob("controller-*"):
+        for path in directory.glob("controller-*"):
             pid = int(path.name.split("-")[1])
-            if proc_stamp(pid) == path.read_text():
+            stamp = path.read_text()
+            if stamp and proc_stamp(pid) == stamp:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-        for path in socket.parent.glob("group-*"):
-            pid = int(path.name.split("-")[1])
-            if group_alive(pid, path.read_text()):
+        groups = {int(path.name.split("-")[1]): path.read_text()
+                  for path in directory.glob("group-*")}
+        # A pane can ignore the hangup sent by kill-server. Collect its group while
+        # the socket still resolves, and terminate it along with standalone drivers.
+        panes = subprocess.run([*command, "list-panes", "-a", "-F", "#{pane_pid}"],
+                               capture_output=True, text=True, timeout=5)
+        for pid in map(int, panes.stdout.split()):
+            groups.setdefault(pid, proc_stamp(pid))
+        for pid, stamp in groups.items():
+            if stamp and group_alive(pid, stamp):
                 interrupt_group(pid, signal.SIGKILL)
     finally:
-        subprocess.run([tmux, "-S", str(socket), "kill-server"], capture_output=True, timeout=5)
-        shutil.rmtree(socket.parent, ignore_errors=True)
+        try:
+            subprocess.run([*command, "kill-server"], capture_output=True, timeout=5)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 def needs_tmux(obj):
@@ -113,4 +127,4 @@ def needs_tmux(obj):
 
 
 if __name__ == "__main__":
-    _guard(int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
+    _guard(int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))

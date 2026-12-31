@@ -1,3 +1,9 @@
+## 0.2.289 — 2026-12-30
+
+- Check the merge gate's review evidence for the pinned HEAD before automatically declaring a merge wait after SHIP. Log the gate's refusal and start the author's usual session when the read-only check cannot admit the HEAD.
+- **Clean up isolated tmux servers when tests fail or time out.** The test fixtures also terminate
+  their pane process groups so fixture commands cannot keep running after the suite exits.
+
 ## 0.2.288 — 2026-12-29
 
 - **ACP tasks can start again after review.** A returning task opens a fresh ACP session for the new attempt and includes recent comments in the prompt. Resuming within an attempt still requires a verified receipt for the previous turn.

@@ -68,6 +68,31 @@ def render_argv(command: tuple[str, ...], target: str, sha: str) -> list[str]:
     return argv
 
 
+def review_check_argv(command: tuple[str, ...], target: str, sha: str) -> list[str]:
+    """Only call a gate whose argv supports a side-effect-free check of this exact HEAD."""
+    argv = render_argv(command, target, sha)
+    project, iid = target.rsplit("!", 1)
+    if (not argv or Path(argv[0]).name != "glab-merge"
+            or argv[1:5] != [iid, project, "--expected-sha", sha]
+            or set(argv[5:]) - {"--gate", "--use-lead-accept", "--no-label", "--no-squash"}):
+        return []
+    return [*argv, "--check-only"]
+
+
+def review_check_refusal(result: tuple[int, str]) -> str:
+    """The check-only gate returns 3 for queued CI, job play/retry or target sync."""
+    rc, tail = result
+    if rc in (0, 3):
+        return ""
+    # A terminal CI failure reported here is downstream of review admission.
+    # Let the normal gate recheck it and hand the author its result.
+    lines = tail.splitlines()
+    if rc == 1 and lines and lines[-1].startswith("ОТКАЗ: CI-гейт держит: "):
+        return ""
+    refusal = next((line for line in reversed(lines) if line.startswith("ОТКАЗ: ")), "")
+    return refusal[:400] or f"read-only merge gate check failed (exit {rc})"
+
+
 def run(argv: list[str], env: dict[str, str], *, cwd: Path | None, timeout_minutes: float,
         write_policy: LaneWritePolicy | None) -> tuple[int, str]:
     """(exit code, last lines of stdout+stderr in order); -1 = could not run or timed out.

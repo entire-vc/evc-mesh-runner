@@ -14,7 +14,7 @@ from pathlib import Path
 from mesh_runner import delivery_recovery, interactive
 from mesh_runner.adapters.base import read_events
 from mesh_runner.adapters.codex import CodexAdapter
-from tmux_support import needs_tmux
+from tmux_support import TMUX, PrivateTmux, needs_tmux
 
 PROMPT = "Task #0f1e2d3c: continue the card.\nUse only these physical paths: [\"/w/slot-1\"]."
 REFUSED = {"message": '{"type":"error","status":400,"error":{"type":"invalid_request_error",'
@@ -39,7 +39,7 @@ class CodexFailedTurn(unittest.TestCase):
         day.mkdir(parents=True)
         self.rollout = day / f"rollout-2026-11-11T01-26-38-{self.sid}.jsonl"
         self.log = self.root / "turn2.codex.jsonl"
-        self.tmux = interactive.Tmux(["tmux", "-L", "mr-test-" + uuid.uuid4().hex[:12]])
+        self.tmux = interactive.Tmux(TMUX, socket_path=PrivateTmux(self).socket)
         self.token = uuid.uuid4().hex
         self.sha = hashlib.sha256(PROMPT.encode()).hexdigest()
         self.intent = {"version": 1, "kind": "interactive", "harness": "codex", "token": self.token,
@@ -193,7 +193,6 @@ class CodexFailedTurn(unittest.TestCase):
             f"    Path({str(self.rollout)!r}).unlink(missing_ok=True)\n"
             "os.execvp(sys.argv[1], sys.argv[1:])\n")
         self.tmux = interactive.Tmux([sys.executable, str(wrapper), *self.tmux.cmd])
-        self.addCleanup(self.tmux.run, "kill-server")
         created = self.tmux.run("new-session", "-d", "-s", interactive.session_name("builder"),
                                 "-n", self.key, "sleep 30")
         self.assertEqual(created.returncode, 0, created.stderr)

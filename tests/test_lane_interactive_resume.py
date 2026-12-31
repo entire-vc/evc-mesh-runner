@@ -25,7 +25,7 @@ import test_lane_native as native_fixture
 from test_interactive import FAKE_HARNESS
 from test_workspace import make_repo
 from fakes import FakeMesh, task
-from tmux_support import TMUX, check_tmux
+from tmux_support import TMUX, PrivateTmux, check_tmux
 
 
 def fixture(anchor=None):
@@ -62,13 +62,11 @@ with open(os.path.join(root, "launches"), "a") as fh:
             binary = f.root / 'fixture-codex'
             binary.write_text('#!%s\n%s' % (sys.executable, native))
             binary.chmod(0o700)
-            self.socket = 'mr-transfer-%s-%s' % (os.getpid(), id(self))
+            self.socket = str(PrivateTmux(self).socket)
             tmux = f.root / 'fixture-tmux'
-            tmux.write_text('#!/bin/sh\nexec %s -L %s -f /dev/null "$@"\n' %
+            tmux.write_text('#!/bin/sh\nexec %s -S %s -f /dev/null "$@"\n' %
                             (shlex.quote(TMUX or 'tmux'), shlex.quote(self.socket)))
             tmux.chmod(0o700)
-            self.addCleanup(subprocess.run, [TMUX or 'tmux', '-L', self.socket, 'kill-server'],
-                            capture_output=True)
             self.agent.binary = str(binary)
             self.agent.repos = [f.repo]
             self.agent.env.update(FAKE_ROOT=str(f.root), FAKE_KIND='codex',

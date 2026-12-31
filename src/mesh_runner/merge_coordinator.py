@@ -901,6 +901,21 @@ class MergeCoordinator:
                     break                       # this card's newest verdict on the head
         return newest is not None and newest[1] == "SHIP"
 
+    def ship_review_refusal(self, target: str, head: str) -> str:
+        """Ask the configured gate to resolve review evidence before declaring a wait."""
+        r = self.runner
+        argv = merge_command_mod.review_check_argv(r.cfg.merge_command, target, head)
+        if not argv:
+            return "configured merge gate has no supported read-only check"
+        try:
+            env = r._fresh_env(reason="merge-gate")
+            result = merge_command_mod.run(argv, env, cwd=r.cfg.merge_command_cwd,
+                                           timeout_minutes=min(0.25, r.cfg.merge_timeout_minutes),
+                                           write_policy=r._lane_write_policy)
+        except Exception as exc:  # noqa: BLE001 - unavailable evidence goes to the author
+            return f"read-only merge gate check unavailable ({type(exc).__name__})"
+        return merge_command_mod.review_check_refusal(result)
+
     def ship_merge_wait(self, task: dict, mode: str = "review") -> bool:
         """A reviewer's SHIP verdict on the head of the card's one open merge request has reached the author:
         its next step is ``wait_for on=merge`` on that head, and the merge gate runs from a waiting attempt
@@ -1020,7 +1035,21 @@ class MergeCoordinator:
             if push is None:
                 return False
             evidence = {"verdict": verdict["id"], "handoff": handoff["id"], "push_event": push}
-        after = merge_order.carried_wait(r.mesh, tid, r.agent_id, f"{project}!{iid}")
+        target_ref = f"{project}!{iid}"
+        if refusal := self.ship_review_refusal(target_ref, head):
+            log.info("%s: #%s SHIP on %s @%s: no automatic merge wait: %s",
+                     r.agent.name, tid[:8], target_ref, head[:12], refusal)
+            r.store.mark(r.agent.name, tid, runner_env.SHIP_MERGE_MARK, signature)
+            return False
+        if r.paused():
+            return False                       # an operator may have paused the lane during the check
+        try:
+            fresh = GitLabReads(r).get_mr(target_ref)
+        except (GitLabDown, TargetUnreadable):
+            return False
+        if fresh.get("state") != "opened" or fresh.get("sha") != head or merge_blockers(fresh):
+            return False
+        after = merge_order.carried_wait(r.mesh, tid, r.agent_id, target_ref)
         if after is None:
             # the merge wait replaces the author's wait in Mesh: one not read is never replaced (and its
             # order never lost); the runner declares nothing and the verdict goes the ordinary way
