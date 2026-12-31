@@ -471,12 +471,19 @@ or (decision waits) is written by the addressee or carries an `Answer:`/`Decisio
 marker. A comment that opens with an FYI marker (`FYI`, `**FYI`, `[FYI]`, `fyi:`, or a first
 bold or heading line with `(FYI`) does not wake by authorship alone, so an `always_from`
 author's cross-posted note stays quiet unless it @-mentions the waiting agent. A person's
-comment always wakes, and so does any comment whose author kind the API does not state.
-`ask_human` waits are not filtered; card and merge waits still end on their own event (the
+comment always wakes on these comment-driven paths, and so does a comment whose author kind
+the API does not state. Card and merge waits still end on their own event (the
 awaited card closing or shipping, the MR merging or closing). A held-back comment is
 not lost: the session reads every comment since its previous turn when the wait ends for
 its own reason. Measured on one fleet over a week, such a wake ended in an unchanged
 re-declared wait in about a quarter of the cases.
+
+An active human gate keeps a blocking `ask_human` wait asleep until a person comments or the
+gate lifts. Operators can set `author_id` (an agent UUID) and `prefix` in
+`[runner.human_gate_return]` to recognize a producer's return of the current ask. This wakes
+the assigned ask owner once in its saved session on lanes whose start gate handles human
+admission (`human_gate_flag_holds = false`). The owner keeps control of the open human gate.
+A subsequent human reply or pending decision follows the ordinary start gate.
 
 A decision wait whose addressee has a request card still wakes on every comment the addressee
 writes on the waiting card, progress notes included. `decision_wake = "answer"` on one

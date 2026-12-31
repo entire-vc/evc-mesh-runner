@@ -1,3 +1,7 @@
+## 0.2.291 — 2026-12-31
+
+- **Resume a returned blocking ask.** A verified return of the current ask gives its owner one turn in the saved session and keeps the human gate active across restarts.
+
 ## 0.2.289 — 2026-12-30
 
 - Check the merge gate's review evidence for the pinned HEAD before automatically declaring a merge wait after SHIP. Log the gate's refusal and start the author's usual session when the read-only check cannot admit the HEAD.

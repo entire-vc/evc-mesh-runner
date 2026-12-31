@@ -21,6 +21,7 @@ from . import (
     card_wait_reconcile,
     deploy_inventory,
     gmail_watch,
+    human_gate_return,
     lifecycle_wait,
     marks,
     merge_job,
@@ -1517,6 +1518,7 @@ class WakeDispatcher:
                           if a.mode == "work" and wait.get("kind") == "blocking" else "")
         owner_event = f"pending owner decision {owner_decision}; human gate remains active" if owner_decision else ""
         event = merge_event or owner_event or cycle
+        returned_ask = None
         if not event:
             if wait.get("kind") == "merge":
                 event = self._call(
@@ -1538,6 +1540,12 @@ class WakeDispatcher:
                         comment_wake_always_from=r.cfg.comment_wake_always_from,
                         decision_wake=r.agent.decision_wake or r.cfg.decision_wake, merge_gate=r.merge_enabled,
                         foreign_mr=lambda target, row: self._call("_foreign_mr_card", self.foreign_mr_card, a, row, target))
+                if not event:
+                    returned_ask = human_gate_return.observe(r, a, task, wait, comments)
+                    if returned_ask:
+                        marker, comment = returned_ask
+                        wait[human_gate_return.MARK] = marker
+                        event = f"Blocking question returned to its owner; human gate remains active: {comment['body'][:300]}"
         negative = wait.pop("negative_observation", None)   # telemetry only, never persisted
         if wait.get("integration_blocked") and not expected_wait.get("integration_blocked"):
             r._comment(a.task_id, "⚠️ Integration blocked: GitLab observer unavailable. "
@@ -1578,6 +1586,13 @@ class WakeDispatcher:
             # CAS records nothing, and a signature told meanwhile by another writer does not wake
 
             def claim():
+                if returned_ask:
+                    key = human_gate_return.MARK
+                    prior = r.store.mark(a.agent, a.task_id, key)
+                    if prior and prior[0].partition("|")[0] == marker:
+                        return False
+                    receipt = f"{marker}|{comment['id']}|{a.id}|{a.turns}|{comment['created_at']}"
+                    r.store.mark(a.agent, a.task_id, key, receipt)
                 if cycle_sig and self._call("_claim_cycle", self.claim_cycle, a, cycle_sig) is not True:
                     return False
                 if card_delivery:
@@ -1593,7 +1608,7 @@ class WakeDispatcher:
                                        (delivery or action).get('result'))
                       if (met or action) and not card_delivery and not cycle else "")
             if r.life.to_ready(a, marks=marks_out, expect="waiting", expect_wait=expected_wait,
-                               validate=claim if cycle_sig or card_delivery else None,
+                               validate=claim if returned_ask or cycle_sig or card_delivery else None,
                                wait=wait,
                                wake_text=prompts.wake_prompt(task, event, detail)):
                 r.emit("wake", a, event=event[:200])
