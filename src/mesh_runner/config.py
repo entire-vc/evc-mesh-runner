@@ -267,6 +267,20 @@ def _alert_resolved_key_file(value) -> Path | None:
     return _explicit_absolute_path(value["key_file"], key)
 
 
+def _human_gate_return(value) -> tuple[str, str]:
+    if value is None:
+        return "", ""
+    key = "[runner.human_gate_return]"
+    if not isinstance(value, dict) or set(value) != {"author_id", "prefix"}:
+        raise ConfigError(f"{key} requires author_id and prefix")
+    author, prefix = value["author_id"], value["prefix"]
+    if not isinstance(author, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", author):
+        raise ConfigError(f"{key}.author_id must be a canonical agent UUID")
+    if not isinstance(prefix, str) or not prefix or prefix != prefix.strip() or "\n" in prefix or "\r" in prefix:
+        raise ConfigError(f"{key}.prefix must be a non-empty single-line comment prefix")
+    return author, prefix
+
+
 def _label_prefix(value) -> str:
     if value is None:
         return "verified-by:"
@@ -661,6 +675,9 @@ class RunnerConfig:
     # merging or closing, the pipeline finishing, the deadline).
     comment_wake: str = "all"
     comment_wake_always_from: list[str] = field(default_factory=list)
+    # A specific agent may return a live blocking ask to its owner without answering it.
+    human_gate_return_author_id: str = ""
+    human_gate_return_prefix: str = ""
     # What ends a decision wait that has a request card for its addressee. "any": every comment the
     # comment_wake mode lets through, so the addressee's progress notes on the waiting card wake it
     # (each one a full model turn). "answer": only an answer: the request card got a comment from
@@ -1343,6 +1360,7 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
     always_from = r.get("comment_wake_always_from", [])
     if not isinstance(always_from, list) or any(not isinstance(v, str) or not v.strip() for v in always_from):
         raise ConfigError("comment_wake_always_from must be a list of author names")
+    return_author, return_prefix = _human_gate_return(r.get("human_gate_return"))
     gl = raw.get("gitlab") or {}
     chat = raw.get("chat") or {}
     ext = raw.get("extension") or {}
@@ -1556,6 +1574,8 @@ def load(path: str | Path, *, source_raw: bytes | None = None) -> RunnerConfig:
         daily_start_cap=int(r.get("daily_start_cap", 0)),
         comment_wake=comment_wake,
         comment_wake_always_from=[v.strip() for v in always_from],
+        human_gate_return_author_id=return_author,
+        human_gate_return_prefix=return_prefix,
         max_compactions=int(r.get("max_compactions", 0)),
         agy_context_rotate_tokens=_agy_context_rotate_tokens(r.get("agy_context_rotate_tokens", 200_000)),
         context_rotate_tokens=_context_rotate_tokens(r.get("context_rotate_tokens", 200_000)),

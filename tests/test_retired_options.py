@@ -71,7 +71,7 @@ PROTOCOL_KEYS = frozenset(native_result_config.FIELDS)
 # Structured installation tables have their own validation and do not enter the scalar budget.
 INSTALLATION_TABLES = frozenset({
     "runtime_identity", "artifact_peer_admission", "bob_checkout_scope", "lane_write_boundary",
-    "isolated_operation", "alert_resolved",
+    "isolated_operation", "alert_resolved", "human_gate_return",
 })
 
 RECIPIENT = "66666666-7777-8888-9999-000000000000"
@@ -251,6 +251,21 @@ class RunnerOptions(Base):
             '[runner.alert_resolved]\nkey_file = "relative.key"',
             f'[runner.alert_resolved]\nkey_file = "{path.parent}/../alert-receipt.key"',
             f'[runner.alert_resolved]\nkey_file = "{path}"\nextra = true',
+        ):
+            with self.subTest(extra=extra), self.assertRaises(config_mod.ConfigError):
+                self.load(extra)
+
+    def test_human_gate_return_requires_a_trusted_author_and_literal_prefix(self):
+        cfg = self.load()
+        self.assertEqual((cfg.human_gate_return_author_id, cfg.human_gate_return_prefix), ("", ""))
+        cfg = self.load(f'[runner.human_gate_return]\nauthor_id = "{RECIPIENT}"\nprefix = "Returned:"')
+        self.assertEqual((cfg.human_gate_return_author_id, cfg.human_gate_return_prefix), (RECIPIENT, "Returned:"))
+        for extra in (
+            'human_gate_return = "Returned:"',
+            '[runner.human_gate_return]\nprefix = "Returned:"',
+            '[runner.human_gate_return]\nauthor_id = "label"\nprefix = "Returned:"',
+            f'[runner.human_gate_return]\nauthor_id = "{RECIPIENT}"\nprefix = ""',
+            f'[runner.human_gate_return]\nauthor_id = "{RECIPIENT}"\nprefix = "Return\\nfollow-up"',
         ):
             with self.subTest(extra=extra), self.assertRaises(config_mod.ConfigError):
                 self.load(extra)

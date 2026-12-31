@@ -4,7 +4,7 @@ import logging
 import sqlite3
 import time
 
-from . import access_recovery, delivery_resolution, ops_review, prechange_handoff
+from . import access_recovery, delivery_resolution, human_gate_return, ops_review, prechange_handoff
 from .adapters.neurohub import WORK_ELIGIBLE_VAR
 from .limit_routing import ReleasedAdmission
 from .mesh import MeshError
@@ -48,6 +48,9 @@ def run(self, phase: str, task_id: str, mode: str, attempt: Attempt | None = Non
     if phase in ("reserve", "admit", prechange_handoff.CHECK) and access_recovery.held(self.store, self.agent.name, task_id):
         self._gate_task_only = True
         return access_recovery.REASON, gate
+    if phase in ("reserve", "admit") and human_gate_return.hold(self, task_id, mode, attempt):
+        self._gate_task_only = True
+        return "waits for a human decision", gate
     quota_required = phase in ("reserve", "admit") and (require_capacity or self._quota_admission_required(attempt))
     prechange_status, prechange_reason = (
         self._prechange_task_status(task_id, mode)

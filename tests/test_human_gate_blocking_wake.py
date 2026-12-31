@@ -1,6 +1,7 @@
 """Blocking human-gate waits ignore agent/bot comments; held ready attempts publish stopped."""
 import datetime as dt
 import json
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -9,11 +10,13 @@ from mesh_runner.outcome import Outcome
 from mesh_runner.store import Attempt
 from mesh_runner.wake import check as wake_check
 from mesh_runner.workspace_scope import RECEIPT_KEY
-from fakes import FakeMesh, task, wait_time, write_replies
+from fakes import AGENT_ID, FakeMesh, FakeProfileAdapter, calls, next_turn, task, wait_time, write_replies
 from test_runner import Bench
 
 SINCE = "2026-10-18T00:00:00+00:00"
 NOW = dt.datetime(2026, 10, 18, 0, 5, tzinfo=dt.timezone.utc)
+RETURN_AUTHOR = "c0000001-0000-4000-8000-000000000001"
+RETURN_PREFIX = "↩ Access question returned (fixture):"
 
 
 def blocking_wait(**extra):
@@ -76,6 +79,151 @@ class BlockingHumanGateWake(unittest.TestCase):
         out = wake_check(None, None, None, {"human_gate": False}, w, "me", [], NOW)
         self.assertEqual(out, "the human gate was lifted")
         self.assertTrue(w.get("met"))
+
+
+class ReturnedGateLifecycle(Bench):
+    def reopen(self, runner):
+        self._runners.remove(runner)
+        runner.store.db.close()
+        resumed = self.runner(runner.mesh)
+        resumed.refresh_me()
+        return resumed
+
+    def prepared(self, case="returned"):
+        self.agent.harness = "codex"
+        self.agent.policy.human_gate = False
+        self.agent.inline_env["HOME"] = str(self.root)
+        self.adapter = FakeProfileAdapter(self.adapter.script, "fixture", native="codex")
+        self.cfg.human_gate_return_author_id = RETURN_AUTHOR
+        self.cfg.human_gate_return_prefix = RETURN_PREFIX
+        # mock: external boundary — record the gate phases without resolving production tasks.
+        start_gate = self.root / "start-gate.py"
+        self.gate_log = self.root / "gate.log"
+        start_gate.write_text(
+            "import os\n"
+            f"with open({str(self.gate_log)!r}, 'a') as log:\n"
+            "    print(os.environ['MESH_RUNNER_PHASE'], file=log)\n"
+        )
+        self.agent.start_gate_command = [sys.executable, str(start_gate)]
+        t = task(1, cat="in_progress", human_gate=True)
+        mesh = FakeMesh([t], max_concurrent=1)
+        marker = mesh.add_comment(t["id"], "Blocking question to the operator", at=dt.datetime.fromisoformat(SINCE))
+        marker["author_type"] = "agent"
+        if case != "ordinary-question":
+            author = RETURN_AUTHOR if case != "untrusted-return" else "peer"
+            body = RETURN_PREFIX + " follow the access card" if case != "ordinary-comment" else "Answer: proceed"
+            ret = mesh.add_comment(t["id"], body, author=author, at=NOW)
+            ret["author_type"] = "agent"
+        if case == "old-marker":
+            marker = mesh.add_comment(t["id"], "A new blocking question", at=NOW + dt.timedelta(seconds=1))
+            marker["author_type"] = "agent"
+        if case == "owner-replied":
+            mesh.add_comment(t["id"], "I saw the return", at=NOW + dt.timedelta(seconds=1))["author_type"] = "agent"
+        mesh.add_comment(t["id"], "Access team follow-up", author="access-team",
+                         at=NOW + dt.timedelta(seconds=2))["author_type"] = "agent"
+        gate = {"owner_agent_id": "peer" if case == "different-owner" else AGENT_ID,
+                "clear_path": "withdraw_marker", "decision_pending": False, "marker_comment_id": marker["id"]}
+        mesh.tasks[t["id"]]["human_gate_info"] = gate
+        r = self.runner(mesh)
+        r.refresh_me()
+        a = r.store.create(self.agent.name, t["id"], "codex")
+        paths = [str(r.pool.lease(a.id, "app"))]
+        r.store.update(a, state="waiting", turns=1, session_id="saved-session", workspaces=paths,
+                       wait=blocking_wait(fx=True, human_gate_ref="comment:" + marker["id"],
+                                          mesh_wait_id="wait-for-operator"))
+        r.store.mark(self.agent.name, t["id"], RECEIPT_KEY, json.dumps({"attempt": a.id, "scope": "workspace"}))
+        transcript = self.root / ".claude" / "projects" / "fixture" / "saved-session.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text("{}\n")
+        write_replies(self.replies, {t["id"][:8] + ":resume": next_turn("read the returned question")})
+        return r, t["id"], a.id, gate
+
+    def test_return_after_wait_resumes_saved_session_once_even_across_restart(self):
+        r, tid, aid, gate = self.prepared()
+        r = self.reopen(r)
+        r.check_wakes()
+        a = r.store.get(aid)
+        self.assertEqual(a.state, "ready")
+        self.assertFalse(a.wait.get("met"))
+        self.assertIn("returned", a.wake_text)
+        self.assertEqual([(t, w, result) for t, w, result, _ in r.mesh.resolved],
+                         [(tid, "wait-for-operator", "cancelled")])
+        r = self.reopen(r)
+        r.tick()
+        self.assertEqual(r.store.get(aid).state, "running", r.store.events(aid))
+        self.finish_turn(r)
+        r = self.reopen(r)
+        r.tick()
+        r.tick()
+        self.assertEqual([(c["resume"], c["sid"]) for c in calls(self.calls)], [(True, "saved-session")])
+        self.assertEqual(r.store.get(aid).turns, 2)
+        self.assertIs(r.mesh.tasks[tid]["human_gate"], True)
+        self.assertEqual(r.mesh.tasks[tid]["human_gate_info"], gate)
+        self.assertEqual(r.mesh.tasks[tid]["assignee_id"], AGENT_ID)
+
+    def test_human_answer_after_the_return_turn_reaches_external_gate(self):
+        r, tid, aid, gate = self.prepared()
+        r.check_wakes()
+        r.tick()
+        a = self.finish_turn(r)
+        r.life.to_waiting(a, wait=blocking_wait(since=(NOW + dt.timedelta(seconds=3)).isoformat(),
+                                               human_gate_ref="comment:" + gate["marker_comment_id"],
+                                               mesh_wait_id="later-operator-wait"))
+        r.mesh.add_comment(tid, "Operator answer", author="operator",
+                           at=NOW + dt.timedelta(seconds=4))["author_type"] = "user"
+        self.gate_log.write_text("")
+        r = self.reopen(r)
+        r.check_wakes()
+        a = r.store.get(aid)
+        self.assertEqual(a.state, "ready")
+        self.assertIn("operator commented: Operator answer", a.wake_text)
+        self.assertEqual([(t, w, result) for t, w, result, _ in r.mesh.resolved],
+                         [(tid, "wait-for-operator", "cancelled"), (tid, "later-operator-wait", "met")])
+        r.tick()
+        self.assertEqual(r.store.get(aid).state, "running", r.store.events(aid))
+        self.finish_turn(r)
+        phases = self.gate_log.read_text().splitlines()
+        self.assertEqual(phases[0], "reserve")
+        self.assertIn("admit", phases)
+        self.assertEqual([(c["resume"], c["sid"]) for c in calls(self.calls)], [(True, "saved-session")] * 2)
+        self.assertIs(r.mesh.tasks[tid]["human_gate"], True)
+
+    def test_pending_decision_without_marker_reaches_external_gate_after_return(self):
+        r, tid, aid, _ = self.prepared()
+        r.check_wakes()
+        r.tick()
+        self.finish_turn(r)
+        r.mesh.tasks[tid]["human_gate_info"] = {"decision_pending": True}
+        self.gate_log.write_text("")
+        r = self.reopen(r)
+        r.tick()
+        self.assertEqual(r.store.get(aid).state, "running", r.store.events(aid))
+        self.finish_turn(r)
+        phases = self.gate_log.read_text().splitlines()
+        self.assertEqual(phases[0], "reserve")
+        self.assertIn("admit", phases)
+
+    def test_only_trusted_return_of_current_unanswered_marker_wakes(self):
+        for case in ("ordinary-comment", "old-marker", "different-owner", "ordinary-question",
+                     "untrusted-return", "owner-replied"):
+            with self.subTest(case=case):
+                r, _, aid, _ = self.prepared(case)
+                r.check_wakes()
+                self.assertEqual(r.store.get(aid).state, "waiting")
+                self.assertEqual(r.store.get(aid).turns, 1)
+                self.assertFalse(getattr(r.mesh, "resolved", []))
+                r.life.to_completed(r.store.get(aid))
+                r.pool.release(aid)
+
+    def test_return_cannot_resume_after_gate_marker_changes_between_wake_and_admission(self):
+        r, tid, aid, _ = self.prepared()
+        r.check_wakes()
+        self.assertEqual(r.store.get(aid).state, "ready")
+        r.mesh.tasks[tid]["human_gate_info"]["marker_comment_id"] = "new-marker"
+        r = self.reopen(r)
+        r.tick()
+        self.assertEqual(r.store.get(aid).turns, 1)
+        self.assertEqual(calls(self.calls), [])
 
 
 class RuntimeStateResumeHold(unittest.TestCase):
