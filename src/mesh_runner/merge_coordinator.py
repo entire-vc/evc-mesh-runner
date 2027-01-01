@@ -341,6 +341,8 @@ class MergeCoordinator:
     def merge_result(self, a: Attempt, wait: dict, m: dict, mr: dict, result: tuple[int, str]) -> str:
         rc, tail = result
         if m.get("job_trigger"):
+            if rc != 0:
+                m["gate_failed"] = True
             # One source event buys one gate invocation, never a delayed CI retry, a
             # rights handoff or a second dispatch after restart.
             return (self._call("_merge_job_finished", self.merge_job_finished, a, wait, mr, result)
@@ -363,7 +365,12 @@ class MergeCoordinator:
             return ""                          # queued behind other work: nothing for a model to do
         rights = MERGE_RIGHTS.match(last)
         if rights and rc != 0 and rights["target"] == wait["target"]:
-            return self._call("_merge_to_lead", self.merge_to_lead, a, wait, m, result)
+            event = self._call("_merge_to_lead", self.merge_to_lead, a, wait, m, result)
+            if event:
+                m["gate_failed"] = True
+            return event
+        # A terminal result on an open MR must reach the resumed ACP turn with its wait pin.
+        m["gate_failed"] = True
         if rc != 0 and merge_404(tail, wait["target"].rsplit("!", 1)[1]):
             return self._call("_merge_no_access", self.merge_no_access, a, wait, m, result)
         state = "is still open" if rc == 0 else f"failed (exit {rc})"
@@ -630,6 +637,7 @@ class MergeCoordinator:
         except Exception as e:                 # noqa: BLE001 - the lane's identity could not be built
             m["env_errors"] = int(m.get("env_errors", 0)) + 1
             if m["env_errors"] >= runner_env.MERGE_ENV_RETRIES:
+                m["gate_failed"] = True
                 return f"cannot run the merge gate for MR {wait['target']}: {str(e)[:200]}"
             return ""
         m.pop("env_errors", None)

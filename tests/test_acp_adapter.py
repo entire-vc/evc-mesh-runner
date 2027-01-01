@@ -111,7 +111,8 @@ sys.exit(0 if status == "passed" else 1)
             gitlab = FakeGitLab()
             gitlab.base_url = f"http://127.0.0.1:{server.server_port}"
             self.cfg.gitlab_url = gitlab.base_url
-            self.cfg.merge_command = ("fixture-merge-gate",)
+            # mock: external boundary — a merge gate failing before it can call GitLab.
+            self.cfg.merge_command = (sys.executable, "-c", "raise FileNotFoundError('glab')")
             self.agent.gitlab_username = "publisher"
             self.agent.acp = replace(self.agent.acp, mesh_checkout_fence=True, gitlab_publish=True)
             project = repo_access.card_identity(gitlab.base_url, "g/app")
@@ -186,10 +187,44 @@ sys.exit(0 if status == "passed" else 1)
         ])
         call, = self.calls_made()
         self.assertFalse(call["can_publish"])
-        self.assertIn(f"wait_for on=merge project_path=g/app mr_iid=56 after_sha={head}", call["prompt"])
+        self.assertIn(f"`wait_for on=merge project_path=g/app mr_iid=56 after_sha={head}`", call["prompt"])
+        self.assertIn("Do not send `until`, `after_status`, or `vcs_link_id`.", call["prompt"])
         self.assertIn("Do not edit, publish, or call finish_task to=review", call["prompt"])
         self.assertEqual(runner.gitlab.get_mr("g/app!56")["state"], "opened")
         self.assertEqual(attempt.turns, 1)
+
+    def test_acp_gate_failure_wake_preserves_ship_without_rearming_merge(self):
+        head = "e" * 40
+        runner, attempt = self.start_lane("passed", review=[(REVIEWER, "SHIP", head)])
+        self.assertTrue(runner._reconcile_interactive_prompt(attempt))
+        since = dt.datetime.now(dt.timezone.utc).isoformat()
+        runner.store.update(attempt, state="waiting", pid=0, stamp="", wait={
+            "kind": "merge", "target": "g/app!56", "merge": {"sha": head},
+            "since": since, "started": since,
+        })
+        waiting = runner.store.get(attempt.id)
+        runner._wake_one(waiting)
+        gate = runner._merge_jobs[attempt.id]
+        gate["thread"].join(timeout=10)
+        runner._wake_one(runner.store.get(attempt.id))
+        ready = runner.store.get(attempt.id)
+        self.assertEqual(ready.state, "ready")
+        self.assertIn("the merge gate for MR g/app!56 failed (exit 1)", ready.wake_text)
+
+        runner.resume_ready(1)
+        current = runner.store.get(attempt.id)
+        self.assertIn(attempt.id, runner.procs, (current.state, current.note))
+        runner.procs[attempt.id].wait(timeout=10)
+        first, resumed = self.calls_made()
+        merge_call = f"`wait_for on=merge project_path=g/app mr_iid=56 after_sha={head}`"
+        self.assertIn(merge_call, first["prompt"])
+        self.assertEqual(resumed["turn"], 2)
+        self.assertFalse(resumed["can_publish"])
+        self.assertNotIn("Call `wait_for on=merge", resumed["prompt"])
+        self.assertIn("The merge gate failed on this head.", resumed["prompt"])
+        self.assertIn("Preserve the reviewed MR and its approved head.", resumed["prompt"])
+        self.assertIn("kind:ops", resumed["prompt"])
+        self.assertIn("hand_off", resumed["prompt"])
 
     def test_acp_keeps_publication_after_an_independent_rejection_of_the_same_head(self):
         head = "e" * 40
