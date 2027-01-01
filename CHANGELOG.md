@@ -1,3 +1,7 @@
+## 0.2.296 — 2027-01-01
+
+- Preserve reviewed GitLab merge requests on ACP wakes after merge gate failures and direct the agent to resolve the blocker before retrying. The merge wait prompt now names the exact target fields.
+
 ## 0.2.295 — 2027-01-01
 
 - **Transfer and return a waiting Codex lane across hosts.** Binding version 3

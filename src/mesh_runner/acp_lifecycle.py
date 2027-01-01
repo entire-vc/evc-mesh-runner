@@ -95,10 +95,17 @@ def publication_guard(runner, attempt, publication: acp_bridge.GitLabPublishTarg
     blockers = ["locked state"] if mr.get("state") == "locked" else merge_blockers(mr)
     if blockers:
         return f"{message} Resolve the MR's {', '.join(blockers)} before merging."
+    wait = attempt.wait
+    merge = wait.get("merge") or {}
+    if wait.get("kind") == "merge" and wait.get("target") == target and merge.get("sha") == head and merge.get("gate_failed"):
+        return (f"{message} The merge gate failed on this head. Reuse or file a `kind:ops` blocker "
+                "with the owner, or use `hand_off` when appropriate. Do not retry the merge wait "
+                "until the cause is resolved.")
     if not runner.merge_enabled:
         return f"{message} Report that the runner's merge gate is unavailable."
     project, _, iid = target.rpartition("!")
-    return f"{message} Call `wait_for on=merge project_path={project} mr_iid={iid} after_sha={head}`."
+    return (f"{message} Call `wait_for on=merge project_path={project} mr_iid={iid} after_sha={head}` "
+            "with only those target fields. Do not send `until`, `after_status`, or `vcs_link_id`.")
 
 
 def review_wake(runner, attempt, task, wait: dict, comments: list[dict]) -> str:
