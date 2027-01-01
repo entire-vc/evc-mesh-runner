@@ -195,13 +195,13 @@ class AcceptedWaitsAreNeutral(LoopBench):
 
 
 class ProgressIsNeverStopped(LoopBench):
-    def test_nexts_that_change_the_worktree_are_never_a_loop(self):
+    def test_worktree_changes_prevent_an_idle_loop_below_the_hard_cap(self):
         r = self.start(next_turn())
         counter = iter(range(1000))
         r._work_digest = lambda a: str(next(counter))
-        self.settle_all(r)                    # only max_turns ends it
-        self.assertGreaterEqual(self.turns(), 50)
+        self.assertEqual(self.next_turns(r, 12), 12)
         self.assertEqual(self.looped(), [])
+        self.assertFalse(any("TURN CAP" in body for body in self.bodies()))
 
     def test_many_waits_on_different_things_are_never_a_loop(self):
         r = self.start(wait_time(why="soak round 0"))

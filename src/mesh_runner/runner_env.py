@@ -42,6 +42,8 @@ GATE_RELEASE_PENDING = "gate_release_pending"   # store mark: a gate reservation
 GATE_RELEASE_WARN = 24 * 3600           # legacy constant kept for compatibility
 GATE_RELEASE_MAX_RETRIES = 10           # bounded retries before escalating and stopping the retry loop
 TURN_CAP_WINDOW = 10                # turn cap: how many recent outcomes are looked at for progress
+MAX_CONSECUTIVE_NEXT = 24
+NEXT_STREAK_CAP = "next streak"
 CAP_WAIT = "cap_wait"                # store mark: a capped task waiting for new input
 # store mark: the UTC day a RUNNER GAVE UP with nobody above this agent started the card again in a fresh session
 GAVE_UP_REFED = "gave_up_refed"

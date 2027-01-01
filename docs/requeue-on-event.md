@@ -6,13 +6,14 @@ starts again when something new reaches it, or on another agent that is free.
 ## Caps
 
 START CAP (`daily_start_cap` starts of one task by one agent per UTC day), TURN CAP
-(`daily_next_budget`, `daily_wait_budget`, `daily_step_budget`), LOOP (6
+(`daily_next_budget`, `daily_wait_budget`, `daily_step_budget`, or 24 consecutive
+`continue_next` outcomes), LOOP (6
 consecutive turns without progress; see the README) and COMPACTION CAP
 (`max_compactions`) no longer hand the task to the lead or keep it until tomorrow:
 
 1. The task moves to the project's `todo` status, the assignee stays, `start_after` is cleared
    (compare-clear; one that will not clear, a person's date or a card that keeps changing, is retried per
-   tick or left in place, and never sends the task up) and no backoff is set. The attempt note is `cap: requeued (<start cap|turn budget|loop|compaction cap>)`
+   tick or left in place, and never sends the task up) and no backoff is set. The attempt note is `cap: requeued (<start cap|turn budget|next streak|loop|compaction cap>)`
    (a START CAP has no attempt, so the runner writes a closed row of its own for the audit) and
    an event `cap` goes to `events.jsonl`. One comment per cap event says where the task is and
    what restarts it.
@@ -30,6 +31,9 @@ consecutive turns without progress; see the README) and COMPACTION CAP
    cap is not applied to that one start. The same fingerprint never starts twice. A fingerprint that
    cannot be read counts as unchanged. Because the day's counters still stand, a task that is
    capped again after its new start waits for the next change.
+   The consecutive `continue_next` count belongs to the task and agent. It spans sessions
+   and UTC days, includes turns with worktree changes, and resets on another recorded
+   outcome. A hold from this limit requires fresh input even for an agent without a lead.
 4. **Peers.** If another agent of the same pool is configured, not paused (`paused = true` or
    a token under `<state_dir>/pause.d/<Agent>/`, see `docs/operator-pause.md`), serves the task's project and policy, has a free slot, has not hit
    the cap on this task itself and is not itself waiting for input on it, the task is assigned to it
@@ -47,8 +51,8 @@ consecutive turns without progress; see the README) and COMPACTION CAP
    comment or the next UTC day.
 
 When the requeue cannot be done safely (the inputs are unreadable, or Mesh refuses the move to
-`todo`) the cap takes the older path: the task goes to the lead, or stays with the agent until the
-next UTC day when nobody can take it.
+`todo`) the cap takes the older path: the task goes to the lead, or stays with the agent when
+nobody can take it. LOOP and consecutive `continue_next` caps then wait for a comment.
 
 ### What counts toward `daily_start_cap`
 

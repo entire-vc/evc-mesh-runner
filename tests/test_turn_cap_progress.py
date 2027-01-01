@@ -120,6 +120,21 @@ class Continue(TurnCapBench):
         self.assertTrue(a.note.startswith("turn cap: continued in a fresh session"), a.note)
         self.assertEqual(mesh.tasks[t["id"]]["assignee_id"], AGENT_ID)
 
+    def test_an_existing_session_at_the_next_streak_cap_does_not_restart(self):
+        t = task(1, cat="in_progress")
+        mesh = FakeMesh([t], max_concurrent=1)
+        r = self.runner(mesh)
+        a = self.capped(r, t, ["next"] * 24)
+        self.assertEqual(a.note, "cap: requeued (next streak)")
+        self.assertIn("24 consecutive continue_next", self.bodies(mesh, t)[0])
+
+    def test_a_wait_breaks_the_next_streak(self):
+        t = task(1, cat="in_progress")
+        mesh = FakeMesh([t], max_concurrent=1)
+        r = self.runner(mesh)
+        a = self.capped(r, t, ["next"] * 23 + ["wait"] + ["next"] * 3)
+        self.assertTrue(a.note.startswith("turn cap: continued in a fresh session"), a.note)
+
     def test_a_review_attempt_is_capped_at_settle_before_the_outcome_is_read(self):
         """Only a work attempt has its cap moved to the resume; a review is stopped when the turn settles."""
         t = task(1, cat="review")

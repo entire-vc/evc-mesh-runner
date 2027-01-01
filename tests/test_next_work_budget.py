@@ -1,10 +1,12 @@
-"""A NEXT after which the leased worktree changed did work: it is not charged to daily_next_budget."""
+"""Worktree changes earn daily budget credit without extending a consecutive NEXT streak."""
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from fakes import AGENT_ID, FakeMesh, task, write_replies, next_turn
+from mesh_runner.runner import CAP_WAIT
 from test_requeue_on_cap import CapBench
 
 
@@ -52,6 +54,39 @@ class UnknownDigest(NextWorkBudget):
                 break
             r.tick()
         self.assertTrue(any("TURN CAP" in b for b in self.bodies(mesh, t)))
+
+
+class HardNextCap(CapBench):
+    def test_micro_edits_hit_the_hard_cap_across_fresh_sessions(self):
+        t = task(1)
+        mesh = FakeMesh([t], max_concurrent=1)
+        self.cfg.daily_next_budget = 100000
+        self.cfg.max_turns = 10
+        self.cfg.daily_start_cap = 4
+        write_replies(self.replies, {t["id"][:8]: next_turn("one more edit")})
+        r = self.runner(mesh)
+        for turn in range(1, 31):
+            r.tick()
+            running = r.store.open_for_task(self.agent.name, t["id"])
+            self.assertIsNotNone(running)
+            self.assertEqual(running.state, "running")
+            Path(running.workspaces[0], "README").write_text(f"Micro edit {turn}\n")
+            self.finish_turn(r)
+            if r.store.open_for_task(self.agent.name, t["id"]) is None:
+                break
+
+        self.assertEqual(turn, 24)
+        attempts = r.store.on_task(t["id"])
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(sum(kind == "next_work" for a in attempts for _, kind, _ in r.store.events(a.id)), 24)
+        self.assertEqual(r.store.outcomes_today(self.agent.name, t["id"])["next"], 0)
+        self.assertTrue(any("TURN CAP" in b and "24 consecutive" in b for b in self.bodies(mesh, t)))
+        self.assertEqual(mesh.tasks[t["id"]]["assignee_id"], AGENT_ID)
+        record = json.loads(r.store.mark(self.agent.name, t["id"], CAP_WAIT)[0])
+        record["at"] = "2000-01-01T00:00:00Z"
+        r.store.mark(self.agent.name, t["id"], CAP_WAIT, json.dumps(record))
+        r.tick()
+        self.assertIsNone(r.store.open_for_task(self.agent.name, t["id"]))
 
 
 class WorkDigest(CapBench):
