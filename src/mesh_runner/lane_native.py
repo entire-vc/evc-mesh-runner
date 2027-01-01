@@ -8,17 +8,17 @@ from __future__ import annotations
 
 import base64
 import binascii
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import uuid
 
-from .auth import codex_profile_id
-from .lane_capsule import (_LIMIT, _constant, _current, _directory, _hex, _pairs,
+from .lane_capsule import (bound_profile, _LIMIT, _constant, _current, _directory, _hex, _pairs,
                            _publish_private, _read_private, _scope, _uuid, validate_binding)
 from .lane_transfer import Refused, fence_record
 
@@ -36,13 +36,19 @@ def _encode(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
 
 
-def _manifest(manifest: dict, snapshot: dict) -> None:
+def binary_pin(binding: dict) -> str:
+    return binding['harness'] + '_sha256'
+
+
+def _manifest(manifest: dict, snapshot: dict, binding: dict) -> None:
+    pin = binary_pin(binding)
+    version = 2 if binding['harness'] == 'agy' else 1
     if (not isinstance(manifest, dict)
-            or set(manifest) != {'version', 'cli_version', 'codex_sha256', 'metadata_sha256', 'files'}
-            or type(manifest['version']) is not int or manifest['version'] != 1
+            or set(manifest) != {'version', 'cli_version', pin, 'metadata_sha256', 'files'}
+            or type(manifest['version']) is not int or manifest['version'] != version
             or not isinstance(manifest['cli_version'], str)
             or not re.fullmatch(r'[0-9][A-Za-z0-9.+-]{0,127}', manifest['cli_version'])
-            or not _hex(manifest['codex_sha256'], 64)
+            or not _hex(manifest[pin], 64)
             or not _hex(manifest['metadata_sha256'], 64)):
         raise Refused('invalid_native_manifest')
     files = manifest['files']
@@ -63,7 +69,10 @@ def _manifest(manifest: dict, snapshot: dict) -> None:
             raise Refused('native_session_scope_mismatch')
         pattern = (r'sessions/[0-9]{4}/[0-9]{2}/[0-9]{2}/rollout-[0-9T:.-]+-'
                    + re.escape(row['session_id']) + r'\.jsonl')
-        if not re.fullmatch(pattern, row['path']):
+        if binding['harness'] == 'agy':
+            if row['path'] != f"antigravity-cli/conversations/{row['session_id']}.db":
+                raise Refused('invalid_native_conversation_path')
+        elif not re.fullmatch(pattern, row['path']):
             raise Refused('invalid_native_rollout_path')
         seen.add(row['attempt'])
         paths.add(row['path'])
@@ -103,7 +112,18 @@ def _parent(root: Path, relative: str, *, create: bool = False, private: bool = 
             os.close(fd)
 
 
+def _no_sidecars(fd: int, name: str) -> None:
+    if name.endswith('.db'):
+        for suffix in ('-wal', '-shm', '-journal'):
+            try:
+                os.stat(name + suffix, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise Refused('native_conversation_sidecar_present')
+
+
 def _read(fd: int, name: str, *, private: bool = False) -> bytes:
+    _no_sidecars(fd, name)
     try:
         file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except OSError:
@@ -120,12 +140,53 @@ def _read(fd: int, name: str, *, private: bool = False) -> bytes:
                   'st_size', 'st_mtime_ns', 'st_ctime_ns')
         if any(getattr(before, k) != getattr(after, k) for k in fields) or len(raw) != before.st_size:
             raise Refused('native_file_changed')
+        _no_sidecars(fd, name)
         return raw
+
+
+def _conversation(raw: bytes, session_id: str) -> None:
+    # A quiescent WAL-mode database can have a WAL-format header even with
+    # every page checkpointed. Inspect a read-only in-memory copy as rollback
+    # format. The capsule always carries the original bytes.
+    if len(raw) < 100 or not raw.startswith(b'SQLite format 3\x00'):
+        raise Refused('invalid_native_conversation')
+    if raw[18:20] == b'\x02\x02':
+        raw = raw[:18] + b'\x01\x01' + raw[20:]
+    if raw[18:20] != b'\x01\x01':
+        raise Refused('invalid_native_conversation')
+    with closing(sqlite3.connect(':memory:')) as db:
+        try:
+            db.deserialize(raw)
+            db.execute('PRAGMA trusted_schema=OFF')
+            db.execute('PRAGMA query_only=ON')
+            rows = db.execute('SELECT DISTINCT cascade_id FROM trajectory_meta LIMIT 2').fetchall()
+            valid = rows == [(session_id,)] and db.execute('PRAGMA quick_check(1)').fetchone() == ('ok',)
+        except (AttributeError, sqlite3.Error):
+            valid = False
+    if not valid:
+        raise Refused('invalid_native_conversation')
+
+
+def agy_resume_verified(binding: dict, session_id: str) -> bool:
+    if not _uuid(session_id):
+        return False
+    root = Path(binding['target']['native_home'])
+    relative = f'antigravity-cli/conversations/{session_id}.db'
+    try:
+        with _parent(root, relative, private=True) as (fd, name):
+            raw = _read(fd, name, private=True)
+        _conversation(raw, session_id)
+    except Refused:
+        return False
+    return True
 
 
 def _content(raw: bytes, row: dict, binding: dict, manifest: dict) -> None:
     if len(raw) != row['size'] or hashlib.sha256(raw).hexdigest() != row['sha256']:
         raise Refused('native_file_digest_mismatch')
+    if binding['harness'] == 'agy':
+        _conversation(raw, row['session_id'])
+        return
     first = raw.split(b'\n', 1)[0]
     try:
         if len(first) > 1024 * 1024 or not raw.endswith(b'\n'):
@@ -140,7 +201,7 @@ def _content(raw: bytes, row: dict, binding: dict, manifest: dict) -> None:
 
 
 def _snapshot(offline, binding):
-    profile = codex_profile_id({'CODEX_HOME': binding['source']['native_home']}, binding['codex_profile'])
+    profile = bound_profile(binding, 'source')
     result = offline.snapshot(binding['lane'], binding['transfer'],
                               pool_root=Path(binding['pool_root']), auth_profiles={profile})
     _scope(result, binding)
@@ -153,7 +214,7 @@ def export(offline, binding: dict, manifest: dict, destination: Path) -> str:
     if str(offline.state_dir) != binding['source']['state_dir']:
         raise Refused('source_state_binding_mismatch')
     snapshot = _snapshot(offline, binding)
-    _manifest(manifest, snapshot)
+    _manifest(manifest, snapshot, binding)
     metadata = dict(format='mesh-runner-metadata-capsule-v1', binding=binding, snapshot=snapshot)
     if hashlib.sha256(_encode(metadata)).hexdigest() != manifest['metadata_sha256']:
         raise Refused('native_metadata_binding_mismatch')
@@ -171,6 +232,7 @@ def export(offline, binding: dict, manifest: dict, destination: Path) -> str:
 
 
 def _write(fd: int, name: str, raw: bytes) -> None:
+    _no_sidecars(fd, name)
     try:
         existing = os.stat(name, dir_fd=fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -273,7 +335,7 @@ def verify_stage(offline, *, binding: dict, manifest: dict, metadata_path: Path,
     if not isinstance(manifest, dict):
         raise Refused('invalid_native_manifest')
     metadata = read_metadata(metadata_path, expected_sha256=manifest.get('metadata_sha256'), binding=binding)
-    _manifest(manifest, metadata['snapshot'])
+    _manifest(manifest, metadata['snapshot'], binding)
     return _finish_stage(offline, binding, manifest, metadata, expected_native_sha256, record=False)
 
 
@@ -291,7 +353,7 @@ def stage(offline, path: Path, *, expected_sha256: str, binding: dict,
     if not isinstance(manifest, dict):
         raise Refused('invalid_native_manifest')
     metadata = read_metadata(metadata_path, expected_sha256=manifest.get('metadata_sha256'), binding=binding)
-    _manifest(manifest, metadata['snapshot'])
+    _manifest(manifest, metadata['snapshot'], binding)
     # Refuse a different recorded transport before publishing any more files.
     _prior_receipt(offline.store.db, _receipt(binding, manifest, expected_sha256), required=False)
     offline.import_metadata(metadata_path, expected_sha256=manifest['metadata_sha256'], binding=binding)

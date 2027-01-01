@@ -84,13 +84,17 @@ def validate_binding(binding: dict) -> None:
             or not _uuid(binding['transfer']) or not _hex(binding['code_sha'], 40)
             or not _hex(binding['launcher_sha256'], 64)):
         raise Refused('invalid_capsule_binding')
-    if (binding['harness'] != 'codex' or binding['launch_mode'] != 'interactive'
+    harness, mode = binding['harness'], binding['launch_mode']
+    agy = version == 3 and (harness, mode) == ('agy', 'headless')
+    if (not (agy or (harness, mode) == ('codex', 'interactive'))
             or not isinstance(binding['account_ref'], str)
-            or not re.fullmatch(r'codex/[A-Za-z0-9][A-Za-z0-9_.-]*', binding['account_ref'])):
+            or not re.fullmatch(harness + r'/[A-Za-z0-9][A-Za-z0-9_.-]*', binding['account_ref'])):
         raise Refused('unsupported_capsule_route')
     profile = binding['codex_profile']
     if not isinstance(profile, str) or len(profile) > 256 or any(c in profile for c in '\x00\r\n'):
         raise Refused('invalid_codex_profile_binding')
+    if agy and profile:
+        raise Refused('invalid_agy_profile_binding')
     _path(binding['cwd'])
     _path(binding['pool_root'])
     tasks = binding['task_ids']
@@ -110,7 +114,8 @@ def validate_binding(binding: dict) -> None:
                 or not _hex(endpoint['config_sha256'], 64)):
             raise Refused('invalid_capsule_endpoint')
         home, native, state = (_path(endpoint[k]) for k in ('home', 'native_home', 'state_dir'))
-        if native == home or not native.is_relative_to(home) or state == home:
+        if (native == home or not native.is_relative_to(home) or state == home
+                or (agy and native.name != '.gemini')):
             raise Refused('invalid_capsule_endpoint')
     source, target = (Path(binding[k]['state_dir']) for k in ('source', 'target'))
     if source.is_relative_to(target) or target.is_relative_to(source):
@@ -143,11 +148,17 @@ def _scope(snapshot: dict, binding: dict) -> None:
     if (sorted({a.get('task_id', '') for a in pending}) != binding['task_ids']
             or any(a.get('harness') != binding['harness'] or not a.get('session_id') for a in pending)):
         raise Refused('pending_task_scope_mismatch')
-    from .auth import codex_profile_id
-    source_profile = codex_profile_id({'CODEX_HOME': binding['source']['native_home']},
-                                      binding['codex_profile'])
-    if snapshot.get('auth_profiles') != [source_profile]:
+    if snapshot.get('auth_profiles') != [bound_profile(binding, 'source')]:
         raise Refused('capsule_profile_scope_mismatch')
+
+
+def bound_profile(binding: dict, side: str) -> str:
+    from .auth import agy_profile_id, codex_profile_id
+
+    native = binding[side]['native_home']
+    if binding['harness'] == 'agy':
+        return agy_profile_id({'AGY_HOME': str(Path(native).parent)})
+    return codex_profile_id({'CODEX_HOME': native}, binding['codex_profile'])
 
 
 def _directory(path: Path) -> None:

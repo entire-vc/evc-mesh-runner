@@ -13,6 +13,7 @@ from pathlib import Path
 import sqlite3
 
 from . import auth, work_slots, workspace
+from .lane_capsule import bound_profile
 from .lane_snapshot import _COLUMNS, _LOCAL_TABLES, _marks, collect
 from .lane_transfer import Refused, _SCHEMA, fence_record
 from .store import iso
@@ -74,8 +75,7 @@ def _prepare(document: dict) -> tuple[dict, str, str]:
         for row in rows:
             if any(value is not None and type(value) not in (str, int, float) for value in row.values()):
                 raise Refused('invalid_capsule_cell')
-    source, target = (auth.codex_profile_id({'CODEX_HOME': binding[side]['native_home']},
-                                           binding['codex_profile']) for side in ('source', 'target'))
+    source, target = (bound_profile(binding, side) for side in ('source', 'target'))
     snapshot['auth_profiles'] = [target]
     for attempt in snapshot['tables']['attempts']:
         if attempt['work_class'] not in work_slots.CLASSES:

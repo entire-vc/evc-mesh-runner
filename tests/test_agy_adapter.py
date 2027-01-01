@@ -220,6 +220,17 @@ class Parse(unittest.TestCase):
         self.assertTrue(r.is_error)
         self.assertRegex(r.error, NO_SESSION_HINT)
 
+    def test_embedded_missing_conversation_is_a_resume_refusal(self):
+        message = f'conversation "{CID}" not found'
+        stream = [{"event": "result", "result": {"conversation_id": CID, "status": "ERROR",
+                   "error": message, "num_turns": 0, "usage": {"input_tokens": 0}}}]
+        for stderr in ("", f"error: {message}\n"):
+            with self.subTest(stderr=bool(stderr)):
+                result = self.ad.parse(write(stream, stderr, requested=CID))
+                self.assertTrue(result.is_error)
+                self.assertEqual(result.session_id, "")
+                self.assertRegex(result.error, NO_SESSION_HINT)
+
     def test_tool_turn_worked(self):
         r = self.ad.parse(write(TOOL))
         self.assertEqual(r.final_text, "in_progress\n")

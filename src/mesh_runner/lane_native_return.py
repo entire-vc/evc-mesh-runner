@@ -13,7 +13,7 @@ import uuid
 
 from .lane_capsule import _current, _directory, _read_private, read_metadata, writer_anchor
 from .lane_import import _json, _schema, _verify_staged
-from .lane_native import (_content, _decode_capsule, _encode, _finish_stage, _manifest,
+from .lane_native import (binary_pin, _content, _decode_capsule, _encode, _finish_stage, _manifest,
                           _parent, _prior_receipt, _read, _receipt, _verify_files)
 from .lane_return import _reverse, _return_schema
 from .lane_transfer import Refused, fence_record
@@ -95,14 +95,14 @@ def _restage_native(offline, path: Path, *, expected_sha256: str, binding: dict,
         raise Refused('invalid_native_manifest')
     metadata = read_metadata(metadata_path, expected_sha256=manifest.get('metadata_sha256'),
                              binding=binding)
-    _manifest(manifest, metadata['snapshot'])
+    _manifest(manifest, metadata['snapshot'], binding)
     # This return deliberately supports the unchanged pending session inventory.
     # Ending/replacing a session or moving a native path needs another contract.
-    _manifest(previous_manifest, metadata['snapshot'])
+    _manifest(previous_manifest, metadata['snapshot'], previous_binding)
     coordinates = lambda rows: [(r['attempt'], r['task_id'], r['session_id'], r['path']) for r in rows]
     if coordinates(manifest['files']) != coordinates(previous_manifest['files']):
         raise Refused('native_return_scope_mismatch')
-    if any(manifest[k] != previous_manifest[k] for k in ('cli_version', 'codex_sha256')):
+    if any(manifest[k] != previous_manifest[k] for k in ('cli_version', binary_pin(binding))):
         raise Refused('native_return_binary_changed')
     old_receipt = _receipt(previous_binding, previous_manifest, previous_native_sha256)
     seal = dict(format='mesh-runner-source-retirement-v1', binding=previous_binding,

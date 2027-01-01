@@ -11,8 +11,7 @@ import base64
 import hashlib
 from pathlib import Path
 
-from .auth import codex_profile_id
-from .lane_capsule import (_current, _publish_private, _read_private, _scope,
+from .lane_capsule import (bound_profile, _current, _publish_private, _read_private, _scope,
                            validate_binding, writer_anchor)
 from .lane_native import (_content, _encode, _manifest, _parent, _prior_receipt,
                           _read, _receipt, _RECEIPT_COLUMNS, _RECEIPT_SCHEMA)
@@ -54,12 +53,11 @@ def _retire(offline, binding: dict, manifest: dict, digest: str, guard) -> dict:
             from .lane_return import require_reciprocal_export
             require_reciprocal_export(offline.store, binding)
         offline._source_ready(binding['lane'])
-        profile = codex_profile_id({'CODEX_HOME': binding['source']['native_home']},
-                                   binding['codex_profile'])
+        profile = bound_profile(binding, 'source')
         snapshot = collect(offline.store, binding['lane'], binding['transfer'],
                            Path(binding['pool_root']), {profile})
         _scope(snapshot, binding)
-        _manifest(manifest, snapshot)
+        _manifest(manifest, snapshot, binding)
         expected = _receipt(binding, manifest, digest)
         prior = _prior_receipt(db, expected, required=record['phase'] == 'retired')
         metadata = dict(format='mesh-runner-metadata-capsule-v1', binding=binding, snapshot=snapshot)

@@ -1,3 +1,11 @@
+## 0.2.297 — 2027-01-01
+
+- **Transfer and return waiting headless AGY sessions across hosts.** Binding
+  version 3 can stage the exact selected conversation databases and wait state
+  under a separate UID. An active grant validates the database and pins the
+  original conversation ID at resume. Verify the pinned AGY build on a stand
+  before a live transfer. See [the cross-host runbook](docs/cross-host-lane-transfer.md).
+
 ## 0.2.296 — 2027-01-01
 
 - Preserve reviewed GitLab merge requests on ACP wakes after merge gate failures and direct the agent to resolve the blocker before retrying. The merge wait prompt now names the exact target fields.

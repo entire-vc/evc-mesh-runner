@@ -12,8 +12,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from .auth import codex_profile_id
-from .lane_capsule import _current, _read_private, _scope, read_metadata, validate_binding, writer_anchor
+from .lane_capsule import bound_profile, _current, _read_private, _scope, read_metadata, validate_binding, writer_anchor
 from .lane_import import (_PK, _RECEIPT, _equivalent, _insert, _json, _metadata_receipt,
                           _prepare, _schema, _verify_staged)
 from .lane_native import _encode, _receipt
@@ -129,8 +128,7 @@ def fence_active(offline, binding: dict, previous_binding: dict) -> dict:
 
 def _baseline(offline, binding: dict, manifest: dict) -> dict:
     offline._source_ready(binding['lane'])
-    profile = codex_profile_id({'CODEX_HOME': binding['source']['native_home']},
-                               binding['codex_profile'])
+    profile = bound_profile(binding, 'source')
     snapshot = collect(offline.store, binding['lane'], binding['transfer'],
                        Path(binding['pool_root']), {profile})
     _scope(snapshot, binding)

@@ -73,7 +73,7 @@ _SHELL = 'prompt=$(cat); exec "$0" "$@" "--print=$prompt"'
 _CONVERSATION_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 EGRESS_RE = re.compile(r"^Google egress: (.*)$", re.M)
 ERROR_RE = re.compile(r"^(?:Error|error): (.*)$", re.M)
-NOT_FOUND_RE = re.compile(r'^warning: conversation "([^"]+)" not found', re.M)
+NOT_FOUND_RE = re.compile(r'^(?:warning|error): conversation "([^"]+)" not found', re.M)
 # agy's own classification of a provider limit (the CLI's QUOTA_RE), plus the runner's words
 _LIMIT_RE = re.compile(r"RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacity|rate.?limit|usage limit", re.I)
 _AUTH_RE = re.compile(r"authentication required|unauthenticated|not (?:logged|signed) in|\b401\b|"
@@ -627,8 +627,12 @@ class AgyAdapter(Adapter):
                 r.finished = r.is_error = True
                 r.error_details = failed[-1].strip()
         requested = self._requested(log_path)
-        if requested and (NOT_FOUND_RE.search(stderr) or (r.session_id and r.session_id != requested)):
-            # agy started a new conversation instead of resuming: not the task's session
+        if requested and (
+            r.error_details == f'conversation "{requested}" not found'
+            or requested in NOT_FOUND_RE.findall(stderr)
+            or (r.session_id and r.session_id != requested)
+        ):
+            # A missing or replaced conversation cannot advance the accepted session.
             r.is_error = True
             r.error_details = f"session not found: conversation {requested} not found by agy"
             r.session_id = ""

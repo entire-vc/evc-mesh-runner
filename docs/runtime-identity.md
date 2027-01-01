@@ -149,8 +149,9 @@ does not authorize overwriting a source outbox after target-side progress.
 `Offline.export_metadata` can publish this snapshot as one private JSON capsule,
 while retaining the offline lock and source fence. Its explicit binding names
 both OS identities, homes, state and native directories, exact pending task set,
-account label and Codex config profile, interactive route, retained cwd/pool, code head and declared
-launcher/config digests. Source UID/GID/groups/HOME and state location must match
+account label and native route, retained cwd/pool, code head and declared
+launcher/config digests. The interactive Codex route includes its Codex profile.
+The headless AGY route requires binding version 3 and an empty Codex profile. Source UID/GID/groups/HOME and state location must match
 the exporting process. Publication is atomic and refuses an existing destination;
 files are mode 0600 in a canonical owner-only directory. It reads no native
 session, credential, configuration, checkpoint payload or source file.
@@ -168,7 +169,7 @@ metadata roundtrip can test transport but cannot prove separate-UID isolation.
 `Offline.import_metadata` can stage that capsule in an independently initialized
 target registry while holding its supervisor lock. Opening the offline connection
 never initializes a registry or migrates its schema. The initial import supports
-one explicitly bound native Codex profile. It preserves session and task IDs,
+one explicitly bound native account and profile scope. It preserves session and task IDs,
 waits, turn counts, workspace rows, lease identities and applicable guards. It
 rekeys the source authentication profile fingerprint to the bound target native
 home, retaining hold generations, wake outboxes and routing retry budgets. An
@@ -211,6 +212,18 @@ files merely because their names or digests match. The executable digest and
 version in this manifest are caller assertions, not a measured binary identity
 or evidence that that binary supports resuming copied rollouts under another HOME.
 No account environment, credential helper or native executable is invoked.
+
+Version 3 bindings for headless AGY use a version-2 native manifest. Its binary
+field is `agy_sha256` in place of `codex_sha256`. Each waiting attempt must
+name exactly one `antigravity-cli/conversations/<session-uuid>.db` relative to the
+bound `.gemini` directory. A quiescent single-file SQLite database must pass
+the integrity check and report only that conversation ID in its trajectory
+metadata. Python's SQLite build must support `Connection.deserialize`. WAL,
+SHM and journal sidecars, shared indexes and account-wide summary databases
+are outside this contract. A checkpointed WAL-mode file can retain its original
+header. Validation changes only an in-memory copy, and transport preserves the
+exact original bytes. The local structural checks and the pinned executable
+compatibility check in the [runbook](cross-host-lane-transfer.md) are both required.
 
 Staging requires the matching metadata receipt and admission fence, revalidates
 the scoped target registry, and checks the entire native capsule before writing
@@ -298,10 +311,14 @@ grant. Failure rolls back both records. An unchanged retry is permitted before
 ordinary work changes the staged snapshot; it never resets running state.
 
 On the dedicated host ordinary Runner preflight requires one bound lane, exact runtime identity,
-state, cwd, pool, Codex profile, interactive route and the nonsecret config
-receipt digest. Alternate routes and standing chat configurations are refused.
-Config receipts intentionally omit credentials and environment containers;
-HOME and CODEX_HOME receive separate checks before initialization and launch.
+state, cwd, pool, native route, bound profile and the nonsecret config receipt
+digest. Alternate routes and standing chat configurations are refused. Config
+receipts intentionally omit credentials and environment containers. HOME and
+the effective CODEX_HOME or AGY_HOME receive separate checks before
+initialization and launch. The AGY admission grant also binds each imported
+attempt to its exact task and native conversation ID. The ordinary resume path
+checks the private database and holds the attempt when the file, conversation ID
+or route cannot be verified.
 An active row without its matching grant/native receipt refuses. Removing the
 writer-lock config does not fall back to legacy admission. Each tick, spawn and
 workspace mutation requires the same protected inode and live kernel lease;
@@ -539,6 +556,18 @@ IDs, child UID/HOME/native home and delivery into both interactive sessions; a
 competing supervisor must fail before launch. The native CLI and external Mesh
 are fixtures; source identity, retirement and account compatibility remain
 synthetic assertions. A skipped positive test is no positive evidence.
+
+The root Linux `test_lane_cross_host` fixture exercises two original wait
+events in both directions for each route. It stages 58-to-1 and 1-to-58
+inventories with separate service UIDs, private homes and writer locks, runs
+the ordinary supervisor and checks both original session IDs at launch. It
+also verifies refusals with both sides fenced, replay and restart, continued
+operation of 57 neighboring lanes, simulated expiry of the old controller
+lease and recovery after a rejected seal. The AGY fixture starts from a mixed
+shared inventory and tests recovery after a missing conversation file. Its
+SQLite files contain synthetic session data. The native CLI process and Mesh
+service are fixtures, so this test does not attest a specific native executable
+or a live account.
 These tests are not evidence of a separate live
 OS consumer. Live acceptance also needs owner-positive/caller-negative canaries,
 an agreed open-only source probe in every actual shell/native/local-MCP context,
