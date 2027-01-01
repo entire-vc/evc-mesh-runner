@@ -284,7 +284,10 @@ ignore it. Disabling the old service and preventing its rollback/restart remain
 required, independently reviewed operational preconditions. No supported handoff
 or installation is available from the fence primitive alone.
 
-`activate-target` requires version 2, different source/target UIDs and disjoint
+For a shared Runner and a dedicated Runner on separate hosts, see the
+[version 3 transfer and return procedure](cross-host-lane-transfer.md).
+
+`activate-target` requires version 2 or 3, different source/target UIDs and disjoint
 homes. It holds the target state lock and the strict protected writer anchor.
 The private seal must match the binding, metadata/native/manifest digests and
 the literal retirement flag. A seal digest comes through the independently
@@ -294,7 +297,7 @@ selected private file before atomically recording `active` and an admission
 grant. Failure rolls back both records. An unchanged retry is permitted before
 ordinary work changes the staged snapshot; it never resets running state.
 
-Ordinary Runner preflight then requires one bound lane, exact runtime identity,
+On the dedicated host ordinary Runner preflight requires one bound lane, exact runtime identity,
 state, cwd, pool, Codex profile, interactive route and the nonsecret config
 receipt digest. Alternate routes and standing chat configurations are refused.
 Config receipts intentionally omit credentials and environment containers;
@@ -306,6 +309,9 @@ unknown phases and a grant detached from its fence remain closed. The target
 home, state and native home must be canonical, owner-private and have no extended
 ACLs. These local checks do not prove source-carrier isolation, credential scope,
 complete process inventory, native binary compatibility or an interactive resume.
+Version 3 also checks that the dedicated receiving profile and pool paths are
+canonical and private. Return to the shared host requires the exact reviewed
+inventory digest and the bound lane's route, lock and environment within it.
 
 Guard reconciliation includes profile-scoped authentication holds: their identity
 contains the native home path, so changing HOME changes the profile fingerprint.
@@ -342,12 +348,13 @@ cannot establish that files are still valid, that the native binary can resume
 them, or that all writers have stopped. Verification preserves both admission
 fences and grants no installation or activation authority.
 
-Source retirement requires binding version 2. It retains all version 1 fields
+Source retirement supports binding versions 2 and 3. Version 2 retains all version 1 fields
 and adds exactly `writer_lock`, containing the canonical absolute `path`, integer
 `device` (nonnegative) and `inode` (positive) of the pre-provisioned shared anchor.
 These are reviewed installation parameters, not guessed defaults. Both owners'
 ordinary supervisor configurations must name that same protected inode. Version
-1 remains usable for preparation but cannot retire a source.
+1 remains usable for preparation but cannot retire a source. Version 3 binds
+independent anchors to the source and target endpoints.
 
 `lane-transfer retire-source` holds the source state lock and claims the strict
 shared writer lock. It revalidates waiting attempts and scoped registry metadata,
@@ -371,9 +378,10 @@ a separate gated operation. The return primitives below do not establish an
 operational rollback or authorize installation.
 
 `lane-transfer restage-metadata` is a metadata-only step toward a return, not an
-operational rollback. It requires a new version 2 binding with reciprocal
+operational rollback by itself. It requires a new binding with reciprocal
 endpoints, the same lane, account, route, cwd, pool, task set, code/launcher and
-protected writer anchor. The receiving config digest may be independently
+protected writer anchors. A version 3 return swaps endpoint anchors and
+requires the prior retirement proof to rejoin the shared inventory. The receiving config digest may be independently
 reviewed anew. Its additional controls are `--previous-binding JSON`,
 `--previous-binding-sha256 SHA256`, `--previous-manifest JSON`,
 `--previous-manifest-sha256 SHA256`, `--previous-native-sha256 SHA256`,

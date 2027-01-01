@@ -23,6 +23,7 @@ _BINDING = {'version', 'lane', 'transfer', 'code_sha', 'launcher_sha256', 'harne
             'launch_mode', 'account_ref', 'codex_profile', 'cwd', 'pool_root', 'task_ids',
             'source', 'target'}
 _ENDPOINT = {'uid', 'gid', 'groups', 'home', 'state_dir', 'native_home', 'config_sha256'}
+_LOCK_FIELDS = {1: set(), 2: {'writer_lock'}, 3: {'writer_locks', 'shared_endpoint'}}
 
 
 def _hex(value, size: int) -> bool:
@@ -44,21 +45,40 @@ def _path(value) -> Path:
     return Path(value)
 
 
+def _validate_anchor(anchor: dict) -> None:
+    if (not isinstance(anchor, dict) or set(anchor) != {'path', 'device', 'inode'}
+            or any(type(anchor[k]) is not int or anchor[k] < (1 if k == 'inode' else 0)
+                   for k in ('device', 'inode'))):
+        raise Refused('invalid_writer_lock_binding')
+    _path(anchor['path'])
+
+
+def writer_anchor(binding: dict, endpoint: str) -> dict:
+    """Select an anchor from an already validated binding."""
+    if binding['version'] == 3:
+        return binding['writer_locks'][endpoint]
+    return binding['writer_lock']
+
+
 def validate_binding(binding: dict) -> None:
     """Validate an explicit contract; never derive a destination from the capsule."""
     if not isinstance(binding, dict):
         raise Refused('invalid_capsule_binding')
     version = binding.get('version')
-    if (type(version) is not int or version not in (1, 2)
-            or set(binding) != (_BINDING | {'writer_lock'} if version == 2 else _BINDING)):
+    if (type(version) is not int or version not in _LOCK_FIELDS
+            or set(binding) != _BINDING | _LOCK_FIELDS[version]):
         raise Refused('invalid_capsule_binding')
     if version == 2:
-        anchor = binding['writer_lock']
-        if (not isinstance(anchor, dict) or set(anchor) != {'path', 'device', 'inode'}
-                or any(type(anchor[k]) is not int or anchor[k] < (1 if k == 'inode' else 0)
-                       for k in ('device', 'inode'))):
+        _validate_anchor(binding['writer_lock'])
+    if version == 3:
+        anchors = binding['writer_locks']
+        if (binding['shared_endpoint'] not in ('source', 'target')
+                or not isinstance(anchors, dict) or set(anchors) != {'source', 'target'}):
             raise Refused('invalid_writer_lock_binding')
-        _path(anchor['path'])
+        for anchor in anchors.values():
+            _validate_anchor(anchor)
+        if anchors['source'] == anchors['target']:
+            raise Refused('distinct_writer_lock_bindings_required')
     if (not isinstance(binding['lane'], str)
             or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', binding['lane'])
             or not _uuid(binding['transfer']) or not _hex(binding['code_sha'], 40)

@@ -11,7 +11,7 @@ from pathlib import Path
 import os
 import uuid
 
-from .lane_capsule import _current, _directory, _read_private, read_metadata
+from .lane_capsule import _current, _directory, _read_private, read_metadata, writer_anchor
 from .lane_import import _json, _schema, _verify_staged
 from .lane_native import (_content, _decode_capsule, _encode, _finish_stage, _manifest,
                           _parent, _prior_receipt, _read, _receipt, _verify_files)
@@ -40,7 +40,7 @@ def _bound(offline, binding: dict, guard) -> None:
         raise Refused('offline_lock_required')
     if str(offline.state_dir) != binding['target']['state_dir']:
         raise Refused('target_state_binding_mismatch')
-    if guard.identity() != binding['writer_lock']:
+    if guard.identity() != writer_anchor(binding, 'target'):
         raise Refused('writer_lock_binding_mismatch')
     record = fence_record(offline.store, binding['lane'])
     if not record or record['transfer'] != binding['transfer'] or record['phase'] != 'staged':
@@ -166,7 +166,7 @@ def restage_native(offline, path: Path, *, expected_sha256: str, binding: dict,
                    previous_manifest: dict, previous_native_sha256: str,
                    previous_seal_path: Path, previous_seal_sha256: str) -> dict:
     _reverse(binding, previous_binding)
-    guard = WriterLock.claim(binding['writer_lock']['path'])
+    guard = WriterLock.claim(writer_anchor(binding, 'target')['path'])
     try:
         return _restage_native(offline, path, expected_sha256=expected_sha256, binding=binding,
             manifest=manifest, metadata_path=metadata_path, previous_binding=previous_binding,

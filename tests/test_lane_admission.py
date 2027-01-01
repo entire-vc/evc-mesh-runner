@@ -113,6 +113,27 @@ class TargetAdmission(unittest.TestCase):
                 lane_transfer.assert_admitted(self.f.target_store, 'builder',
                     writer_lock=guard, pool_root=self.cfg.pool_root)
 
+    def test_host_local_anchors_reverse_with_their_endpoints(self):
+        from mesh_runner.lane_capsule import validate_binding, writer_anchor
+        from mesh_runner.lane_return import _reverse
+
+        forward = copy.deepcopy(self.f.binding)
+        target = forward.pop('writer_lock')
+        source = dict(target, path=str(self.f.root / 'source-anchor'), inode=target['inode'] + 1)
+        forward.update(version=3, shared_endpoint='source',
+                       writer_locks={'source': source, 'target': target})
+        validate_binding(forward)
+        self.assertEqual(writer_anchor(forward, 'source'), source)
+        self.assertEqual(writer_anchor(forward, 'target'), target)
+        reverse = dict(forward, transfer='00000000-0000-4000-8000-000000000001',
+                       source=forward['target'], target=forward['source'], shared_endpoint='target',
+                       writer_locks={'source': target, 'target': source})
+        _reverse(reverse, forward)
+        for changed in (dict(reverse, writer_locks=forward['writer_locks']),
+                        dict(reverse, shared_endpoint='source')):
+            with self.assertRaisesRegex(lane_transfer.Refused, 'return_binding_mismatch'):
+                _reverse(changed, forward)
+
     def test_seal_mismatch_is_atomic_and_does_not_read_native_payload(self):
         changed = copy.deepcopy(self.seal)
         changed['receipt']['native_sha256'] = 'f' * 64

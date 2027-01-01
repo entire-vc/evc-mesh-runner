@@ -98,6 +98,8 @@ def _prepare(args):
                   transfer=binding['transfer'])
     with Offline(Path(binding[endpoint]['state_dir'])) as offline:
         if args.operation == 'fence-source':
+            if binding.get('shared_endpoint') == 'target':
+                raise Refused('active_export_source_required')
             offline.fence_source(binding['lane'], binding['transfer'])
             result['phase'] = 'exporting'
         elif args.operation == 'fence-active':

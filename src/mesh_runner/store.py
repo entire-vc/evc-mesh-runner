@@ -104,6 +104,15 @@ def iso(t: dt.datetime | None = None) -> str:
     return (t or now()).isoformat(timespec="milliseconds")
 
 
+def fence_record(store: Store, lane: str) -> dict | None:
+    """Read without creating or migrating transfer state on ordinary startup."""
+    if not store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lane_transfers'").fetchone():
+        return None
+    row = store.db.execute("SELECT * FROM lane_transfers WHERE lane=?", (lane,)).fetchone()
+    return dict(row) if row else None
+
+
 @dataclass
 class Attempt:
     id: str
@@ -430,6 +439,8 @@ class Store:
         count = 0
         for row in rows:
             if row["agent"] in configured:
+                continue
+            if row["state"] == "waiting" and fence_record(self, row["agent"]) is not None:
                 continue
             a = self._row(row)
             if a.wait.get("interactive_prompt_intent") or group_alive(a.pid, a.stamp):

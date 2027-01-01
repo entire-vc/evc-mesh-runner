@@ -268,6 +268,24 @@ class ScopedSnapshot(unittest.TestCase):
             return offline.snapshot('builder', self.transfer, pool_root=self.pool,
                                     auth_profiles={self.profile})
 
+    def test_inventory_removal_preserves_fenced_waits_and_export(self):
+        before = self.snapshot()
+        neighbors = {f'neighbor-{n}' for n in range(57)}
+        for lane in neighbors:
+            a = self.store.create(lane, str(uuid.uuid4()), 'codex')
+            self.store.update(a, state='waiting')
+        missing = self.store.create('unfenced-absent', str(uuid.uuid4()), 'codex')
+        self.store.update(missing, state='waiting')
+
+        restarted = Store(self.state / 'runner.sqlite')
+        try:
+            self.assertEqual(restarted.archive_absent_lanes(neighbors), 1)
+            self.assertEqual(restarted.get(missing.id).state, 'archived-lane')
+            self.assertTrue(all(restarted.by_state(lane, ('waiting',)) for lane in neighbors))
+        finally:
+            restarted.close()
+        self.assertEqual(self.snapshot(), before)
+
     def test_scoped_snapshot_preserves_both_sessions_guards_and_lease_identity(self):
         self.store.update(self.attempts[0], work_class="fast")
         before = [dict(r) for r in self.store.db.execute('SELECT * FROM slots ORDER BY path')]

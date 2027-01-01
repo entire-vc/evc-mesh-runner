@@ -1,3 +1,9 @@
+## 0.2.295 — 2027-01-01
+
+- **Transfer and return a waiting Codex lane across hosts.** Binding version 3
+  uses a local writer lock at each endpoint and preserves the pending sessions
+  and their checkpoints. See `docs/cross-host-lane-transfer.md`.
+
 ## 0.2.294 — 2027-01-01
 
 - **Preserve approved GitLab merge requests on ACP handback.** The merge gate receives the card's context. If the author needs a turn with an approved MR still open, the runner suppresses workspace publication and directs the author to the merge wait pinned to the reviewed commit.
