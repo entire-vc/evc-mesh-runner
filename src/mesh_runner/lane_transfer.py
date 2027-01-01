@@ -19,6 +19,7 @@ import uuid
 from .adapters.base import group_alive
 from . import lifecycle
 from .store import Store, iso
+from .store import fence_record as fence_record
 
 
 class Refused(RuntimeError):
@@ -29,15 +30,6 @@ _SCHEMA = """CREATE TABLE IF NOT EXISTS lane_transfers (
     lane TEXT PRIMARY KEY, transfer TEXT NOT NULL, phase TEXT NOT NULL,
     updated_at TEXT NOT NULL
 )"""
-
-
-def fence_record(store: Store, lane: str) -> dict | None:
-    """Read without creating or migrating transfer state on ordinary startup."""
-    if not store.db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lane_transfers'").fetchone():
-        return None
-    row = store.db.execute("SELECT * FROM lane_transfers WHERE lane=?", (lane,)).fetchone()
-    return dict(row) if row else None
 
 
 def assert_admitted(store: Store, lane: str, *, writer_lock=None, pool_root=None) -> None:
@@ -220,6 +212,8 @@ class Offline:
         from .lane_capsule import read_metadata, validate_binding
         from .lane_import import _stage_metadata
         validate_binding(binding)
+        if binding.get('shared_endpoint') == 'target':
+            raise Refused('retired_return_target_required')
         if binding['target']['state_dir'] != str(self.state_dir):
             raise Refused('target_state_binding_mismatch')
         document = read_metadata(path, expected_sha256=expected_sha256, binding=binding)

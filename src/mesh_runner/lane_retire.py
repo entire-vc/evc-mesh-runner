@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .auth import codex_profile_id
 from .lane_capsule import (_current, _publish_private, _read_private, _scope,
-                           validate_binding)
+                           validate_binding, writer_anchor)
 from .lane_native import (_content, _encode, _manifest, _parent, _prior_receipt,
                           _read, _receipt, _RECEIPT_COLUMNS, _RECEIPT_SCHEMA)
 from .lane_snapshot import collect
@@ -24,7 +24,7 @@ from .store import iso
 
 def _bound_source(offline, binding: dict) -> None:
     validate_binding(binding)
-    if binding['version'] != 2:
+    if binding['version'] not in (2, 3):
         raise Refused('writer_lock_binding_required')
     _current(binding['source'])
     if offline.store is None:
@@ -41,7 +41,7 @@ def _retire(offline, binding: dict, manifest: dict, digest: str, guard) -> dict:
     The private kernel lease used in tests does not establish anchor policy.
     """
     _bound_source(offline, binding)
-    if guard.identity() != binding['writer_lock']:
+    if guard.identity() != writer_anchor(binding, 'source'):
         raise Refused('writer_lock_binding_mismatch')
     db = offline.store.db
     db.execute('BEGIN IMMEDIATE')
@@ -50,6 +50,9 @@ def _retire(offline, binding: dict, manifest: dict, digest: str, guard) -> dict:
         if (not record or record['transfer'] != binding['transfer']
                 or record['phase'] not in ('exporting', 'retired')):
             raise Refused('source_fence_required')
+        if binding.get('shared_endpoint') == 'target':
+            from .lane_return import require_reciprocal_export
+            require_reciprocal_export(offline.store, binding)
         offline._source_ready(binding['lane'])
         profile = codex_profile_id({'CODEX_HOME': binding['source']['native_home']},
                                    binding['codex_profile'])
@@ -73,7 +76,7 @@ def _retire(offline, binding: dict, manifest: dict, digest: str, guard) -> dict:
         if hashlib.sha256(_encode(native)).hexdigest() != digest:
             raise Refused('native_capsule_digest_mismatch')
         _current(binding['source'])
-        if guard.identity() != binding['writer_lock']:
+        if guard.identity() != writer_anchor(binding, 'source'):
             raise Refused('writer_lock_binding_mismatch')
         if prior is None:
             db.execute(_RECEIPT_SCHEMA)
@@ -109,7 +112,7 @@ def _publish_seal(seal: dict, destination: Path) -> str:
 def retire(offline, binding: dict, *, manifest: dict, expected_native_sha256: str,
            destination: Path) -> dict:
     _bound_source(offline, binding)
-    guard = WriterLock.claim(binding['writer_lock']['path'])
+    guard = WriterLock.claim(writer_anchor(binding, 'source')['path'])
     try:
         seal = _retire(offline, binding, manifest, expected_native_sha256, guard)
         digest = _publish_seal(seal, destination)

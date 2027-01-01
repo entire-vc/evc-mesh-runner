@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from . import config_receipt, runtime_identity
 from .lane_capsule import (_constant, _current, _directory, _hex, _pairs,
-                           _read_private, read_metadata, validate_binding)
+                           _read_private, read_metadata, validate_binding, writer_anchor)
 from .lane_import import _verify_staged
 from .lane_native import (_encode, _manifest, _prior_receipt, _receipt,
                           _RECEIPT_COLUMNS, _verify_files)
@@ -38,17 +39,24 @@ def _json(raw):
 
 def _target_binding(binding: dict) -> None:
     validate_binding(binding)
-    if binding['version'] != 2:
+    if binding['version'] not in (2, 3):
         raise Refused('writer_lock_binding_required')
     source, target = binding['source'], binding['target']
     a, b = Path(source['home']), Path(target['home'])
     if (source['uid'] == target['uid'] or a.is_relative_to(b) or b.is_relative_to(a)):
         raise Refused('distinct_target_identity_required')
     _current(target)
-    for key in ('home', 'state_dir', 'native_home'):
+    directories = ('state_dir', 'native_home') if binding.get('shared_endpoint') == 'target' else (
+        'home', 'state_dir', 'native_home')
+    for key in directories:
         path = Path(target[key])
         _directory(path)
         _no_acl(path)
+    if binding.get('shared_endpoint') == 'source':
+        for key in ('cwd', 'pool_root'):
+            path = Path(binding[key])
+            _directory(path)
+            _no_acl(path)
 
 
 def _state(store, binding: dict) -> None:
@@ -115,22 +123,25 @@ def preflight(store, cfg, agent) -> None:
         return
     target, source = binding['target'], binding['source']
     pin = cfg.runtime_identity
-    if (len(cfg.agents) != 1 or cfg.agents[0] is not agent or pin is None
-            or (pin.uid, pin.gid, list(pin.groups), pin.home, pin.source_uid)
-            != (target['uid'], target['gid'], target['groups'], target['home'], source['uid'])
-            or str(cfg.state_dir) != target['state_dir']
+    if binding.get('shared_endpoint') == 'target':
+        matches = [a for a in cfg.agents if a.name == agent.name]
+        inventory_matches = pin is None and len(matches) == 1 and matches[0] is agent
+    else:
+        inventory_matches = (len(cfg.agents) == 1 and cfg.agents[0] is agent and pin is not None
+                             and (pin.uid, pin.gid, list(pin.groups), pin.home, pin.source_uid)
+                             == (target['uid'], target['gid'], target['groups'], target['home'], source['uid']))
+    if (not inventory_matches or str(cfg.state_dir) != target['state_dir']
             or str(cfg.pool_root) != binding['pool_root']
             or str(agent.profile_dir) != binding['cwd']
             or agent.profile_dir.resolve() != Path(binding['cwd'])
             or agent.harness != binding['harness']
             or (agent.launch_mode or cfg.launch_mode) != binding['launch_mode']
             or agent.codex_profile != binding['codex_profile']
-            or str(agent.writer_lock) != binding['writer_lock']['path']
+            or str(agent.writer_lock) != writer_anchor(binding, 'target')['path']
             or agent.alt or agent.task_route_harnesses or agent.api_optin or agent.chat
             or config_receipt.digest(cfg) != target['config_sha256']):
         raise Refused('admission_config_mismatch')
     try:
-        import os
         runtime_identity.check(pin, os.environ)
         check_env(store, agent.name, os.environ)
         check_env(store, agent.name, {
@@ -145,7 +156,7 @@ def check(store, lane: str, *, writer_lock, pool_root) -> None:
         return
     if not isinstance(writer_lock, WriterLock):
         raise Refused('admission_writer_lock_required')
-    if writer_lock.identity() != binding['writer_lock']:
+    if writer_lock.identity() != writer_anchor(binding, 'target'):
         raise Refused('writer_lock_binding_mismatch')
     if pool_root is None or str(pool_root) != binding['pool_root']:
         raise Refused('admission_pool_mismatch')
@@ -170,7 +181,7 @@ def _activate(offline, *, binding: dict, manifest: dict, metadata_path: Path,
     if offline.store is None:
         raise Refused('offline_lock_required')
     _state(offline.store, binding)
-    if guard.identity() != binding['writer_lock']:
+    if guard.identity() != writer_anchor(binding, 'target'):
         raise Refused('writer_lock_binding_mismatch')
     document = read_metadata(metadata_path, expected_sha256=manifest['metadata_sha256'], binding=binding)
     _manifest(manifest, document['snapshot'])
@@ -195,7 +206,7 @@ def _activate(offline, *, binding: dict, manifest: dict, metadata_path: Path,
         _verify_staged(offline, document, manifest['metadata_sha256'], phases=('staged', 'active'))
         _verify_files(binding, manifest)
         _target_binding(binding)
-        if guard.identity() != binding['writer_lock']:
+        if guard.identity() != writer_anchor(binding, 'target'):
             raise Refused('writer_lock_binding_mismatch')
         if prior is None:
             db.execute(_SCHEMA)
@@ -215,7 +226,7 @@ def _activate(offline, *, binding: dict, manifest: dict, metadata_path: Path,
 def activate(offline, *, binding: dict, manifest: dict, metadata_path: Path,
              native_sha256: str, source_seal_path: Path, source_seal_sha256: str) -> dict:
     _target_binding(binding)
-    guard = WriterLock.claim(binding['writer_lock']['path'])
+    guard = WriterLock.claim(writer_anchor(binding, 'target')['path'])
     try:
         return _activate(offline, binding=binding, manifest=manifest, metadata_path=metadata_path,
             native_sha256=native_sha256, source_seal_path=source_seal_path,

@@ -13,7 +13,7 @@ from pathlib import Path
 import sqlite3
 
 from .auth import codex_profile_id
-from .lane_capsule import _current, _read_private, _scope, read_metadata, validate_binding
+from .lane_capsule import _current, _read_private, _scope, read_metadata, validate_binding, writer_anchor
 from .lane_import import (_PK, _RECEIPT, _equivalent, _insert, _json, _metadata_receipt,
                           _prepare, _schema, _verify_staged)
 from .lane_native import _encode, _receipt
@@ -32,16 +32,42 @@ _SCHEMA = ('CREATE TABLE IF NOT EXISTS lane_transfer_returns ('
 def _reverse(binding: dict, previous: dict) -> None:
     validate_binding(binding)
     validate_binding(previous)
-    if binding['version'] != 2 or previous['version'] != 2:
+    if binding['version'] not in (2, 3) or previous['version'] != binding['version']:
         raise Refused('writer_lock_binding_required')
     # A reviewed receiving config may differ from the old shared config. Every
     # identity/path coordinate and the actual outgoing config remain pinned.
     same = set(binding) - {'transfer', 'source', 'target'}
+    if binding['version'] == 3:
+        same -= {'writer_locks', 'shared_endpoint'}
+        if (binding['shared_endpoint'] == previous['shared_endpoint']
+                or writer_anchor(binding, 'source') != writer_anchor(previous, 'target')
+                or writer_anchor(binding, 'target') != writer_anchor(previous, 'source')):
+            raise Refused('return_binding_mismatch')
     target = dict(binding['target'], config_sha256=previous['source']['config_sha256'])
     if (binding['transfer'] == previous['transfer']
             or any(binding[k] != previous[k] for k in same)
             or binding['source'] != previous['target'] or target != previous['source']):
         raise Refused('return_binding_mismatch')
+
+
+def _export_receipt(binding: dict, previous: dict) -> tuple[str, str]:
+    return '_lane_transfer_export:' + binding['transfer'], _json(dict(version=1,
+        binding_sha256=hashlib.sha256(_encode(binding)).hexdigest(),
+        previous_binding_sha256=hashlib.sha256(_encode(previous)).hexdigest()))
+
+
+def require_reciprocal_export(store, binding: dict) -> None:
+    from .lane_admission import _prior_grant
+
+    grant = _prior_grant(store, binding['lane'])
+    if grant is None:
+        raise Refused('active_export_source_required')
+    previous = grant['binding']
+    _reverse(binding, previous)
+    key, receipt = _export_receipt(binding, previous)
+    mark = store.mark(binding['lane'], binding['task_ids'][0], key)
+    if mark is None or mark[0] != receipt:
+        raise Refused('export_receipt_mismatch')
 
 
 def _fence_active(offline, binding: dict, previous_binding: dict, guard) -> dict:
@@ -54,14 +80,11 @@ def _fence_active(offline, binding: dict, previous_binding: dict, guard) -> dict
     from .lane_admission import _active, _prior_grant
     _reverse(binding, previous_binding)
     _bound_source(offline, binding)
-    if guard.identity() != binding['writer_lock']:
+    if guard.identity() != writer_anchor(binding, 'source'):
         raise Refused('writer_lock_binding_mismatch')
     store, lane = offline.store, binding['lane']
     db, transfer = store.db, binding['transfer']
-    key = '_lane_transfer_export:' + transfer
-    receipt = _json(dict(version=1,
-        binding_sha256=hashlib.sha256(_encode(binding)).hexdigest(),
-        previous_binding_sha256=hashlib.sha256(_encode(previous_binding)).hexdigest()))
+    key, receipt = _export_receipt(binding, previous_binding)
     db.execute('BEGIN IMMEDIATE')
     try:
         _schema(db)
@@ -86,7 +109,7 @@ def _fence_active(offline, binding: dict, previous_binding: dict, guard) -> dict
                        (transfer, 'exporting', iso(), lane))
         offline._source_ready(lane)
         _bound_source(offline, binding)
-        if guard.identity() != binding['writer_lock']:
+        if guard.identity() != writer_anchor(binding, 'source'):
             raise Refused('writer_lock_binding_mismatch')
         db.execute('COMMIT')
     except BaseException:
@@ -97,7 +120,7 @@ def _fence_active(offline, binding: dict, previous_binding: dict, guard) -> dict
 
 def fence_active(offline, binding: dict, previous_binding: dict) -> dict:
     _reverse(binding, previous_binding)
-    guard = WriterLock.claim(binding['writer_lock']['path'])
+    guard = WriterLock.claim(writer_anchor(binding, 'source')['path'])
     try:
         return _fence_active(offline, binding, previous_binding, guard)
     finally:
@@ -182,7 +205,7 @@ def _restage(offline, document: dict, digest: str, *, previous_binding: dict,
         raise Refused('offline_lock_required')
     if str(offline.state_dir) != binding['target']['state_dir']:
         raise Refused('target_state_binding_mismatch')
-    if guard.identity() != binding['writer_lock']:
+    if guard.identity() != writer_anchor(binding, 'target'):
         raise Refused('writer_lock_binding_mismatch')
     _scope(document['snapshot'], binding)
     expected, source_profile, target_profile = _prepare(document)
@@ -239,7 +262,7 @@ def _restage(offline, document: dict, digest: str, *, previous_binding: dict,
             store.mark(lane, binding['task_ids'][0], _RECEIPT + transfer, _json(receipt))
             db.execute('INSERT INTO lane_transfer_returns VALUES (?,?,?)', (lane, transfer, proof_json))
         _current(binding['target'])
-        if guard.identity() != binding['writer_lock']:
+        if guard.identity() != writer_anchor(binding, 'target'):
             raise Refused('writer_lock_binding_mismatch')
         db.execute('COMMIT')
     except BaseException as exc:
@@ -257,7 +280,7 @@ def restage(offline, path: Path, *, expected_sha256: str, binding: dict,
             previous_seal_path: Path, previous_seal_sha256: str) -> dict:
     _reverse(binding, previous_binding)
     document = read_metadata(path, expected_sha256=expected_sha256, binding=binding)
-    guard = WriterLock.claim(binding['writer_lock']['path'])
+    guard = WriterLock.claim(writer_anchor(binding, 'target')['path'])
     try:
         return _restage(offline, document, expected_sha256, previous_binding=previous_binding,
             previous_manifest=previous_manifest, previous_native_sha256=previous_native_sha256,

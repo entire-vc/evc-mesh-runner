@@ -1,0 +1,176 @@
+# Cross-host transfer of a waiting Codex lane
+
+Use binding version 3 to move an interactive Codex lane from a shared Runner to
+a dedicated Linux Runner and return the same pending sessions. Install the same
+release with version 3 support on both hosts. Record its full source commit,
+the launcher digest, the Codex executable digest and version, and the reviewed
+nonsecret configuration digest for each receiving inventory. Keep each prior
+release and configuration as an installation rollback anchor. A release
+without version 3 support must stay stopped while a transfer fence or grant is
+in force.
+
+## Prepare the hosts and transfer contract
+
+1. Confirm with the service and identity owners that both endpoints use the
+   same Mesh actor, Codex account and Codex profile. Record the actor UUID
+   through the authenticated agent identity endpoint before stopping the
+   source, and through the independently issued target grant before starting
+   the target. Record the pending task, attempt and native session IDs and their
+   active waits and worktree or checkpoint inventory. Include existing server
+   wait edges. Resolve running or unresolved attempts before exporting.
+2. Keep the dedicated UID/GID, supplementary group pin, private HOME, native
+   directory, state and independently provisioned credentials. Provision its
+   own private profile and pool at the original canonical absolute cwd and
+   pool paths. These directories and their Git bases live on the dedicated
+   host. Check the owner and mode (`0700` for the profile and pool), ancestors,
+   ACLs and canonical paths. Review the existing service sandbox, repository
+   access and write policy against those paths. Keep isolation and egress
+   policy in force. A path change would break the Codex restore binding.
+3. Provision a separate empty root-owned `0444` lock file with root-owned,
+   non-writable-to-others ancestors on each host. Pin the path, device and
+   inode reported on that host and name its path as the lane's `writer_lock`
+   in the Runner config. Keep both anchors through return. Each kernel lock
+   excludes competing local supervisors. Across hosts, the source registry
+   fence, reviewed retirement seal and exact destination grant enforce the
+   order of writers. The service owner must account for native children, tools,
+   MCP processes and launchers that can outlive a supervisor.
+4. Start with the [capsule binding fields](runtime-identity.md#state-and-verification-limits)
+   and the explicit source and target UID, GID, groups, HOME, state and native paths
+   and their config receipts. Set `version` to `3`. Replace the version 2
+   `writer_lock` binding field with `writer_locks`, containing `source` and
+   `target` objects, each with `path`, `device` and `inode`. Set
+   `shared_endpoint` to `source`. Use a new transfer UUID and the sorted
+   exact pending task UUIDs. Have the other operator verify the binding and
+   each digest over the approved channel.
+5. Pre-stage only the selected lane's reviewed worktree/checkpoint data,
+   Git objects and required base commits, using private storage and the
+   canonical path layout. Inventory and verify the selected byte digests,
+   checkpoint manifests, ownership, Git worktree admin links and base refs
+   on both sides. Take the final copy/readback after the old native writers
+   have stopped. Keep the original copies sealed for return. The transfer
+   commands carry scoped registry rows and selected native rollouts. Move
+   checkpoint files separately. Exclude the shared SQLite files, HOME, native
+   configuration, credentials, hooks and sockets from the transfer.
+
+## Quiesce and move forward
+
+1. Pause the selected source lane and close receiver admission under the
+   service owner's approved compare-and-swap procedure. Keep the target
+   stopped. Drain the shared Runner to the supported offline point and stop
+   it, including any independently announcing process. Its state lock is
+   needed for the offline commands. Record the last old controller heartbeat
+   and the old `runner_id`. Check the scoped native tmux/process inventory
+   using `observe-source` and reconcile detached writers separately.
+2. Run each operation as `mesh-runner lane-transfer <operation>` using the reviewed `--binding` and
+   `--binding-sha256`, running as that endpoint's service UID. Use private
+   directories and a new filename for each export. On the source run
+   `fence-source`, then `export-metadata --output "$metadata"`. Build the
+   [native manifest](runtime-identity.md) from that metadata digest and the
+   selected private rollout files. Record every byte count and SHA-256.
+3. On the source run `export-native --output "$native"` with
+   `--manifest "$manifest" --manifest-sha256 "$manifest_sha"`. Relay the
+   metadata, manifest and native capsule through the private transport. Run
+   `stage-metadata --capsule "$metadata" --capsule-sha256 "$metadata_sha"`
+   on the target. Run `stage-native` with the manifest arguments, plus
+   `--metadata "$metadata" --capsule "$native" --capsule-sha256 "$native_sha"`.
+   Run `verify-native-stage` with the manifest arguments,
+   `--metadata "$metadata" --native-sha256 "$native_sha"`.
+4. On the source run `retire-source` with the manifest arguments,
+   `--native-sha256 "$native_sha" --output "$seal"`. Verify the retirement
+   receipt and securely relay the seal. Preserve the binding, manifest,
+   native digest and seal on both hosts for return.
+5. Start the shared Runner with the transferred lane removed from inventory.
+   The restart closes the old announcement client for that actor and restores
+   service for the other lanes. A paused lane would still announce. Check the
+   reduced inventory and that unrelated lanes are ticking and their waits
+   remain intact. The fleet-wide interruption lasts from the shared drain to
+   the reduced-inventory restart. The dedicated host can stay stopped while
+   the old actor's lease finishes expiring.
+6. Obtain a server-side controller readback with server time for the same
+   actor. Verify the last old `runner_id` heartbeat stopped advancing and
+   that the old active lease is gone or its recorded expiry has passed on the
+   server. The Runner announces every 60 seconds and the server lease is 120
+   seconds. Use the authoritative controller record, since a local timer or
+   a disabled receiver alone cannot establish expiry. Only after the
+   identity owner accepts the stopped writers, transferred waits and expired
+   lease may identity operations proceed. Restore remote receiver admission
+   and provision the target grant through the identity owner's approved steps.
+7. With the target service still stopped, run `activate-target` with the
+   manifest arguments and `--metadata "$metadata" --native-sha256 "$native_sha"
+   --source-seal "$seal" --source-seal-sha256 "$seal_sha"`. Start the one-lane
+   target with the pinned config. Read back the live config receipt, actor,
+   UID and waits. A fresh event should resume the existing native session on
+   that writer. The source remains retired with its waiting rows intact.
+
+## Return the pending sessions
+
+1. Before initiating return, reread the exact pending attempt set. This
+   procedure returns the still-pending native sessions with the original
+   task/attempt IDs, session IDs, checkpoint paths and account. A completed
+   or replaced native session needs a separately reviewed handover.
+2. Pause and drain the dedicated Runner, close remote admission under the
+   approved procedure and stop its service and other announcers. Observe
+   native quiescence. From the first binding create a new transfer UUID and
+   swap the two endpoint objects and their two lock objects. Set
+   `shared_endpoint` to `target`. Update only the receiving config digest
+   if needed, using the reviewed full shared inventory with the lane restored.
+3. On the dedicated host run `fence-active` with `--previous-binding` and
+   `--previous-binding-sha256`, then export metadata and native bytes as
+   above with a new manifest. Verify the retained and incoming workspace
+   checkpoint material before bringing it into the original layout. For
+   unchanged checkpoint bytes, use the retained verified copies. Shared
+   state and other lanes stay in place.
+4. Drain and stop the reduced shared inventory to take the shared state lock.
+   On the shared endpoint use `restage-metadata` and `restage-native` with
+   the same arguments as their staging counterparts plus
+   `--previous-binding`, `--previous-binding-sha256`, `--previous-manifest`,
+   `--previous-manifest-sha256`, `--previous-native-sha256`,
+   `--previous-seal` and `--previous-seal-sha256`. These commands verify
+   the exact retired baseline and the new capsules before replacement.
+   Verify the native stage, retire the dedicated source with the new manifest,
+   and relay its new retirement seal as in the forward path.
+5. Verify the dedicated controller lease expired on the server. Coordinate
+   any required credential reissue and receiver compare-and-swap with the
+   identity owner. Keep the dedicated source retired. Activate the shared
+   endpoint with the new seal, then start the shared inventory including the
+   returned lane. Compare the actor, active waits and config receipt and check
+   the unrelated lanes. Plan the shared drain after staging inputs and timing
+   the lease gate to limit the shared maintenance window.
+
+## Recover a failed transfer
+
+A refused stage or activation leaves the destination fenced. Preserve the exact
+reviewed inputs and the old retirement seal. Recheck the local state and repeat
+the failed operation with the same transfer ID and digests after correcting
+the input or recovering the missing file. Native restage can resume an exact
+partial publication from its durable intent. Repeated activation verifies
+the same grant before ordinary work changes the snapshot. It cannot rewind
+later progress. If a global guard or any other authenticated baseline entry
+has changed, leave the fence in force and reconcile with its owner.
+
+If return stalls while the shared service is stopped, the reduced inventory
+can serve its other lanes with the transferring lane still excluded. Take the
+shared state lock again to resume the offline return. Before any source fence
+has been installed, the previous source inventory may be restarted under the
+owner's original admission controls. After fencing, complete or retry the
+reviewed transfer. There is no general unfence or recovery by reinstalling an
+older release, editing SQLite or restoring shared state.
+
+## Reproduce the offline check
+
+On Linux with Python, Git and tmux installed, run as root in a disposable
+network-disabled container. The test provisions protected local anchors and
+runs the two endpoint workers under UIDs 1000 and 61027.
+
+```sh
+PYTHONPATH=src:tests MESH_RUNNER_REQUIRE_TMUX=1 \
+  python3 -m unittest -v test_lane_cross_host
+```
+
+The two tests exercise the supported forward and reciprocal paths through the
+public commands. Each checks both original waits, two dirty Git checkpoints,
+one terminal prompt per native session, repeated event observation, supervisor
+reconstruction and exact retry after a refused activation. The simulated
+controller expiry verifies that the reduced inventory refreshes its 57
+remaining leases and leaves the removed actor's lease to expire. Use an
+authoritative server readback at the real cutover.
