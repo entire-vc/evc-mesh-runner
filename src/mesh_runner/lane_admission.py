@@ -13,8 +13,9 @@ import os
 from pathlib import Path
 
 from . import config_receipt, runtime_identity
+from .adapters.agy import gemini_dir
 from .lane_capsule import (_constant, _current, _directory, _hex, _pairs,
-                           _read_private, read_metadata, validate_binding, writer_anchor)
+                           _read_private, _uuid, read_metadata, validate_binding, writer_anchor)
 from .lane_import import _verify_staged
 from .lane_native import (_encode, _manifest, _prior_receipt, _receipt,
                           _RECEIPT_COLUMNS, _verify_files)
@@ -83,13 +84,24 @@ def _prior_grant(store, lane: str) -> dict | None:
     if row is None:
         return None
     grant = _json(row['grant_json'])
-    if (not isinstance(grant, dict)
-            or set(grant) != {'version', 'binding', 'receipt', 'source_seal_sha256'}
-            or type(grant['version']) is not int or grant['version'] != 1
+    fields = {'version', 'binding', 'receipt', 'source_seal_sha256'}
+    if (not isinstance(grant, dict) or type(grant.get('version')) is not int
+            or grant['version'] not in (1, 2)
+            or set(grant) != (fields | {'sessions'} if grant['version'] == 2 else fields)
             or not _hex(grant['source_seal_sha256'], 64)):
         raise Refused('invalid_admission_record')
     binding, receipt = grant['binding'], grant['receipt']
     _target_binding(binding)
+    if binding['harness'] == 'agy':
+        sessions = grant.get('sessions')
+        if (not isinstance(sessions, dict) or not sessions
+                or any(not _uuid(attempt) or not isinstance(row, list) or len(row) != 2
+                       or row[0] not in binding['task_ids'] or not _uuid(row[1])
+                       for attempt, row in sessions.items())
+                or sorted({row[0] for row in sessions.values()}) != binding['task_ids']):
+            raise Refused('invalid_admission_record')
+    elif grant['version'] != 1:
+        raise Refused('invalid_admission_record')
     if (binding['lane'] != lane or binding['transfer'] != row['transfer']
             or not isinstance(receipt, dict) or set(receipt) != set(_RECEIPT_COLUMNS)
             or receipt['lane'] != lane or receipt['transfer'] != row['transfer']
@@ -101,7 +113,7 @@ def _prior_grant(store, lane: str) -> dict | None:
     return grant
 
 
-def _active(store, lane: str) -> dict | None:
+def _active_grant(store, lane: str) -> dict | None:
     record = fence_record(store, lane)
     if record is None:
         # A detached grant must not silently become an unfenced legacy lane.
@@ -113,7 +125,12 @@ def _active(store, lane: str) -> dict | None:
     grant = _prior_grant(store, lane)
     if grant is None or grant['binding']['transfer'] != record['transfer']:
         raise Refused('admission_record_required')
-    return grant['binding']
+    return grant
+
+
+def _active(store, lane: str) -> dict | None:
+    grant = _active_grant(store, lane)
+    return grant['binding'] if grant else None
 
 
 def preflight(store, cfg, agent) -> None:
@@ -130,6 +147,14 @@ def preflight(store, cfg, agent) -> None:
         inventory_matches = (len(cfg.agents) == 1 and cfg.agents[0] is agent and pin is not None
                              and (pin.uid, pin.gid, list(pin.groups), pin.home, pin.source_uid)
                              == (target['uid'], target['gid'], target['groups'], target['home'], source['uid']))
+    if binding['harness'] == 'agy':
+        override_flags = {'--continue', '-c', '--conversation', '--resume', '-r',
+                          '--server', '--remote-agent', '--remote-control',
+                          '--app-data-dir', '--app_data_dir', '--gemini-dir', '--gemini_dir'}
+        if ('--no-server' not in agent.args
+                or any(arg.split('=', 1)[0] in override_flags or arg.startswith('--no-server=')
+                       for arg in agent.args)):
+            raise Refused('admission_agy_route_mismatch')
     if (not inventory_matches or str(cfg.state_dir) != target['state_dir']
             or str(cfg.pool_root) != binding['pool_root']
             or str(agent.profile_dir) != binding['cwd']
@@ -145,7 +170,8 @@ def preflight(store, cfg, agent) -> None:
         runtime_identity.check(pin, os.environ)
         check_env(store, agent.name, os.environ)
         check_env(store, agent.name, {
-            key: agent.env.get(key, os.environ.get(key)) for key in ('HOME', 'CODEX_HOME')})
+            key: agent.env.get(key, os.environ.get(key)) for key in
+            ('HOME', 'CODEX_HOME', 'AGY_HOME', 'ANTIGRAVITY_GEMINI_DIR', 'ANTIGRAVITY_APP_DATA_DIR')})
     except ValueError:
         raise Refused('admission_identity_mismatch') from None
 
@@ -162,13 +188,26 @@ def check(store, lane: str, *, writer_lock, pool_root) -> None:
         raise Refused('admission_pool_mismatch')
 
 
+def agy_resume_binding(store, attempt) -> tuple[dict, list] | None:
+    if attempt.harness == 'agy':
+        grant = _active_grant(store, attempt.agent)
+        if grant and attempt.id in grant.get('sessions', {}):
+            return grant['binding'], grant['sessions'][attempt.id]
+    return None
+
+
 def check_env(store, lane: str, env) -> None:
     binding = _active(store, lane)
     if binding is None:
         return
     target = binding['target']
     home = env.get('HOME')
-    native = env.get('CODEX_HOME') or str(Path(target['home']) / '.codex')
+    if binding['harness'] == 'agy':
+        if env.get('ANTIGRAVITY_GEMINI_DIR') or env.get('ANTIGRAVITY_APP_DATA_DIR'):
+            raise Refused('admission_native_home_mismatch')
+        native = str(gemini_dir(env))
+    else:
+        native = env.get('CODEX_HOME') or str(Path(target['home']) / '.codex')
     if (home != target['home'] or native != target['native_home']
             or Path(native).resolve() != Path(target['native_home'])):
         raise Refused('admission_native_home_mismatch')
@@ -184,7 +223,7 @@ def _activate(offline, *, binding: dict, manifest: dict, metadata_path: Path,
     if guard.identity() != writer_anchor(binding, 'target'):
         raise Refused('writer_lock_binding_mismatch')
     document = read_metadata(metadata_path, expected_sha256=manifest['metadata_sha256'], binding=binding)
-    _manifest(manifest, document['snapshot'])
+    _manifest(manifest, document['snapshot'], binding)
     expected = _receipt(binding, manifest, native_sha256)
     seal = _json(_read_private(source_seal_path, source_seal_sha256))
     if (not isinstance(seal, dict) or seal.get('retired_only') is not True
@@ -192,6 +231,9 @@ def _activate(offline, *, binding: dict, manifest: dict, metadata_path: Path,
                             receipt=expected, retired_only=True)):
         raise Refused('source_retirement_seal_mismatch')
     grant = dict(version=1, binding=binding, receipt=expected, source_seal_sha256=source_seal_sha256)
+    if binding['harness'] == 'agy':
+        grant.update(version=2, sessions={row['attempt']: [row['task_id'], row['session_id']]
+                                         for row in manifest['files']})
     db = offline.store.db
     db.execute('BEGIN IMMEDIATE')
     try:

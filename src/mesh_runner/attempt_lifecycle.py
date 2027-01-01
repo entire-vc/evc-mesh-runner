@@ -56,6 +56,7 @@ from . import native_result_config
 from . import native_result_resume
 from . import native_result_wait
 from . import neurohub_work as neurohub_work_mod
+from . import lane_admission, lane_native
 from . import next_action
 from . import op_resolve
 from . import outcome as outcome_mod
@@ -663,6 +664,12 @@ class AttemptLifecycle:
                handoff_guard=None, shared_permit=None, rendezvous_record=None) -> bool:
         r = self.runner
         self._call("_check_lane_admission", self._gate_coord().check_lane_admission)
+        agy_binding = lane_admission.agy_resume_binding(r.store, a)
+        pinned_runtime = r.cfg.runtime_identity is not None or agy_binding is not None
+        if agy_binding and (not resume or agy_binding[1] != [a.task_id, a.session_id]):
+            self._call("_hold_task_env", self._gate_coord().hold_task_env, a,
+                       runtime_identity.RESUME_NOTE, expect)
+            return False
         metadata = rendezvous_record is not None
         if metadata:
             if not resume or not self._call("_rendezvous_fresh", self.rendezvous_fresh, a, rendezvous_record):
@@ -809,16 +816,17 @@ class AttemptLifecycle:
             return False
         if self._call("_start_refusal_held", self._gate_coord().start_refusal_held, a, routed):
             return False
-        if r.cfg.runtime_identity is not None and runtime_identity.resume_held(r.store, a):
+        if pinned_runtime and runtime_identity.resume_held(r.store, a):
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, runtime_identity.RESUME_NOTE, expect)
             return False
-        pinned_runtime = r.cfg.runtime_identity is not None
         acp_resume = a.harness == launch_harness == "acp"
         if resume and a.session_id and (pinned_runtime or acp_resume):
             # ACP needs the prior receipt even when the runtime is not pinned.
             session_adapter = r.adapter_for(a.harness)
             try:
-                if isinstance(session_adapter, adapters_acp.ACPAdapter):
+                if agy_binding:
+                    present = lane_native.agy_resume_verified(agy_binding[0], a.session_id)
+                elif isinstance(session_adapter, adapters_acp.ACPAdapter):
                     present = acp_lifecycle.resume_receipt_verified(session_adapter, a)
                 else:
                     present = session_adapter.session_verified(a.session_id, r.agent.profile_dir, env)
@@ -835,7 +843,7 @@ class AttemptLifecycle:
                 return False
         if metadata:
             try:
-                present = r.adapter_for(a.harness).session_verified(
+                present = agy_binding is not None or r.adapter_for(a.harness).session_verified(
                     a.session_id, r.agent.profile_dir, env)
             except OSError:
                 present = False
@@ -906,7 +914,7 @@ class AttemptLifecycle:
         if guard_file is None:
             if metadata:
                 return False
-            if r.cfg.runtime_identity is not None:
+            if pinned_runtime:
                 self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "runtime-identity: moved native session requires owner reconciliation", expect)
                 return False
             # The session's working copies moved and nothing on this launch would refuse the old paths
@@ -950,7 +958,7 @@ class AttemptLifecycle:
         if disk_reason := r.pool.disk_hold():
             self._call("_disk_hold_attempt", self._gate_coord().disk_hold_attempt, a, reason=disk_reason)
             return False
-        if resume and sid and r.cfg.runtime_identity is None and not metadata:
+        if resume and sid and not pinned_runtime and not metadata:
             try:
                 note = adapter.prepare_resume(sid, r.agent.profile_dir, env)
             except OSError as e:
@@ -1841,7 +1849,9 @@ class AttemptLifecycle:
                 stderr = Path(a.log_path).with_suffix(".stderr").read_text(errors="replace")[-4000:]
             except OSError:
                 pass
-        pinned_resume = r.cfg.runtime_identity is not None and bool(a.session_id) and a.turns > 1
+        pinned_resume = (bool(a.session_id)
+                         and ((a.turns > 1 and r.cfg.runtime_identity is not None)
+                              or lane_admission.agy_resume_binding(r.store, a) is not None))
         # A pinned native resume must never adopt a replacement thread emitted
         # by a refusing/changed harness. Reconcile it before any restart policy.
         changed_session = bool(result.session_id and result.session_id != a.session_id)
@@ -4948,7 +4958,8 @@ class AttemptLifecycle:
             return
         if self._call("_late_outcome", self.late_outcome, a, task):
             return                               # the late command settled the turn: no correction on a dead lease
-        if runner.cfg.runtime_identity is not None and runtime_identity.resume_held(runner.store, a):
+        if ((runner.cfg.runtime_identity is not None or lane_admission.agy_resume_binding(runner.store, a))
+                and runtime_identity.resume_held(runner.store, a)):
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, runtime_identity.RESUME_NOTE, ('ready',))
             return
         if reason := single_start.hold(runner.store, runner.agent.name, a.task_id, resume=True):
@@ -5334,7 +5345,8 @@ class AttemptLifecycle:
                 # (path guard); anything else starts fresh with the old context carried into
                 # the prompt, and the reason is recorded.
                 keep, reason = self._call("_restore_session_verdict", self._ws_coord().restore_session_verdict, a, paths, restored)
-                if runner.cfg.runtime_identity is not None and a.session_id and not keep:
+                if (a.session_id and not keep and (runner.cfg.runtime_identity is not None
+                        or lane_admission.agy_resume_binding(runner.store, a))):
                     self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "runtime-identity: checkpoint session requires owner reconciliation",
                                         ("ready",))
                     return

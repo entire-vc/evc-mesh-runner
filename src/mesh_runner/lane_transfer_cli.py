@@ -7,8 +7,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from .auth import codex_profile_id
-from .lane_capsule import (_constant, _current, _pairs, _publish_private,
+from .lane_capsule import (bound_profile, _constant, _current, _pairs, _publish_private,
                            _read_private, validate_binding)
 from .lane_transfer import Offline, Refused
 from .lane_writer_lock import Refused as WriterLockRefused
@@ -105,8 +104,7 @@ def _prepare(args):
         elif args.operation == 'fence-active':
             result.update(offline.fence_active(binding, previous_binding=previous_binding))
         elif args.operation == 'export-metadata':
-            profile = codex_profile_id({'CODEX_HOME': binding['source']['native_home']},
-                                       binding['codex_profile'])
+            profile = bound_profile(binding, 'source')
             result['sha256'] = offline.export_metadata(binding, args.output, auth_profiles={profile})
         elif args.operation == 'observe-source':
             observation = offline.check_source_quiescence(binding,

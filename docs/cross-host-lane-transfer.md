@@ -1,10 +1,11 @@
-# Cross-host transfer of a waiting Codex lane
+# Cross-host transfer of a waiting native lane
 
-Use binding version 3 to move an interactive Codex lane from a shared Runner to
-a dedicated Linux Runner and return the same pending sessions. Install the same
-release with version 3 support on both hosts. Record its full source commit,
-the launcher digest, the Codex executable digest and version, and the reviewed
-nonsecret configuration digest for each receiving inventory. Keep each prior
+Use binding version 3 to move an interactive Codex or headless AGY lane from a
+shared Runner to a dedicated Linux Runner and return the same pending sessions.
+Install the same release with the selected route's version 3 support on both
+hosts. Record its full source commit, the launcher digest, the native CLI
+executable digest and version, and the reviewed nonsecret configuration digest
+for each receiving inventory. Keep each prior
 release and configuration as an installation rollback anchor. A release
 without version 3 support must stay stopped while a transfer fence or grant is
 in force.
@@ -12,20 +13,21 @@ in force.
 ## Prepare the hosts and transfer contract
 
 1. Confirm with the service and identity owners that both endpoints use the
-   same Mesh actor, Codex account and Codex profile. Record the actor UUID
+   same Mesh actor and native account. For Codex, also use the same Codex profile. Record the actor UUID
    through the authenticated agent identity endpoint before stopping the
    source, and through the independently issued target grant before starting
    the target. Record the pending task, attempt and native session IDs and their
    active waits and worktree or checkpoint inventory. Include existing server
-   wait edges. Resolve running or unresolved attempts before exporting.
+   wait edges and verify the stored harness of every pending attempt. Resolve
+   running or unresolved attempts before exporting.
 2. Keep the dedicated UID/GID, supplementary group pin, private HOME, native
    directory, state and independently provisioned credentials. Provision its
    own private profile and pool at the original canonical absolute cwd and
    pool paths. These directories and their Git bases live on the dedicated
    host. Check the owner and mode (`0700` for the profile and pool), ancestors,
    ACLs and canonical paths. Review the existing service sandbox, repository
-   access and write policy against those paths. Keep isolation and egress
-   policy in force. A path change would break the Codex restore binding.
+   access and write policy against those paths. Keep the canonical path binding, isolation and egress
+   policy in force.
 3. Provision a separate empty root-owned `0444` lock file with root-owned,
    non-writable-to-others ancestors on each host. Pin the path, device and
    inode reported on that host and name its path as the lane's `writer_lock`
@@ -41,16 +43,39 @@ in force.
    `target` objects, each with `path`, `device` and `inode`. Set
    `shared_endpoint` to `source`. Use a new transfer UUID and the sorted
    exact pending task UUIDs. Have the other operator verify the binding and
-   each digest over the approved channel.
+   each digest over the approved channel. For AGY use `harness=agy`,
+   `launch_mode=headless`, `account_ref=agy/<account>`, an empty `codex_profile`
+   and the canonical `.gemini` directory as each `native_home`. The current
+   shared configuration may route its waiting attempts through an AGY alternate.
+   Both receiving inventories must configure the transferred lane as the sole
+   bound route. Pin the changed full shared inventory digest when returning to
+   it with AGY as the primary route.
 5. Pre-stage only the selected lane's reviewed worktree/checkpoint data,
    Git objects and required base commits, using private storage and the
    canonical path layout. Inventory and verify the selected byte digests,
    checkpoint manifests, ownership, Git worktree admin links and base refs
    on both sides. Take the final copy/readback after the old native writers
    have stopped. Keep the original copies sealed for return. The transfer
-   commands carry scoped registry rows and selected native rollouts. Move
-   checkpoint files separately. Exclude the shared SQLite files, HOME, native
-   configuration, credentials, hooks and sockets from the transfer.
+   commands carry scoped registry rows and selected native session files. Move
+   worktree checkpoint files separately. Exclude the shared Runner and native
+   account databases, HOME, native configuration, credentials, hooks and
+   sockets from the transfer.
+6. On the stand, verify a nonsecret session using the released Runner, the
+   exact native executable and launcher, and the intended account class and
+   storage layout at both ends. For AGY, use independently provisioned
+   profiles and the reviewed launcher with `--no-server`. Create a throwaway
+   conversation with `--print` and record its `conversation_id` from the
+   `--output-format=stream-json` result. Move its quiescent database through
+   the capsule below. On each receiver, resume with `--conversation <id>`
+   and check that the successful result reports the original ID and retains
+   the prior conversation context. Repeat after returning the session. In
+   an empty receiving profile, verify that the same invocation refuses a
+   missing database. Record the binary and launcher digests, the two positive
+   results and the refusal. Synthetic fixture results alone are insufficient
+   to authorize a live lane transfer. If the stand needs an account-wide
+   store, leave the live transfer fenced pending a reviewed scoped procedure.
+   Verify that HOME and AGY_HOME resolve to the bound native path and that the
+   launcher respects the local storage and explicit conversation argument.
 
 ## Quiesce and move forward
 
@@ -66,7 +91,11 @@ in force.
    directories and a new filename for each export. On the source run
    `fence-source`, then `export-metadata --output "$metadata"`. Build the
    [native manifest](runtime-identity.md) from that metadata digest and the
-   selected private rollout files. Record every byte count and SHA-256.
+   selected private session files. Record every byte count and SHA-256.
+   For an AGY conversation, cleanly stop every process that may write its
+   database, including a shared native server if used by the source. Check
+   that no WAL, SHM or rollback journal remains. Preserve all retained copies
+   until the owner has reconciled any sidecar or unexpected writer.
 3. On the source run `export-native --output "$native"` with
    `--manifest "$manifest" --manifest-sha256 "$manifest_sha"`. Relay the
    metadata, manifest and native capsule through the private transport. Run
@@ -85,7 +114,7 @@ in force.
    reduced inventory and that unrelated lanes are ticking and their waits
    remain intact. The fleet-wide interruption lasts from the shared drain to
    the reduced-inventory restart. The dedicated host can stay stopped while
-   the old actor's lease finishes expiring.
+   the old actor's lease finishes expiring. Do not remove any other lane.
 6. Obtain a server-side controller readback with server time for the same
    actor. Verify the last old `runner_id` heartbeat stopped advancing and
    that the old active lease is gone or its recorded expiry has passed on the

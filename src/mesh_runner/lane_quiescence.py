@@ -9,8 +9,7 @@ import stat
 import subprocess
 
 from .adapters.base import group_alive
-from .auth import codex_profile_id
-from .lane_capsule import _current, _directory, _hex, _path, _scope, validate_binding
+from .lane_capsule import bound_profile, _current, _directory, _hex, _path, _scope, validate_binding
 from .lane_transfer import Refused
 from .store import iso
 
@@ -117,8 +116,7 @@ def observe(offline, binding: dict, *, tmux_binary: Path, tmux_sha256: str,
     _current(binding['source'])
     if binding['source']['state_dir'] != str(offline.state_dir):
         raise Refused('source_state_binding_mismatch')
-    profile = codex_profile_id({'CODEX_HOME': binding['source']['native_home']},
-                               binding['codex_profile'])
+    profile = bound_profile(binding, 'source')
 
     def snapshot():
         value = offline.snapshot(binding['lane'], binding['transfer'],
