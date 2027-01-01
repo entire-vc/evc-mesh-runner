@@ -30,7 +30,8 @@ class ACPAdapter(Adapter):
 
     def bind_turn(self, argv: list[str], state_dir: Path, log_path: Path, attempt, mesh_url: str,
                   *, fence_path: Path | None = None,
-                  gitlab_target: GitLabPublishTarget | None = None) -> list[str]:
+                  gitlab_target: GitLabPublishTarget | None = None,
+                  publish_gitlab: bool = True) -> list[str]:
         if not _SESSION_ID.fullmatch(attempt.id) or not _SESSION_ID.fullmatch(attempt.task_id):
             raise ValueError("ACP requires the Runner attempt and task UUIDs")
         fence = []
@@ -40,7 +41,7 @@ class ACPAdapter(Adapter):
             fence = ["--acp-checkout-fence-file", str(fence_path)]
         if self.config.gitlab_publish and gitlab_target is None:
             raise ValueError("ACP GitLab publication requires an authorized leased repository")
-        gitlab = gitlab_target.argv() if self.config.gitlab_publish else []
+        gitlab = gitlab_target.argv() if self.config.gitlab_publish and publish_gitlab else []
         return [*argv, "--acp-state-dir", str(state_dir.resolve()), "--acp-turn", str(attempt.turns + 1),
                 "--acp-mesh-url", mesh_mcp_url(mesh_url), "--acp-mesh-task", attempt.task_id,
                 "--acp-mesh-attempt", attempt.id, *fence, *gitlab,

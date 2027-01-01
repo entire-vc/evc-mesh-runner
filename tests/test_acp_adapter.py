@@ -6,12 +6,15 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from functools import partial
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from acp_config_fixture import GIT_IDENTITY, load_acp_lane
-from fakes import FakeMesh, task, turn_rows, wait_card
+from fakes import AGENT_ID, FakeGitLab, FakeMesh, task, turn_rows, wait_card
 from mesh_runner import acp_lifecycle, prompt
 from mesh_runner.acp_bridge import Config as ACPConfig, verifier_failed
 from mesh_runner import repo_access
@@ -21,6 +24,7 @@ from mesh_runner.adapters.base import TurnResult
 from mesh_runner.config import AgentConfig, ConfigError
 from mesh_runner.runner import AgentRunner, make_adapter
 from mesh_runner.workspace import RepoSpec, git
+from test_ownership_pool_alias import QuietFiles
 from test_runner import Bench
 
 SESSION = "b5a24f06-770d-4c48-b860-e3c035501339"
@@ -60,7 +64,7 @@ class ACPPromptTests(unittest.TestCase):
 
 
 class ACPNativeReceiptTests(Bench):
-    def start_lane(self, status, *, guarded=False):
+    def start_lane(self, status, *, guarded=False, review=None):
         # mock: external boundary — stand in for the native evc-cli process and its receipt contract
         binary = self.root / "evc-cli"
         binary.write_text(f"#!{sys.executable}\nfirst = {status!r}\n" + '''\
@@ -71,7 +75,8 @@ def arg(name):
     return args[args.index(name) + 1]
 turn = int(arg("--acp-turn"))
 with Path(__file__).with_name("calls.jsonl").open("a") as out:
-    print(json.dumps({"turn": turn, "prompt": sys.stdin.read(), "workdir": arg("--workdir")}), file=out)
+    print(json.dumps({"turn": turn, "prompt": sys.stdin.read(), "workdir": arg("--workdir"),
+                      "can_publish": "--acp-gitlab-project" in args}), file=out)
 if turn > 1 and first != "passed":
     sys.exit("evc-cli headless: previous ACP turn has no successful receipt")
 status = first if turn == 1 else "passed"
@@ -87,10 +92,45 @@ sys.exit(0 if status == "passed" else 1)
                                    "neurohub", "https://provider.test", "fixture", "TEST_ACP_KEY",
                                    1.0, 2.0, 2.0, 1.0, 1.0)
         self.cfg.mesh_url = "https://mesh.test"
+        source = task(1, input_revision=7)
+        mesh = FakeMesh([source], max_concurrent=1)
+        gitlab = None
+        if review is not None:
+            # Serve a real Git remote while faking the GitLab API.
+            origin = self.root / "origin.git"
+            published = self.root / "forge" / "g"
+            published.mkdir(parents=True)
+            (published / "app.git").symlink_to(origin, target_is_directory=True)
+            git(origin, "update-server-info")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(published.parent)))
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(server.shutdown)
+            gitlab = FakeGitLab()
+            gitlab.base_url = f"http://127.0.0.1:{server.server_port}"
+            self.cfg.gitlab_url = gitlab.base_url
+            self.cfg.merge_command = ("fixture-merge-gate",)
+            self.agent.gitlab_username = "publisher"
+            self.agent.acp = replace(self.agent.acp, mesh_checkout_fence=True, gitlab_publish=True)
+            project = repo_access.card_identity(gitlab.base_url, "g/app")
+            spec = replace(self.agent.repos[0], project=project)
+            self.cfg.host_repositories = self.agent.repos = [spec]
+            me = mesh.me
+            mesh.me = lambda: {**me(), "repository_access": {"revision": 1, "repositories": [project._asdict()]}}
+            git(spec.base, "remote", "set-url", spec.remote, f"{gitlab.base_url}/g/app.git")
+            # This is a fresh author session with a healthy provider but no automatic merge declaration.
+            mr = "g/app!56"
+            head = "e" * 40
+            gitlab.mr_rows[mr] = {"state": "opened", "sha": head}
+            mesh.links = {source["id"]: [{"link_type": "pr", "url": f"{gitlab.base_url}/g/app/-/merge_requests/56"}]}
+            for author, verdict, sha in review:
+                mesh.add_comment(source["id"], f"Handed over.\n\nVerify: {verdict} @{sha}", author=author)
         self.adapter = make_adapter(self.agent)
         if guarded:
             self.cfg.workspace_pool_root = self.root.resolve() / "worktrees"
-        runner = self.runner(FakeMesh([task(1)], max_concurrent=1))
+        runner = self.runner(mesh, gitlab)
         if guarded:
             root = self.root.resolve()
             state = runner.cfg.state_dir.resolve()
@@ -128,13 +168,39 @@ sys.exit(0 if status == "passed" else 1)
             dispatch.start()
             self.addCleanup(dispatch.stop)
         runner.tick()
-        attempt, = runner.store.by_state(self.agent.name, ("running",))
+        running = runner.store.by_state(self.agent.name, ("running",))
+        self.assertEqual(len(running), 1, [(a.state, a.note) for a in runner.store.on_task(source["id"])])
+        attempt, = running
         runner.procs[attempt.id].wait(timeout=10)
         self.assertTrue(self.calls.exists(), Path(attempt.log_path).with_suffix(".stderr").read_text())
         return runner, attempt
 
     def calls_made(self):
         return [json.loads(row) for row in self.calls.read_text().splitlines()]
+
+    def test_acp_ship_handback_launches_with_a_pinned_merge_instruction_and_no_publisher(self):
+        head = "e" * 40
+        runner, attempt = self.start_lane("passed", review=[
+            (REVIEWER, "SHIP", head),
+            (REVIEWER, "DO-NOT-SHIP", "f" * 40),
+        ])
+        call, = self.calls_made()
+        self.assertFalse(call["can_publish"])
+        self.assertIn(f"wait_for on=merge project_path=g/app mr_iid=56 after_sha={head}", call["prompt"])
+        self.assertIn("Do not edit, publish, or call finish_task to=review", call["prompt"])
+        self.assertEqual(runner.gitlab.get_mr("g/app!56")["state"], "opened")
+        self.assertEqual(attempt.turns, 1)
+
+    def test_acp_keeps_publication_after_an_independent_rejection_of_the_same_head(self):
+        head = "e" * 40
+        self.start_lane("passed", review=[
+            (REVIEWER, "SHIP", head),
+            (REVIEWER, "DO-NOT-SHIP", head),
+            (AGENT_ID, "SHIP", head),
+        ])
+        call, = self.calls_made()
+        self.assertTrue(call["can_publish"])
+        self.assertNotIn("Do not edit, publish, or call finish_task to=review", call["prompt"])
 
     def test_failed_result_settles_without_a_second_native_launch(self):
         runner, attempt = self.start_lane("provider_usage_unavailable")

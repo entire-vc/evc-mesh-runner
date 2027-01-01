@@ -6,6 +6,7 @@ from pathlib import Path
 from . import acp_bridge
 from .adapters.acp import ACPAdapter
 from .gitlab_reads import GitLabDown, GitLabReads, TargetUnreadable
+from .merge_coordinator import merge_blockers
 from .mesh import MeshError
 from .wake import gitlab_mr_targets
 
@@ -56,6 +57,48 @@ def settle_result(runner, attempt, task, result, *, changed_session: bool) -> bo
     runner._close_no_outcome_window(attempt)
     runner._settle_outcome(attempt, task, result, comments, read)
     return True
+
+
+def publication_guard(runner, attempt, publication: acp_bridge.GitLabPublishTarget) -> str:
+    """Disable the publisher for a turn when it could replace a reviewed MR."""
+    unavailable = ("[runner] Could not verify the linked GitLab MR's review state. "
+                   "Do not replace an existing MR or resubmit it for review until its state is known.")
+    try:
+        targets = gitlab_mr_targets(runner.mesh.vcs_links(attempt.task_id), runner.cfg.gitlab_url)
+        linked = [target for target in targets if target.rpartition("!")[0] == publication.project]
+        if not linked:
+            return ""
+        if not runner.gitlab:
+            return unavailable
+        reads = GitLabReads(runner)
+        approved = []
+        for target in linked:
+            mr = reads.get_mr(target)
+            state, head = mr.get("state"), mr.get("sha")
+            if state in ("closed", "merged"):
+                continue
+            if state not in ("opened", "locked") or not acp_bridge.is_mr_head(head):
+                return unavailable
+            if runner._coord("merge").ship_on_head(attempt, mr, target, independent_exact=True):
+                approved.append((target, head, mr))
+    except (MeshError, OSError, GitLabDown, TargetUnreadable):
+        return unavailable
+    if not approved:
+        return ""
+
+    instruction = ("Do not edit, publish, or call finish_task to=review. "
+                   "Preserve the reviewed MR and its approved head.")
+    if len(approved) != 1:
+        return f"[runner] Multiple linked GitLab MRs have a current SHIP verdict. {instruction}"
+    target, head, mr = approved[0]
+    message = f"[runner] Independent review approved {target} at {head}. {instruction}"
+    blockers = ["locked state"] if mr.get("state") == "locked" else merge_blockers(mr)
+    if blockers:
+        return f"{message} Resolve the MR's {', '.join(blockers)} before merging."
+    if not runner.merge_enabled:
+        return f"{message} Report that the runner's merge gate is unavailable."
+    project, _, iid = target.rpartition("!")
+    return f"{message} Call `wait_for on=merge project_path={project} mr_iid={iid} after_sha={head}`."
 
 
 def review_wake(runner, attempt, task, wait: dict, comments: list[dict]) -> str:

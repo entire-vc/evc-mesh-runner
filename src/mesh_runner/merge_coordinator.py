@@ -626,7 +626,7 @@ class MergeCoordinator:
         if order:
             return order
         try:
-            env = r._fresh_env(reason="merge-gate")
+            env = r._fresh_env(a.task_id if r.agent.harness == "acp" else "", reason="merge-gate")
         except Exception as e:                 # noqa: BLE001 - the lane's identity could not be built
             m["env_errors"] = int(m.get("env_errors", 0)) + 1
             if m["env_errors"] >= runner_env.MERGE_ENV_RETRIES:
@@ -844,12 +844,13 @@ class MergeCoordinator:
         )
         return verdict.startswith("review verdict SHIP ")
 
-    def ship_on_head(self, a: Attempt, row: dict, target: str) -> bool:
+    def ship_on_head(self, a: Attempt, row: dict, target: str, *, independent_exact: bool = False) -> bool:
         """The newest review verdict naming the MR's head across its cards (this task and the other
         cards the MR is linked to) is SHIP: what the merge gate reads (``Verify: SHIP @<sha>``), not
         a label. A newer DO-NOT-SHIP on any of them wins over an older SHIP on another. A verdict
         without a commit does not count; the agent's own comment counts only as a plain verdict line
-        (``review_own_verdict_pattern``), as in ``_verdict_event``."""
+        (``review_own_verdict_pattern``), as in ``_verdict_event``. ACP's publication guard requires
+        an independent verdict naming the full head."""
         r = self.runner
         sha = str(row.get("sha") or "").lower()
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
@@ -869,7 +870,12 @@ class MergeCoordinator:
             route = prechange_verdict.lookup_route(tid, home, r.mesh)
             if route.error or (not route.inactive and (route.known or self._call("_has_durable_prechange_mark", r._coord("gate").has_durable_prechange_mark, tid))):
                 return False
-            card_comments = r.mesh.comments(tid, limit=100)
+            if not independent_exact:
+                card_comments = r.mesh.comments(tid, limit=100)
+            elif opened_at is not None:
+                card_comments = r.mesh.comments_since(tid, opened_at.isoformat())
+            else:
+                card_comments = r.mesh.comments_all(tid)
             if route.inactive and (route.closed_at is not None or opened_at is not None):
                 # The MR opening scopes review if the route has no closing date.
                 # If both dates are missing, retain the exact-head verdict history.
@@ -882,6 +888,8 @@ class MergeCoordinator:
                 if body.lstrip().startswith("[runner"):
                     continue
                 author = c.get("author_id") or (c.get("author") or {}).get("id")
+                if independent_exact and (not author or author == r.agent_id):
+                    continue
                 pattern = mine if author == r.agent_id else theirs
                 if pattern is None:
                     continue
@@ -889,26 +897,29 @@ class MergeCoordinator:
                 for m in pattern.finditer(body):
                     line = runner_messages.verdict_line(body, m)[0]
                     named = (m.groupdict().get("sha") or "").lower()
-                    if named and sha.startswith(named) and not runner_env.ENUMERATED_VERDICTS.search(line):
+                    matches_head = named == sha if independent_exact else named and sha.startswith(named)
+                    if matches_head and not runner_env.ENUMERATED_VERDICTS.search(line):
                         verdicts.append(m.groupdict().get("verdict") or "")
                 if verdicts:
                     at = parse_time(c.get("created_at"))
                     if at is None:
                         if verdicts[-1] != "SHIP":
                             return False        # a rejection of unknown age is not outranked
-                    elif newest is None or at > newest[0]:
+                    elif (newest is None or at > newest[0]
+                          or (independent_exact and at == newest[0] and verdicts[-1] == "DO-NOT-SHIP")):
                         newest = (at, verdicts[-1])
                     break                       # this card's newest verdict on the head
         return newest is not None and newest[1] == "SHIP"
 
-    def ship_review_refusal(self, target: str, head: str) -> str:
+    def ship_review_refusal(self, task_id: str, target: str, head: str) -> str:
         """Ask the configured gate to resolve review evidence before declaring a wait."""
         r = self.runner
         argv = merge_command_mod.review_check_argv(r.cfg.merge_command, target, head)
         if not argv:
             return "configured merge gate has no supported read-only check"
         try:
-            env = r._fresh_env(reason="merge-gate")
+            # ACP's environment command may require a task even for a host-side merge check.
+            env = r._fresh_env(task_id if r.agent.harness == "acp" else "", reason="merge-gate")
             result = merge_command_mod.run(argv, env, cwd=r.cfg.merge_command_cwd,
                                            timeout_minutes=min(0.25, r.cfg.merge_timeout_minutes),
                                            write_policy=r._lane_write_policy)
@@ -1036,7 +1047,7 @@ class MergeCoordinator:
                 return False
             evidence = {"verdict": verdict["id"], "handoff": handoff["id"], "push_event": push}
         target_ref = f"{project}!{iid}"
-        if refusal := self.ship_review_refusal(target_ref, head):
+        if refusal := self.ship_review_refusal(tid, target_ref, head):
             log.info("%s: #%s SHIP on %s @%s: no automatic merge wait: %s",
                      r.agent.name, tid[:8], target_ref, head[:12], refusal)
             r.store.mark(r.agent.name, tid, runner_env.SHIP_MERGE_MARK, signature)
