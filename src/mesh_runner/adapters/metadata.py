@@ -23,7 +23,10 @@ ACP_WORKSPACE = "/tmp/workspace"
 ACP_RULES = (
     f"\n[runner] Containerized ACP runs with cwd={ACP_WORKSPACE}. Use this checkout or relative paths "
     "for file and shell tools. Host paths and host instructions are outside the container. "
-    "End every turn with exactly one Mesh turn command for this card, even if a tool fails.\n"
+    "End every turn with exactly one Mesh turn command for this card, even if a tool fails. "
+    "After local checks pass and the MR is published, use finish_task result_kind=change to=review "
+    "to trigger independent review (Verify: SHIP). Use event waits for review, merge or deploy; "
+    "continue_next is for work you can advance immediately.\n"
 )
 
 PROMPT_RULES = MappingProxyType({

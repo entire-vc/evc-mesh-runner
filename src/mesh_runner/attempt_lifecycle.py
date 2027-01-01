@@ -2388,6 +2388,8 @@ class AttemptLifecycle:
                 runner.store.event(a.id, "next_work")     # the turn changed HEAD or the diff
             # NEXT has no event to observe after a cap.
             mark_store.clear(runner_env.CAP_OBSERVATION_MARK, a.task_id)
+            if self._gate_coord().over_next_streak(a, task):
+                return
             if self._call("_over_budget", self._gate_coord().over_budget, a, task):
                 return
             runner.life.to_ready(a, no_outcome=0,
@@ -3409,10 +3411,10 @@ class AttemptLifecycle:
         lead, why_not = self._call("_pick_lead", self.pick_lead, task) if task else (None, "")
         if why_not:
             why += f"; {why_not}"
-        if why_not and not lead and short != "loop":
+        if why_not and not lead and short not in ("loop", runner_env.NEXT_STREAK_CAP):
             # a lead exists but cannot take it now (it came back, the leads are capped, the
             # lead is in another workspace): the agent keeps it, in todo, until tomorrow
-            # (a loop is not held to a clock: it falls through to the hold on a new comment)
+            # (loops and NEXT streaks fall through to the hold on a new comment)
             self._call("_to_todo", self.to_todo, a, task)
             self._call("_finish", self.finish, a, "failed", f"{short}: {why}")
             log.info("%s: #%s %s: kept until tomorrow: %s", r.agent.name, a.task8, short, why)

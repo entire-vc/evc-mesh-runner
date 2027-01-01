@@ -1,3 +1,13 @@
+## 0.2.293 — 2027-01-01
+
+- **Make release validation independent of the time of day.** The daily start-cap test now checks the exact UTC midnight deadline with fixed clocks.
+
+## 0.2.292 — 2026-12-31
+
+- **Cap consecutive `continue_next` turns at 24.** Worktree edits and fresh sessions
+  count toward the same streak. The turn contract tells agents to request independent
+  review with `finish_task result_kind=change to=review` after local checks and MR publication.
+
 ## 0.2.291 — 2026-12-31
 
 - **Resume a returned blocking ask.** A verified return of the current ask gives its owner one turn in the saved session and keeps the human gate active across restarts.

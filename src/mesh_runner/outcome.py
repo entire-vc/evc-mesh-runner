@@ -700,11 +700,11 @@ Commands and arguments (see the MCP schemas for details)
 @@MERGE_WAIT@@  ask_agent to=<agent> question=<question>  — agent decision or answer
   ask_human to=<username> question=<one question with recommended default>  — human decision gate
   continue_next note=<progress and next step>  — requires a piece of work.
-      Reading the task and writing a plan is not a piece of work:
-      keep working in the same turn.
+      Keep working after reading or planning. Use event waits for review, merge or deploy.
   finish_task result_kind=change|defect|research|content|ops evidence=<proof of each criterion> to=done|review
       — to=done: an independent verdict on the current head and the criteria met
-      — to=review: a live result awaits acceptance
+      — to=review: submit for acceptance. After local checks pass and the MR is published,
+      use finish_task result_kind=change to=review for independent review (Verify: SHIP).
   hand_off to=<agent> why=<completed work and what remains>
 
 Copy baselines from the VCS provider. until=merged uses after_sha=<full head sha> after_status=opened

@@ -495,9 +495,15 @@ class RequeueRefused(CapBench):
         mesh = FakeMesh([t], max_concurrent=1)
         r = self.runner(mesh)
         r.refresh_me()
-        self.started(r, t)
-        r._start_cap(dict(mesh.tasks[t["id"]]), 2)
-        self.assertGreater(r._task_backoff[t["id"]], time.monotonic() + 60)
+        before_midnight = dt.datetime(2026, 12, 31, 23, 59, 48, tzinfo=dt.timezone.utc)
+        monotonic_now = 100.0
+        with (
+            mock.patch("mesh_runner.store.now", return_value=before_midnight),
+            mock.patch("mesh_runner.gate_coordinator.time.monotonic", return_value=monotonic_now),
+        ):
+            self.started(r, t)
+            r._start_cap(dict(mesh.tasks[t["id"]]), 2)
+        self.assertEqual(r._task_backoff[t["id"]], monotonic_now + 12)
         self.assertIn("Not started again before tomorrow", self.bodies(mesh, t)[0])
         self.assertFalse(r._cap_wait(t["id"]))
 

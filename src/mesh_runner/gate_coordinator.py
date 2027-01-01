@@ -1876,9 +1876,9 @@ class GateCoordinator:
 
     def cap_day_rolled(self, task: dict, rec: dict) -> bool:
         """An agent without a lead cannot hand a capped task up, and its own
-        comment does not wake it, so the cap would hold for ever. A new UTC day lifts the hold."""
+        comment does not wake it. A new UTC day lifts the daily cap hold."""
         r = self.runner
-        if r.agent.lead:
+        if r.agent.lead or rec.get("kind") == runner_env.NEXT_STREAK_CAP:
             return False
         at = selection_mod.parse_time(rec.get("at") or "")
         if not at or at.date() >= store_mod.now().date():
@@ -2152,6 +2152,14 @@ class GateCoordinator:
                                            "takes it over." if kind == "turn budget" else
                                            " Not started again before tomorrow (UTC) unless someone takes it over."), key=f"keep-until-tomorrow|{kind}|{store_mod.now().strftime('%Y-%m-%d')}")
 
+    def over_next_streak(self, a: Attempt, task: dict) -> bool:
+        limit = runner_env.MAX_CONSECUTIVE_NEXT
+        if a.mode != "work" or not self.runner.store.has_next_streak(a.agent, a.task_id, limit):
+            return False
+        why = f"{limit} consecutive continue_next outcomes on this task, including turns with worktree changes"
+        self._call("_hand_up", self._life_coord().hand_up, a, task, "🔁 TURN CAP", why, runner_env.NEXT_STREAK_CAP)
+        return True
+
     def budget_spent(self, a: Attempt) -> bool:
         r = self.runner
         used = r.store.outcomes_today(r.agent.name, a.task_id)
@@ -2357,12 +2365,14 @@ class GateCoordinator:
         outcome was recorded). An attempt that still made progress (>= ``turn_cap_progress_min`` step/next among its last
         ``TURN_CAP_WINDOW`` declared outcomes) ends as completed and stays with the same agent, whose
         next start is a fresh session; the restart is a start, so ``daily_start_cap`` bounds the loop
-        (and is required for it). No recent progress, no start cap or a spent one: the task goes up as
-        before (RUNNER GAVE UP)."""
+        (and is required for it). An exhausted NEXT streak never restarts the session. No recent
+        progress, no start cap or a spent one: the task goes up (RUNNER GAVE UP)."""
         r = self.runner
         why = f"stopped after {a.turns} turns on this task"
         verdict = ""
         if task:
+            if self.over_next_streak(a, task):
+                return
             recent = r.store.recent_outcomes(a.id, runner_env.TURN_CAP_WINDOW)
             progress = sum(1 for k in recent if k in ("step", "next"))
             cap = r.cfg.daily_start_cap

@@ -5,6 +5,7 @@ import unittest
 
 from mesh_runner import prompt as prompts
 from mesh_runner import outcome as outcome_mod
+from mesh_runner.adapters.metadata import ACP_RULES
 from mesh_runner.outcome import CONTRACT, DECISION_WAIT_GUIDANCE, MERGE_WAIT_GUIDANCE, contract
 
 from fakes import task
@@ -213,7 +214,16 @@ class FinishTaskTarget(unittest.TestCase):
             self.assertNotIn("[to=", text)
             explained = " ".join(text.split())
             self.assertIn("to=done: an independent verdict on the current head and the criteria met", explained)
-            self.assertIn("to=review: a live result awaits acceptance", explained)
+            self.assertIn("to=review: submit for acceptance", explained)
+
+    def test_local_checks_and_a_published_mr_trigger_review_in_both_prompts(self):
+        for rules in (CONTRACT, ACP_RULES):
+            text = " ".join(rules.split())
+            with self.subTest(rules=rules[:65]):
+                self.assertIn("After local checks pass and the MR is published", text)
+                self.assertIn("finish_task result_kind=change to=review", text)
+                self.assertIn("independent review (Verify: SHIP)", text)
+                self.assertIn("Use event waits for review, merge or deploy", text)
 
     def test_closing_hints_name_the_target(self):
         from mesh_runner import reviewer_merge
