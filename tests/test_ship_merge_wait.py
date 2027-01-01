@@ -468,6 +468,25 @@ class HandedBack(ShipBench):
         r.tick()
         self.assertEqual(len(mesh.declared), 1)                     # one declaration per verdict
 
+    def test_acp_ship_handback_uses_card_environment_before_starting_an_author_turn(self):
+        r, t, mesh, gl = self.flow()
+        self.agent.harness = "acp"
+        # mock: external boundary — a lane environment command that refuses card-less ACP merge commands.
+        self.agent.env_command = (sys.executable, "-c", (
+            "import os, sys; "
+            "sys.exit(int(os.getenv('MESH_RUNNER_ENV_REASON') == 'merge-gate' "
+            f"and os.getenv('MESH_RUNNER_TASK') != {t['id']!r}))"
+        ))
+        self.say("merged ok\n", rc=0)
+        self.hand_back(r, t)
+        a = self.started(r)
+        self.assertEqual(self.review_checks(), [f"56 {PROJECT} {SHA}"])
+        self.assertEqual(self.runs(), [f"56 {PROJECT} {SHA}"])
+        self.assertEqual(a.wait["merge"]["sha"], SHA)
+        self.assertEqual(mesh.declared[0][1]["on"], "merge")
+        self.assertEqual(gl.get_mr(TARGET)["state"], "opened")
+        self.assertEqual(len(self.prompts()), 1)
+
     def test_the_gate_answer_starts_the_authors_work_session(self):
         r, t, mesh, gl = self.flow(scoped=True)
         self.say("merged ok\n", rc=0)

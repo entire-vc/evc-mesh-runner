@@ -1,3 +1,7 @@
+## 0.2.294 — 2027-01-01
+
+- **Preserve approved GitLab merge requests on ACP handback.** The merge gate receives the card's context. If the author needs a turn with an approved MR still open, the runner suppresses workspace publication and directs the author to the merge wait pinned to the reviewed commit.
+
 ## 0.2.293 — 2027-01-01
 
 - **Make release validation independent of the time of day.** The daily start-cap test now checks the exact UTC midnight deadline with fixed clocks.

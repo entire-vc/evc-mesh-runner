@@ -881,11 +881,13 @@ class AttemptLifecycle:
             self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "ACP requires one workspace and continuity of an accepted session", expect)
             return False
         acp_gitlab = None
+        acp_publication_guard = ""
         if container_acp and adapter.config.gitlab_publish:
             acp_gitlab = checkout_scope.acp_gitlab_target(r, a)
             if acp_gitlab is None:
                 self._call("_hold_task_env", self._gate_coord().hold_task_env, a, "ACP GitLab publication requires an authorized leased repository", expect)
                 return False
+            acp_publication_guard = acp_lifecycle.publication_guard(r, a, acp_gitlab)
         if not container_acp and resume and a.session_id and first_prompt is not None and (over := self._call("_context_overheated", self.context_overheated, a)):
             # The session's context grew past the limit in one call; resuming it would
             # resend all of it on every call. The task continues in a new session, in this very turn, with
@@ -938,7 +940,8 @@ class AttemptLifecycle:
             if container_acp:
                 fence_path = self._call("_fence", self._ws_coord().fence).path(a.task_id).absolute() if fenced_acp else None
                 return adapter.bind_turn(argv, log_path.parent, log_path, a, r.cfg.mesh_url,
-                                         fence_path=fence_path, gitlab_target=acp_gitlab)
+                                         fence_path=fence_path, gitlab_target=acp_gitlab,
+                                         publish_gitlab=not acp_publication_guard)
             if env.get(neurohub.WORK_VAR) == '1' and a.mode != 'work':
                 argv = adapter.with_read_only(argv)
             return self._call("_with_override_marks", self.with_override_marks, adapter, argv, a.task_id, a.harness)
@@ -1109,6 +1112,8 @@ class AttemptLifecycle:
                 self._call("_release_gate", self._gate_coord().release_gate, a, "shared-result-readback-held")
                 self._call("_release_checkout", self._ws_coord().release_checkout, a)
                 return False
+        if acp_publication_guard:
+            prompt_text = f"{acp_publication_guard}\n\n{prompt_text}"
         if not gate_owner.admitted(r, a, resume, sid):
             self._call("_release_gate", self._gate_coord().release_gate, a, "exact-owner-held")
             self._call("_release_checkout", self._ws_coord().release_checkout, a)
