@@ -1,7 +1,7 @@
 # Cross-host transfer of a waiting native lane
 
 Use binding version 3 to move an interactive Codex or headless AGY lane from a
-shared Runner to a dedicated Linux Runner and return the same pending sessions.
+shared Runner to a dedicated Linux Runner and return the pending work.
 Install the same release with the selected route's version 3 support on both
 hosts. Record its full source commit, the launcher digest, the native CLI
 executable digest and version, and the reviewed nonsecret configuration digest
@@ -77,19 +77,79 @@ in force.
    Verify that HOME and AGY_HOME resolve to the bound native path and that the
    launcher respects the local storage and explicit conversation argument.
 
+## Shared observers and a fresh Codex start
+
+Pin `actor_id` to the authenticated Mesh agent UUID in the version 3 binding.
+This is required for a populated `gmail_registration` table. The snapshot
+checks the exact schema and refuses a registration tied to the lane name,
+actor UUID or a task in the lane's attempts or marks. A queue manifest must
+be the canonical `__runner__ / __queue__ / manifest` record with valid
+requests and terminal IDs. A request owned by a selected task, a lane queue
+intent or a pending Gmail or queue wait blocks transfer. A foreign request
+can observe the moving actor and stays with its original observer. Both
+registries remain local. Reconcile unknown populated tables, shared guards
+and unresolved ownership before proceeding.
+
+Use the following option only with explicit approval for a clean start from
+Mesh. It covers a pending set consisting entirely of AGY attempts with
+completed turns. Use `harness=codex`, `launch_mode=interactive`, the reviewed
+`account_ref=codex/<account>` and the nonempty `codex_profile`. Add
+`fresh_sessions` as a JSON object mapping **each waiting attempt UUID to its
+original AGY conversation UUID**. Compare every pair with the stopped
+registry and the sorted `task_ids`. Keep the original databases on the
+shared host. Both endpoints need independently provisioned Codex homes and
+the same approved profile. Check the effective `CODEX_HOME` against each
+`native_home`. The source may have AGY and Claude alternates before the
+move. Each receiving configuration must use the single interactive Codex
+route with no alternates, task routes, API opt-in or chat.
+
+Use the standard commands below in both directions. For each new export
+create a native manifest with these five fields.
+
+| Field | Value |
+| --- | --- |
+| `version` | `1` |
+| `cli_version` | Reviewed Codex CLI version |
+| `codex_sha256` | Reviewed executable SHA-256 |
+| `metadata_sha256` | Digest returned by this export |
+| `files` | `[]` |
+
+The empty native capsule still binds the metadata, executable and transfer.
+Verify that staging preserves task and attempt IDs, wait JSON including
+edge and target condition, turns, workspace paths and checkpoint journal.
+The staged attempts must be `waiting` with `harness=codex` and an empty
+`session_id`. Verify checkpoint bytes separately for every repository.
+On the first real wake, the Runner starts Codex with the current Mesh task,
+wake text and any restored checkpoint context. Confirm that the other
+attempt stays waiting until its own event. Keep the original Mesh edges
+throughout the transfer.
+
+For return, retain the exact `actor_id` and `fresh_sessions` map and pin the
+revised shared inventory with the single Codex route. Return is supported
+while **all** selected attempts remain waiting with empty session IDs and
+unchanged waits, turns and wake text. A successful idle card poll may add
+`errors: 0` to a wait that had no error counter. Return preserves that
+observation and rejects other wait changes. The returned attempts also start
+fresh on Codex. Once any wait fires or a session starts, stop and obtain
+a separately reviewed handover for the new state.
+
 ## Quiesce and move forward
 
 1. Pause the selected source lane and close receiver admission under the
    service owner's approved compare-and-swap procedure. Keep the target
    stopped. Drain the shared Runner to the supported offline point and stop
    it, including any independently announcing process. Its state lock is
-   needed for the offline commands. Record the last old controller heartbeat
-   and the old `runner_id`. Check the scoped native tmux/process inventory
-   using `observe-source` and reconcile detached writers separately.
+   needed for the offline commands. Check that the service UID owns the
+   state directory and that group and other users have no write permission.
+   Record the last old controller heartbeat and the old `runner_id`.
+   Reconcile detached writers separately.
 2. Run each operation as `mesh-runner lane-transfer <operation>` using the reviewed `--binding` and
    `--binding-sha256`, running as that endpoint's service UID. Use private
    directories and a new filename for each export. On the source run
-   `fence-source`, then `export-metadata --output "$metadata"`. Build the
+   `fence-source` first. Version 3 checks the selected scope before the first
+   fence. Then run `observe-source --contexts "$contexts" --contexts-sha256
+   "$contexts_sha" --output "$observation"` and review the private tmux and
+   process inventory. Run `export-metadata --output "$metadata"`. Build the
    [native manifest](runtime-identity.md) from that metadata digest and the
    selected private session files. Record every byte count and SHA-256.
    For an AGY conversation, cleanly stop every process that may write its
@@ -128,8 +188,8 @@ in force.
    manifest arguments and `--metadata "$metadata" --native-sha256 "$native_sha"
    --source-seal "$seal" --source-seal-sha256 "$seal_sha"`. Start the one-lane
    target with the pinned config. Read back the live config receipt, actor,
-   UID and waits. A fresh event should resume the existing native session on
-   that writer. The source remains retired with its waiting rows intact.
+   UID and waits. Check the first event against the bound resume or fresh
+   start policy. The source remains retired with its waiting rows intact.
 
 ## Return the pending sessions
 
@@ -187,6 +247,21 @@ older release, editing SQLite or restoring shared state.
 
 ## Reproduce the offline check
 
+Run the local SQLite checks as an unprivileged user with Python 3.11 or newer.
+
+```sh
+PYTHONPATH=src:tests python3 -m unittest -v \
+  test_lane_transfer.ScopedSnapshot \
+  test_lane_transfer_cli.TransferCommands.test_version_three_checks_the_source_before_installing_a_fence \
+  test_lane_native_return.FreshRoundTrip \
+  test_lane_transfer.SourceFence.test_clean_codex_start_delivers_the_wake_without_a_checkpoint
+```
+
+The round trip checks two waits, ten checkpoint rows, 58 neighboring lanes,
+one foreign Gmail registration and a queue manifest. Verify the empty native
+payload, unchanged foreign rows, refusal of a changed wait and closed writer
+admission during staging. Record the release, command output and test count.
+
 On Linux with Python, Git and tmux installed, run as root in a disposable
 network-disabled container. The test provisions protected local anchors and
 runs the two endpoint workers under UIDs 1000 and 61027.
@@ -196,10 +271,11 @@ PYTHONPATH=src:tests MESH_RUNNER_REQUIRE_TMUX=1 \
   python3 -m unittest -v test_lane_cross_host
 ```
 
-The two tests exercise the supported forward and reciprocal paths through the
-public commands. Each checks both original waits, two dirty Git checkpoints,
-one terminal prompt per native session, repeated event observation, supervisor
-reconstruction and exact retry after a refused activation. The simulated
-controller expiry verifies that the reduced inventory refreshes its 57
+The six tests exercise forward and reciprocal paths through the public
+commands. The fresh Codex cases check both original waits, two dirty Git
+checkpoints and one start per event with the selected profile. The suite
+checks repeated event observation, supervisor reconstruction and exact
+retry after a refused activation. The simulated
+controller expiry verifies that the reduced inventory refreshes its 58
 remaining leases and leaves the removed actor's lease to expire. Use an
 authoritative server readback at the real cutover.

@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from .lane_capsule import bound_profile, _current, _read_private, _scope, read_metadata, validate_binding, writer_anchor
+from .lane_capsule import _current, _pairs, _read_private, _scope, read_metadata, validate_binding, writer_anchor
 from .lane_import import (_PK, _RECEIPT, _equivalent, _insert, _json, _metadata_receipt,
                           _prepare, _schema, _verify_staged)
 from .lane_native import _encode, _receipt
@@ -43,7 +43,7 @@ def _reverse(binding: dict, previous: dict) -> None:
                 or writer_anchor(binding, 'target') != writer_anchor(previous, 'source')):
             raise Refused('return_binding_mismatch')
     target = dict(binding['target'], config_sha256=previous['source']['config_sha256'])
-    if (binding['transfer'] == previous['transfer']
+    if (set(binding) != set(previous) or binding['transfer'] == previous['transfer']
             or any(binding[k] != previous[k] for k in same)
             or binding['source'] != previous['target'] or target != previous['source']):
         raise Refused('return_binding_mismatch')
@@ -103,6 +103,9 @@ def _fence_active(offline, binding: dict, previous_binding: dict, guard) -> dict
             if store.mark(lane, binding['task_ids'][0], key) is not None:
                 raise Refused('export_receipt_mismatch')
             offline._source_ready(lane)
+            if 'fresh_sessions' in binding:
+                # Once a wait has fired, this contract cannot restore the old session.
+                offline._check_export_scope(binding)
             store.mark(lane, binding['task_ids'][0], key, receipt)
             db.execute('UPDATE lane_transfers SET transfer=?,phase=?,updated_at=? WHERE lane=?',
                        (transfer, 'exporting', iso(), lane))
@@ -128,24 +131,39 @@ def fence_active(offline, binding: dict, previous_binding: dict) -> dict:
 
 def _baseline(offline, binding: dict, manifest: dict) -> dict:
     offline._source_ready(binding['lane'])
-    profile = bound_profile(binding, 'source')
-    snapshot = collect(offline.store, binding['lane'], binding['transfer'],
-                       Path(binding['pool_root']), {profile})
-    _scope(snapshot, binding)
+    snapshot = offline._check_export_scope(binding)
     raw = _encode(dict(format='mesh-runner-metadata-capsule-v1', binding=binding, snapshot=snapshot))
     if hashlib.sha256(raw).hexdigest() != manifest['metadata_sha256']:
         raise Refused('native_metadata_binding_mismatch')
     return snapshot
 
 
-def _continuity(previous: dict, incoming: dict) -> None:
+def _same_wait(previous: str, incoming: str) -> bool:
+    if previous == incoming:
+        return True
+    # An idle card poll initializes the consecutive-error counter even when
+    # the edge and its target have not changed. Keep the observed row on return.
+    before = json.loads(previous, object_pairs_hook=_pairs)
+    after = json.loads(incoming, object_pairs_hook=_pairs)
+    return (isinstance(before, dict) and before.get('kind') == 'card' and 'errors' not in before
+            and _json(after) == _json(dict(before, errors=0)))
+
+
+def _continuity(previous: dict, incoming: dict, fresh_sessions=None) -> None:
     new = {r['id']: r for r in incoming['tables']['attempts']}
     if len(new) != len(incoming['tables']['attempts']):
         raise Refused('duplicate_capsule_identity')
     for row in previous['tables']['attempts']:
         replacement = new.get(row['id'])
-        if replacement is None or any(replacement[k] != row[k] for k in
-                                       ('agent', 'task_id', 'harness', 'session_id')):
+        if replacement is None or any(replacement[k] != row[k] for k in ('agent', 'task_id')):
+            raise Refused('return_session_changed')
+        if fresh_sessions and row['id'] in fresh_sessions:
+            if (row['harness'] != 'agy' or row['session_id'] != fresh_sessions[row['id']]
+                    or replacement['harness'] != 'codex' or replacement['session_id'] != ''
+                    or any(replacement[k] != row[k] for k in ('state', 'turns', 'wake_text'))
+                    or not _same_wait(row['wait'], replacement['wait'])):
+                raise Refused('return_session_changed')
+        elif any(replacement[k] != row[k] for k in ('harness', 'session_id')):
             raise Refused('return_session_changed')
         if replacement['work_class'] != row.get('work_class', 'standard'):
             raise Refused('return_session_changed')
@@ -245,7 +263,7 @@ def _restage(offline, document: dict, digest: str, *, previous_binding: dict,
                     or record['phase'] != 'retired' or prior):
                 raise Refused('retired_return_target_required')
             old = _baseline(offline, previous_binding, previous_manifest)
-            _continuity(old, expected)
+            _continuity(old, expected, binding.get('fresh_sessions'))
             _delete_owned(db, old, lane)
             _insert(db, expected, lane)
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -254,7 +272,7 @@ def _restage(offline, document: dict, digest: str, *, previous_binding: dict,
             db.execute('UPDATE lane_transfers SET transfer=?,phase=?,updated_at=? WHERE lane=?',
                        (transfer, 'staged', iso(), lane))
             offline._source_ready(lane)
-            actual = collect(store, lane, transfer, Path(binding['pool_root']), {target_profile})
+            actual = collect(store, lane, transfer, Path(binding['pool_root']), {target_profile}, binding=binding)
             if not _equivalent(actual, expected):
                 raise Refused('capsule_scope_mismatch')
             store.mark(lane, binding['task_ids'][0], _RECEIPT + transfer, _json(receipt))

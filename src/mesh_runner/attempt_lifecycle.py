@@ -5047,8 +5047,9 @@ class AttemptLifecycle:
         if not workspace_scope.metadata_only(task, a.mode) and self._call("_repo_preflight_refused", self._ws_coord().repo_preflight_refused,
                 a, task, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, resume=True):
             return                               # before any Mesh checkout or model turn
+        had_human_hold = a.id in runner._resume_gate_hold
         held = self._call("_resume_human_hold", self._gate_coord().resume_human_hold, a, task)
-        if not held and task.get("human_gate"):
+        if not held and (task.get("human_gate") or had_human_hold):
             held = self._call("_resume_gate_first", self._gate_coord().resume_gate_first, a, task)
         if held:
             # the start gate's standing refusal for a person's decision: no env build (secrets, tool config) and no
@@ -5058,6 +5059,16 @@ class AttemptLifecycle:
             self._call("_suspend_held_ready", self._ws_coord().suspend_held_ready, a)
             self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, held)
             self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, held)
+            return
+        writer = self._call("_local_writer", self._gate_coord().local_writer, a.task_id)
+        if writer:
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, writer)
+            self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, writer, episode="writer")
+            return
+        retry = (a.wait or {}).get("interactive_prompt_intent") or {}
+        scope_recovery = (a.wait or {}).get("unsent_scope_recovery") if not retry else None
+        if scope_recovery and not self._call("_restored_unsent_ready", self.restored_unsent_ready, a):
+            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "restored workspace scope pending")
             return
         try:
             env = self._call("_fresh_env", self._gate_coord().fresh_env, a.task_id, reason="resume")
@@ -5078,10 +5089,6 @@ class AttemptLifecycle:
             # afresh below. An ambiguous send retains the intent and is held.
             self._call("_retire_proven_unsent_intent", self.retire_proven_unsent_intent, a)
         retry = (a.wait or {}).get("interactive_prompt_intent") or {}
-        scope_recovery = (a.wait or {}).get("unsent_scope_recovery") if not retry else None
-        if scope_recovery and not self._call("_restored_unsent_ready", self.restored_unsent_ready, a):
-            self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS, "restored workspace scope pending")
-            return
         legacy_candidate = (retry.get("harness") == "claude" and runner._routed_harness == "codex"
                             and retry.get("retryable") and not self._call("_quota_admission_required", self._gate_coord().quota_admission_required, a))
         if legacy_candidate and (not self._call("_legacy_handoff_ready", self.legacy_handoff_ready, a, runner._routed_harness)
@@ -5089,11 +5096,6 @@ class AttemptLifecycle:
             self._call("_set_resume_hold", self._gate_coord().set_resume_hold, a, time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS,
                                   "legacy unsent writer or reservation is not proven stopped")
             self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, "legacy unsent writer or reservation is not proven stopped")
-            return
-        writer = self._call("_local_writer", self._gate_coord().local_writer, a.task_id)
-        if writer:
-            runner._resume_hold[a.id] = time.monotonic() + start_gate_mod.GATE_HOLD_SECONDS
-            self._call("_log_hold", self._gate_coord().log_hold, "resume", a.task8, writer, episode="writer")
             return
         shared_permit = None
         if not metadata and a.wait.get("kind") == "shared_result":
@@ -5467,7 +5469,9 @@ class AttemptLifecycle:
                 text += "\n\n[runner] Restored verified WAIT checkpoint into these leased workspaces. " \
                         "Continue the existing work; inspect staged/unstaged/untracked files before edits. " \
                         "Prior session context: " + json.dumps(context) + "\n" + a.wake_text
-            if released and not restored and not a.session_id:
+            # Unsent handoffs and scope recovery carry their own pending wake.
+            if (not restored and not a.session_id and not retry.get("retryable") and not scope_recovery
+                    and (released or (a.harness == "codex" and a.turns))):
                 text += "\n\n" + a.wake_text
             return text + workspace_notice
    # noqa: E731

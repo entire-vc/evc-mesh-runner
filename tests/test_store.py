@@ -95,7 +95,7 @@ class TestStoreEventIndexes(unittest.TestCase):
                 store.db.close()
 
         self.assertTrue(
-            any("events_kind_at" in detail for detail in outcomes_plans),
+            any("events_attempt_kind_at" in detail for detail in outcomes_plans),
             outcomes_plans,
         )
         self.assertTrue(
@@ -103,7 +103,7 @@ class TestStoreEventIndexes(unittest.TestCase):
             starts_plans,
         )
         self.assertTrue(
-            any("events_kind_at" in detail for detail in task_event_plans),
+            any("events_attempt_kind_at" in detail for detail in task_event_plans),
             task_event_plans,
         )
 

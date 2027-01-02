@@ -259,7 +259,10 @@ class ReviewCoordinator:
         end of its last turn — never when the runner noticed the attempt closed."""
         r = self.runner
         best = None
-        for a in r.store.by_state(r.agent.name, ("completed",)):
+        completed = (r.store.by_agent_task_state(r.agent.name, task_id, ("completed",))
+                     if hasattr(r.store, "by_agent_task_state")
+                     else r.store.by_state(r.agent.name, ("completed",)))
+        for a in completed:
             if a.task_id != task_id or a.mode != "work" or not a.turns or a.note.startswith(first_start_mod.LEFT_WHILE_IDLE):
                 continue
             closed = parse_time(a.updated_at)

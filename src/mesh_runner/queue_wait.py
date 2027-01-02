@@ -283,26 +283,32 @@ def _terminal_ack(value):
     return clean
 
 
+def manifest_requests(manifest):
+    """Validate the bounded observer contract and return its current requests."""
+    if (not isinstance(manifest, dict)
+            or set(manifest) != {'version', 'revision', 'requests', 'terminal'}
+            or type(manifest['version']) is not int or manifest['version'] != 1
+            or type(manifest['revision']) is not int or manifest['revision'] <= 0
+            or not isinstance(manifest['requests'], list) or len(manifest['requests']) > MAX_CURRENT
+            or not isinstance(manifest['terminal'], list) or len(manifest['terminal']) > MAX_CURRENT):
+        raise ValueError('unknown queue manifest')
+    rows = [request(value) for value in manifest['requests']]
+    terminal = [str(UUID(value)) for value in manifest['terminal']]
+    generations = {value['generation_id'] for value in rows}
+    if (len(generations) != len(rows) or len({value['task_id'] for value in rows}) != len(rows)
+            or terminal != manifest['terminal'] or len(set(terminal)) != len(terminal)
+            or set(terminal) & generations):
+        raise ValueError('invalid queue manifest identities')
+    return rows
+
+
 def available(state, exact_request, current_time, manifest=None):
     try:
         req = request(exact_request)
         if 'terminal_ack' in state:
             _terminal_ack(state['terminal_ack'])
         # An otherwise fresh proof from a superseded owner manifest is UNKNOWN.
-        # Validate the same bounded wire shape accepted by the observer.
-        if (not isinstance(manifest, dict)
-                or set(manifest) != {'version', 'revision', 'requests', 'terminal'}
-                or type(manifest['version']) is not int or manifest['version'] != 1
-                or type(manifest['revision']) is not int or manifest['revision'] <= 0
-                or not isinstance(manifest['requests'], list) or len(manifest['requests']) > MAX_CURRENT
-                or not isinstance(manifest['terminal'], list) or len(manifest['terminal']) > MAX_CURRENT):
-            return False
-        rows = [request(value) for value in manifest['requests']]
-        terminal = [str(UUID(value)) for value in manifest['terminal']]
-        if (req not in rows or len({value['generation_id'] for value in rows}) != len(rows)
-                or len({value['task_id'] for value in rows}) != len(rows)
-                or terminal != manifest['terminal'] or len(set(terminal)) != len(terminal)
-                or set(terminal) & {value['generation_id'] for value in rows}):
+        if req not in manifest_requests(manifest):
             return False
         row = state['requests'][req['generation_id']]
         proof = row['proof']

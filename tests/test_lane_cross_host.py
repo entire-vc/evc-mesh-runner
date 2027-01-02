@@ -26,12 +26,12 @@ from tmux_support import TMUX, check_tmux
 
 LANE = "fixture"
 UIDS = {"shared": 1000, "isolated": 61027}
-OTHER = [f"neighbor-{i:02}" for i in range(57)]
+OTHER = [f"neighbor-{i:02}" for i in range(58)]
 ACTOR = "b9de772b-40ff-491c-8e80-c64ef308402e"
 TASKS = [task(i)["id"] for i in (1, 2)]
 DEPENDENCY = task(3)["id"]
 WAITS = [
-    dict(kind="blocking", since="2026-12-30T14:54:46+00:00", human_gate_ref="fixture-gate"),
+    dict(kind="blocking", since="2026-12-30T14:54:46+00:00", human_gate_ref="fixture-gate", fx=True),
     dict(kind="card", since="2026-12-31T00:19:23+00:00", target=DEPENDENCY[:8],
          target_id=DEPENDENCY, target_condition="task_done", id="fixture-card-wait",
          edge="edge-1", fx=True),
@@ -80,7 +80,8 @@ def put(path, obj):
 class Endpoint:
     def __init__(self, root, role, harness='codex'):
         self.root, self.role, self.uid = root, role, UIDS[role]
-        self.harness = harness
+        self.fresh = harness == "fresh"
+        self.harness = harness = "codex" if self.fresh else harness
         self.home = root / role
         self.state = self.home / "state"
         self.native = self.home / (".gemini" if harness == "agy" else ".codex")
@@ -105,11 +106,13 @@ class Endpoint:
                                    admission_commands=[["/bin/true"]] if agy else [],
                                    writer_lock=self.anchor, env=env)
         if mixed:
-            assert agy and self.role == "shared"
+            assert (agy or self.fresh) and self.role == "shared"
             agent.harness = "codex"
             agent.codex_profile = LANE
             agent.args = []
             agent.alt = {"agy": {"binary": str(self.binary), "launch_mode": "headless"}}
+            if self.fresh:
+                agent.alt["claude"] = {"binary": str(self.binary)}
         neighbors = [config.AgentConfig(name, "fixture", "codex", self.cwd, []) for name in OTHER]
         agents = [agent]
         pin = None
@@ -142,12 +145,13 @@ def inventory(db):
 
 def seed(endpoint, db):
     agy = endpoint.harness == "agy"
+    initial = "agy" if endpoint.fresh else endpoint.harness
     make_repo(endpoint.cwd)
     if agy:
         put(endpoint.cwd / ".mcp.json", {"mcpServers": {"mesh": {"command": "mesh-mcp-agent"}}})
     pool = WorkspacePool(db, endpoint.pool, [] if agy else [endpoint.repo], owner=LANE)
     for i, tid in enumerate(TASKS):
-        a = db.create(LANE, tid, endpoint.harness)
+        a = db.create(LANE, tid, initial)
         sid = str(uuid.UUID(int=i + 1))
         workspaces = []
         if not agy:
@@ -157,13 +161,15 @@ def seed(endpoint, db):
         db.update(a, state="running", session_id=sid, workspaces=workspaces)
         db.update(a, state="waiting", wait=WAITS[i], turns=i + 11)
         if workspaces:
-            pool.suspend(a.id, dict(session_id=sid, harness=endpoint.harness, task=tid,
+            pool.suspend(a.id, dict(session_id=sid, harness=initial, task=tid,
                                    cwd=str(endpoint.cwd), workspaces=workspaces, wait=WAITS[i]),
                          writer_stopped=True)
             assert pool._checkpoint_rows(a.id)[0]["phase"] != "active"
         path = endpoint.transcript(sid)
+        if endpoint.fresh:
+            path = endpoint.home / ".gemini" / "antigravity-cli" / "conversations" / (sid + ".db")
         path.parent.mkdir(parents=True, exist_ok=True)
-        if agy:
+        if initial == "agy":
             conn = sqlite3.connect(path)
             try:
                 # The second session is a checkpointed single-file WAL database.
@@ -183,12 +189,18 @@ def seed(endpoint, db):
         a = db.create(name, task(i + 10)["id"], "codex")
         db.update(a, state="running")
         db.update(a, state="waiting", wait=dict(kind="manual"))
+    if endpoint.fresh:
+        from mesh_runner import gmail_watch, queue_wait
+        gmail_watch.register(db, lambda request: gmail_watch.Read([], 1000),
+            mailbox='fixture@example.org', observer_task=task(10)['id'], resume_agent='neighbor-00',
+            predicate=gmail_watch.build_predicate(from_addr='sender@example.org', thread='abcd1234'))
+        queue_wait.publish(db, endpoint.home / "requests", endpoint.home / "receipts")
     put(endpoint.home / "inventory", inventory(db))
 
 
 def manifest(endpoint, db, metadata_sha):
     files = []
-    for row in inventory(db):
+    for row in ([] if endpoint.fresh else inventory(db)):
         path = endpoint.transcript(row["session_id"])
         files.append(dict(attempt=row["id"], task_id=row["task_id"], session_id=row["session_id"],
                           path=str(path.relative_to(endpoint.native)), size=path.stat().st_size,
@@ -250,7 +262,7 @@ def exercise_wakes(endpoint, db, event=None):
     assert mesh.me()["id"] == ACTOR
     def open_runner(store=db):
         runner = AgentRunner(cfg, agent, store, mesh=mesh)
-        runner.me = mesh.me()
+        runner.refresh_me()
         return runner
 
     def advance(runner):
@@ -308,8 +320,9 @@ def exercise_wakes(endpoint, db, event=None):
             assert a.session_id == expected[a.id]["session_id"]
             assert a.workspaces == expected[a.id]["workspaces"]
             if a.workspaces:
+                original = str(uuid.UUID(int=TASKS.index(a.task_id) + 1))
                 assert (Path(a.workspaces[0]) / "work.txt").read_text() == (
-                    f"unsaved checkpoint {a.session_id}\n")
+                    f"unsaved checkpoint {original}\n")
             assert mesh.checkouts[a.task_id]["session"] == a.id
         starts = endpoint.home / "starts"
         prompts = endpoint.home / "prompts"
@@ -327,11 +340,16 @@ def exercise_wakes(endpoint, db, event=None):
             assert not reopened.by_state(LANE, ("ready", "waiting"))
             argv = [json.loads(line) for line in starts.read_text().splitlines()]
             assert len(argv) == 2
-            flag = "--conversation" if endpoint.harness == "agy" else "resume"
-            assert {x[x.index(flag) + 1] for x in argv} == {a.session_id for a in running}
             replies = [json.loads(line) for line in prompts.read_text().splitlines()]
-            assert sorted((sid, uid) for sid, uid in replies) == sorted(
-                (a.session_id, endpoint.uid) for a in running)
+            if endpoint.fresh:
+                assert all("resume" not in x and x[x.index("--profile") + 1] == LANE for x in argv)
+                assert len({sid for sid, uid in replies}) == 2
+                assert all(uid == endpoint.uid and uuid.UUID(sid).int > 2 for sid, uid in replies)
+            else:
+                flag = "--conversation" if endpoint.harness == "agy" else "resume"
+                assert {x[x.index(flag) + 1] for x in argv} == {a.session_id for a in running}
+                assert sorted((sid, uid) for sid, uid in replies) == sorted(
+                    (a.session_id, endpoint.uid) for a in running)
         finally:
             restarted._writer_lock.close()
             reopened.close()
@@ -373,7 +391,7 @@ def worker(root, role, harness, op, args):
             runner = Runner(cfg)
             assert inventory(db) == read(endpoint.home / "inventory")
             assert all(len(db.by_state(name, ("waiting",))) == 1 for name in OTHER)
-            assert_controller_expiry(runner, endpoint.cfg(mixed=endpoint.harness == "agy")[0])
+            assert_controller_expiry(runner, endpoint.cfg(mixed=endpoint.harness == "agy" or endpoint.fresh)[0])
         elif op == "idle":
             exercise_wakes(endpoint, db)
         elif op == "wake":
@@ -390,7 +408,7 @@ class Scenario:
         self.harness = harness
         self.endpoints = {role: Endpoint(root, role, harness) for role in UIDS}
         root.chmod(0o755)
-        binary = root / f"fixture-{harness}"
+        binary = self.endpoints["shared"].binary
         native = FAKE_HARNESS.replace(' + f" [{prompt}]"', '')
         native = native.replace('def say(prompt):',
                                 'def say(prompt):\n'
@@ -457,12 +475,16 @@ class Scenario:
 
     def binding(self, source, target):
         if source == "shared":
-            codex = self.harness == "codex"
-            binding = dict(version=3, lane=LANE, harness=self.harness,
+            route = self.endpoints[source].harness
+            codex = route == "codex"
+            binding = dict(version=3, lane=LANE, harness=route,
                            launch_mode="interactive" if codex else "headless",
                            code_sha="a" * 40, launcher_sha256="b" * 64,
-                           account_ref=f"{self.harness}/fixture", codex_profile=LANE if codex else "",
+                           account_ref=f"{route}/fixture", codex_profile=LANE if codex else "",
                            task_ids=TASKS, shared_endpoint="source", writer_locks={})
+            if self.harness == "fresh":
+                binding.update(actor_id=ACTOR, fresh_sessions={
+                    row["id"]: row["session_id"] for row in read(self.path(source, "inventory"))})
             for name, role in (("source", source), ("target", target)):
                 ep = self.endpoints[role]
                 binding.update(cwd=str(ep.cwd), pool_root=str(ep.pool))
@@ -470,7 +492,7 @@ class Scenario:
                                      state_dir=str(ep.state), native_home=str(ep.native),
                                      config_sha256=self.run(
                                          role, "config", *(
-                                             ("mixed",) if role == "shared" and not codex else ())))
+                                             ("mixed",) if role == "shared" and self.harness != "codex" else ())))
                 stamp = ep.anchor.stat()
                 binding["writer_locks"][name] = dict(path=str(ep.anchor), device=stamp.st_dev,
                                                      inode=stamp.st_ino)
@@ -480,7 +502,7 @@ class Scenario:
                            writer_locks=dict(source=previous["writer_locks"]["target"],
                                              target=previous["writer_locks"]["source"]),
                            shared_endpoint="target")
-            if self.harness == "agy":
+            if self.harness != "codex":
                 binding["target"] = dict(binding["target"], config_sha256=self.run(target, "config"))
         binding["transfer"] = str(uuid.uuid4())
         for role in (source, target):
@@ -528,6 +550,10 @@ class Scenario:
             self.cli(target, "restage-metadata", *meta, *previous(target))
         else:
             self.cli(target, "stage-metadata", *meta)
+        if self.harness == "fresh":
+            path = self.path(target, "inventory")
+            put(path, [dict(row, session_id="") for row in read(path)])
+            self.own(path, target)
         dest = (*self.controls(target, "manifest"), "--metadata", self.path(target, "metadata"))
         operation = "restage-native" if returning else "stage-native"
         flags = (*dest, *native_input, *(previous(target) if returning else []))
@@ -587,6 +613,12 @@ class CrossHostTransfer(unittest.TestCase):
 
     def test_return_two_waiting_agy_checkpoints(self):
         self.exercise(returning=True, harness="agy")
+
+    def test_move_two_agy_waits_to_fresh_codex(self):
+        self.exercise(returning=False, harness="fresh")
+
+    def test_return_two_agy_waits_before_fresh_codex_start(self):
+        self.exercise(returning=True, harness="fresh")
 
 
 if __name__ == "__main__":

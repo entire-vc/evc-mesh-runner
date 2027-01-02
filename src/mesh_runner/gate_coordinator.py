@@ -818,14 +818,34 @@ class GateCoordinator:
             return True
         if mode != "work" or not r.agent.api_optin:
             return False
+        task_id = task.get("id", "")
+        updated_at = str(task.get("updated_at") or "")
+        cache_key = (task_id, updated_at, r._routed_harness)
+        cache = getattr(r, "_workspace_free_cache", None)
+        if cache is None:
+            cache = {}
+            r._workspace_free_cache = cache
+        now_mono = time.monotonic()
+        cached = cache.get(cache_key)
+        if cached is not None and now_mono < cached[1]:
+            return cached[0]
         try:
-            env = self._call("_read_env", self.read_env, task.get("id", ""))
+            env = self._call("_read_env", self.read_env, task_id, reason="workspace-probe")
+        except TaskEnvHeld:
+            if len(cache) > 512:
+                cache.clear()
+            cache[cache_key] = (False, now_mono + start_gate_mod.GATE_HOLD_SECONDS)
+            return False
         except (RuntimeError, OSError, subprocess.SubprocessError):
             return False
         harness = env.get(runner_env.HARNESS_VAR) or r.agent.harness
-        return bool(neurohub.account_ref(harness, env) and env.get(neurohub.PILOT_VAR) == "1"
-                    and neurohub.route_generation(env) and env.get("MESH_RUNNER_TASK") == task.get("id")
-                    and env.get("MESH_RUNNER_LANE") == r.agent.name)
+        result = bool(neurohub.account_ref(harness, env) and env.get(neurohub.PILOT_VAR) == "1"
+                      and neurohub.route_generation(env) and env.get("MESH_RUNNER_TASK") == task_id
+                      and env.get("MESH_RUNNER_LANE") == r.agent.name)
+        if len(cache) > 512:
+            cache.clear()
+        cache[cache_key] = (result, now_mono + start_gate_mod.GATE_HOLD_SECONDS)
+        return result
 
     def neurohub_route_changed(self, a: Attempt, env: dict) -> bool:
         """Check the paid reservation and preserve existing Kimi attempt ownership."""
@@ -3325,7 +3345,10 @@ class GateCoordinator:
                 return ("observed WAIT; instruction reserved for attempt "
                         f"{observed.wait['cap_override_consumed']}; ambiguous spawn outcome requires writer verification")
             return "daily turn budget spent; observed WAIT unresolved; waits for its event or addressed project lead instructions"
-        failed = [(selection_mod.parse_time(a.updated_at), a.note or "") for a in r.store.by_state(r.agent.name, ("failed",))
+        failed_rows = (r.store.by_agent_task_state(r.agent.name, task["id"], ("failed",))
+                       if hasattr(r.store, "by_agent_task_state")
+                       else r.store.by_state(r.agent.name, ("failed",)))
+        failed = [(selection_mod.parse_time(a.updated_at), a.note or "") for a in failed_rows
                   if a.task_id == task["id"]]
         failed = [f for f in failed if f[0]]
         refed = self._marks().get_entry(GAVE_UP_REFED, task["id"]) if mode == "work" else None

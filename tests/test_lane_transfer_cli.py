@@ -43,6 +43,22 @@ class TransferCommands(unittest.TestCase):
         self.assertNotIn('Traceback', result.stderr)
         return json.loads(result.stdout) if result.stdout else None
 
+    def test_version_three_checks_the_source_before_installing_a_fence(self):
+        import uuid
+        f = self.fixture
+        f.store.db.execute('DELETE FROM lane_transfers')
+        anchor = dict(path=str(f.root / 'anchor'), device=1, inode=1)
+        binding = dict(f.binding, version=3, shared_endpoint='source', codex_profile='builder',
+                       writer_locks=dict(source=anchor, target=dict(anchor, inode=2)),
+                       actor_id=str(uuid.uuid4()),
+                       fresh_sessions={row['attempt']: row['session_id'] for row in f.files})
+        path, digest = self.control('fresh.json', binding)
+        result = self.run_cli('fence-source', binding=path, binding_sha=digest, expected=3)
+        self.assertEqual(result['reason'], 'pending_task_scope_mismatch')
+        self.assertIsNone(lane_transfer.fence_record(f.store, 'builder'))
+        f.store.db.execute("UPDATE attempts SET harness='agy'")
+        self.assertEqual(self.run_cli('fence-source', binding=path, binding_sha=digest)['phase'], 'exporting')
+
     def test_supported_preparation_commands_preserve_both_fences_and_sessions(self):
         source = self.run_cli('fence-source')
         self.assertEqual(source['phase'], 'exporting')

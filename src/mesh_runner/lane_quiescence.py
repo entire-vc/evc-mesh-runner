@@ -120,7 +120,7 @@ def observe(offline, binding: dict, *, tmux_binary: Path, tmux_sha256: str,
 
     def snapshot():
         value = offline.snapshot(binding['lane'], binding['transfer'],
-                                 pool_root=Path(binding['pool_root']), auth_profiles={profile})
+                                 pool_root=Path(binding['pool_root']), auth_profiles={profile}, binding=binding)
         _scope(value, binding)
         return value
 
