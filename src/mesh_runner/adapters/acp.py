@@ -1,12 +1,53 @@
 """ACP turns use the installed evc-cli and Runner's normal detached spawn journal."""
 
+import json
+import os
 import re
+import stat
 from pathlib import Path
 
 from ..acp_bridge import GitLabPublishTarget, is_mr_head, mesh_mcp_url, require_lane
 from .base import Adapter, TurnResult, read_events
 
 _SESSION_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+
+
+def ledger_dimensions(log_path: Path, usage: dict) -> tuple[str, str, int] | None:
+    """Bind the effective route and call count to the terminal counters of this turn."""
+    path = log_path.with_suffix(".eval.json")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            return None
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        return None
+    envelope = json.loads(raw)
+    if not isinstance(envelope, dict) or envelope.get("schema_version") != "2.0":
+        return None
+    config, accounting, counters = (envelope.get(k) for k in ("config", "accounting", "usage_raw"))
+    if not all(isinstance(value, dict) for value in (config, accounting, counters)):
+        return None
+    if config.get("harness") != "acp" or envelope.get("suite_id") != "evc-headless":
+        return None
+    calls = accounting.get("provider_calls")
+    if type(calls) is not int or not 1 <= calls <= 100_000_000:
+        return None
+    # evc-cli subtracts cached input in acp_result. The envelope includes it.
+    keys = ("input_tokens", "cached_input_tokens", "output_tokens")
+    if any(type(counters.get(k)) is not int for k in keys):
+        return None
+    reasoning = counters.get("reasoning_tokens")
+    if reasoning is not None and type(reasoning) is not int:
+        return None
+    cached = counters["cached_input_tokens"]
+    if (usage.get("input_tokens") != counters["input_tokens"] - cached
+            or usage.get("cache_read_input_tokens") != cached
+            or usage.get("output_tokens") != counters["output_tokens"]
+            or usage.get("reasoning_tokens") != reasoning):
+        return None
+    return config.get("model"), config.get("effort"), calls
 
 
 class ACPAdapter(Adapter):
@@ -92,7 +133,7 @@ class ACPAdapter(Adapter):
         if not isinstance(usage, dict):
             usage = {}
         return TurnResult(
-            session_id=row["session_id"], finished=True, is_error=status != "passed",
+            session_id=row["session_id"], native_turn=row["turn"], finished=True, is_error=status != "passed",
             error="" if status == "passed" else status, provider_status=status,
             usage={k: usage[k] for k in ("input_tokens", "cache_read_input_tokens", "output_tokens",
                                         "reasoning_tokens") if type(usage.get(k)) is int and 0 <= usage[k] <= 10**12},

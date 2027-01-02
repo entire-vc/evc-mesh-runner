@@ -515,15 +515,14 @@ class AttemptLifecycle:
         turn = f"{a.id}:{a.turns}"
         if runner.cfg.session_reports:
             self._call("_report_native_spend", self.report_native_spend, a, r)
-            if r.usage_receipts and not r.unreceipted_usage and (
-                    not getattr(runner, "tokenledger", None) or a.harness == "acp"):
+            if r.usage_receipts and not r.unreceipted_usage and not getattr(runner, "tokenledger", None):
                 return None
         if r.cost_is_turn:
             cost, u, base = r.cost_usd, r.unreceipted_usage if r.usage_receipts else r.usage, None
         else:
             cost, u, base = spend.turn_spend(runner.store, runner.agent.name, a.task_id, a.id,
                                              r.session_id or a.session_id, turn, r.cost_usd, r.model_usage, r.usage)
-        if getattr(runner, "tokenledger", None) and a.harness != "acp":
+        if getattr(runner, "tokenledger", None):
             try:
                 launch = self._marks().get(runner_env.TURN_LAUNCH_MARK, a.task_id) or {}
                 if launch.get("attempt") != a.id or launch.get("turn") != a.turns:
@@ -1361,6 +1360,8 @@ class AttemptLifecycle:
                                          before_spawn if reserved else None)
             if container_acp and resume:
                 argv = adapter.route_resume_argv(argv, a, acp_lifecycle.current_routing_head(r, a))
+            elif container_acp and acp_lifecycle.review_return(r, a):
+                argv.extend(["--routing-verdict", "review_failed"])
             wrapper_pin = adapter.headless_wrapper_pin(
                 a.harness, pinned_routes, argv, interactive_driver)
             if protected_review is not None:

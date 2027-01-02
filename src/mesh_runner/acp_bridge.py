@@ -69,11 +69,12 @@ def verifier_failed(job: str, result: dict) -> bool:
     if not job or mr.get("state") != "opened" or not is_mr_head(sha) or pipeline.get("sha") != sha:
         return False
     jobs = [row for row in result.get("jobs", []) if row.get("name") == job]
-    return (len(jobs) == 1 and jobs[0].get("status") == "failed"
+    return (len(jobs) == 1 and jobs[0].get("status") == "failed" and not jobs[0].get("allow_failure")
             and jobs[0].get("failure_reason") == "script_failure")
 
 
-def rejecting_reviewer(reviewers: tuple[str, ...], comments: list[dict], since: str, head: str) -> str:
+def rejecting_reviewer(reviewers: tuple[str, ...], comments: list[dict], since: str, head: str,
+                       recipient: str = "") -> str:
     """Return the author of the latest allowlisted canonical verdict if it rejects this head."""
     after = parse_time(since)
     if after is None or not is_mr_head(head):
@@ -88,6 +89,13 @@ def rejecting_reviewer(reviewers: tuple[str, ...], comments: list[dict], since: 
         if at is None or at <= after or at < latest:
             continue
         body = (comment.get("body") or "").strip().splitlines()
+        # Mesh wraps a handoff's first line in a recipient header and a blank line.
+        if recipient and len(body) >= 3 and body[0].casefold() == f"handed over to {recipient}.".casefold():
+            metadata = comment.get("metadata")
+            outcome = metadata.get("typed_outcome") if isinstance(metadata, dict) else None
+            if (isinstance(outcome, dict) and outcome.get("kind") == "handoff"
+                    and outcome.get("outcome_id") and not body[1].strip()):
+                body = body[2:]
         verdict = _REVIEW.fullmatch(body[0].rstrip()) if body else None
         if not verdict or verdict[2] != head:
             continue

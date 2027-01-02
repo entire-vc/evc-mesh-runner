@@ -14,9 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from acp_config_fixture import GIT_IDENTITY, load_acp_lane
-from fakes import AGENT_ID, FakeGitLab, FakeMesh, task, turn_rows, wait_card
-from mesh_runner import acp_lifecycle, prompt
-from mesh_runner.acp_bridge import Config as ACPConfig, verifier_failed
+from fakes import AGENT_ID, FakeGitLab, FakeMesh, mesh_turn, next_turn, task, turn_rows, wait_card
+from mesh_runner import acp_deployment, acp_lifecycle, prompt
+from mesh_runner.acp_bridge import Config as ACPConfig, rejecting_reviewer, verifier_failed
 from mesh_runner import repo_access
 from mesh_runner.checkout_scope import acp_gitlab_target
 from mesh_runner import host_bridge_admission, lane_write_policy
@@ -63,8 +63,98 @@ class ACPPromptTests(unittest.TestCase):
         self.assertEqual(prompt.ensure_turn_rule(wake, "acp"), wake)
 
 
+class DeploymentGitLab(FakeGitLab):
+    """GitLab API fixture for a merge and its deployment on the target branch."""
+
+    def __init__(self):
+        super().__init__()
+        self.bridges = {}
+        self.merge_base = None
+
+    def pipeline_of_sha(self, project, sha):
+        return next((row for target, row in self.pipeline_rows.items()
+                     if target.startswith(project + "#") and row["sha"] == sha), None)
+
+    def pipeline_bridges(self, target):
+        return self.bridges.get(target, [])
+
+    def project(self, path):
+        return path.replace("/", "%2F")
+
+    def get(self, path):
+        if not path.startswith("projects/g%2Fapp/repository/merge_base?refs[]="):
+            raise AssertionError(path)
+        return {"id": self.merge_base}
+
+
+class ACPDeploymentTests(unittest.TestCase):
+    def setUp(self):
+        self.gitlab = DeploymentGitLab()
+        self.gitlab.base_url = "https://git.example"
+        self.publication = SimpleNamespace(project="g/app", branch="main")
+        self.commit = "c" * 40
+        self.parent = dict(id=72, sha=self.commit, ref="main", status="success")
+        self.gitlab.pipeline_rows["g/app#72"] = self.parent
+
+    def instruction(self):
+        return acp_deployment.instruction(self.gitlab, self.publication, self.commit)
+
+    def test_downstream_wait_and_success_use_the_deploy_project_and_its_own_sha(self):
+        child = dict(id=73, sha="d" * 40, web_url="https://git.example/g/deploy/-/pipelines/73")
+        self.gitlab.bridges["g/app#72"] = [dict(id=109, name="deploy", status="running",
+                                               downstream_pipeline=child)]
+        self.parent["status"] = "running"
+        row = dict(id=73, sha=child["sha"], ref="main", status="running")
+        self.gitlab.pipeline_rows["g/deploy#73"] = row
+        job = dict(id=110, name="verify:spark", status="running")
+        self.gitlab.jobs["g/deploy#73"] = [job]
+        message = self.instruction()
+        args = json.loads(message.split("Call mesh_wait_for with ", 1)[1].rstrip("."))
+        self.assertEqual(args, dict(on="pipeline", project_path="g/deploy", pipeline_id=73, until="green",
+                                    required_jobs=["verify:spark"], after_sha=child["sha"],
+                                    after_pipeline_id=73, after_status="running"))
+        row["status"] = job["status"] = self.parent["status"] = "success"
+        self.gitlab.bridges["g/app#72"][0]["status"] = "success"
+        self.assertIn("verify:spark #110 success", self.instruction())
+        self.assertIn("to=done", self.instruction())
+        row["sha"] = "f" * 40
+        self.assertNotIn("to=done", self.instruction())
+        row["sha"] = child["sha"]
+        child["web_url"] = "https://other.example/g/deploy/-/pipelines/73"
+        self.assertNotIn("to=done", self.instruction())
+
+    def test_superseding_pipeline_must_include_the_merge(self):
+        self.parent["status"] = "canceled"
+        self.gitlab.newer["g/app#72"] = dict(id=75, sha="e" * 40, ref="main", status="success")
+        self.gitlab.jobs["g/app#75"] = [dict(id=112, name="verify:prod-spark-ready", status="success")]
+        self.gitlab.merge_base = "b" * 40
+        self.assertNotIn("to=done", self.instruction())
+        self.gitlab.merge_base = self.commit
+        self.assertIn("g/app#75", self.instruction())
+        self.assertIn("to=done", self.instruction())
+
+    def test_pipeline_success_alone_is_insufficient(self):
+        self.assertNotIn("to=done", self.instruction())
+        job = dict(id=108, name="verify:spark", status="failed")
+        self.gitlab.jobs["g/app#72"] = [job]
+        self.assertIn("verify:spark #108 failed", self.instruction())
+        self.assertNotIn("to=done", self.instruction())
+        job["status"] = "success"
+        self.assertIn("to=done", self.instruction())
+        self.parent["ref"] = "feature"
+        self.assertNotIn("to=done", self.instruction())
+
+    def test_pipeline_without_a_visible_job_waits_for_the_pipeline_first(self):
+        self.parent["status"] = "running"
+        message = self.instruction()
+        args = json.loads(message.split("Call mesh_wait_for with ", 1)[1].rstrip("."))
+        self.assertEqual(args, dict(on="pipeline", project_path="g/app", pipeline_id=72, until="finished"))
+        self.gitlab.pipeline_rows.clear()
+        self.assertNotIn("to=done", self.instruction())
+
+
 class ACPNativeReceiptTests(Bench):
-    def start_lane(self, status, *, guarded=False, review=None):
+    def start_lane(self, status, *, guarded=False, review=None, routed=False):
         # mock: external boundary — stand in for the native evc-cli process and its receipt contract
         binary = self.root / "evc-cli"
         binary.write_text(f"#!{sys.executable}\nfirst = {status!r}\n" + '''\
@@ -76,6 +166,7 @@ def arg(name):
 turn = int(arg("--acp-turn"))
 with Path(__file__).with_name("calls.jsonl").open("a") as out:
     print(json.dumps({"turn": turn, "prompt": sys.stdin.read(), "workdir": arg("--workdir"),
+                      "verdict": arg("--routing-verdict") if "--routing-verdict" in args else "",
                       "can_publish": "--acp-gitlab-project" in args}), file=out)
 if turn > 1 and first != "passed":
     sys.exit("evc-cli headless: previous ACP turn has no successful receipt")
@@ -92,6 +183,13 @@ sys.exit(0 if status == "passed" else 1)
                                    "neurohub", "https://provider.test", "fixture", "TEST_ACP_KEY",
                                    1.0, 2.0, 2.0, 1.0, 1.0)
         self.cfg.mesh_url = "https://mesh.test"
+        if routed:
+            policy = self.root / "routing_policy.json"
+            policy.write_text(json.dumps({"version": 2, "pricing_version": "fixture", "default": [
+                {"model": model, "effort": "medium", "input_usd_per_mtok": 1, "output_usd_per_mtok": 1}
+                for model in ("pilot", "frontier")]}))
+            self.agent.acp = replace(self.agent.acp, routing_policy_file=str(policy),
+                                     routing_reviewer_ids=(REVIEWER,))
         source = task(1, input_revision=7)
         mesh = FakeMesh([source], max_concurrent=1)
         gitlab = None
@@ -108,7 +206,7 @@ sys.exit(0 if status == "passed" else 1)
             self.addCleanup(server.server_close)
             self.addCleanup(thread.join, 5)
             self.addCleanup(server.shutdown)
-            gitlab = FakeGitLab()
+            gitlab = DeploymentGitLab()
             gitlab.base_url = f"http://127.0.0.1:{server.server_port}"
             self.cfg.gitlab_url = gitlab.base_url
             # mock: external boundary — a merge gate failing before it can call GitLab.
@@ -226,6 +324,83 @@ sys.exit(0 if status == "passed" else 1)
         self.assertIn("kind:ops", resumed["prompt"])
         self.assertIn("hand_off", resumed["prompt"])
 
+    def test_acp_merge_wake_and_pipeline_wake_use_the_same_verified_deployment(self):
+        head, commit = "e" * 40, "c" * 40
+        runner, attempt = self.start_lane("passed", review=[(REVIEWER, "SHIP", head)])
+        self.assertTrue(runner._reconcile_interactive_prompt(attempt))
+        since = dt.datetime.now(dt.timezone.utc).isoformat()
+        gitlab = runner.gitlab
+        branch = self.agent.repos[0].branch
+        gitlab.mr_rows["g/app!56"].update(state="merged", merge_commit_sha=commit,
+                                         target_branch=branch, merged_at=since)
+        runner.mesh.links[attempt.task_id][0].update(
+            id="link-1", task_id=attempt.task_id, provider="gitlab", external_id="56",
+            status="merged", metadata={"head_sha": head, "implementation_sha": head, "merged_sha": commit})
+        gitlab.pipeline_rows["g/app#72"] = dict(id=72, sha=commit, ref=branch, status="running")
+        job = dict(id=108, name="verify:prod-spark-ready", status="created")
+        gitlab.jobs["g/app#72"] = [job]
+        runner.store.update(attempt, state="waiting", pid=0, stamp="", wait={
+            "kind": "merge", "target": "g/app!56", "merge": {"sha": head},
+            "since": since, "started": since, "mesh_wait_id": "wait-1",
+        })
+        runner._wake_one(runner.store.get(attempt.id))
+        ready = runner.store.get(attempt.id)
+        self.assertEqual(ready.state, "ready", ready.note)
+        runner.resume_ready(1)
+        self.assertIn(attempt.id, runner.procs)
+        runner.procs[attempt.id].wait(timeout=10)
+        _, resumed = self.calls_made()
+        self.assertFalse(resumed["can_publish"])
+        args = json.loads(resumed["prompt"].split("Call mesh_wait_for with ", 1)[1].split(".\n", 1)[0])
+        self.assertEqual(args, dict(on="pipeline", project_path="g/app", pipeline_id=72, until="green",
+                                    required_jobs=["verify:prod-spark-ready"], after_sha=commit,
+                                    after_pipeline_id=72, after_status="running"))
+        self.assertNotIn("finish_task result_kind=change to=done", resumed["prompt"])
+
+        current = runner.store.get(attempt.id)
+        self.assertTrue(runner._reconcile_interactive_prompt(current))
+        row, wait = turn_rows(mesh_turn("wait", **args))
+        row.update(task_id=current.task_id, session_id=current.id, turn_id=str(current.turns))
+        runner.mesh.outcomes = {current.task_id: [row]}
+        runner.mesh.waits = {current.task_id: wait}
+        runner.mesh._apply_turn(current.task_id, {"row": row, "wait": wait})
+        runner.settle(current)
+        parked = runner.store.get(attempt.id)
+        self.assertEqual(parked.state, "waiting", parked.wake_text)
+        self.assertEqual(parked.wait["post_merge"]["commit"], commit)
+        self.assertEqual(parked.wait["ci_change"]["jobs"], ["verify:prod-spark-ready"])
+        runner._wake_one(runner.store.get(attempt.id))
+        self.assertEqual(runner.store.get(attempt.id).state, "waiting")
+        gitlab.pipeline_rows["g/app#72"]["status"] = job["status"] = "success"
+        gitlab.pipelines["g/app#72"] = "success"
+        runner._wake_one(runner.store.get(attempt.id))
+        ready = runner.store.get(attempt.id)
+        self.assertEqual(ready.state, "ready", ready.note)
+        runner.resume_ready(1)
+        self.assertIn(attempt.id, runner.procs, runner.store.get(attempt.id).note)
+        runner.procs[attempt.id].wait(timeout=10)
+        _, _, verified = self.calls_made()
+        self.assertFalse(verified["can_publish"])
+        message = verified["prompt"]
+        self.assertIn("verify:prod-spark-ready #108 success", message)
+        self.assertIn("finish_task result_kind=change to=done", message)
+        self.assertIn(head, message)
+        self.assertIn(commit, message)
+        current = runner.store.get(attempt.id)
+        gitlab.mr_rows["g/app!56"]["merge_commit_sha"] = "b" * 40
+        blocked = acp_lifecycle.publication_guard(runner, current, acp_gitlab_target(runner, current))
+        self.assertTrue(blocked)
+        self.assertNotIn("to=done", blocked)
+        gitlab.mr_rows["g/app!56"]["merge_commit_sha"] = commit
+        row, _ = turn_rows(mesh_turn("finish", to="done", result_kind="change",
+                                     evidence=f"SHIP {head}, merged {commit}, g/app#72 verify:prod-spark-ready #108 success"))
+        row.update(task_id=current.task_id, session_id=current.id, turn_id=str(current.turns))
+        runner.mesh.outcomes[current.task_id].append(row)
+        runner.mesh._apply_turn(current.task_id, {"row": row})
+        runner.settle(current)
+        self.assertEqual(runner.store.get(attempt.id).state, "completed")
+        self.assertEqual(runner.cats.category(runner.mesh.task(current.task_id)), "done")
+
     def test_acp_keeps_publication_after_an_independent_rejection_of_the_same_head(self):
         head = "e" * 40
         self.start_lane("passed", review=[
@@ -270,6 +445,62 @@ sys.exit(0 if status == "passed" else 1)
         self.assertIn("ACP resume held: previous turn has no verified session receipt", current.note)
         self.assertNotIn("interactive_prompt_intent", current.wait)
         self.assertEqual([call["turn"] for call in self.calls_made()], [1])
+
+    def test_review_handback_routes_the_first_turn_of_the_new_session(self):
+        runner, first = self.start_lane("passed", routed=True)
+        mesh = runner.mesh
+        runner.gitlab = FakeGitLab()
+        runner.gitlab.mr_rows["g/app!56"] = {"state": "opened", "sha": "e" * 40}
+        mesh.links = {first.task_id: [{"link_type": "pr", "url": f"{runner.gitlab.base_url}/g/app/-/merge_requests/56"}]}
+        mesh.set_category(first.task_id, "review")
+        runner.tick()
+        self.assertEqual(runner.store.get(first.id).state, "completed")
+        mesh.set_category(first.task_id, "in_progress")
+        comment = mesh.add_comment(first.task_id,
+                                   f"Handed over to {self.agent.name}.\n\nVerify: DO-NOT-SHIP @{'e' * 40}\nP1 fix",
+                                   author=REVIEWER)
+        comment.update(author_type="agent", metadata={"typed_outcome": {"kind": "handoff", "outcome_id": TASK}})
+        mesh.tasks[first.task_id]["updated_at"] = comment["created_at"]
+        runner.tick()
+        returned, = [a for a in runner.store.on_task(first.task_id) if a.id != first.id]
+        self.assertEqual(returned.state, "running", returned.note)
+        runner.procs[returned.id].wait(timeout=10)
+        self.assertNotEqual(first.session_id, returned.session_id)
+        self.assertEqual([(c["turn"], c["verdict"]) for c in self.calls_made()],
+                         [(1, ""), (1, "review_failed")])
+
+    def test_three_idle_continuations_stop_before_the_fourth_launch(self):
+        self.cfg.daily_next_budget = 100
+        self.cfg.max_turns = 12
+        runner, attempt = self.start_lane("passed")
+        for turn in range(1, 4):
+            row, _ = turn_rows(next_turn(f"another check {turn}"))
+            row.update(task_id=attempt.task_id, session_id=attempt.id, turn_id=str(turn))
+            runner.mesh.outcomes = {attempt.task_id: [row]}
+            runner.tick()
+            if attempt.id in runner.procs:
+                runner.procs[attempt.id].wait(timeout=10)
+        self.assertEqual([call["turn"] for call in self.calls_made()], [1, 2, 3])
+        self.assertTrue(any("3 consecutive ACP continue_next" in c["body"]
+                            for c in runner.mesh.comments(attempt.task_id)))
+
+    def test_idle_streak_survives_restart_but_resets_on_work_or_wait(self):
+        runner, first = self.start_lane("passed")
+        store = runner.store
+        store.outcome(first, "next")
+        store.outcome(first, "next")
+        store.update(first, state="completed")
+        second = store.create(first.agent, first.task_id, "acp")
+        store.outcome(second, "next")
+        self.assertTrue(store.has_next_streak(first.agent, first.task_id, 3, idle_only=True))
+        store.event(second.id, "next_work")
+        for _ in range(2):
+            store.outcome(second, "next")
+        self.assertFalse(store.has_next_streak(first.agent, first.task_id, 3, idle_only=True))
+        self.assertTrue(store.has_next_streak(first.agent, first.task_id, 3))
+        store.outcome(second, "wait")
+        store.outcome(second, "next")
+        self.assertFalse(store.has_next_streak(first.agent, first.task_id, 3, idle_only=True))
 
     def test_review_return_starts_a_new_acp_session_after_a_verified_turn(self):
         runner, first = self.start_lane("passed")
@@ -439,6 +670,55 @@ class ACPWaitSettlement(Bench):
         self.assertEqual((settled.turns, settled.no_outcome), (1, 0))
         self.assertEqual(mesh.resolved[0][:3], (attempt.task_id, wait["id"], "cancelled"))
 
+    def test_aggregate_mr_failure_checks_the_exact_pipeline_jobs(self):
+        source = task(1)
+        mesh = FakeMesh([source])
+        gitlab = FakeGitLab()
+        head = "a" * 40
+        pipeline = {"sha": head, "id": 80, "status": "failed"}
+        gitlab.mr_rows["g/app!8"] = {"state": "opened", "sha": head, "head_pipeline": pipeline}
+        gitlab.jobs["g/app#80"] = [{"name": "verify:app", "id": 81, "status": "failed",
+                                    "failure_reason": "script_failure"}]
+        mesh.links = {source["id"]: [{"url": "https://git.example/g/app/-/merge_requests/8"}]}
+        runner = self.runner(mesh, gitlab)
+        runner.refresh_me()
+        runner.agent.acp = load_acp_lane(pilot_files=True).acp
+        attempt = runner.store.create(self.agent.name, source["id"], "acp")
+        since = dt.datetime.now(dt.timezone.utc).isoformat()
+        wait = {"kind": "mr", "target": "g/app!8", "since": since, "started": since,
+                "mr_state": {"predicate": "merged", "state": "opened", "sha": head}}
+        runner.store.update(attempt, state="waiting", wait=wait, turns=1)
+        runner._wake_one(attempt)
+        current = runner.store.get(attempt.id)
+        self.assertEqual(current.state, "ready")
+        self.assertEqual(current.wait.get("acp_routing_verdict"),
+                         {"turn": 2, "job": "verify:app", "target": "g/app!8", "sha": head})
+
+    def test_pipeline_failure_requires_the_linked_mrs_current_pipeline(self):
+        source = task(1)
+        mesh = FakeMesh([source])
+        gitlab = FakeGitLab()
+        head = "a" * 40
+        pipeline = {"sha": head, "id": 80, "status": "failed"}
+        mr = {"state": "opened", "sha": head, "head_pipeline": pipeline}
+        gitlab.mr_rows["g/app!8"] = mr
+        mesh.links = {source["id"]: [{"url": "https://git.example/g/app/-/merge_requests/8"}]}
+        runner = self.runner(mesh, gitlab)
+        runner.refresh_me()
+        runner.agent.acp = load_acp_lane(pilot_files=True).acp
+        attempt = runner.store.create(self.agent.name, source["id"], "acp")
+        wait = {"kind": "pipeline", "target": "g/app#80"}
+        runner.store.update(attempt, wait=wait, turns=1)
+        result = {"row": {}, "pipeline": pipeline, "jobs": [
+            {"id": 81, "name": "verify:app", "status": "failed", "failure_reason": "script_failure"}]}
+        acp_lifecycle.record_verifier_failure(runner, attempt, wait, result)
+        self.assertEqual(acp_lifecycle.current_routing_head(runner, attempt), ("g/app!8", head))
+        mr["head_pipeline"] = dict(pipeline, id=82)
+        self.assertIsNone(acp_lifecycle.current_routing_head(runner, attempt))
+        del wait["acp_routing_verdict"]
+        acp_lifecycle.record_verifier_failure(runner, attempt, wait, result)
+        self.assertNotIn("acp_routing_verdict", wait)
+
     def test_only_a_fresh_reviewer_rejection_on_the_waited_linked_mr_routes_the_next_turn(self):
         cases = ("unsigned", "user", "stale", "wrong-sha", "moved-head", "unlinked", "quoted", "superseded", "valid")
         for number, case in enumerate(cases, 1):
@@ -511,6 +791,18 @@ class ACPWaitSettlement(Bench):
 
 
 class ACPConfigTests(unittest.TestCase):
+    def test_wrapped_verdict_requires_a_typed_handoff_to_the_author(self):
+        head = "e" * 40
+        handoff = {"author_type": "agent", "author_id": REVIEWER, "created_at": "2026-01-02T00:00:00Z",
+                   "metadata": {"typed_outcome": {"kind": "handoff", "outcome_id": TASK}},
+                   "body": f"Handed over to Builder.\n\nVerify: DO-NOT-SHIP @{head}"}
+        since = "2026-01-01T00:00:00Z"
+        self.assertEqual(rejecting_reviewer((REVIEWER,), [handoff], since, head, "builder"), REVIEWER)
+        self.assertFalse(rejecting_reviewer((REVIEWER,), [handoff], since, head, "other"))
+        self.assertFalse(rejecting_reviewer((REVIEWER,), [dict(handoff, metadata={})], since, head, "builder"))
+        ship = dict(handoff, body=f"Verify: SHIP @{head}")
+        self.assertFalse(rejecting_reviewer((REVIEWER,), [ship, handoff], since, head, "builder"))
+
     def test_verifier_job_names_are_exact_and_distinct(self):
         load_acp_lane(pilot_files=True, verifier_job='"test:backend 1/3"')
         for value in ([""], [" "], [" test"], ["test "], ["a\tb"], ["a\nb"], ["a*"], ["a", "a"],
@@ -555,6 +847,7 @@ class ACPConfigTests(unittest.TestCase):
         job = {"id": 90, "name": "verify:app", "status": "failed", "failure_reason": "script_failure"}
         result = {"row": {"state": "opened", "sha": sha}, "pipeline": {"sha": sha, "id": 80}, "jobs": [job]}
         self.assertTrue(verifier_failed("verify:app", result))
+        self.assertFalse(verifier_failed("verify:app", {**result, "jobs": [dict(job, allow_failure=True)]}))
         self.assertFalse(verifier_failed("verify:other", result))
         self.assertFalse(verifier_failed("", result))
         self.assertFalse(verifier_failed("verify:app", {**result, "pipeline": {"sha": "b" * 40, "id": 80}}))

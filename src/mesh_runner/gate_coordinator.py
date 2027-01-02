@@ -2173,10 +2173,16 @@ class GateCoordinator:
                                            " Not started again before tomorrow (UTC) unless someone takes it over."), key=f"keep-until-tomorrow|{kind}|{store_mod.now().strftime('%Y-%m-%d')}")
 
     def over_next_streak(self, a: Attempt, task: dict) -> bool:
-        limit = runner_env.MAX_CONSECUTIVE_NEXT
-        if a.mode != "work" or not self.runner.store.has_next_streak(a.agent, a.task_id, limit):
+        if a.mode != "work":
             return False
-        why = f"{limit} consecutive continue_next outcomes on this task, including turns with worktree changes"
+        limit = runner_env.MAX_CONSECUTIVE_NEXT
+        idle = runner_env.ACP_IDLE_NEXT_LIMIT
+        if self.runner.store.has_next_streak(a.agent, a.task_id, limit):
+            why = f"{limit} consecutive continue_next outcomes on this task, including turns with worktree changes"
+        elif a.harness == "acp" and self.runner.store.has_next_streak(a.agent, a.task_id, idle, idle_only=True):
+            why = f"{idle} consecutive ACP continue_next outcomes without a verified HEAD or diff change"
+        else:
+            return False
         self._call("_hand_up", self._life_coord().hand_up, a, task, "🔁 TURN CAP", why, runner_env.NEXT_STREAK_CAP)
         return True
 

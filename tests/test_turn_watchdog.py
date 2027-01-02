@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from fakes import FakeMesh, calls, task, write_replies, FUTURE_AT, slow, wait_time
+from fakes import FakeMesh, HarnessGate, calls, task, write_replies, FUTURE_AT, slow, wait_time
 from test_runner import Bench
 
 from mesh_runner import interactive, watchdog
@@ -108,13 +108,14 @@ class Stub:
 
 
 class Watched(Bench):
-    def start_silent_turn(self, **limits):
+    def start_silent_turn(self, gate=None, **limits):
         t = task(1)
         mesh = FakeMesh([t], max_concurrent=1)
         for k, v in limits.items():
             setattr(self.cfg, k, v)
-        write_replies(self.replies, {t["id"][:8]: slow(f"SLEEP:60:", wait_time(why="soak window")),
-                                     t["id"][:8] + ":resume": wait_time(why="soak window")})
+        reply = wait_time(why="soak window")
+        silent = gate.reply(reply) if gate else slow("SLEEP:60:", reply)
+        write_replies(self.replies, {t["id"][:8]: silent, t["id"][:8] + ":resume": reply})
         r = self.runner(mesh)
         r.tick()
         a = r.store.by_state("builder", ("running",))[0]
@@ -141,19 +142,24 @@ class HeadlessTurns(Watched):
         self.assertEqual(self.kinds(r, a), [])
 
     def test_a_silent_headless_turn_is_ended_by_the_idle_limit_and_the_task_goes_on(self):
-        r, mesh, t, a = self.start_silent_turn(turn_idle_minutes=0.01)
-        time.sleep(1.2)
-        started = time.time()
-        r.tick()                                                     # the watchdog fires here
+        gate = HarnessGate(self.root / "silent")
+        r, mesh, t, a = self.start_silent_turn(gate, turn_idle_minutes=1)
+        # Wait until the harness has accepted the prompt, then age just this
+        # turn. The resumed harness gets its own idle budget on the real clock.
+        with gate.hold(r.procs[a.id]):
+            started = time.monotonic()
+            with patch("mesh_runner.attempt_lifecycle.time", wraps=time) as clock:
+                clock.time.return_value = time.time() + 120
+                r.tick()
+            self.assertFalse(group_alive(a.pid))
         self.assertIn(t["id"], mesh.checkouts)                       # the card stays checked out to the agent
         self.settle_all(r, timeout=20)
-        self.assertLess(time.time() - started, 15)                  # not the 60 s the harness would have slept
+        self.assertLess(time.monotonic() - started, 15)
         kinds = self.kinds(r, a)
         self.assertEqual([k for k, _ in kinds], ["watchdog", "kill"])
         self.assertIn("no progress", kinds[0][1])
         self.assertIn("phase log", kinds[0][1])
         self.assertTrue(kinds[1][1].startswith("turn watchdog: no progress"))
-        self.assertFalse(group_alive(a.pid))
         # the existing no-outcome path takes over: the task is resumed in the same session (it
         # is not dropped or started over), then waits as its second turn says
         after = r.store.get(a.id)

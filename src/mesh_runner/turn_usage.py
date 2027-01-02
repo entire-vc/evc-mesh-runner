@@ -230,6 +230,8 @@ def ledger_tokens(harness: str, usage: dict) -> dict | None:
         reasoning = _count(usage, "thinking_tokens")
     elif harness == "claude":
         reasoning = _count(usage.get("output_tokens_details"), "thinking_tokens")
+    elif harness == "acp":
+        reasoning = _count(usage, "reasoning_tokens")
     if reasoning is not None:
         out -= reasoning
     hour = cache.get("cache_write_1h")

@@ -165,7 +165,11 @@ SLEEPER = textwrap.dedent("""\
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit(3)
-    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))  # before the pid file: the tests read it as "handler set"
+    def stop(*args):
+        with open(os.path.join(d, name + ".sigterm"), "w") as marker:
+            marker.write(str(time.monotonic()))
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)  # before the pid file: the tests read it as "handler set"
     if len(sys.argv) > 4:
         while not os.path.exists(sys.argv[4]):
             time.sleep(0.01)
@@ -253,13 +257,29 @@ class SupervisorTest(unittest.TestCase):
             self.assertTrue(self.wait_for(lambda: sp.InstanceLock(self.state, "chat").held_elsewhere()))
             sup = self.supervisor()
             sup.start()
-            self.assertTrue(self.wait_for(lambda: sup.snapshot()["chat"]["state"] == "watched"))
-            self.assertEqual(sup.snapshot()["chat"]["pid"], other.pid)
-            sup.stop()
+            try:
+                self.assertTrue(self.wait_for(lambda: sup.snapshot()["chat"]["state"] == "watched"))
+                watched = sup.snapshot()["chat"]
+                self.assertEqual((watched["pid"], watched["restarts"]), (other.pid, 0))
+            finally:
+                sup.stop()
             self.assertIsNone(other.poll())                                # outlives the runner's stop
+            lock = sp.InstanceLock(self.state, "chat")
+            self.assertTrue(lock.held_elsewhere())
+            marker = self.state / "services" / "chat.sigterm"
+            self.assertFalse(marker.exists())
             # once it is gone a new supervisor starts its own
+            sent = time.monotonic()
             other.terminate()
-            other.wait(timeout=10)
+            try:
+                code = other.wait(timeout=sp.STOP_GRACE)
+            except subprocess.TimeoutExpired:
+                received = marker.read_text() if marker.exists() else "missing"
+                self.fail(f"pid {other.pid} still alive after {sp.STOP_GRACE}s; "
+                          f"SIGTERM sent at {sent}, handler timestamp: {received}")
+            self.assertEqual(code, 0)
+            self.assertGreaterEqual(float(marker.read_text()), sent)
+            self.assertFalse(lock.held_elsewhere())
             sup = self.supervisor()
             sup.start()
             try:
@@ -269,6 +289,7 @@ class SupervisorTest(unittest.TestCase):
         finally:
             if other.poll() is None:
                 other.kill()
+                other.wait(timeout=5)
 
     def test_a_held_lock_without_a_published_pid_is_rechecked_before_adoption(self):
         gate = self.state / "publish-pid"

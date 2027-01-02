@@ -12,10 +12,12 @@ import threading
 import time
 import uuid
 from dataclasses import replace
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import __version__, store, turn_usage
 from . import tokenledger_diagnostics as diagnostics
+from .adapters import acp
 
 log = logging.getLogger(__name__)
 _CLI = {"agy": "gemini", "zcode": "glm"}
@@ -63,6 +65,21 @@ def call_row(cfg, a, agent_id, result, launch, usage=None):
                 tokens=tokens, parser_version=__version__)
 
 
+def _acp_call_row(cfg, a, agent_id, result, launch):
+    if not a.log_path or result.native_turn != a.turns or result.session_id != a.session_id:
+        return None
+    dimensions = acp.ledger_dimensions(Path(a.log_path), result.usage)
+    if not dimensions:
+        return None
+    model, effort, calls = dimensions
+    if not _valid_model(model):
+        return None
+    row = call_row(cfg, a, agent_id, replace(result, model=model), {**launch, "effort": effort})
+    if row:
+        row["provider_calls"] = calls
+    return row
+
+
 def diagnostic_row(a, agent_id, events, usage):
     latest = usage[max(usage)] if usage else {}
     row = _identity(a, agent_id, latest.get("model"), latest.get("effort"))
@@ -87,8 +104,11 @@ def _read_diagnostics(path, a, agent_id):
 
 
 def batch(cfg, kind, row):
+    version = "1.2" if kind == "calls" else "1.0"
+    if "provider_calls" in row:
+        version = "1.3"
     return {
-        "schema_version": "1.2" if kind == "calls" else "1.0",
+        "schema_version": version,
         "batch_id": str(uuid.uuid4()),
         "sent_at": store.iso(),
         "collector": {"host": cfg.host, "version": f"{__version__}-runner"},
@@ -209,6 +229,11 @@ class Publisher:
 
     def turn(self, runner, a, result, usage, launch):
         cfg = self.spool.cfg
+        if a.harness == "acp":
+            if cfg.send_calls and result.usage:
+                snapshot, agent_id = replace(a), runner.agent_id
+                self.submit("calls", lambda: _acp_call_row(cfg, snapshot, agent_id, result, launch))
+            return
         # Mesh uses the session delta for Claude. Preserve the turn-only details
         # (thinking and cache lifetimes) that are absent from modelUsage.
         row = call_row(cfg, a, runner.agent_id, result, launch, {**result.usage, **usage})

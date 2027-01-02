@@ -736,6 +736,10 @@ to avoid counting the same usage twice. The background sender retries pending ba
 of 1024 rows or 4 MiB (`timeout_seconds`, `spool_max_rows`, `spool_max_bytes`). A full spool drops
 the new row. HTTP 4xx drops the rejected batch. Both cases log a warning.
 
+Docker ACP sends one row per metered turn using the effective model and `provider_calls` from
+the turn envelope. Upgrade TokenLedger to ingest schema 1.3 before deploying the runner with
+ACP and `send_calls` enabled. ACP sends usage only.
+
 `deploy_inventory` (path, default unset = off): the deploy inventory JSON a deploy marker reads
 (`{"repos": {"<group>/<project>": {"components": {"<name>": {"source": {"type": ...}}}}}}`). Mesh
 releases a card wait `until=deployed` only once every open or merged merge request of the target carries
@@ -831,13 +835,23 @@ Optional `routing_policy_file` names a version 2 policy with one base route and 
 escalation route. Both paths can be relative to `runner.toml`. Set `routing_verifier_job` to a
 single exact GitLab job name or an array of distinct names, including spaces within a name.
 For example, `routing_verifier_job = ["frontend:check-test", "test:backend 1/3", "test:backend 2/3", "test:backend 3/3"]`.
-On a named-job wait for the task's linked GitLab MR, a script failure in any listed job on
-the current head enables escalation. Set `routing_reviewer_ids`
-to the Mesh agent UUIDs of the designated reviewers to allow escalation after a fresh
-`Verify: DO-NOT-SHIP @<full SHA>` on the first line of a review comment. The reviewed SHA must
-be both the MR wait baseline and the current head of the linked, open GitLab MR. A newer
-allowlisted SHIP for that head clears the rejection. A timeout ends the attempt.
+One required script failure in a listed job on the current head of the task's linked GitLab
+MR enables escalation on resume. A standalone pipeline wait must match that MR's current
+head pipeline. For an aggregate wait, Runner checks the jobs of the exact failed pipeline.
+Set `routing_reviewer_ids` to the Mesh agent UUIDs of the designated
+reviewers. One fresh `Verify: DO-NOT-SHIP @<full SHA>` on the first line of a review comment
+or the first line of a typed handoff to the author enables escalation. The SHA must match
+the current head of the linked open MR and, during an MR wait, the wait baseline. A newer
+allowlisted SHIP for that head clears the rejection.
+
+On a review return, Runner can pass `--routing-verdict review_failed` on turn 1 of a fresh
+session. Upgrade evc-cli to support this flag on turn 1 before upgrading Runner.
 The policy is pinned to each session. Start a new ACP session to use a different policy.
+
+Three consecutive ACP `continue_next` outcomes without a verified HEAD or diff change
+trigger TURN CAP before the fourth launch. A verified change or another outcome breaks
+this streak. The count spans attempts and UTC days. The 24-outcome cap still applies
+even when every turn changes the worktree.
 
 Optional `submodule_paths` lists repository-relative paths to approved submodules. Initialize
 these submodules in the leased host worktree before starting the lane. The workspace snapshot
