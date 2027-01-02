@@ -14,7 +14,7 @@ import sqlite3
 
 from . import auth, work_slots, workspace
 from .lane_capsule import bound_profile
-from .lane_snapshot import _COLUMNS, _LOCAL_TABLES, _marks, collect
+from .lane_snapshot import _COLUMNS, _LOCAL_TABLES, _historical_launches, _marks, collect
 from .lane_transfer import Refused, _SCHEMA, fence_record
 from .store import iso
 
@@ -77,13 +77,16 @@ def _prepare(document: dict) -> tuple[dict, str, str]:
                 raise Refused('invalid_capsule_cell')
     source, target = (bound_profile(binding, side) for side in ('source', 'target'))
     snapshot['auth_profiles'] = [target]
+    historical = _historical_launches(binding, snapshot['tables']['attempts'])
     for attempt in snapshot['tables']['attempts']:
         if attempt['work_class'] not in work_slots.CLASSES:
             raise Refused('invalid_capsule_cell')
         # A stopped registry never gives the new owner a path to the old owner's
         # log file or a process-group signal target. Original evidence stays in
-        # the capsule; session IDs, waits, turns and lease rows remain unchanged.
+        # the capsule. Only an explicitly bound fresh start clears a session ID.
         attempt.update(pid=0, stamp='', log_path='')
+        if attempt['state'] == 'waiting' and 'fresh_sessions' in binding:
+            attempt.update(harness='codex', session_id='')
     for mark in snapshot['tables']['marks']:
         if mark['task_id'].startswith(auth.PREFIX):
             if mark['task_id'] != auth.PREFIX + source:
@@ -93,7 +96,7 @@ def _prepare(document: dict) -> tuple[dict, str, str]:
             key, value = mark['key'], mark['value']
             if key == 'auth_unknown' and value not in ('', '{}'):
                 raise Refused('unresolved_auth_unknown')
-            if key == 'auth_launch' and value:
+            if key == 'auth_launch' and value and mark['task_id'] not in historical:
                 try:
                     launch = json.loads(value)
                     if not isinstance(launch, dict) or launch.get('profile') != source:
@@ -109,8 +112,10 @@ def _prepare(document: dict) -> tuple[dict, str, str]:
     marks = snapshot['tables']['marks']
     tasks = ({a['task_id'] for a in snapshot['tables']['attempts']} |
              {m['task_id'] for m in marks if m['agent'] == binding['lane']})
-    if _marks(marks, binding['lane'], tasks, {target},
-              {a['harness'] for a in snapshot['tables']['attempts']}) != marks:
+    harnesses = {a['harness'] for a in snapshot['tables']['attempts']}
+    if 'fresh_sessions' in binding:
+        harnesses.add('agy')
+    if _marks(marks, binding['lane'], tasks, {target}, harnesses, historical) != marks:
         raise Refused('capsule_mark_scope_mismatch')
     return snapshot, source, target
 
@@ -181,7 +186,7 @@ def _verify_staged(offline, document: dict, digest: str, *, phases=('staged',)) 
             or not prior or prior[0] != _json(receipt)):
         raise Refused('target_staging_required')
     offline._source_ready(lane)
-    actual = collect(store, lane, transfer, Path(binding['pool_root']), {target_profile})
+    actual = collect(store, lane, transfer, Path(binding['pool_root']), {target_profile}, binding=binding)
     actual['tables']['marks'] = [r for r in actual['tables']['marks']
                                  if (r['agent'], r['task_id'], r['key']) !=
                                  (lane, receipt_task, receipt_key)]
@@ -215,7 +220,7 @@ def _stage_metadata(offline, document: dict, digest: str) -> dict:
             _insert(db, expected, lane)
             db.execute('INSERT INTO lane_transfers VALUES (?,?,?,?)', (lane, transfer, 'staged', iso()))
         offline._source_ready(lane)
-        actual = collect(store, lane, transfer, Path(binding['pool_root']), {target_profile})
+        actual = collect(store, lane, transfer, Path(binding['pool_root']), {target_profile}, binding=binding)
         if retry:
             actual['tables']['marks'] = [r for r in actual['tables']['marks']
                                          if (r['agent'], r['task_id'], r['key']) !=

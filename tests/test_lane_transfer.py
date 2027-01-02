@@ -105,6 +105,33 @@ class OfflineOwner(unittest.TestCase):
 
 @unittest.skipUnless(os.geteuid() > 0, 'offline owner control requires a non-root process')
 class SourceFence(Bench):
+    def test_clean_codex_start_delivers_the_wake_without_a_checkpoint(self):
+        from fakes import FakeProfileAdapter, CAT_TO_STATUS
+        from test_lane_cross_host import TASKS, WAITS, DEPENDENCY
+
+        self.agent.harness = 'codex'
+        self.agent.codex_profile = 'builder'
+        self.adapter = FakeProfileAdapter(self.adapter.script, 'builder', native='codex')
+        mesh = FakeMesh([task(2, cat='in_progress'), task(3, cat='in_progress')])
+        mesh.add_dependency(TASKS[1], DEPENDENCY, 'task_done')
+        runner = self.runner(mesh)
+        runner.me = mesh.me()
+        a = runner.store.create('builder', TASKS[1], 'codex')
+        runner.store.update(a, state='running')
+        runner.store.update(a, state='waiting', turns=11, wait=WAITS[1])
+        runner.check_wakes()
+        self.assertEqual(runner.store.get(a.id).state, 'waiting')
+        mesh.tasks[DEPENDENCY]['status_id'] = CAT_TO_STATUS['done']
+        runner.check_wakes()
+        ready = runner.store.get(a.id)
+        self.assertEqual(ready.state, 'ready')
+        self.assertTrue(ready.wake_text)
+        runner._resume_one(ready)
+        self.finish_turn(runner)
+        call, = calls(self.calls)
+        self.assertFalse(call['resume'])
+        self.assertEqual(call['prompt'].count(ready.wake_text), 1)
+
     def runner(self, mesh, gitlab=None):
         # Use the ordinary registry name; Bench's other tests use r.sqlite.
         store = Store(self.cfg.state_dir / 'runner.sqlite')
@@ -262,11 +289,76 @@ class ScopedSnapshot(unittest.TestCase):
         self.store.mark('_runtime', '_harness_upgrade_codex', 'hold', 'retained-binary-hold')
         self.store.mark('_runtime', '_provider_outage', 'pause_until', 'retained-outage')
 
-    def snapshot(self):
+    def snapshot(self, **options):
         with lane_transfer.Offline(self.state) as offline:
             offline.fence_source('builder', self.transfer)
             return offline.snapshot('builder', self.transfer, pool_root=self.pool,
-                                    auth_profiles={self.profile})
+                                    auth_profiles={self.profile}, **options)
+
+    def test_shared_local_state_stays_on_its_runner(self):
+        from mesh_runner import gmail_watch, queue_wait
+        actor = str(uuid.uuid4())
+        db = self.store.db
+        gmail_watch.register(self.store, lambda request: gmail_watch.Read([], 1000),
+            mailbox='fixture@example.org', observer_task=task(3)['id'], resume_agent='other',
+            predicate=gmail_watch.build_predicate(from_addr='sender@example.org', thread='abcd1234'))
+        queue_wait.publish(self.store, self.root / 'requests', self.root / 'receipts')
+        with self.assertRaisesRegex(lane_transfer.Refused, 'gmail_actor_required'):
+            self.snapshot()
+        before = list(map(tuple, db.execute('SELECT * FROM gmail_registration')))
+        manifest = self.store.mark('__runner__', '__queue__', 'manifest')
+        result = self.snapshot(binding={'actor_id': actor})
+        self.assertNotIn('gmail_registration', result['tables'])
+        self.assertNotIn('__runner__', {row['agent'] for row in result['tables']['marks']})
+        self.assertEqual(before, list(map(tuple, db.execute('SELECT * FROM gmail_registration'))))
+        self.assertEqual(manifest, self.store.mark('__runner__', '__queue__', 'manifest'))
+        for key, value in [('resume_agent', actor), ('resume_agent', 'builder'),
+                           ('observer_task', task(1)['id']), ('source_task', task(2)['id'])]:
+            with self.subTest(key=key):
+                db.execute(f'UPDATE gmail_registration SET {key}=?', (value,))
+                with self.assertRaisesRegex(lane_transfer.Refused, 'gmail_lane_dependency'):
+                    self.snapshot(binding={'actor_id': actor})
+                db.execute(f'UPDATE gmail_registration SET {key}=?', (before[0][
+                    {'resume_agent': 5, 'observer_task': 4, 'source_task': 6}[key]],))
+        request = queue_wait.new_request(task(1)['id'], dict(
+            version=1, observed_at=1, targets=[dict(
+                agent_id=actor, project_id=str(uuid.uuid4()), lane='fixture')]))
+        value = dict(json.loads(manifest[0]), requests=[request])
+        self.store.mark('__runner__', '__queue__', 'manifest', json.dumps(value))
+        with self.assertRaisesRegex(lane_transfer.Refused, 'queue_lane_dependency'):
+            self.snapshot(binding={'actor_id': actor})
+        request['task_id'] = task(3)['id']
+        self.store.mark('__runner__', '__queue__', 'manifest', json.dumps(value))
+        self.assertEqual(self.snapshot(binding={'actor_id': actor}), result)
+        self.store.mark('__runner__', '__queue__', 'manifest', '{}')
+        with self.assertRaisesRegex(lane_transfer.Refused, 'unknown_shared_guard'):
+            self.snapshot(binding={'actor_id': actor})
+        self.store.mark('__runner__', '__queue__', 'manifest', manifest[0])
+        self.store.mark('__runner__', '__queue__', 'other', '1')
+        with self.assertRaisesRegex(lane_transfer.Refused, 'unknown_shared_guard'):
+            self.snapshot(binding={'actor_id': actor})
+
+    def test_clean_codex_route_requires_exact_legacy_sessions(self):
+        from mesh_runner import lane_capsule
+        binding = self.capsule_binding()
+        for attempt in self.attempts:
+            self.store.update(attempt, harness='agy')
+        snapshot = self.snapshot()
+        with self.assertRaisesRegex(lane_transfer.Refused, 'pending_task_scope_mismatch'):
+            lane_capsule._scope(snapshot, binding)
+        binding.update(version=3, shared_endpoint='source', actor_id=str(uuid.uuid4()),
+                       fresh_sessions={a.id: a.session_id for a in self.attempts})
+        lane_capsule._scope(snapshot, binding)
+        binding['fresh_sessions'][self.attempts[0].id] = str(uuid.uuid4())
+        with self.assertRaisesRegex(lane_transfer.Refused, 'pending_task_scope_mismatch'):
+            lane_capsule._scope(snapshot, binding)
+        binding['shared_endpoint'] = 'target'
+        for row in snapshot['tables']['attempts']:
+            row.update(harness='codex', session_id='')
+        lane_capsule._scope(snapshot, binding)
+        snapshot['tables']['attempts'][0]['session_id'] = str(uuid.uuid4())
+        with self.assertRaisesRegex(lane_transfer.Refused, 'pending_task_scope_mismatch'):
+            lane_capsule._scope(snapshot, binding)
 
     def test_inventory_removal_preserves_fenced_waits_and_export(self):
         before = self.snapshot()

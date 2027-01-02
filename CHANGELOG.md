@@ -1,3 +1,11 @@
+## 0.2.298 — 2027-01-02
+
+- **Version 3 lane transfers now support a fresh Codex start for explicitly pinned AGY waits.**
+  The optional `fresh_sessions` map preserves waits and checkpoints until each event.
+  The transfer checks shared Gmail and queue ownership and keeps foreign registrations
+  and manifests local. See the [cross-host procedure](docs/cross-host-lane-transfer.md).
+- **Lower idle runner CPU and skip redundant `env_command` invocations on held cards.** Added SQLite indexes and tuned cache size for hot polling queries, checked local resume holds before running `env_command`, and cached `TaskEnvHeld` results during workspace probes so held cards do not repeatedly materialize secrets while still waking promptly when holds clear.
+
 ## 0.2.297 — 2027-01-01
 
 - **Transfer and return waiting headless AGY sessions across hosts.** Binding

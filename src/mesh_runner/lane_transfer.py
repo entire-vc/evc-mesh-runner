@@ -100,7 +100,7 @@ class Offline:
             os.close(self._lock)
             self._lock = None
 
-    def fence_source(self, lane: str, transfer: str) -> None:
+    def fence_source(self, lane: str, transfer: str, *, binding=None) -> None:
         """Deny new admission, preserving all attempt and lease rows verbatim.
 
         Repeating the same fence is safe. A different transfer cannot supersede
@@ -127,6 +127,11 @@ class Offline:
                 db.execute("COMMIT")
                 return
             self._source_ready(lane)
+            if binding is not None and binding['version'] == 3:
+                if (binding['lane'] != lane or binding['transfer'] != transfer
+                        or binding['source']['state_dir'] != str(self.state_dir)):
+                    raise Refused('source_state_binding_mismatch')
+                self._check_export_scope(binding)
             db.execute(_SCHEMA)
             db.execute("INSERT INTO lane_transfers VALUES (?,?,?,?)",
                        (lane, transfer, 'exporting', iso()))
@@ -134,6 +139,15 @@ class Offline:
         except BaseException:
             db.execute("ROLLBACK")
             raise
+
+    def _check_export_scope(self, binding: dict) -> dict:
+        from .lane_capsule import _scope, bound_profile
+        from .lane_snapshot import collect
+        snapshot = collect(self.store, binding['lane'], binding['transfer'],
+                           Path(binding['pool_root']), {bound_profile(binding, 'source')},
+                           binding=binding)
+        _scope(snapshot, binding)
+        return snapshot
 
     def _source_ready(self, lane: str) -> None:
         """Revalidate even on retry: a recorded fence is not a writer stop proof."""
@@ -161,7 +175,7 @@ class Offline:
             raise Refused("maintenance_not_reconciled")
 
     def snapshot(self, lane: str, transfer: str, *, pool_root: Path,
-                 auth_profiles: set[str]) -> dict:
+                 auth_profiles: set[str], binding=None) -> dict:
         """Collect scoped metadata under one transaction; do not export any files.
 
         This preparatory snapshot has no import/admission operation. Native
@@ -178,7 +192,7 @@ class Offline:
             if not record or record['transfer'] != transfer or record['phase'] != 'exporting':
                 raise Refused("source_fence_required")
             self._source_ready(lane)
-            result = collect(self.store, lane, transfer, pool_root, auth_profiles)
+            result = collect(self.store, lane, transfer, pool_root, auth_profiles, binding=binding)
             db.execute("COMMIT")
             return result
         except BaseException:
@@ -198,7 +212,8 @@ class Offline:
         if binding['source']['state_dir'] != str(self.state_dir):
             raise Refused('source_state_binding_mismatch')
         snapshot = self.snapshot(binding['lane'], binding['transfer'],
-                                 pool_root=Path(binding['pool_root']), auth_profiles=auth_profiles)
+                                 pool_root=Path(binding['pool_root']), auth_profiles=auth_profiles,
+                                 binding=binding)
         return _publish_metadata(snapshot, binding, destination)
 
     def import_metadata(self, path: Path, *, expected_sha256: str, binding: dict) -> dict:

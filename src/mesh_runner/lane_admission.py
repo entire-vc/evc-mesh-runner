@@ -133,8 +133,8 @@ def _active(store, lane: str) -> dict | None:
     return grant['binding'] if grant else None
 
 
-def preflight(store, cfg, agent) -> None:
-    """Validate before environment helpers; this does not acquire or grant a lock."""
+def preflight(store, cfg, agent) -> str | None:
+    """Validate before environment helpers and return the admitted Mesh actor pin."""
     binding = _active(store, agent.name)
     if binding is None:
         return
@@ -174,6 +174,7 @@ def preflight(store, cfg, agent) -> None:
             ('HOME', 'CODEX_HOME', 'AGY_HOME', 'ANTIGRAVITY_GEMINI_DIR', 'ANTIGRAVITY_APP_DATA_DIR')})
     except ValueError:
         raise Refused('admission_identity_mismatch') from None
+    return binding.get('actor_id')
 
 
 def check(store, lane: str, *, writer_lock, pool_root) -> None:

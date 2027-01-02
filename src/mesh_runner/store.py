@@ -70,12 +70,17 @@ CREATE TABLE IF NOT EXISTS attempts (
 );
 CREATE INDEX IF NOT EXISTS attempts_agent_state ON attempts(agent, state);
 CREATE INDEX IF NOT EXISTS attempts_task ON attempts(task_id);
+CREATE INDEX IF NOT EXISTS attempts_agent_task_state ON attempts(agent, task_id, state);
+CREATE INDEX IF NOT EXISTS attempts_agent_intent
+    ON attempts(agent) WHERE instr(wait, 'interactive_prompt_intent') > 0;
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_open_per_task
     ON attempts(agent, task_id) WHERE {OPEN_FILTER};
 CREATE TABLE IF NOT EXISTS marks (
     agent TEXT NOT NULL, task_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, at TEXT NOT NULL,
     PRIMARY KEY (agent, task_id, key)
 );
+CREATE INDEX IF NOT EXISTS marks_agent_key_nonempty ON marks(agent, key) WHERE value != '';
+CREATE INDEX IF NOT EXISTS marks_task_key_nonempty ON marks(task_id, key) WHERE value != '';
 CREATE TABLE IF NOT EXISTS isolated_operation_grants (
     grant_id TEXT PRIMARY KEY NOT NULL,
     run_id TEXT NOT NULL,
@@ -179,6 +184,7 @@ class Store:
         if not self.db.execute("PRAGMA page_count").fetchone()[0]:
             self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA cache_size=-32768")
         self.db.executescript(SCHEMA)
         from .maintenance import SCHEMA as MAINTENANCE_SCHEMA
         self.db.executescript(MAINTENANCE_SCHEMA)
@@ -421,6 +427,11 @@ class Store:
         q = f"SELECT * FROM attempts WHERE agent=? AND state IN ({','.join('?' * len(states))}) ORDER BY created_at"
         return [self._row(r) for r in self.db.execute(q, (agent, *states))]
 
+    def by_agent_task_state(self, agent: str, task_id: str, states: tuple[str, ...]) -> list[Attempt]:
+        q = (f"SELECT * FROM attempts WHERE agent=? AND task_id=? "
+             f"AND state IN ({','.join('?' * len(states))}) ORDER BY created_at")
+        return [self._row(r) for r in self.db.execute(q, (agent, task_id, *states))]
+
     def archive_absent_lanes(self, configured: set[str]) -> int:
         """Only the registry owner calls this, with the accepted host inventory.
 
@@ -455,7 +466,7 @@ class Store:
         """Ended attempts that still carry a prompt-delivery intent (candidates for proven retirement)."""
         excluded = (*OPEN, lifecycle.ARCHIVED_UNKNOWN)
         q = (f"SELECT * FROM attempts WHERE agent=? AND state NOT IN ({','.join('?' * len(excluded))}) "
-             "AND wait LIKE '%interactive_prompt_intent%'")
+             "AND instr(wait, 'interactive_prompt_intent') > 0")
         return [self._row(r) for r in self.db.execute(q, (agent, *excluded))]
 
     def waiting_on_task(self, task8: str) -> list[Attempt]:
@@ -501,13 +512,13 @@ class Store:
         """Outcome kinds declared on this task by this agent since UTC midnight."""
         midnight = iso(now().replace(hour=0, minute=0, second=0, microsecond=0))
         rows = self.db.execute(
-            "SELECT e.detail, COUNT(*) FROM events e JOIN attempts a ON a.id = e.attempt "
+            "SELECT e.detail, COUNT(*) FROM attempts a CROSS JOIN events e ON e.attempt = a.id "
             "WHERE a.agent=? AND a.task_id=? AND e.kind='outcome' AND e.at>=? GROUP BY e.detail",
             (agent, task_id, midnight))
         used = {k: n for k, n in rows}
         # a NEXT after which the leased worktree changed (commit, diff) did work: it is not spent budget
         worked = self.db.execute(
-            "SELECT COUNT(*) FROM events e JOIN attempts a ON a.id = e.attempt "
+            "SELECT COUNT(*) FROM attempts a CROSS JOIN events e ON e.attempt = a.id "
             "WHERE a.agent=? AND a.task_id=? AND e.kind='next_work' AND e.at>=?",
             (agent, task_id, midnight)).fetchone()[0]
         if "next" in used:
@@ -530,7 +541,7 @@ class Store:
             if kind == "step" and ci_progress:
                 self.db.execute(
                     "INSERT INTO events SELECT ?,?,?,? WHERE NOT EXISTS ("
-                    "SELECT 1 FROM events e JOIN attempts a ON a.id=e.attempt "
+                    "SELECT 1 FROM attempts a CROSS JOIN events e ON e.attempt=a.id "
                     "WHERE a.agent=? AND a.task_id=? AND e.kind='ci_progress' AND e.detail=?)",
                     (iso(), a.id, "ci_progress", ci_progress, a.agent, a.task_id, ci_progress))
             self.db.execute("RELEASE task_outcome")
@@ -555,9 +566,9 @@ class Store:
         """Today's idle waits after the last verified CI step, over all attempts."""
         midnight = iso(now().replace(hour=0, minute=0, second=0, microsecond=0))
         row = self.db.execute(
-            "SELECT COUNT(*) FROM events e JOIN attempts a ON a.id=e.attempt "
+            "SELECT COUNT(*) FROM attempts a CROSS JOIN events e ON e.attempt=a.id "
             "WHERE a.agent=? AND a.task_id=? AND e.kind='outcome' AND e.detail='wait' AND e.at>=? "
-            "AND e.rowid>COALESCE((SELECT MAX(p.rowid) FROM events p JOIN attempts b ON b.id=p.attempt "
+            "AND e.rowid>COALESCE((SELECT MAX(p.rowid) FROM attempts b CROSS JOIN events p ON p.attempt=b.id "
             "WHERE b.agent=? AND b.task_id=? AND p.kind='ci_progress'),0)",
             (agent, task_id, midnight, agent, task_id)).fetchone()
         return int(row[0])
@@ -648,15 +659,15 @@ class Store:
         ``readable_outcome`` (or ``no_outcome_reset``: a give-up re-fed in a fresh session) event:
         a run of misses is counted only while it is unbroken."""
         row = self.db.execute(
-            "SELECT COUNT(*) FROM events e JOIN attempts a ON a.id=e.attempt WHERE a.task_id=? AND e.kind=? "
-            "AND e.rowid > COALESCE((SELECT MAX(x.rowid) FROM events x JOIN attempts b ON b.id=x.attempt "
+            "SELECT COUNT(*) FROM attempts a CROSS JOIN events e ON e.attempt=a.id WHERE a.task_id=? AND e.kind=? "
+            "AND e.rowid > COALESCE((SELECT MAX(x.rowid) FROM attempts b CROSS JOIN events x ON x.attempt=b.id "
             "WHERE b.task_id=? AND x.kind IN ('readable_outcome','no_outcome_reset')), 0)",
             (task_id, kind, task_id)).fetchone()
         return int(row[0]) if row else 0
 
     def events_on_task(self, task_id: str, kind: str) -> int:
         """Events of ``kind`` on any attempt of this task, whatever readable outcomes came since."""
-        row = self.db.execute("SELECT COUNT(*) FROM events e JOIN attempts a ON a.id=e.attempt "
+        row = self.db.execute("SELECT COUNT(*) FROM attempts a CROSS JOIN events e ON e.attempt=a.id "
                               "WHERE a.task_id=? AND e.kind=?", (task_id, kind)).fetchone()
         return int(row[0]) if row else 0
 

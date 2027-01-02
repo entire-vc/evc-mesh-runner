@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 
 from .lane_transfer import Refused
-from . import lane_decisions
+from . import lane_decisions, queue_wait
 from .store import Store
 
 
@@ -42,6 +42,10 @@ _LOCAL_TABLES = {'lane_transfers', 'lane_transfer_files', 'lane_transfer_admissi
                  'lane_transfer_returns', 'lane_transfer_native_returns'}
 _GLOBAL = {'*', '_decision', '@merge-on-job', '_task_start_fence'}
 _PROFILE = re.compile(r'[0-9a-f]{32}')
+_GMAIL_COLUMNS = set((
+    'id mailbox predicate_json predicate_hash observer_task resume_agent source_task state '
+    'baseline_internal_ms high_water_internal_ms created_at fired_at cancelled_at cancel_reason '
+    'last_ok_at last_error_class consec_errors alert_class next_check_at').split())
 
 
 def _json_object(raw: str, reason: str) -> dict:
@@ -77,8 +81,19 @@ def _runtime(row: dict, profiles: set[str], harnesses: set[str]) -> bool:
     raise Refused('unknown_runtime_guard')
 
 
+def _historical_launches(binding, attempts):
+    """A completed AGY turn is evidence, never a new Codex login."""
+    if 'fresh_sessions' not in binding:
+        return {}
+    from .auth import agy_profile_id
+
+    profile = agy_profile_id({'HOME': binding[binding['shared_endpoint']]['home']})
+    return {a['task_id']: (a['id'], a['turns'], profile) for a in attempts
+            if a['id'] in binding['fresh_sessions']}
+
+
 def _marks(rows: list[dict], lane: str, tasks: set[str], profiles: set[str],
-           harnesses: set[str]) -> list[dict]:
+           harnesses: set[str], historical: dict) -> list[dict]:
     # Native billing receipts have execution IDs rather than task IDs. Preserve
     # their entire per-execution outbox when its immutable owner is this lane.
     executions = set()
@@ -99,8 +114,13 @@ def _marks(rows: list[dict], lane: str, tasks: set[str], profiles: set[str],
             if task.startswith('_auth_profile_') and task.removeprefix('_auth_profile_') not in profiles:
                 raise Refused('auth_profile_not_selected')
             if key == 'auth_launch' and value:
-                profile = _json_object(value, 'invalid_auth_launch').get('profile')
-                if profile not in profiles:
+                launch = _json_object(value, 'invalid_auth_launch')
+                if task in historical:
+                    if (set(launch) != {'profile', 'attempt', 'turn', 'account'}
+                            or type(launch['turn']) is not int or not isinstance(launch['account'], str)
+                            or (launch['attempt'], launch['turn'], launch['profile']) != historical[task]):
+                        raise Refused('invalid_auth_launch')
+                elif launch.get('profile') not in profiles:
                     raise Refused('auth_profile_not_selected')
             selected.append(row)
         elif owner == '_runtime':
@@ -127,8 +147,48 @@ def _marks(rows: list[dict], lane: str, tasks: set[str], profiles: set[str],
     return selected
 
 
+def _check_local_state(db, lane, actor_id, tasks, attempts, own_marks):
+    """Keep local observer state in place. Only inspect ownership, never mail payloads."""
+    from .lane_capsule import _pairs, _uuid
+
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gmail_registration'").fetchone():
+        if db.execute("SELECT 1 FROM gmail_registration LIMIT 1").fetchone():
+            if not _uuid(actor_id):
+                raise Refused('gmail_actor_required')
+            if db.execute("SELECT 1 FROM gmail_registration WHERE resume_agent IN (?,?) "
+                          "OR observer_task IN (SELECT task_id FROM attempts WHERE agent=? "
+                          "UNION SELECT task_id FROM marks WHERE agent=?) "
+                          "OR source_task IN (SELECT task_id FROM attempts WHERE agent=? "
+                          "UNION SELECT task_id FROM marks WHERE agent=?) "
+                          "OR resume_agent='' OR observer_task='' LIMIT 1",
+                          (lane, actor_id, lane, lane, lane, lane)).fetchone():
+                raise Refused('gmail_lane_dependency')
+    for attempt in attempts:
+        if attempt['state'] == 'waiting':
+            wait = _json_object(attempt['wait'], 'invalid_wait')
+            if wait.get('kind') == 'gmail':
+                raise Refused('gmail_lane_dependency')
+            if wait.get('kind') == 'queue':
+                raise Refused('queue_lane_dependency')
+    if any(row['key'].startswith(queue_wait.PREFIX) for row in own_marks):
+        raise Refused('queue_lane_dependency')
+    for row in db.execute("SELECT task_id,key,value FROM marks WHERE agent='__runner__'"):
+        if (row['task_id'], row['key']) != ('__queue__', 'manifest'):
+            raise Refused('unknown_shared_guard')
+        try:
+            value = json.loads(row['value'], object_pairs_hook=_pairs)
+            requests = queue_wait.manifest_requests(value)
+            if (value['terminal'] != sorted(value['terminal'])
+                    or requests != sorted(requests, key=lambda req: req['generation_id'])):
+                raise ValueError
+        except (Refused, KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            raise Refused('unknown_shared_guard') from None
+        if any(req['task_id'] in tasks for req in requests):
+            raise Refused('queue_lane_dependency')
+
+
 def collect(store: Store, lane: str, transfer: str, pool_root: Path,
-            auth_profiles: set[str]) -> dict:
+            auth_profiles: set[str], *, binding=None) -> dict:
     """Caller holds the offline lock and an IMMEDIATE SQLite transaction."""
     root = Path(pool_root)
     if not root.is_absolute() or root != root.resolve(strict=True) or not root.is_dir():
@@ -143,6 +203,10 @@ def collect(store: Store, lane: str, transfer: str, pool_root: Path,
     for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
         name = row['name']
         quoted = '"' + name.replace('"', '""') + '"'
+        if name == 'gmail_registration':
+            if {c['name'] for c in db.execute(f'PRAGMA table_info({quoted})')} != _GMAIL_COLUMNS:
+                raise Refused('unsupported_state_schema')
+            continue
         if name not in _COLUMNS:
             if db.execute(f'SELECT 1 FROM {quoted} LIMIT 1').fetchone():
                 raise Refused('unknown_state_table')
@@ -167,10 +231,14 @@ def collect(store: Store, lane: str, transfer: str, pool_root: Path,
     own_marks = rows('marks', 'agent=?', (lane,))
     tasks = {a['task_id'] for a in attempts} | {m['task_id'] for m in own_marks}
     harnesses = {a['harness'] for a in attempts}
+    binding = binding or {}
+    _check_local_state(db, lane, binding.get('actor_id'), tasks, attempts, own_marks)
+    if binding.get('fresh_sessions'):
+        harnesses.update(('codex', 'agy'))
     own_task = ('task_id IN (SELECT task_id FROM attempts WHERE agent=? '
                 'UNION SELECT task_id FROM marks WHERE agent=?)')
     own_attempt = 'attempt IN (SELECT id FROM attempts WHERE agent=?)'
-    known_owners = {lane, '_runtime', '_neurohub_native_usage'} | _GLOBAL
+    known_owners = {lane, '_runtime', '_neurohub_native_usage', '__runner__'} | _GLOBAL
     for row in db.execute("SELECT DISTINCT agent FROM marks WHERE substr(agent,1,1) IN ('_','@')"):
         if row['agent'] not in known_owners:
             raise Refused('unknown_shared_guard')
@@ -222,7 +290,7 @@ def collect(store: Store, lane: str, transfer: str, pool_root: Path,
             raise Refused('checkpoint_owner_mismatch')
     selected = dict(
         attempts=attempts,
-        marks=_marks(marks, lane, tasks, auth_profiles, harnesses),
+        marks=_marks(marks, lane, tasks, auth_profiles, harnesses, _historical_launches(binding, attempts)),
         events=rows('events', own_attempt, (lane,)),
         slots=slots,
         workspace_checkpoints=checkpoints,

@@ -20,6 +20,111 @@ from mesh_runner.lane_native import _encode
 import test_lane_return as metadata_fixture
 
 
+@unittest.skipUnless(os.geteuid() > 0, 'return fixtures require a non-root owner')
+class FreshRoundTrip(unittest.TestCase):
+    def test_two_waits_ten_checkpoints_and_shared_registry(self):
+        from mesh_runner import auth, gmail_watch, queue_wait
+        from mesh_runner.lane_import import _schema
+        from mesh_runner.lane_snapshot import collect
+        from test_lane_retire import SourceRetirement
+        from test_lane_cross_host import WAITS, ACTOR
+
+        source = SourceRetirement(methodName='runTest')
+        self.addCleanup(source.doCleanups)
+        source.setUp()
+        f = source.fixture
+        db = f.store.db
+        _schema(db)
+        anchor = f.binding.pop('writer_lock')
+        f.binding.update(version=3, shared_endpoint='source', actor_id=ACTOR,
+                         codex_profile='builder', writer_locks=dict(source=anchor, target=dict(
+                             anchor, path=str(f.root / 'other-anchor'), inode=anchor['inode'] + 1)),
+                         fresh_sessions={r['attempt']: r['session_id'] for r in f.files})
+        for i, row in enumerate(f.files):
+            db.execute("UPDATE attempts SET harness='agy', wait=? WHERE id=?",
+                       (json.dumps(WAITS[i]), row['attempt']))
+            f.store.mark('builder', row['task_id'], 'auth_launch', json.dumps(dict(
+                attempt=row['attempt'], turn=14, profile=auth.agy_profile_id({'HOME': str(f.root)}),
+                account='agy/fixture')))
+            for j in range(5):
+                repo = f'app-{j}'
+                slot = str(f.root / 'worktrees' / 'builder' / repo / str(i))
+                checkpoint = str(f.root / 'worktrees' / 'checkpoints' / 'builder' / repo / str(i))
+                db.execute('INSERT INTO workspace_checkpoints VALUES (?,?,?,?,?,?,?)',
+                           ('builder', row['attempt'], repo, checkpoint, slot, 'retained', slot))
+        for i in range(58):
+            f.store.create(f'neighbor-{i}', str(uuid.uuid4()), 'codex')
+        gmail_watch.register(f.store, lambda request: gmail_watch.Read([], 1000),
+            mailbox='fixture@example.org', observer_task=str(uuid.uuid4()), resume_agent='other',
+            predicate=gmail_watch.build_predicate(from_addr='sender@example.org', thread='abcd1234'))
+        queue_wait.publish(f.store, f.root / 'requests', f.root / 'receipts')
+        def shared():
+            return (list(map(tuple, db.execute("SELECT * FROM attempts WHERE agent!='builder'"))),
+                    list(map(tuple, db.execute('SELECT * FROM gmail_registration'))),
+                    f.store.mark('__runner__', '__queue__', 'manifest'))
+        before = shared()
+        f.metadata = f.root / 'fresh-metadata'
+        with lane_transfer.Offline(f.source) as offline:
+            f.metadata_sha = offline.export_metadata(f.binding, f.metadata,
+                auth_profiles={lane_capsule.bound_profile(f.binding, 'source')})
+        with self.assertRaisesRegex(lane_transfer.Refused, 'native_session_scope_mismatch'):
+            f.export()
+        f.manifest.update(files=[], metadata_sha256=f.metadata_sha)
+        f.capsule = f.root / 'fresh-native'
+        source.digest = f.export()
+        self.assertEqual(json.loads(f.capsule.read_bytes())['contents'], [])
+        f.import_metadata()
+        f.stage(source.digest)
+        f.verify_stage(source.digest)
+        seal_path = f.root / 'seal'
+        seal_sha = lane_capsule._publish_private(_encode(source.retire()), seal_path)
+        reverse = dict(f.binding, transfer=str(uuid.uuid4()), shared_endpoint='target',
+                       source=f.binding['target'], target=f.binding['source'],
+                       writer_locks=dict(source=f.binding['writer_locks']['target'], target=anchor))
+        # A successful idle poll records zero consecutive errors on the card wait.
+        card = f.target_store.get(f.files[1]['attempt'])
+        f.target_store.update(card, wait=dict(card.wait, errors=0))
+        snapshot = collect(f.target_store, 'builder', reverse['transfer'], f.root / 'worktrees',
+                           {lane_capsule.bound_profile(reverse, 'source')}, binding=reverse)
+        self.assertEqual(len(snapshot['tables']['workspace_checkpoints']), 10)
+        self.assertEqual(len(snapshot['tables']['attempts']), 2)
+        self.assertIsNone(f.target_store.mark('__runner__', '__queue__', 'manifest'))
+        self.assertFalse(f.target_store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='gmail_registration'").fetchone())
+        for row in snapshot['tables']['attempts']:
+            self.assertEqual((row['state'], row['harness'], row['session_id'], row['turns']),
+                             ('waiting', 'codex', '', 14))
+        m = metadata_fixture.MetadataReturn(methodName='runTest')
+        m.fixture, m.previous, m.binding = f, source, reverse
+        m.seal_path, m.seal_sha = seal_path, seal_sha
+        m.path, m.digest = m.publish(reverse, snapshot)
+        changed = copy.deepcopy(snapshot)
+        changed['tables']['attempts'][0]['wait'] = '{}'
+        path, digest = m.publish(reverse, changed)
+        with self.assertRaisesRegex(lane_transfer.Refused, 'return_session_changed'):
+            m.restage(path=path, digest=digest)
+        changed = copy.deepcopy(snapshot)
+        row = next(r for r in changed['tables']['attempts'] if r['id'] == card.id)
+        row['wait'] = json.dumps(dict(card.wait, edge='replacement'))
+        path, digest = m.publish(reverse, changed)
+        with self.assertRaisesRegex(lane_transfer.Refused, 'return_session_changed'):
+            m.restage(path=path, digest=digest)
+        m.restage()
+        native = NativeReturn(methodName='runTest')
+        native.fixture, native.metadata, native.contents = f, m, []
+        native.manifest = dict(f.manifest, metadata_sha256=m.digest)
+        native.path, native.digest = native.publish()
+        self.assertTrue(native.restage()['staged_only'])
+        self.assertEqual(shared(), before)
+        for store in (f.store, f.target_store):
+            with self.assertRaisesRegex(lane_transfer.Refused, 'lane_fenced'):
+                lane_transfer.assert_admitted(store, 'builder')
+            self.assertEqual(store.db.execute('SELECT count(*) FROM workspace_checkpoints').fetchone()[0], 10)
+            for i, row in enumerate(f.files):
+                a = store.get(row['attempt'])
+                self.assertEqual((a.harness, a.session_id, a.wait), ('codex', '', card.wait if i else WAITS[i]))
+
+
 @unittest.skipUnless(os.geteuid() > 0, 'native return fixtures require a non-root owner')
 class NativeReturn(unittest.TestCase):
     def setUp(self):

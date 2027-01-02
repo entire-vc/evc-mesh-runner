@@ -65,9 +65,12 @@ def validate_binding(binding: dict) -> None:
     if not isinstance(binding, dict):
         raise Refused('invalid_capsule_binding')
     version = binding.get('version')
+    optional = {'actor_id', 'fresh_sessions'} if version == 3 else set()
     if (type(version) is not int or version not in _LOCK_FIELDS
-            or set(binding) != _BINDING | _LOCK_FIELDS[version]):
+            or set(binding) - optional != _BINDING | _LOCK_FIELDS[version]):
         raise Refused('invalid_capsule_binding')
+    if 'actor_id' in binding and not _uuid(binding['actor_id']):
+        raise Refused('invalid_capsule_actor')
     if version == 2:
         _validate_anchor(binding['writer_lock'])
     if version == 3:
@@ -101,6 +104,13 @@ def validate_binding(binding: dict) -> None:
     if (not isinstance(tasks, list) or not tasks or any(not _uuid(t) for t in tasks)
             or tasks != sorted(set(tasks))):
         raise Refused('invalid_capsule_task_scope')
+    if 'fresh_sessions' in binding:
+        sessions = binding['fresh_sessions']
+        if (harness != 'codex' or not profile or 'actor_id' not in binding
+                or not isinstance(sessions, dict) or len(sessions) != len(tasks)
+                or any(not _uuid(a) or not _uuid(s) for a, s in sessions.items())
+                or len(set(sessions.values())) != len(tasks)):
+            raise Refused('invalid_fresh_sessions')
     for name in ('source', 'target'):
         endpoint = binding[name]
         if not isinstance(endpoint, dict) or set(endpoint) != _ENDPOINT:
@@ -115,7 +125,8 @@ def validate_binding(binding: dict) -> None:
             raise Refused('invalid_capsule_endpoint')
         home, native, state = (_path(endpoint[k]) for k in ('home', 'native_home', 'state_dir'))
         if (native == home or not native.is_relative_to(home) or state == home
-                or (agy and native.name != '.gemini')):
+                or (agy and native.name != '.gemini')
+                or ('fresh_sessions' in binding and native.name == '.gemini')):
             raise Refused('invalid_capsule_endpoint')
     source, target = (Path(binding[k]['state_dir']) for k in ('source', 'target'))
     if source.is_relative_to(target) or target.is_relative_to(source):
@@ -145,8 +156,20 @@ def _scope(snapshot: dict, binding: dict) -> None:
     if any(not isinstance(a, dict) or a.get('agent') != binding['lane'] for a in attempts):
         raise Refused('capsule_attempt_scope_mismatch')
     pending = [a for a in attempts if a.get('state') == 'waiting']
-    if (sorted({a.get('task_id', '') for a in pending}) != binding['task_ids']
-            or any(a.get('harness') != binding['harness'] or not a.get('session_id') for a in pending)):
+    if (any(not _uuid(a.get('task_id')) for a in pending)
+            or sorted({a['task_id'] for a in pending}) != binding['task_ids']):
+        raise Refused('pending_task_scope_mismatch')
+    if 'fresh_sessions' in binding:
+        sessions = binding['fresh_sessions']
+        forward = binding['shared_endpoint'] == 'source'
+        if (len(pending) != len(sessions)
+                or any(not _uuid(a.get('id')) or a['id'] not in sessions
+                       or type(a.get('turns')) is not int or a['turns'] <= 0
+                       or a.get('harness') != ('agy' if forward else 'codex')
+                       or a.get('session_id') != (sessions[a['id']] if forward else '')
+                       for a in pending)):
+            raise Refused('pending_task_scope_mismatch')
+    elif any(a.get('harness') != binding['harness'] or not a.get('session_id') for a in pending):
         raise Refused('pending_task_scope_mismatch')
     if snapshot.get('auth_profiles') != [bound_profile(binding, 'source')]:
         raise Refused('capsule_profile_scope_mismatch')

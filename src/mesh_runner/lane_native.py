@@ -52,6 +52,12 @@ def _manifest(manifest: dict, snapshot: dict, binding: dict) -> None:
             or not _hex(manifest['metadata_sha256'], 64)):
         raise Refused('invalid_native_manifest')
     files = manifest['files']
+    if 'fresh_sessions' in binding:
+        # A fresh start has no transferable native bytes. The empty capsule
+        # still pins the Codex binary and the exact authenticated metadata.
+        if files != []:
+            raise Refused('native_session_scope_mismatch')
+        return
     pending = {a['id']: (a['task_id'], a['session_id'])
                for a in snapshot['tables']['attempts'] if a['state'] == 'waiting'}
     if not isinstance(files, list) or len(files) != len(pending) or not files:
@@ -203,7 +209,7 @@ def _content(raw: bytes, row: dict, binding: dict, manifest: dict) -> None:
 def _snapshot(offline, binding):
     profile = bound_profile(binding, 'source')
     result = offline.snapshot(binding['lane'], binding['transfer'],
-                              pool_root=Path(binding['pool_root']), auth_profiles={profile})
+                              pool_root=Path(binding['pool_root']), auth_profiles={profile}, binding=binding)
     _scope(result, binding)
     return result
 

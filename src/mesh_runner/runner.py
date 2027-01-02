@@ -244,7 +244,7 @@ class AgentRunner:
     def __init__(self, cfg: RunnerConfig, agent: AgentConfig, store: Store, mesh: MeshClient | None = None,
                  adapter: Adapter | None = None, gitlab: GitLab | None = None,
                  *, limit_router: LimitRouter | None = None):
-        lane_admission.preflight(store, cfg, agent)
+        self._admitted_actor = lane_admission.preflight(store, cfg, agent)
         self._writer_lock = (lane_writer_lock.WriterLock.claim(agent.writer_lock)
                              if agent.writer_lock is not None else None)
         try:
@@ -2190,7 +2190,10 @@ class AgentRunner:
         """Return whether this read supplied a fresh profile."""
         try:
             fresh = self.mesh.me()
-            self.me = fresh.get("agent", fresh)
+            profile = fresh.get("agent", fresh)
+            if self._admitted_actor and profile.get("id") != self._admitted_actor:
+                raise lane_transfer.Refused("admission_actor_mismatch")
+            self.me = profile
             self.effects.agent_id = self.agent_id
         except MeshError:
             if not self.me:

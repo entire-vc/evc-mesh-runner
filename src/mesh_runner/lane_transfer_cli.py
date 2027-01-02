@@ -99,7 +99,7 @@ def _prepare(args):
         if args.operation == 'fence-source':
             if binding.get('shared_endpoint') == 'target':
                 raise Refused('active_export_source_required')
-            offline.fence_source(binding['lane'], binding['transfer'])
+            offline.fence_source(binding['lane'], binding['transfer'], binding=binding)
             result['phase'] = 'exporting'
         elif args.operation == 'fence-active':
             result.update(offline.fence_active(binding, previous_binding=previous_binding))
