@@ -579,13 +579,14 @@ class Store:
             "SELECT detail FROM events WHERE attempt=? AND kind='outcome' ORDER BY rowid DESC LIMIT ?",
             (attempt_id, limit))]
 
-    def has_next_streak(self, agent: str, task_id: str, limit: int) -> bool:
+    def has_next_streak(self, agent: str, task_id: str, limit: int, *, idle_only: bool = False) -> bool:
         """Check the latest work outcomes, including across attempts and UTC days."""
-        recent = [row[0] for row in self.db.execute(
-            "SELECT e.detail FROM attempts a JOIN events e ON e.attempt=a.id "
-            "WHERE a.agent=? AND a.task_id=? AND a.mode='work' AND e.kind='outcome' "
-            "ORDER BY e.rowid DESC LIMIT ?", (agent, task_id, limit))]
-        return len(recent) == limit and all(kind == "next" for kind in recent)
+        recent = list(self.db.execute(
+            "SELECT e.kind, e.detail FROM attempts a JOIN events e ON e.attempt=a.id "
+            "WHERE a.agent=? AND a.task_id=? AND a.mode='work' "
+            "AND (e.kind='outcome' OR (? AND e.kind='next_work')) "
+            "ORDER BY e.rowid DESC LIMIT ?", (agent, task_id, idle_only, limit)))
+        return len(recent) == limit and all(kind == "outcome" and detail == "next" for kind, detail in recent)
 
     def auth_turns(self, attempt_id: str) -> int:
         """Physical turns the turn budget ignores: ended at authentication before any product work, at the

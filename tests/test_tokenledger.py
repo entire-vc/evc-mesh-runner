@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from acp_config_fixture import write_acp_config
 from mesh_runner import config, tokenledger, turn_usage
 from mesh_runner.adapters.base import TurnResult
 from mesh_runner.runner import AgentRunner
@@ -336,6 +337,119 @@ class TokenLedgerTest(unittest.TestCase):
                     assert sent["diagnostics"]["flag_values"]["reasoning_overkill"] == 4
                     assert sent["diagnostics"]["abort_reason_code"] == "checkout_lost"
                 assert "PRIVATE_PROMPT" not in json.dumps(sent)
+
+    def acp_turn(self, settings=""):
+        path = write_acp_config(self.tmp_path)
+        cfg = config.load(path, source_raw=(path.read_text() + SECTION + settings).encode())
+        cfg.session_reports = False
+        db = Store(self.tmp_path / "runner.sqlite")
+        self.addCleanup(db.close)
+        lane = AgentRunner(cfg, cfg.agents[0], db)
+        lane.me = {"id": ID}
+        a = db.create(lane.agent.name, ID, "acp")
+        log = self.tmp_path / f"{a.id}.turn2.acp.jsonl"
+        db.update(a, state="running", turns=2, session_id=ID, log_path=str(log))
+        db.mark(a.agent, a.task_id, "turn_launch", json.dumps(
+            dict(attempt=a.id, turn=a.turns, started_at=TIME)))
+        terminal = dict(type="acp_result", version=1, session_id=ID, turn=2, status="passed",
+                        usage=dict(input_tokens=60, cache_read_input_tokens=40, output_tokens=10,
+                                   reasoning_tokens=3, prompt="PRIVATE_PROMPT"))
+        log.write_text(json.dumps(terminal) + "\n")
+        envelope = dict(schema_version="2.0", run_id="run-2", suite_id="evc-headless",
+                        config=dict(harness="acp", model="routed-model", effort="high"),
+                        accounting=dict(provider_calls=3),
+                        usage_raw=dict(input_tokens=100, cached_input_tokens=40, output_tokens=10,
+                                       reasoning_tokens=3), secret="secret-fixture")
+        return lane, a, log, envelope
+
+    def test_acp_turn_reaches_ingest(self):
+        lane, a, log, envelope = self.acp_turn()
+        log.with_suffix(".eval.json").write_text(json.dumps(envelope))
+        # mock: external boundary — capture the final HTTPS request without a live ingest token
+        with patch.object(tokenledger.http.client, "HTTPSConnection") as https:
+            conn = https.return_value
+            conn.getresponse.return_value.status = 200
+            lane._report_spend(a, lane.adapter_for("acp").parse(log))
+            if lane.tokenledger.worker:
+                lane.tokenledger.worker.join(2)
+            conn.request.assert_called_once()
+            method, endpoint, body, headers = conn.request.call_args.args
+            self.assertEqual(headers["Authorization"], "Bearer secret-fixture")
+        self.assertEqual((method, endpoint), ("POST", "/api/ingest/v1/batches"))
+        self.assertNotIn(b"PRIVATE_PROMPT", body)
+        self.assertNotIn(b"secret-fixture", body)
+        batch = json.loads(body)
+        self.assertEqual(batch["schema_version"], "1.3")
+        row, = batch["calls"]
+        self.assertEqual((row["cli"], row["model"], row["task_id"], row["turn"]),
+                         ("acp", "routed-model", ID, 2))
+        self.assertEqual(row["provider_calls"], 3)
+        self.assertEqual(row["tokens"], dict(input=60, cache_read=40, output=7, reasoning=3,
+                                             cache_creation=None, cache_write_5m=None, cache_write_1h=None))
+        self.assertEqual(row["effort"], "high")
+        self.assertIsNone(row["account"])
+        self.assertEqual(row["session_id"], ID)
+
+    def test_acp_single_call_and_replay(self):
+        lane, a, log, envelope = self.acp_turn()
+        envelope["accounting"]["provider_calls"] = 1
+        log.with_suffix(".eval.json").write_text(json.dumps(envelope))
+        # mock: external boundary — collect both deliveries of one settled turn
+        with patch.object(tokenledger, "post", return_value=200) as send:
+            for _ in range(2):
+                lane._report_spend(a, lane.adapter_for("acp").parse(log))
+                lane.tokenledger.worker.join(2)
+        first, second = [json.loads(args[2]) for args, _ in send.call_args_list]
+        self.assertEqual(first["calls"], second["calls"])
+        self.assertEqual(first["calls"][0]["ts"], "2026-12-26T14:00:00.000Z")
+        self.assertEqual(first["calls"][0]["provider_calls"], 1)
+
+    def test_acp_ingest_schema(self):
+        root = os.getenv("TOKENLEDGER_REPO")
+        if not root:
+            self.skipTest("TOKENLEDGER_REPO is unset")
+        schema = json.loads((Path(root) / "service/ingest/schema/ingest-batch.v1.json").read_text())
+        if "1.3" not in schema["properties"]["schema_version"]["enum"]:
+            self.skipTest("TokenLedger checkout predates ingest 1.3")
+        import jsonschema
+
+        lane, a, log, envelope = self.acp_turn()
+        log.with_suffix(".eval.json").write_text(json.dumps(envelope))
+        cfg = lane.tokenledger.spool.cfg
+        row = tokenledger._acp_call_row(cfg, a, ID, lane.adapter_for("acp").parse(log), {})
+        jsonschema.validate(tokenledger.batch(cfg, "calls", row), schema, format_checker=jsonschema.FormatChecker())
+
+    def test_acp_rejects_unbound_or_invalid_usage(self):
+        lane, a, log, envelope = self.acp_turn()
+        result = lane.adapter_for("acp").parse(log)
+        path = log.with_suffix(".eval.json")
+        # mock: external boundary — no rejected turn may reach ingest
+        with patch.object(tokenledger, "post", return_value=200) as send:
+            for section, key, value in (
+                ("accounting", "provider_calls", 0), ("accounting", "provider_calls", True),
+                ("accounting", "provider_calls", 100_000_001),
+                ("config", "model", "private@example.test"), ("config", "harness", "codex"),
+                ("usage_raw", "cached_input_tokens", 41), ("usage_raw", "input_tokens", 101),
+                ("usage_raw", "output_tokens", 11), ("usage_raw", "reasoning_tokens", 2),
+            ):
+                with self.subTest(key=key, value=value), patch.dict(envelope[section], {key: value}):
+                    path.write_text(json.dumps(envelope))
+                    lane._report_spend(a, result)
+                    lane.tokenledger.worker.join(2)
+                    send.assert_not_called()
+            path.write_text(json.dumps(envelope))
+            for field, value in (("native_turn", 1), ("session_id", "another-session")):
+                with patch.object(result, field, value):
+                    lane._report_spend(a, result)
+                    lane.tokenledger.worker.join(2)
+                    send.assert_not_called()
+
+    def test_acp_respects_send_calls(self):
+        lane, a, log, envelope = self.acp_turn(settings="send_calls = false")
+        log.with_suffix(".eval.json").write_text(json.dumps(envelope))
+        lane._report_spend(a, lane.adapter_for("acp").parse(log))
+        self.assertIsNone(lane.tokenledger.worker)
+        self.assertFalse(any(kind == "tokenledger_usage" for _, kind, _ in lane.store.events(a.id)))
 
     def test_stopped_attempt_and_acp(self):
         cfg = config.load(self.tmp_path / "runner.toml", source_raw=(BASE + SECTION).encode())

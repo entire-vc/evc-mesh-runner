@@ -836,7 +836,7 @@ def target_jobs_state(gitlab, target: str, pipeline: int, names,
     return status, identity
 
 
-def _named_job_rows(gitlab, target: str, names, *, history: bool = False) -> list[dict]:
+def named_job_rows(gitlab, target: str, names, *, history: bool = False) -> list[dict]:
     """Read both GitLab job kinds completely before resolving a requested name.
 
     Bridge names must identify one trigger, including when a job has the same name.
@@ -880,7 +880,7 @@ def ci_attempt_baseline(gitlab, kind: str, target: str, contract: dict,
     at = parse_time(since)
     latest = {}
     reader = getattr(gitlab, "pipeline_job_attempts", gitlab.pipeline_jobs)
-    rows = (_named_job_rows(gitlab, f"{project}#{pid}", contract["jobs"], history=True)
+    rows = (named_job_rows(gitlab, f"{project}#{pid}", contract["jobs"], history=True)
             if contract.get("jobs") else reader(f"{project}#{pid}"))
     for job in rows:
         if (isinstance(job, dict) and type(job.get("id")) is int and job["id"] > 0
@@ -935,7 +935,7 @@ def named_jobs_state(gitlab, target: str, pipeline: int, names,
     project = re.split(r"[!#]", target)[0]
     latest: dict[str, dict] = {}
     active = False
-    for job in _named_job_rows(gitlab, f"{project}#{pipeline}", names, history=attempts is not None):
+    for job in named_job_rows(gitlab, f"{project}#{pipeline}", names, history=attempts is not None):
         if not isinstance(job, dict) or type(job.get("id")) is not int or not isinstance(job.get("name"), str):
             continue
         active = active or job.get("status") in JOB_ACTIVE

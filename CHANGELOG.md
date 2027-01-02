@@ -1,3 +1,10 @@
+## 0.2.299 — 2027-01-02
+
+- **Docker ACP resumes after merge with deployment evidence.** The host reads GitLab verification jobs for the merged commit, supplies a scoped pipeline wait while checks run and reports the job results on resume.
+- **Docker ACP turns now report usage to TokenLedger.** With `send_calls` enabled, the runner uses the effective model and provider call count from the turn envelope and reports cache hits and reasoning separately. Upgrade TokenLedger to ingest schema 1.3 before enabling ACP delivery.
+- **ACP escalation now recognizes review handbacks and failed checks on aggregate MR and pipeline waits.** Upgrade evc-cli first for review verdicts on the first turn of a new session.
+- **ACP stops after three consecutive idle continuations.** Runner signals TURN CAP when three `continue_next` outcomes show no verified HEAD or diff change.
+
 ## 0.2.298 — 2027-01-02
 
 - **Version 3 lane transfers now support a fresh Codex start for explicitly pinned AGY waits.**

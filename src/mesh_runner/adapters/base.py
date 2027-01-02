@@ -83,6 +83,7 @@ class TurnResult:
     usage_receipts: dict = field(default_factory=dict, repr=False)
     # When native receipts are present, keep old-format usage separate from their exact counters.
     unreceipted_usage: dict = field(default_factory=dict, repr=False)
+    native_turn: int | None = None  # Turn number from the terminal receipt, when present.
 
 
 STATUS_HANDOFF_TIMEOUT = 30.0
